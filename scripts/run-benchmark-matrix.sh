@@ -204,6 +204,13 @@ selftest_gaps() {
   matrix_engine_skip_reason zeronet snell-raw-down-8 server \
     | grep -q "Snell server comparators" \
     || { echo "selftest: the ZeroNet Snell server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit snell-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Corduit Snell v4 client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corduit snell-obfs-http-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Corduit Snell obfs client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corduit snell-v6-raw-down-8 client \
+    | grep -q "no Snell v6" \
+    || { echo "selftest: the Corduit Snell v6 skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the xray-core-rust TUIC client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason zeronet tuic-raw-down-8 client >/dev/null \

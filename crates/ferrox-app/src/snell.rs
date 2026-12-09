@@ -16,6 +16,7 @@ use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{self, Destination};
 use ferrox_core::aesgcm::Aes128Gcm;
+use ferrox_core::failure::Kind;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
@@ -2108,14 +2109,17 @@ impl RecordWriter {
             }
             limit = stream_len as usize;
         }
-        let batch = data_len.min(limit.max(1));
-        if let WriterKind::V5 {
+        let batch = if let WriterKind::V5 {
             stream_payload_left,
             ..
         } = &mut self.kind
         {
+            let batch = data_len.min((*stream_payload_left).max(0) as usize);
             *stream_payload_left -= as_i64(batch);
-        }
+            batch
+        } else {
+            unreachable!()
+        };
         (limit, batch)
     }
 
@@ -3030,7 +3034,7 @@ fn parse_request(record: &[u8]) -> Result<(ParsedRequest, usize), String> {
                 client_id: Vec::new(),
                 destination: None,
             },
-            2,
+            3,
         ));
     }
     let id_len = record[2] as usize;
@@ -3799,7 +3803,7 @@ impl SnellOut {
             session.close();
             return;
         };
-        let _ = std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("ferrox-snell-write".to_owned())
             .spawn(move || {
                 let mut first = true;
@@ -3868,6 +3872,11 @@ impl SnellOut {
                 }
                 writer_shared.finish(&writer_session, &writer_out, reusable);
             });
+        if writer.is_err() {
+            shared.failed.store(true, Ordering::SeqCst);
+            session.close();
+            return;
+        }
         // Read pump: session -> client. The reply record is consumed first; its tail is the first payload bytes.
         let read_result: io::Result<()> = (|| {
             let mut reader = session
@@ -4423,14 +4432,27 @@ fn authenticate(cfg: &SnellServerConfig, client_id: &[u8]) -> bool {
 }
 
 fn dial_target(cfg: &SnellServerConfig, dest: &Destination) -> Option<Connection> {
+    dial_target_result(cfg, dest).ok()
+}
+
+fn dial_target_result(cfg: &SnellServerConfig, dest: &Destination) -> io::Result<Connection> {
     if !cfg.freedom {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "snell: freedom is off",
+        ));
     }
-    let resolved = proxy::direct_destination(dest)
-        .filter(|address| !crate::proxy::direct_blocked(crate::router::Network::Tcp, *address));
-    let address = resolved?;
+    let address = proxy::direct_destination(dest)
+        .filter(|address| !crate::proxy::direct_blocked(crate::router::Network::Tcp, *address))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "snell: no route to target"))?;
     crate::tun_route::bind_dial(address.ip());
-    proxy::dial_or_report(&address)
+    proxy::dial_or_report_result(&address).map_err(|failure| match failure.kind {
+        Kind::Refused => io::Error::from_raw_os_error(libc::ECONNREFUSED),
+        Kind::Dropped => io::Error::from_raw_os_error(libc::ECONNRESET),
+        Kind::Unreachable => io::Error::from_raw_os_error(libc::ENETUNREACH),
+        Kind::Dns => io::Error::new(io::ErrorKind::NotFound, "snell: dns lookup failed"),
+        Kind::Local | Kind::Rejected => io::Error::from_raw_os_error(libc::EACCES),
+    })
 }
 
 pub(crate) fn serve_inbound(
@@ -4674,7 +4696,7 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
     let Ok(mut target_read) = target.try_clone() else {
         return;
     };
-    let pump = std::thread::Builder::new()
+    let Ok(pump) = std::thread::Builder::new()
         .name("ferrox-snell-plain-write".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; PUMP_BUFFER];
@@ -4706,7 +4728,11 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
                     }
                 }
             }
-        });
+        })
+    else {
+        session.close();
+        return;
+    };
     let mut buf = vec![0u8; PUMP_BUFFER];
     {
         let mut reader = session
@@ -4730,9 +4756,7 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
         }
     }
     let _ = target.shutdown(Shutdown::Write);
-    if let Ok(pump) = pump {
-        let _ = pump.join();
-    }
+    let _ = pump.join();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4753,13 +4777,14 @@ fn serve_reuse_session(session: &Arc<ServerSession>, first: ParsedRequest, first
                 let Some(dest) = request.destination.clone() else {
                     return;
                 };
-                let Some(target) = dial_target(&session.cfg, &dest) else {
-                    if !session.transport_eof() {
-                        let refusal =
-                            io::Error::new(io::ErrorKind::ConnectionRefused, "dial failed");
-                        let _ = session.write_error_for(&refusal);
+                let target = match dial_target_result(&session.cfg, &dest) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if !session.transport_eof() {
+                            let _ = session.write_error_for(&error);
+                        }
+                        return;
                     }
-                    return;
                 };
                 match serve_reuse_conn(session, target) {
                     ReuseOutcome::Done => return,
@@ -4911,7 +4936,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
                     }
                 }
                 Err(_) => {
-                    unexpected = session.transport_eof();
+                    unexpected = true;
                     break;
                 }
             }
@@ -5338,6 +5363,17 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(reader.read_record_into(&mut out).unwrap(), RecordEnd::Data);
         assert_eq!(out, b"hello snell v4 world");
+    }
+
+    #[test]
+    fn v5_stream_batch_spends_the_remaining_window() {
+        let (sink, _bytes) = vec_writer();
+        let mut writer = RecordWriter::v5_first(sink, b"test-psk-secret", b"").unwrap();
+        let half = STREAM_BATCH as usize / 2;
+        let (_, first) = writer.v5_next_stream_batch(half);
+        assert_eq!(first, half);
+        let (_, second) = writer.v5_next_stream_batch(STREAM_BATCH as usize);
+        assert_eq!(second, STREAM_BATCH as usize - half);
     }
 
     #[test]

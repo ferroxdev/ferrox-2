@@ -3129,15 +3129,19 @@ fn outbound_metered(stream: Connection) -> Connection {
 }
 
 pub(crate) fn dial_or_report(target: &SocketAddr) -> Option<Connection> {
+    dial_or_report_result(target).ok()
+}
+
+pub(crate) fn dial_or_report_result(target: &SocketAddr) -> Result<Connection, Failure> {
     match dial(target) {
         Ok(stream) => {
             DIAL_REPORT.with(|slot| slot.set(Some(true)));
-            Some(stream)
+            Ok(stream)
         }
         Err(failure) => {
             DIAL_REPORT.with(|slot| slot.set(Some(false)));
             note_dial_failure(target, failure);
-            None
+            Err(failure)
         }
     }
 }

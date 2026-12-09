@@ -316,6 +316,8 @@ matrix_engine_skip_reason() {
           shadowsocks-raw-*) ;;
           *) printf '%s\n' "corduit's Shadowsocks has no stream layer"; return 0 ;;
         esac ;;
+      snell-v6-*)
+        printf '%s\n' "corduit has no Snell v6 shaped records"; return 0 ;;
     esac
     case "$id" in
       vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
