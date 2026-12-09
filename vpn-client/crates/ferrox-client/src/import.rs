@@ -189,7 +189,7 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
 }
 
 fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
-    let body = link.trim_start_matches("vmess://");
+    let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
     let bytes =
         decode_base64(body).ok_or_else(|| ImportError("vmess: body is not base64".into()))?;
@@ -210,6 +210,8 @@ fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
     let mut profile = Profile::new(name, Protocol::Vmess);
     profile.address = address;
     profile.port = port;
+    // Keep the original link: without it the editor decomposes an empty credential and a rename-only save silently destroys the profile.
+    profile.link = Some(link.to_owned());
     Ok(profile)
 }
 
@@ -472,16 +474,20 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
     Ok(profiles)
 }
 
-const XRAY_WHOLE_KEYS: [&str; 8] = [
-    "inbounds",
-    "routing",
-    "dns",
-    "balancers",
-    "burstObservatory",
-    "observatory",
-    "policy",
-    "stats",
-];
+/// A document runs whole when it carries entry points, routing or a balancer (or fakeDns/reverse shaping): splitting those to fit the per-outbound cap would drop their rules. Bare metadata keys (`stats`, `dns`, `policy`, observatories) alone do not collapse a multi-proxy import into one profile.
+fn xray_runs_whole(value: &Value) -> bool {
+    let non_empty_array = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    non_empty_array("routing")
+        || non_empty_array("inbounds")
+        || non_empty_array("balancers")
+        || value.get("fakeDns").is_some()
+        || value.get("reverse").is_some()
+}
 
 /// An xray document: one that carries entry points, routing, DNS or a balancer runs as one profile
 /// so none of it is dropped; a bare `outbounds` list splits into per-outbound profiles.
@@ -493,7 +499,7 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
         None if value.get("protocol").is_some() => vec![&value],
         None => return Err(ImportError("xray: no `outbounds` array".to_owned())),
     };
-    if XRAY_WHOLE_KEYS.iter().any(|key| value.get(*key).is_some())
+    if xray_runs_whole(&value)
         && let Some(profile) = whole_xray_profile(&value, &outbounds)
     {
         return Ok(vec![profile]);
@@ -537,7 +543,7 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
 fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
     // A document with routing runs whole; splitting it to fit the per-outbound cap would drop the rules.
     let serialized = value.to_string();
-    for outbound in outbounds {
+    for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
             .get("protocol")
             .and_then(Value::as_str)
@@ -560,6 +566,7 @@ fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
         );
         profile.address = address;
         profile.port = port;
+        profile.chosen_outbound = Some(index);
         profile.raw = Some(serialized);
         return Some(profile);
     }
@@ -593,8 +600,14 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
         return parse_host_port(endpoint);
     }
     let vnext = matches!(protocol, Protocol::Vless | Protocol::Vmess);
-    if vnext && let Some(pair) = endpoint_of(settings) {
-        return Some(pair);
+    // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext.
+    if vnext
+        && settings
+            .get("address")
+            .and_then(Value::as_str)
+            .is_some_and(|address| !address.trim().is_empty())
+    {
+        return endpoint_of(settings);
     }
     let key = if vnext { "vnext" } else { "servers" };
     endpoint_of(settings.get(key).and_then(Value::as_array)?.first()?)
@@ -604,7 +617,7 @@ fn endpoint_of(entry: &Value) -> Option<(String, u16)> {
     let address = entry
         .get("address")
         .and_then(Value::as_str)
-        .filter(|address| !address.is_empty())?;
+        .filter(|address| !address.trim().is_empty())?;
     let port = entry
         .get("port")
         .and_then(Value::as_u64)

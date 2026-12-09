@@ -522,7 +522,10 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
     }
     if (settings == null) return null
     if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) {
-        endpointOf(settings)?.let { return it }
+        // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
+        if (settings.string("address")?.isNotBlank() == true) {
+            return endpointOf(settings)
+        }
     }
     val key = if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) "vnext" else "servers"
     val first = (settings[key] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
@@ -548,14 +551,15 @@ private fun xrayProtocol(name: String): Protocol? = when (name) {
     else -> null
 }
 
-private val XRAY_WHOLE_KEYS =
-    listOf("inbounds", "routing", "dns", "balancers", "burstObservatory", "observatory", "policy", "stats")
-
-// A document that carries its own entry points, routing, DNS or balancer runs as one profile so none of it is dropped.
-private fun carriesRoutingShape(root: JsonObject): Boolean = XRAY_WHOLE_KEYS.any { root.containsKey(it) }
+// A document runs whole when it carries entry points, routing or a balancer (or fakeDns/reverse shaping): splitting those to fit the per-outbound cap would drop their rules. Bare metadata keys alone do not collapse a multi-proxy import into one profile.
+private fun carriesRoutingShape(root: JsonObject): Boolean {
+    fun nonEmpty(key: String) = ((root[key] as? JsonArray)?.size ?: 0) > 0
+    return nonEmpty("routing") || nonEmpty("inbounds") || nonEmpty("balancers") ||
+        root.containsKey("fakeDns") || root.containsKey("reverse")
+}
 
 private fun wholeConfigProfile(root: JsonObject, outbounds: JsonArray): Profile? {
-    for (outbound in outbounds) {
+    for ((index, outbound) in outbounds.withIndex()) {
         val obj = outbound as? JsonObject ?: continue
         val name = obj.string("protocol")?.lowercase() ?: continue
         val protocol = xrayProtocol(name) ?: continue
@@ -566,6 +570,7 @@ private fun wholeConfigProfile(root: JsonObject, outbounds: JsonArray): Profile?
             address = endpoint.first,
             port = endpoint.second,
             raw = root.toString(),
+            chosenOutbound = index,
         )
     }
     return null

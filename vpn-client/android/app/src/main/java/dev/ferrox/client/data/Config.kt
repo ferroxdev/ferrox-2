@@ -57,7 +57,7 @@ fun build(
 ): EngineConfig {
     val raw = profile.raw
     if (!raw.isNullOrBlank()) {
-        return buildRaw(raw, profile.protocol, settings, socksPort, tunFd, metricsPort)
+        return buildRaw(raw, profile.protocol, settings, socksPort, tunFd, metricsPort, profile.chosenOutbound)
     }
     val link = profile.link?.takeIf { it.isNotBlank() } ?: manualLink(profile) ?: throw ConfigException(
         "profile `${profile.name}` needs a share link, a raw outbound, or a SOCKS/HTTP address",
@@ -351,12 +351,13 @@ private fun buildRaw(
     socksPort: Int,
     tunFd: Int?,
     metricsPort: Int?,
+    chosenOutbound: Int = -1,
 ): EngineConfig {
     val value = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
         ?: throw ConfigException("raw outbound is not JSON")
     if (value.containsKey("inbounds") || value.containsKey("outbounds")) {
         val document = value.toMutableMap()
-        prepareDocument(document, settings, socksPort, tunFd, metricsPort)
+        prepareDocument(document, settings, socksPort, tunFd, metricsPort, chosenOutbound)
         return EngineConfig(
             EngineKind.FERROX,
             prettyJson.encodeToString(JsonElement.serializer(), JsonObject(document)),
@@ -1338,6 +1339,7 @@ private fun prepareDocument(
     socksPort: Int,
     tunFd: Int?,
     metricsPort: Int?,
+    chosenOutbound: Int = -1,
 ) {
     if (!document.containsKey("log")) {
         document["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
@@ -1351,7 +1353,8 @@ private fun prepareDocument(
     if (socksPort in 1..65535) frontPorts += socksPort
     if (settings.localSocksPort in 1..65535) frontPorts += settings.localSocksPort
     if (settings.localHttpPort in 1..65535) frontPorts += settings.localHttpPort
-    // The front owns this tag, and its enabled ports, so an imported listener on either fights it.
+    if (metricsPort != null && metricsPort in 1..65535) frontPorts += metricsPort
+    // The front owns this tag, and its enabled ports in every spelling the engine accepts (number, string, comma list, range; `env:` cannot be resolved here and counts as a potential collision), so an imported listener on any of them fights it.
     val imported = (document["inbounds"] as? JsonArray).orEmpty().filterNot { entry ->
         val inbound = entry as? JsonObject
         if (((inbound?.get("tag") as? JsonPrimitive)?.contentOrNull) == "ferrox-client-in") {
@@ -1360,15 +1363,20 @@ private fun prepareDocument(
         if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) == "tun") {
             return@filterNot false
         }
-        val port = (inbound?.get("port") as? JsonPrimitive)?.content?.toIntOrNull()
-        port != null && port in frontPorts
+        expandedPorts(inbound?.get("port")).any { it == -1 || it in frontPorts }
     }
-    for (entry in imported) {
+    // Kept listeners bind loopback unless LAN mode with credentials explicitly allows otherwise: a listen-less imported inbound would otherwise default-bind 0.0.0.0 unauthenticated.
+    val lanAllowed = settings.allowLan && settings.proxyUsername.isNotBlank() && settings.proxyPassword.isNotEmpty()
+    for (entry in imported.take(64)) {
         val inbound = entry as? JsonObject
         if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
             if (tunFd == null || tunSeen) continue
             kept += tunInboundWithFd(inbound, tunFd)
             tunSeen = true
+        } else if (!lanAllowed && inbound != null) {
+            val copy = inbound.toMutableMap()
+            copy["listen"] = JsonPrimitive("127.0.0.1")
+            kept += JsonObject(copy)
         } else {
             kept += entry
         }
@@ -1377,6 +1385,53 @@ private fun prepareDocument(
     kept += socksInbound(socksPort)
     document["inbounds"] = JsonArray(kept)
     addMetrics(document, metricsPort)
+    // Route the app front to the profile's chosen outbound explicitly: the engine default is the first outbound, often freedom in imported documents.
+    val outbounds = document["outbounds"] as? JsonArray
+    if (chosenOutbound in outbounds.indices) {
+        val chosen = outbounds[chosenOutbound] as? JsonObject
+        val tag = (chosen?.get("tag") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val effectiveTag = tag ?: "ferrox-proxy"
+        if (tag == null && chosen != null) {
+            val copy = chosen.toMutableMap()
+            copy["tag"] = JsonPrimitive(effectiveTag)
+            val replaced = outbounds.toMutableList()
+            replaced[chosenOutbound] = JsonObject(copy)
+            document["outbounds"] = JsonArray(replaced)
+        }
+        val routing = (document["routing"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+        val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
+        rules.add(
+            0,
+            buildJsonObject {
+                put("type", "field")
+                put("inboundTag", JsonArray(listOf(JsonPrimitive("ferrox-client-in"))))
+                put("outboundTag", effectiveTag)
+            },
+        )
+        routing["rules"] = JsonArray(rules)
+        document["routing"] = JsonObject(routing)
+    }
+}
+
+/// Expand an imported inbound's `port` field the way the engine reads it; `-1` marks an unresolved `env:` reference (potential collision).
+private fun expandedPorts(value: JsonElement?): List<Int> {
+    val text = (value as? JsonPrimitive)?.content ?: return emptyList()
+    if (text.startsWith("env:")) return listOf(-1)
+    val ports = mutableListOf<Int>()
+    for (part in text.split(',')) {
+        val trimmed = part.trim()
+        val range = trimmed.split('-')
+        if (range.size == 2) {
+            val lo = range[0].trim().toIntOrNull()
+            val hi = range[1].trim().toIntOrNull()
+            if (lo != null && hi != null) {
+                for (port in lo..hi.coerceAtMost(lo + 4096)) ports += port
+                continue
+            }
+        }
+        trimmed.toIntOrNull()?.let { ports += it }
+    }
+    return ports
 }
 
 // The config's own TUN is kept and given the VpnService descriptor; the app still adds its loopback socket for the metering front.

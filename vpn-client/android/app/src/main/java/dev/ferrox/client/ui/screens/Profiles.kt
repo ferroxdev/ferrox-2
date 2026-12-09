@@ -62,6 +62,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -602,6 +603,7 @@ private fun ProfileEditorDialog(
                         onValueChange = { userinfo = it },
                         label = { Text(credentialLabel(protocol)) },
                         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -708,7 +710,12 @@ private fun ProfileEditorDialog(
                             link.isNotBlank() -> link.trim()
                             else -> null
                         },
-                        raw = raw.trim().takeIf { it.isNotEmpty() },
+                        // A manual/link edit wins over a retained raw document: Config checks raw first, so keeping both would silently dial the old raw outbound.
+                        raw = if (linkChanged || composed != null) {
+                            null
+                        } else {
+                            raw.trim().takeIf { it.isNotEmpty() }
+                        },
                         favorite = favorite,
                         enabled = enabled,
                     ),

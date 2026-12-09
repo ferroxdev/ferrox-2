@@ -1271,6 +1271,9 @@ impl ScanSpec {
     /// The reference's affine permutation: a cache-key/seed-derived offset and
     /// a step coprime with the candidate count.
     fn permutation(&self, shuffle_key: &str) -> (u64, u64) {
+        if self.count == 0 {
+            return (0, 1);
+        }
         let mut hash = Sha256::new();
         hash.update(b"fronted-meek-cdn-scan|");
         hash.update(self.cache_key.as_bytes());

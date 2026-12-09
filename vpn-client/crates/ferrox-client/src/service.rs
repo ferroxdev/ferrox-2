@@ -29,6 +29,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 2000;
+/// Literal Cloudflare edges for the trace dial, tried in order (TLS on 443): a hijacked resolver cannot fake the probe, and one filtered literal does not read as a dead lane.
+const TRACE_IPS: [[u8; 4]; 3] = [[1, 1, 1, 1], [104, 16, 132, 229], [104, 16, 133, 229]];
 const TICK: Duration = Duration::from_millis(500);
 const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
@@ -1668,6 +1670,22 @@ fn fetch_exit(
     credentials: Option<&(String, String)>,
 ) -> Result<(String, String, bool, u32), String> {
     let started = Instant::now();
+    let mut last_error = None;
+    for trace_ip in &TRACE_IPS {
+        match fetch_exit_at(port, credentials, trace_ip, started) {
+            Ok(found) => return Ok(found),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "the trace endpoint did not answer".to_owned()))
+}
+
+fn fetch_exit_at(
+    port: u16,
+    credentials: Option<&(String, String)>,
+    trace_ip: &[u8; 4],
+    started: Instant,
+) -> Result<(String, String, bool, u32), String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|error| format!("cannot reach the local front: {error}"))?;
     stream
@@ -1712,8 +1730,9 @@ fn fetch_exit(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let trace_host = "1.1.1.1";
-    let mut request = vec![5u8, 1, 0, 1, 1, 1, 1, 1];
+    let trace_host = if *trace_ip == [1, 1, 1, 1] { "1.1.1.1" } else { "www.cloudflare.com" };
+    let mut request = vec![5u8, 1, 0, 1];
+    request.extend_from_slice(trace_ip);
     request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)

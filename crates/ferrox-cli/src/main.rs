@@ -469,12 +469,23 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         eprintln!("ferrox-cli: {error}");
         return 1;
     }
-    // Validate the new outbound before stopping a running lane: a rejected `up` leaves the traffic-carrying lane untouched.
-    if options.outbound != Some(Outbound::Config)
-        && let Err(error) = config::build_outbound(options, paths, account.as_ref())
-    {
-        eprintln!("ferrox-cli: {error}");
-        return 1;
+    // Validate the new outbound before stopping a running lane: a rejected `up` leaves the traffic-carrying lane untouched. The lane plan and the user-config refusal are part of that validation (they used to run only after the stop).
+    if options.outbound != Some(Outbound::Config) {
+        if let Err(error) = config::lane_plan(options, paths) {
+            eprintln!("ferrox-cli: {error}");
+            return 1;
+        }
+        if user_config_at_default(paths) {
+            eprintln!(
+                "{} is a user config started with --config; refusing to overwrite it. Pass --config again or remove the file.",
+                paths.cfg.display()
+            );
+            return 1;
+        }
+        if let Err(error) = config::build_outbound(options, paths, account.as_ref()) {
+            eprintln!("ferrox-cli: {error}");
+            return 1;
+        }
     }
     if lane::running(paths) {
         println!(
@@ -785,10 +796,22 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
             return Flow::Skip;
         }
         if probe::front_listening(&host, port) {
+            // A listening front alone proves nothing about the lane (it opens before/without a live upstream): retain as carrying only when plain bytes demonstrably flow, and never arm the system proxy for an unverified exit — a pinned-country Foxy exit in particular stays unverified-skip, not carry.
+            let plain_carries = probe::probe_plain(&front, &host, port, probe::trace_timeout())
+                .contains("Example Domain");
+            let country_pinned = options.outbound == Some(Outbound::Foxy)
+                && !options.country.is_empty()
+                && options.country.to_uppercase() != "REC";
+            if plain_carries && !country_pinned {
+                println!(
+                    "the {front} front is listening on {port} and carries plain HTTP, but its trace target was blocked; the lane is left running and its exit is unverified."
+                );
+                return Flow::Carry;
+            }
             println!(
-                "the {front} front is listening on {port}, but its trace target was blocked; the lane is left running and its exit is unverified."
+                "the {front} front is listening on {port} but no flow was verified through it; the lane is left running unverified and the system proxy is not armed."
             );
-            return Flow::Carry;
+            return Flow::Skip;
         }
         println!(
             "NOT CONNECTED: the {front} front is not listening on {port}, so no flow got through it."

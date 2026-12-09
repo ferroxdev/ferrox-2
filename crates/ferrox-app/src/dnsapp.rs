@@ -407,6 +407,8 @@ impl Pool {
                 })
             };
             let _on_pool = OnPool::enter();
+            // Parallel jobs call `query_server` directly, bypassing `lookup_inner`: enter the depth here too, so a transport dial re-entering resolution on this worker is nested (depth ≥ 2 at its fetch) instead of a fresh primary.
+            let _depth = LookupGuard::enter();
             let bounded = || run_bounded(job.deadline, run);
             let result = if job.dns_held {
                 crate::router_script::with_dns_held(bounded)
@@ -488,13 +490,20 @@ thread_local! {
 
 struct LookupGuard;
 
+impl LookupGuard {
+    fn enter() -> Self {
+        IN_LOOKUP.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
 impl Drop for LookupGuard {
     fn drop(&mut self) {
         IN_LOOKUP.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
-fn in_lookup() -> bool {
+pub(crate) fn in_lookup() -> bool {
     IN_LOOKUP.with(|depth| depth.get() > 0)
 }
 
@@ -695,7 +704,7 @@ impl Resolver {
         let found = self.lookup_inner(name, false, false).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
         Self::prefer_bootstrap(name, found, || {
-            if from_hosts {
+            if from_hosts || in_lookup() {
                 None
             } else {
                 Self::bootstrap_resolve(name)
@@ -1070,8 +1079,7 @@ impl Resolver {
 
     fn lookup_inner(self: &Arc<Self>, name: &str, fake_enabled: bool, force_local: bool) -> Lookup {
         // Reentrancy guard: a transport dial below may resolve its server through sockopt/conn helpers that consult this resolver again on the same thread. Hosts, cache and system answers still serve nested calls; only a nested network fetch is refused (see `query_server`), so the cycle breaks without stack overflow.
-        IN_LOOKUP.with(|depth| depth.set(depth.get() + 1));
-        let _guard = LookupGuard;
+        let _guard = LookupGuard::enter();
         let (v4, v6) = self.strategy.families();
         self.lookup_with(name, v4, v6, fake_enabled, force_local)
     }

@@ -1663,7 +1663,11 @@ impl RecordReader {
         }
         let need = payload_len + TAG_LEN;
         if need <= buf.len() {
-            self.read_body(padding_len, payload_len, &mut buf[..need])?;
+            if let Err(error) = self.read_body(padding_len, payload_len, &mut buf[..need]) {
+                // A forged/corrupt record leaves unauthenticated bytes in the caller's reused buffer on the error path (the staged-cache path never exposed them): wipe what was read.
+                buf[..need].fill(0);
+                return Err(error);
+            }
             return Ok(Some(payload_len));
         }
         let mut record = std::mem::take(&mut self.cache);

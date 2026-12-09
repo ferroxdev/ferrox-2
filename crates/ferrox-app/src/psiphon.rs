@@ -9003,8 +9003,9 @@ fn add_fronted_variants(
     }
     let pairs = dials.len().saturating_mul(snis.len());
     if pairs <= cap.saturating_sub(*variants) {
-        for (dial, port) in dials {
-            for sni in snis {
+        // SNI-major emission: every dial gets its first SNI before any dial gets a second, so a later truncate/cap keeps one candidate per edge instead of the first edge's whole fan-out.
+        for sni in snis {
+            for (dial, port) in dials {
                 if !push_fronted_variant(
                     server,
                     dial,
@@ -9029,28 +9030,30 @@ fn add_fronted_variants(
         }
         return;
     }
-    // A candidate list wider than the cap still names every dial once.
-    for (index, (dial, port)) in dials.iter().enumerate() {
-        let sni = &snis[index % snis.len()];
-        if !push_fronted_variant(
-            server,
-            dial,
-            *port,
-            sni,
-            disable_sni,
-            alpn,
-            keep_candidates,
-            verify_server_names,
-            verify_pins,
-            tls_profile,
-            skip_cert_verify,
-            front,
-            override_rules,
-            expanded,
-            variants,
-            cap,
-        ) {
-            return;
+    // A candidate list wider than the cap still names every dial once per round: round 0 gives each dial its paired SNI, later rounds rotate so a configured custom SNI is tried for every edge before any edge burns a third slot on covers.
+    for round in 0..snis.len() {
+        for (index, (dial, port)) in dials.iter().enumerate() {
+            let sni = &snis[(index + round) % snis.len()];
+            if !push_fronted_variant(
+                server,
+                dial,
+                *port,
+                sni,
+                disable_sni,
+                alpn,
+                keep_candidates,
+                verify_server_names,
+                verify_pins,
+                tls_profile,
+                skip_cert_verify,
+                front,
+                override_rules,
+                expanded,
+                variants,
+                cap,
+            ) {
+                return;
+            }
         }
     }
 }

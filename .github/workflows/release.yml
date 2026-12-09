@@ -282,11 +282,20 @@ jobs:
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
             echo "::error title=android signing::ANDROID_KEYSTORE_BASE64 is not set; refusing to publish an uninstallable APK"
             exit 1
           fi
+          for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error title=android signing::$name is not set; refusing to publish an unsigned or wrongly signed APK"
+              exit 1
+            fi
+          done
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
@@ -300,11 +309,25 @@ jobs:
       - name: verify the signed APKs
         shell: bash
         working-directory: vpn-client/android
+        env:
+          ANDROID_SIGNING_SHA256: ${{ vars.ANDROID_SIGNING_SHA256 }}
         run: |
           tools="$ANDROID_HOME/build-tools/36.0.0"
           for apk in app/build/outputs/apk/release/app-*-release.apk; do
-            "$tools/apksigner" verify --verbose --print-certs "$apk"
+            certs="$("$tools/apksigner" verify --verbose --print-certs "$apk")"
+            printf '%s\n' "$certs"
             "$tools/zipalign" -c -p 4 "$apk"
+            digest="$(printf '%s\n' "$certs" | sed -n 's/.*SHA-256 digest: //p' | head -n 1 | tr -d ':')"
+            if [ -n "$ANDROID_SIGNING_SHA256" ]; then
+              expected="$(printf '%s' "$ANDROID_SIGNING_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+              actual="$(printf '%s' "$digest" | tr '[:upper:]' '[:lower:]')"
+              if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+                echo "::error title=android signing::signer digest for $apk does not match the pinned release certificate"
+                exit 1
+              fi
+            else
+              echo "::warning title=android signing::ANDROID_SIGNING_SHA256 is not set; any valid signature is accepted for $apk"
+            fi
           done
       - name: name the APKs for the release
         shell: bash

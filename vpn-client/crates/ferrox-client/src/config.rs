@@ -38,7 +38,13 @@ pub fn build(
     socks_port: u16,
 ) -> Result<EngineConfig, String> {
     if let Some(raw) = &profile.raw {
-        return build_raw(raw, profile.protocol, settings, socks_port);
+        return build_raw(
+            raw,
+            profile.protocol,
+            settings,
+            socks_port,
+            profile.chosen_outbound,
+        );
     }
     let link = profile.link.as_deref().ok_or_else(|| {
         format!(
@@ -875,12 +881,13 @@ fn build_raw(
     protocol: Protocol,
     settings: &Settings,
     socks_port: u16,
+    chosen_outbound: Option<usize>,
 ) -> Result<EngineConfig, String> {
     let value: Value =
         serde_json::from_str(raw).map_err(|error| format!("raw outbound is not JSON: {error}"))?;
     if value.get("inbounds").is_some() || value.get("outbounds").is_some() {
         let mut document = value;
-        prepare_document(&mut document, settings, socks_port)?;
+        prepare_document(&mut document, settings, socks_port, chosen_outbound)?;
         return Ok(EngineConfig {
             kind: EngineKind::Ferrox,
             json: serde_json::to_string_pretty(&document)
@@ -953,10 +960,48 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
 
 /// A full document from the user keeps its own inbounds, outbounds and routing; the app only adds
 /// its loopback socket for the metering front, and in TUN mode keeps one capturing device.
+/// Expand an imported inbound's `port` field the way the engine reads it (number, decimal string, comma list, `a-b` range); an `env:` reference cannot be resolved here and is treated as a potential collision.
+fn expanded_inbound_ports(inbound: &Value) -> Vec<u64> {
+    let mut ports = Vec::new();
+    let push_range = |text: &str, ports: &mut Vec<u64>| {
+        if let Some((lo, hi)) = text.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (lo.trim().parse::<u64>(), hi.trim().parse::<u64>())
+        {
+            for port in lo..=hi.min(lo.saturating_add(4096)) {
+                ports.push(port);
+            }
+        }
+    };
+    match inbound.get("port") {
+        Some(Value::Number(number)) => {
+            if let Some(port) = number.as_u64() {
+                ports.push(port);
+            }
+        }
+        Some(Value::String(text)) => {
+            if text.starts_with("env:") {
+                ports.push(u64::MAX);
+            } else {
+                for part in text.split(',') {
+                    let part = part.trim();
+                    if let Ok(port) = part.parse::<u64>() {
+                        ports.push(port);
+                    } else {
+                        push_range(part, &mut ports);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ports
+}
+
 fn prepare_document(
     document: &mut Value,
     settings: &Settings,
     socks_port: u16,
+    chosen_outbound: Option<usize>,
 ) -> Result<(), String> {
     let object = document
         .as_object_mut()
@@ -988,17 +1033,53 @@ fn prepare_document(
         front_ports.push(settings.local_mixed_port);
     }
     front_ports.retain(|port| *port != 0);
-    // The front owns this tag, and its enabled ports, so an imported listener on either fights it.
-    inbounds.retain(|inbound| {
-        if inbound.get("tag").and_then(Value::as_str) == Some("ferrox-client-in") {
-            return false;
+    // The front owns this tag, and its enabled ports (in every spelling the engine accepts), so an imported listener on either fights it.
+    let mut kept = Vec::with_capacity(inbounds.len());
+    for inbound in inbounds {
+        let tag = inbound
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned();
+        if tag == "ferrox-client-in" {
+            continue;
         }
-        if is_tun_inbound(inbound) {
-            return true;
+        if !is_tun_inbound(&inbound)
+            && expanded_inbound_ports(&inbound).iter().any(|port| {
+                *port == u64::MAX || front_ports.iter().any(|front| u64::from(*front) == *port)
+            })
+        {
+            eprintln!(
+                "ferrox-client: dropped imported inbound `{tag}` (its port collides with a local front)"
+            );
+            continue;
         }
-        let port = inbound.get("port").and_then(Value::as_u64);
-        !port.is_some_and(|port| front_ports.iter().any(|front| u64::from(*front) == port))
-    });
+        kept.push(inbound);
+    }
+    let mut inbounds = kept;
+    // Bound the kept listener set: the engine would happily expand range ports into thousands of binds.
+    const MAX_KEPT_INBOUNDS: usize = 64;
+    if inbounds.len() > MAX_KEPT_INBOUNDS {
+        eprintln!(
+            "ferrox-client: imported config names {} inbounds; keeping the first {MAX_KEPT_INBOUNDS}",
+            inbounds.len()
+        );
+        inbounds.truncate(MAX_KEPT_INBOUNDS);
+    }
+    // Kept listeners bind loopback unless LAN mode with credentials explicitly allows otherwise: an imported listen-less inbound would otherwise default-bind 0.0.0.0 unauthenticated.
+    let lan_allowed = settings.allow_lan
+        && !settings.proxy_username.is_empty()
+        && !settings.proxy_password.is_empty();
+    if !lan_allowed {
+        for inbound in &mut inbounds {
+            if is_tun_inbound(inbound) {
+                continue;
+            }
+            if let Some(fields) = inbound.as_object_mut() {
+                fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
+            }
+        }
+    }
     let mut kept_tun = false;
     inbounds.retain(|inbound| {
         if !is_tun_inbound(inbound) {
@@ -1019,9 +1100,17 @@ fn prepare_document(
                 let Some(fields) = inbound.as_object_mut() else {
                     continue;
                 };
+                // An imported TUN must never claim a descriptor by number: the engine's TUN fd arrives only through the guarded FERROX_TUN_FD handoff.
+                for key in ["fd", "file_descriptor", "file-descriptor"] {
+                    fields.shift_remove(key);
+                    if let Some(inner) = fields.get_mut("settings").and_then(Value::as_object_mut) {
+                        inner.shift_remove(key);
+                    }
+                }
                 let stated = [
                     "auto_route",
                     "auto_system_routing_table",
+                    "autoSystemRoutingTable",
                     "route_address",
                     "inet4_route_address",
                     "inet6_route_address",
@@ -1036,6 +1125,21 @@ fn prepare_document(
                 });
                 if !stated {
                     fields.insert("auto_route".to_owned(), Value::Bool(true));
+                } else {
+                    let auto_route = fields
+                        .get("auto_route")
+                        .or_else(|| {
+                            fields
+                                .get("settings")
+                                .and_then(Value::as_object)
+                                .and_then(|inner| inner.get("auto_route"))
+                        })
+                        .and_then(Value::as_bool);
+                    if auto_route == Some(false) {
+                        eprintln!(
+                            "ferrox-client: the imported TUN inbound sets auto_route=false; app TUN capture will not route through it"
+                        );
+                    }
                 }
             }
         } else {
@@ -1055,6 +1159,32 @@ fn prepare_document(
         "settings": {"auth": "noauth", "udp": true}
     }));
     object.insert("inbounds".to_owned(), Value::Array(inbounds));
+    // Route the app front to the profile's chosen outbound explicitly: the engine's default is the first outbound, which imported documents often order as freedom — app-front traffic would otherwise egress direct while the profile presents as proxied.
+    if let Some(index) = chosen_outbound
+        && let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut)
+        && let Some(chosen) = outbounds.get_mut(index)
+        && let Some(fields) = chosen.as_object_mut()
+    {
+        let tag = fields
+            .entry("tag".to_owned())
+            .or_insert_with(|| Value::String("ferrox-proxy".to_owned()))
+            .as_str()
+            .unwrap_or("ferrox-proxy")
+            .to_owned();
+        let routing = object
+            .entry("routing".to_owned())
+            .or_insert_with(|| json!({"rules": []}));
+        if let Some(rules) = routing
+            .as_object_mut()
+            .and_then(|fields| fields.get_mut("rules"))
+            .and_then(Value::as_array_mut)
+        {
+            rules.insert(
+                0,
+                json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag}),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1406,10 +1536,26 @@ fn stream_from_share(share: &Share) -> Value {
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 tls["fingerprint"] = Value::String(fp.to_owned());
             }
-            if let Some(pin) =
-                get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pinned_peer_cert_sha256"))
+            if let Some(pin) = get(share, "pinnedPeerCertSha256")
+                .or_else(|| get(share, "pinned_peer_cert_sha256"))
+                .or_else(|| get(share, "pcs"))
             {
                 tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+            }
+            if let Some(cs) = get(share, "cs") {
+                tls["cipherSuites"] = json!(cs.split(',').collect::<Vec<_>>());
+            }
+            if let Some(cp) = get(share, "cp") {
+                tls["curvePreferences"] = json!(cp.split(',').collect::<Vec<_>>());
+            }
+            if truthy(get(share, "esr")) {
+                tls["enableSessionResumption"] = Value::Bool(true);
+            }
+            if let Some(vcn) = get(share, "vcn") {
+                tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+            }
+            if let Some(ech) = get(share, "ech") {
+                tls["echConfigList"] = Value::String(ech.to_owned());
             }
             stream["tlsSettings"] = tls;
         }
@@ -1427,6 +1573,9 @@ fn stream_from_share(share: &Share) -> Value {
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 reality["fingerprint"] = Value::String(fp.to_owned());
             }
+            if let Some(pqv) = get(share, "pqv") {
+                reality["mldsa65Verify"] = Value::String(pqv.to_owned());
+            }
             stream["realitySettings"] = reality;
         }
         _ => {}
@@ -1440,7 +1589,21 @@ fn stream_from_share(share: &Share) -> Value {
             stream["wsSettings"] = ws;
         }
         "grpc" => {
-            stream["grpcSettings"] = json!({"serviceName": get(share, "servicename").or_else(|| get(share, "path")).unwrap_or("")});
+            let mut grpc = json!({"serviceName": get(share, "servicename").or_else(|| get(share, "path")).unwrap_or("")});
+            if let Some(authority) = get(share, "authority").or_else(|| get(share, "host")) {
+                grpc["authority"] = Value::String(authority.to_owned());
+            }
+            if get(share, "mode").is_some_and(|mode| mode.eq_ignore_ascii_case("multi")) {
+                grpc["multiMode"] = Value::Bool(true);
+            }
+            stream["grpcSettings"] = grpc;
+        }
+        "http" | "h2" | "h3" => {
+            let mut http = json!({"path": get(share, "path").unwrap_or("/")});
+            if let Some(host) = get(share, "host") {
+                http["host"] = json!([host]);
+            }
+            stream["httpSettings"] = http;
         }
         "httpupgrade" => {
             stream["httpupgradeSettings"] = json!({
@@ -1456,15 +1619,35 @@ fn stream_from_share(share: &Share) -> Value {
             });
         }
         "kcp" | "mkcp" => {
-            stream["kcpSettings"] = json!({
+            let mut kcp = json!({
                 "header": {"type": get(share, "headertype").unwrap_or("none")},
-                "seed": get(share, "seed").unwrap_or("")
+                "seed": get(share, "seed").or_else(|| get(share, "path")).unwrap_or("")
             });
+            for (key, target) in [
+                ("mtu", "mtu"),
+                ("tti", "tti"),
+                ("uplinkCapacity", "uplinkCapacity"),
+                ("uplinkcapacity", "uplinkCapacity"),
+                ("downlinkCapacity", "downlinkCapacity"),
+                ("downlinkcapacity", "downlinkCapacity"),
+                ("congestion", "congestion"),
+                ("readBufferSize", "readBufferSize"),
+                ("readbuffersize", "readBufferSize"),
+                ("writeBufferSize", "writeBufferSize"),
+                ("writebuffersize", "writeBufferSize"),
+            ] {
+                if let Some(raw) = get(share, key)
+                    && let Ok(parsed) = raw.parse::<u64>()
+                {
+                    kcp[target] = json!(parsed);
+                }
+            }
+            stream["kcpSettings"] = kcp;
         }
         "quic" => {
             stream["quicSettings"] = json!({
-                "security": get(share, "quicsecurity").unwrap_or("none"),
-                "key": get(share, "key").unwrap_or(""),
+                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none"),
+                "key": get(share, "key").or_else(|| get(share, "path")).unwrap_or(""),
                 "header": {"type": get(share, "headertype").unwrap_or("none")}
             });
         }
@@ -1502,7 +1685,7 @@ fn vless_outbound(share: &Share) -> Value {
 }
 
 fn vmess_outbound(link: &str) -> Result<Value, String> {
-    let body = link.trim_start_matches("vmess://");
+    let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
     let bytes = STANDARD
         .decode(body.trim())
@@ -1546,6 +1729,17 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
         "httpupgrade" => {
             stream["httpupgradeSettings"] = json!({"path": text("path"), "host": text("host")});
         }
+        "xhttp" | "splithttp" => {
+            stream["xhttpSettings"] = json!({"path": text("path"), "host": text("host"), "mode": if text("type").is_empty() { "auto" } else { text("type") }});
+        }
+        "http" | "h2" | "h3" => {
+            let mut http =
+                json!({"path": if text("path").is_empty() { "/" } else { text("path") }});
+            if !text("host").is_empty() {
+                http["host"] = json!([text("host")]);
+            }
+            stream["httpSettings"] = http;
+        }
         "kcp" => {
             stream["kcpSettings"] = json!({"header": {"type": text("type")}});
         }
@@ -1565,7 +1759,11 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
             "port": port,
             "users": [{
                 "id": text("id"),
-                "alterId": value.get("aid").and_then(Value::as_u64).unwrap_or(0),
+                "alterId": value
+                    .get("aid")
+                    .and_then(Value::as_u64)
+                    .or_else(|| value.get("aid").and_then(Value::as_str).and_then(|s| s.parse().ok()))
+                    .unwrap_or(0),
                 "security": if text("scy").is_empty() { "auto" } else { text("scy") }
             }]
         }]},
@@ -2082,6 +2280,101 @@ mod tests {
         let inbounds = value["inbounds"].as_array().expect("inbounds");
         assert!(!inbounds.iter().any(|i| i["tag"] == "mixed-in"));
         assert!(inbounds.iter().any(|i| i["port"] == 9999));
+    }
+
+    /// A listen-less imported inbound binds loopback, never the engine's 0.0.0.0 default.
+    #[test]
+    fn an_imported_listener_without_listen_binds_loopback() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert_eq!(inbound["listen"], "127.0.0.1");
+    }
+
+    /// String and range spellings of a front port collide the same as the numeric spelling.
+    #[test]
+    fn a_string_or_range_front_port_still_collides() {
+        for port in ["\"9999\"", "\"9990-10000\""] {
+            let profile = Profile {
+                raw: Some(format!(
+                    r#"{{"inbounds":[{{"tag":"mixed-in","protocol":"mixed","port":{port}}}],"outbounds":[{{"protocol":"freedom"}}]}}"#
+                )),
+                protocol: Protocol::Vless,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings(), 9999).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            let inbounds = value["inbounds"].as_array().expect("inbounds");
+            assert!(
+                !inbounds.iter().any(|i| i["tag"] == "mixed-in"),
+                "port spelling {port} dropped"
+            );
+            assert!(
+                inbounds.iter().any(|i| i["port"] == 9999),
+                "the front survives"
+            );
+        }
+    }
+
+    /// The app front routes to the profile's chosen outbound explicitly, even when freedom is ordered first.
+    #[test]
+    fn the_front_routes_to_the_chosen_outbound_not_the_first() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"protocol":"vless","settings":{"address":"edge.example","port":443}}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            chosen_outbound: Some(1),
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        assert_eq!(rules[0]["inboundTag"], json!(["ferrox-client-in"]));
+        assert_eq!(rules[0]["outboundTag"], "ferrox-proxy");
+        assert_eq!(value["outbounds"][1]["tag"], "ferrox-proxy");
+    }
+
+    /// An imported TUN descriptor number is stripped: the engine's TUN fd only ever arrives via the guarded handoff.
+    #[test]
+    fn an_imported_tun_fd_is_stripped() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","fd":99,"settings":{"file_descriptor":98}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert!(tun.get("fd").is_none(), "top-level fd stripped");
+        assert!(
+            tun["settings"].get("file_descriptor").is_none(),
+            "settings fd stripped"
+        );
     }
 
     #[test]

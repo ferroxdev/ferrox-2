@@ -144,12 +144,12 @@ fn retired() -> std::sync::MutexGuard<'static, Vec<std::thread::JoinHandle<()>>>
 
 impl SinkWorker {
     fn shutdown(mut self) {
-        // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage. A full channel retries briefly so the shutdown is not lost exactly when the writer is behind.
-        let mut sent = self.tx.try_send(SinkMsg::Shutdown).is_ok();
+        // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage. A full channel retries briefly so the shutdown is not lost exactly when the writer is behind; a disconnected channel never retries (nobody is listening).
+        let mut result = self.tx.try_send(SinkMsg::Shutdown);
         let mut tries = 0;
-        while !sent && tries < 40 {
+        while matches!(result, Err(mpsc::TrySendError::Full(_))) && tries < 40 {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            sent = self.tx.try_send(SinkMsg::Shutdown).is_ok();
+            result = self.tx.try_send(SinkMsg::Shutdown);
             tries += 1;
         }
         if let Some(handle) = self.handle.take() {
@@ -319,7 +319,12 @@ fn sink_slot() -> MutexGuard<'static, Option<SinkWorker>> {
 
 /// Flush every queued line and stop the writer thread; the process is exiting.
 pub(crate) fn shutdown() {
-    let worker = sink_slot().take();
+    let worker = {
+        let _installing = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sink_slot().take()
+    };
     if let Some(worker) = worker {
         worker.shutdown();
     }
@@ -421,14 +426,18 @@ static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) fn install(root: &Json) -> Result<Config, String> {
     let config = parse(root)?;
     let writer = open_access(config.access.as_deref())?;
-    let _installing = INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Serialize only the slot+CONFIG swap under the install lock; the bounded shutdown wait runs after release so a contending install never convoys behind a parked writer.
     let old = {
-        let mut slot = sink_slot();
-        std::mem::replace(&mut *slot, writer.map(spawn_writer))
+        let _installing = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = {
+            let mut slot = sink_slot();
+            std::mem::replace(&mut *slot, writer.map(spawn_writer))
+        };
+        *lock() = Some(config.clone());
+        old
     };
-    *lock() = Some(config.clone());
     if let Some(old) = old {
         old.shutdown();
     }
@@ -443,45 +452,62 @@ pub(crate) fn restart() -> Result<(), String> {
         return Ok(());
     };
     let writer = open_access(config.access.as_deref())?;
-    // Clone the sender under a short lock; the swap send and its bounded ack wait run with no guard held, so record() never convoys behind a parked writer.
-    let tx = {
-        let slot = sink_slot();
-        slot.as_ref().map(|worker| worker.tx.clone())
-    };
-    if let Some(tx) = tx {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
-            Ok(()) => {
-                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    // The sender clone and swap send run under the install lock (a concurrent install cannot replace the sink between them); only the bounded ack wait and any shutdown run outside it.
+    enum Outcome {
+        Swap(mpsc::Receiver<()>),
+        Fallback(Option<Box<dyn Write + Send>>),
+    }
+    let outcome = {
+        let _installing = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lock().as_ref() != Some(&config) {
+            // A newer install owns the sink now; this snapshot is stale, drop the just-opened writer unused.
+            return Ok(());
+        }
+        let tx = {
+            let slot = sink_slot();
+            slot.as_ref().map(|worker| worker.tx.clone())
+        };
+        match tx {
+            Some(tx) => {
+                let (ack_tx, ack_rx) = mpsc::channel();
+                match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
+                    Ok(()) => Outcome::Swap(ack_rx),
+                    Err(error) => {
+                        let message = match error {
+                            mpsc::TrySendError::Full(message)
+                            | mpsc::TrySendError::Disconnected(message) => message,
+                        };
+                        let SinkMsg::Swap(next, _) = message else {
+                            unreachable!("the swap send owns this message shape");
+                        };
+                        Outcome::Fallback(next)
+                    }
+                }
             }
-            Err(error) => {
-                let message = match error {
-                    mpsc::TrySendError::Full(message)
-                    | mpsc::TrySendError::Disconnected(message) => message,
-                };
-                let SinkMsg::Swap(next, _) = message else {
-                    unreachable!("the swap send owns this message shape");
-                };
+            None => Outcome::Fallback(writer),
+        }
+    };
+    match outcome {
+        Outcome::Swap(ack_rx) => {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        Outcome::Fallback(next) => {
+            let old = {
                 let _installing = INSTALL_LOCK
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let old = sink_slot().take();
-                if let Some(old) = old {
-                    old.shutdown();
-                }
                 let mut slot = sink_slot();
                 if slot.is_none() {
                     *slot = next.map(spawn_writer);
                 }
+                old
+            };
+            if let Some(old) = old {
+                old.shutdown();
             }
-        }
-    } else {
-        let _installing = INSTALL_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut slot = sink_slot();
-        if slot.is_none() {
-            *slot = writer.map(spawn_writer);
         }
     }
     Ok(())

@@ -596,6 +596,7 @@ export component AppWindow inherits Window {
     in-out property <string> edit-id: "";
     in-out property <string> edit-name: "";
     in-out property <int> edit-protocol: 0;
+    in-out property <int> edit-prev-protocol: -1;
     in-out property <string> edit-address: "";
     in-out property <int> edit-port: 443;
     in-out property <string> edit-userinfo: "";
@@ -736,7 +737,7 @@ export component AppWindow inherits Window {
     callback disconnect();
     callback select-profile(string);
     callback remove-profile(string);
-    callback save-profile(ProfileForm);
+    callback save-profile(ProfileForm) -> bool;
     callback edit-profile(string);
     callback toggle-favorite(string);
     callback copy-profile(string);
@@ -2217,7 +2218,12 @@ export component AppWindow inherits Window {
                         width: 100%;
                         model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SOCKS", "HTTP"];
                         current-index <=> root.edit-protocol;
-                        selected(value) => { root.edit-port = root.default_port(self.current-index); }
+                        selected(value) => {
+                            if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {
+                                root.edit-port = root.default_port(self.current-index);
+                            }
+                            root.edit-prev-protocol = self.current-index;
+                        }
                     }
                     FieldLabel { text: "NAME"; }
                     LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-name; placeholder-text: "Profile name"; }
@@ -2238,7 +2244,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
-                    LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; }
+                    LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; input-type: password; }
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
@@ -2274,7 +2280,7 @@ export component AppWindow inherits Window {
                         PrimaryButton {
                             text: "Save";
                             clicked => {
-                                root.save-profile({
+                                if (root.save-profile({
                                     id: root.edit-id,
                                     name: root.edit-name,
                                     protocol: root.edit-protocol,
@@ -2286,8 +2292,9 @@ export component AppWindow inherits Window {
                                     path: root.edit-path,
                                     security: root.edit-security,
                                     enabled: root.edit-enabled,
-                                });
-                                root.show-profile = false;
+                                })) {
+                                    root.show-profile = false;
+                                }
                             }
                         }
                     }

@@ -2993,12 +2993,9 @@ impl Hopper {
         let port = ferrox_core::hysteria::pick_next(&ports, server.port(), entropy() as usize);
         let until = Instant::now()
             + Duration::from_millis(ferrox_core::hysteria::stay_ms(interval_ms, entropy()));
-        // Pair-atomic preference: a lane's own (source, sockopts) pair wins as a unit; merging per-field could mix one dial's source with another's sockopts.
-        let (source, sockopts) = if settings.0.is_some() || settings.1.is_some() {
-            settings
-        } else {
-            crate::proxy::flow_bind_settings()
-        };
+        let captured = crate::proxy::flow_bind_settings();
+        let source = settings.0.or(captured.0);
+        let sockopts = settings.1.or(captured.1);
         Ok(Self {
             server,
             ports,
@@ -3049,12 +3046,9 @@ impl Hopper {
         } else {
             server.port()
         };
-        // Pair-atomic preference: a lane's own (source, sockopts) pair wins as a unit; merging per-field could mix one dial's source with another's sockopts.
-        let (source, sockopts) = if settings.0.is_some() || settings.1.is_some() {
-            settings
-        } else {
-            crate::proxy::flow_bind_settings()
-        };
+        let captured = crate::proxy::flow_bind_settings();
+        let source = settings.0.or(captured.0);
+        let sockopts = settings.1.or(captured.1);
         if first
             .local_addr()
             .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6())
@@ -3184,15 +3178,19 @@ impl Hopper {
                     .local_addr()
                     .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6());
             let settings_captured = self.source.is_some() || self.sockopts.is_some();
-            let rebound = Self::bind_hopped(
-                (self.source, self.sockopts.clone()),
-                SocketAddr::new(ip, port),
-            )
-            .or_else(|| {
-                (!settings_captured)
-                    .then(|| bind_datagram_plain(bind).ok())
-                    .flatten()
-            });
+            let rebound = if rebind {
+                Self::bind_hopped(
+                    (self.source, self.sockopts.clone()),
+                    SocketAddr::new(ip, port),
+                )
+                .or_else(|| {
+                    (!settings_captured)
+                        .then(|| bind_datagram_plain(bind).ok())
+                        .flatten()
+                })
+            } else {
+                None
+            };
             let moved = !rebind || rebound.is_some();
             if rebind && let Some(sock) = rebound {
                 self.apply_timeout(&sock);

@@ -66,6 +66,7 @@ data class Profile(
     val port: Int = 0,
     val link: String? = null,
     val raw: String? = null,
+    @SerialName("chosen_outbound") val chosenOutbound: Int = -1,
     val subscription: Long? = null,
     @SerialName("latency_ms") val latencyMs: Int? = null,
     @SerialName("last_used") val lastUsed: Long? = null,
