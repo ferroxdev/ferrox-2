@@ -874,7 +874,7 @@ pub(crate) struct Pacer {
 
 impl Pacer {
     #[allow(clippy::cast_precision_loss)]
-    fn new(rate_bps: u64) -> Self {
+    pub(crate) fn new(rate_bps: u64) -> Self {
         Self {
             rate: rate_bps as f64,
             tokens: 262_144.0,
@@ -958,6 +958,11 @@ impl Flow {
         self.session.peer = session.peer;
         self.session.net = Arc::clone(&session.net);
         self.session.migrated = Arc::clone(&session.migrated);
+        self.session.cc_rx = session.cc_rx;
+        self.session.rx_pacer.clone_from(&session.rx_pacer);
+        self.pacer = session.rx_pacer.clone().or_else(|| {
+            (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
+        });
         self
     }
 
@@ -1673,6 +1678,8 @@ struct Inbound {
     udp: HashMap<u32, UdpFlow>,
     /// The listener's `brutalDown`, answered as this client's `hysteria-cc-rx` hint.
     cc_rx: u64,
+    /// The receive-rate bucket for this client's datagram downlink, at the lesser of the listener's hint and the client's advertised receive rate; `None` until auth (or when neither side advertised one).
+    peer_pacer: Option<Arc<Mutex<Pacer>>>,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
 }
 
@@ -1683,6 +1690,8 @@ struct UdpFlow {
     mapped: bool,
     defrag: Defrag,
     last: Instant,
+    /// The last reply the reader thread took off the target: outbound-only activity must not reap a flow the peer is still answering on.
+    heard: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -2488,6 +2497,13 @@ fn read_origin<R: Read>(stream: &mut R, head: &[u8]) -> Option<hysteria::OriginR
 /// A target socket of either family: a dual-stack socket reaches both, and a platform without one falls back to the family the first destination named.
 fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    // A configured source or socket option pins this lane's egress: a dual-stack wildcard socket would ignore both and let either family leave from a native address.
+    if let Ok(Some(source)) = crate::proxy::flow_source() {
+        return crate::proxy::flow_udp_socket(source.is_ipv6());
+    }
+    if crate::proxy::flow_sockopts().is_some() {
+        return crate::proxy::flow_udp_socket(peer.is_ipv6());
+    }
     let dual = (|| {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
         socket.set_only_v6(false).ok()?;
@@ -2555,35 +2571,42 @@ fn open_udp(
     sock: &Arc<crate::quic::Datagram>,
     session: u32,
     peer: SocketAddr,
+    pacer: Option<Arc<Mutex<Pacer>>>,
 ) -> Option<UdpFlow> {
     let target = bind_target(peer)?;
     target.set_read_timeout(Some(UDP_POLL)).ok()?;
     let mapped = target.local_addr().is_ok_and(|local| local.is_ipv6());
     let target = Arc::new(target);
     let stop = Arc::new(AtomicBool::new(false));
+    let heard = Arc::new(Mutex::new(Instant::now()));
     let reader = std::thread::spawn({
         let shared = Arc::clone(shared);
         let sock = Arc::clone(sock);
         let target = Arc::clone(&target);
         let stop = Arc::clone(&stop);
-        move || udp_reader(&shared, &sock, &target, &stop, session)
+        let heard = Arc::clone(&heard);
+        move || udp_reader(&shared, &sock, &target, &stop, &heard, pacer, session)
     });
     Some(UdpFlow {
         target,
         mapped,
         defrag: Defrag::new(),
         last: Instant::now(),
+        heard,
         stop,
         reader: Some(reader),
     })
 }
 
 /// Read the target socket and put every reply back on the lane, fragmenting to the peer's writable datagram size so a large response still arrives: one packet id per reply, its fragments sharing it, exactly as the client sends to us. A read that only timed out checks whether the reap or the closed connection told it to stop, so the thread lives no longer than one poll past its association.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn udp_reader(
     shared: &Arc<Mutex<QuicheConnection>>,
     sock: &Arc<crate::quic::Datagram>,
     target: &Arc<UdpSocket>,
     stop: &AtomicBool,
+    heard: &Arc<Mutex<Instant>>,
+    pacer: Option<Arc<Mutex<Pacer>>>,
     session: u32,
 ) {
     // One buffer for a whole target reply and one for the wire, both kept at capacity across the association's life so a steady relay never reallocates; the fragments view `buf`, so they are rebuilt each read rather than carried.
@@ -2611,6 +2634,15 @@ fn udp_reader(
                 break;
             }
         };
+        *heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        // Pace the downlink at the rate this client advertised, off the connection lock.
+        if let Some(pacer) = &pacer
+            && !pace_with(pacer, n, stop)
+        {
+            break;
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -2675,6 +2707,7 @@ fn rotate(lane: &Lane, state: &mut LaneState, association: Association, source: 
 }
 
 /// The client's UDP uplink over the hysteria carrier: read the relay socket, put every datagram on the connection's datagram lane, and let a companion thread drive the connection and carry replies back. One destination at a time — a change rotates the association's destination and address under the same session id: the server routes by the address field, and a reply is matched against both, so a late packet for the retired destination is dropped rather than relabelled. The relay's read timeout, `budgets::udp_idle()`, is already armed where the front was raised, so silence ends the loop and retires the association with its reader; a server that refused the lane in auth is answered in silence, as the references do. Salamander obfuscation, when the outbound names it, is already wrapped at the `quic::Datagram` seam by `connect`, so no byte of this path changes when the password is set.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::IpAddr>) {
     let Some(session) = connect(dial) else {
         return;
@@ -2705,7 +2738,23 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let session_id = 1u32;
     // The flow now relayed, cached off the rotation: the id it stamps, the destination compared per packet, and the string the wire's address field borrows — so no steady packet re-formats the address or takes the flow lock.
     let mut relayed: Option<(u32, SocketAddr, String)> = None;
-    while let Ok((n, src)) = relay.recv_from(&mut buf) {
+    // A quiet uplink window is not a dead association while replies still arrive on the reader: only stop or a finished reader ends the loop, never the relay socket's idle timeout alone.
+    loop {
+        let (n, src) = match relay.recv_from(&mut buf) {
+            Ok(found) => found,
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.load(Ordering::Relaxed) || reader.is_finished() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         if !crate::proxy::source_ip_ok(peer, src) {
             continue;
         }
@@ -2771,7 +2820,10 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
 }
 
 /// Take one queued datagram under the connection lock and release it before the caller relays, so the driver never waits behind a socket send.
-fn recv_one<T>(shared: &Mutex<T>, next: impl FnOnce(&mut T) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+pub(crate) fn recv_one<T>(
+    shared: &Mutex<T>,
+    next: impl FnOnce(&mut T) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
     let mut guard = shared.lock().ok()?;
     next(&mut guard)
 }
@@ -2801,10 +2853,15 @@ fn take_reply<'a>(
 }
 
 /// Pace one completed datagram at the session's advertised `ccRx`: sleep in slices off every lock, `false` when the association stopped mid-wait (the datagram is dropped with the lane).
-fn pace_datagram(session: &Session, n: usize, stop: &AtomicBool) -> bool {
-    let Some(pacer) = &session.rx_pacer else {
-        return true;
-    };
+pub(crate) fn pace_datagram(session: &Session, n: usize, stop: &AtomicBool) -> bool {
+    match &session.rx_pacer {
+        Some(pacer) => pace_with(pacer, n, stop),
+        None => true,
+    }
+}
+
+/// Pace one completed datagram against an explicit bucket (a server pacing one client's downlink at the rate that client advertised).
+pub(crate) fn pace_with(pacer: &Arc<Mutex<Pacer>>, n: usize, stop: &AtomicBool) -> bool {
     loop {
         if stop.load(Ordering::Relaxed) {
             return false;
@@ -2926,15 +2983,17 @@ fn relay_datagrams(
                 let Some(peer) = target_peer(message.address) else {
                     continue;
                 };
-                let Some(opened) = open_udp(shared, sock, session, peer) else {
+                let Some(opened) =
+                    open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
+                else {
                     continue;
                 };
                 vacant.insert(opened)
             }
         };
         let whole = flow.defrag.feed_allow_empty(&message, &mut assembled);
-        flow.last = now;
         let forged = whole.is_err();
+        let mut retire = false;
         match whole {
             Ok(Some((address, payload))) => {
                 let blocked = inbound.plan.as_ref().is_some_and(|plan| {
@@ -2943,11 +3002,26 @@ fn relay_datagrams(
                     })
                 });
                 if !blocked && let Some(peer) = target_peer(address) {
-                    let _ = flow.target.send_to(payload, target_addr(flow.mapped, peer));
+                    if !flow.mapped && peer.is_ipv6() {
+                        // The flow's socket is IPv4-only (single-family fallback): retire it so the next datagram reopens at the destination's family instead of blackholing every retry.
+                        retire = true;
+                    } else if flow
+                        .target
+                        .send_to(payload, target_addr(flow.mapped, peer))
+                        .is_ok()
+                    {
+                        flow.last = now;
+                    }
                 }
             }
             Ok(None) => {}
             Err(_) => flow.stop.store(true, Ordering::Relaxed),
+        }
+        if retire && let Some(mut old) = inbound.udp.remove(&session) {
+            old.stop.store(true, Ordering::Relaxed);
+            if let Some(reader) = old.reader.take() {
+                retired.push(reader);
+            }
         }
         if forged
             && let Some(mut flow) = inbound.udp.remove(&session)
@@ -3109,10 +3183,11 @@ fn auth_exchange(
         }
         return Some(Auth::Cover);
     }
-    let ok = hysteria::verify_auth_request_any(
+    let peer_cc_rx = hysteria::verify_auth_request_full(
         body,
         &auths.iter().map(String::as_str).collect::<Vec<_>>(),
     );
+    let ok = peer_cc_rx.is_some();
     if !answer_auth(conn, sock, ok, inbound.cc_rx) {
         inbound.auth_buf.clear();
         inbound.auth_fin = false;
@@ -3122,6 +3197,14 @@ fn auth_exchange(
     inbound.auth_fin = false;
     if ok {
         inbound.standing = Standing::Authed;
+        // Pace this client's downlink at the lesser advertised receive rate (either side advertising none leaves the other's rate, or no cap).
+        let effective = match (inbound.cc_rx, peer_cc_rx.unwrap_or(0)) {
+            (0, peer) => peer,
+            (_, 0) => 0,
+            (own, peer) => own.min(peer),
+        };
+        inbound.peer_pacer =
+            (effective >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
         Some(Auth::Ok)
     } else {
         Some(Auth::Refused)
@@ -3175,6 +3258,7 @@ impl Router<'_> {
             wakes: Driver::with_drain(Arc::clone(&self.drain)),
             udp: HashMap::new(),
             cc_rx: self.cc_rx,
+            peer_pacer: None,
             plan: self.plan.clone(),
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
@@ -3390,7 +3474,11 @@ impl Router<'_> {
             conn.on_timeout();
             crate::quic::flush_egress(&mut conn, sock);
             inbound.udp.retain(|_, flow| {
-                if now.duration_since(flow.last) > *udp_idle {
+                let heard = *flow
+                    .heard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if now.duration_since(flow.last.max(heard)) > *udp_idle {
                     flow.stop.store(true, Ordering::Relaxed);
                     if let Some(reader) = flow.reader.take() {
                         retired.push(reader);
@@ -4488,6 +4576,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            peer_pacer: None,
             plan: None,
         }
     }
@@ -4696,7 +4785,17 @@ mod tests {
             let sock = Arc::clone(&sock);
             let target = Arc::clone(&target);
             let stop = Arc::clone(&stop);
-            move || udp_reader(&shared, &sock, &target, &stop, 11)
+            move || {
+                udp_reader(
+                    &shared,
+                    &sock,
+                    &target,
+                    &stop,
+                    &Arc::new(Mutex::new(Instant::now())),
+                    None,
+                    11,
+                );
+            }
         });
         std::thread::sleep(Duration::from_millis(100));
         stop.store(true, Ordering::Relaxed);
@@ -4894,6 +4993,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            peer_pacer: None,
             plan: None,
         };
         let auths: Vec<String> = Vec::new();
@@ -5017,6 +5117,11 @@ mod tests {
                     last: Instant::now()
                         .checked_sub(Duration::from_secs(6))
                         .expect("six seconds ago"),
+                    heard: Arc::new(Mutex::new(
+                        Instant::now()
+                            .checked_sub(Duration::from_secs(6))
+                            .expect("six seconds ago"),
+                    )),
                     stop: Arc::clone(&stop),
                     reader: None,
                 },
@@ -5037,6 +5142,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp,
                     cc_rx: 0,
+                    peer_pacer: None,
                     plan: None,
                 },
             );
@@ -5231,6 +5337,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp: HashMap::new(),
                     cc_rx: 0,
+                    peer_pacer: None,
                     plan: None,
                 },
             )]),
@@ -5408,6 +5515,7 @@ mod tests {
             mapped: false,
             defrag: Defrag::new(),
             last: Instant::now(),
+            heard: Arc::new(Mutex::new(Instant::now())),
             stop,
             reader: None,
         };
@@ -5424,6 +5532,7 @@ mod tests {
             mapped: false,
             defrag: Defrag::new(),
             last: Instant::now(),
+            heard: Arc::new(Mutex::new(Instant::now())),
             stop: Arc::new(AtomicBool::new(false)),
             reader: Some(reader),
         };
@@ -5436,6 +5545,7 @@ mod tests {
             mapped: false,
             defrag: Defrag::new(),
             last: Instant::now(),
+            heard: Arc::new(Mutex::new(Instant::now())),
             stop: Arc::new(AtomicBool::new(false)),
             reader: None,
         };

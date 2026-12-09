@@ -81,6 +81,7 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn connect(dial: &Dial) -> Option<Session> {
     let roots = dial.roots.as_deref().unwrap_or(&[]);
     let (sock, peer, local) = crate::quic::udp_to_server(&dial.address, dial.port)?;
@@ -93,6 +94,7 @@ fn connect(dial: &Dial) -> Option<Session> {
     )?;
     if let Some(params) = &dial.config.quic {
         crate::quic::apply_hysteria_quic(&mut config, params, false);
+        crate::quic::apply_hysteria_pacing(&mut config, params);
     }
     config.enable_dgram(true, 1024, 1024);
     let Ok(mut conn) = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
@@ -141,7 +143,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         .map(|params| params.keep_alive)
         .filter(|seconds| *seconds != 0)
         .map(Duration::from_secs);
-    let session = Session {
+    let mut session = Session {
         shared: Arc::new(Mutex::new(conn)),
         sock: Arc::new(sock),
         local,
@@ -156,11 +158,27 @@ fn connect(dial: &Dial) -> Option<Session> {
         send_wake: None,
         keep_alive,
     };
+    // The hello advertises the config's brutal rates (the reference's fallback when unset is the 100 MB/s below, since a zero rate is rejected on the wire).
+    let (send_bps, recv_bps) = match dial.config.quic.as_ref() {
+        Some(params) => (
+            if params.brutal_up > 0 {
+                params.brutal_up
+            } else {
+                100_000_000
+            },
+            if params.brutal_down > 0 {
+                params.brutal_down
+            } else {
+                100_000_000
+            },
+        ),
+        None => (100_000_000, 100_000_000),
+    };
     let mut hello = Vec::with_capacity(20 + dial.config.auth.len());
     wire::encode_client_hello(
         &wire::ClientHello {
-            send_bps: 100_000_000,
-            recv_bps: 100_000_000,
+            send_bps,
+            recv_bps,
             auth: dial.config.auth.as_bytes(),
         },
         &mut hello,
@@ -174,6 +192,10 @@ fn connect(dial: &Dial) -> Option<Session> {
     if !server.ok || server.recv_bps == 0 {
         return None;
     }
+    // The server's send rate is this client's receive budget, paced exactly as the v2 lane paces its reads.
+    session.cc_rx = server.send_bps;
+    session.rx_pacer = (server.send_bps >= 65_536)
+        .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(server.send_bps))));
     Some(session)
 }
 
@@ -422,7 +444,23 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let mut host_room = [0u8; HOST_ROOM];
     let mut stream: Option<Flow> = None;
     let mut session_id: Option<u32> = None;
-    while let Ok((n, src)) = relay.recv_from(&mut buf) {
+    // As on the v2 lane: a quiet uplink window alone does not end the association while its reader still delivers replies.
+    loop {
+        let (n, src) = match relay.recv_from(&mut buf) {
+            Ok(found) => found,
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.load(Ordering::Relaxed) || reader.is_finished() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         if !crate::proxy::source_ip_ok(peer, src) {
             continue;
         }
@@ -538,39 +576,42 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         if stop.load(Ordering::Relaxed) || !crate::hysteria::drive_once(session, UDP_POLL) {
             break;
         }
-        let Ok(mut conn) = session.shared.lock() else {
-            break;
+        // One datagram per lock turn, as the v2 reader does: pacing sleeps below hold no lock.
+        let Some(data) =
+            crate::hysteria::recv_one(session.shared.as_ref(), |conn| conn.dgram_recv_buf().ok())
+        else {
+            continue;
         };
-        while let Ok(data) = conn.dgram_recv_buf() {
-            let Ok(message) = wire::decode_udp(&data) else {
-                continue;
-            };
-            if known == 0 {
-                known = lane.session.load(Ordering::Relaxed);
-            }
-            if known == 0 || u64::from(message.session) + 1 != known {
-                continue;
-            }
-            let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
-                continue;
-            };
-            let destination = SocketAddr::new(ip, message.port);
-            let Some(payload) = lane.defrag.lock().ok().and_then(|mut reassembly| {
-                reassembly
-                    .feed(&message, &mut assembled)
-                    .ok()
-                    .flatten()
-                    .map(|message| message.payload)
-            }) else {
-                continue;
-            };
-            let Some(src) = lane.client.get().copied() else {
-                continue;
-            };
-            let (front, tail) =
-                crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-            let _ = crate::proxy::send_to_two(relay, front, tail, src);
+        let Ok(message) = wire::decode_udp(&data) else {
+            continue;
+        };
+        if known == 0 {
+            known = lane.session.load(Ordering::Relaxed);
         }
+        if known == 0 || u64::from(message.session) + 1 != known {
+            continue;
+        }
+        let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let destination = SocketAddr::new(ip, message.port);
+        let Some(payload) = lane.defrag.lock().ok().and_then(|mut reassembly| {
+            reassembly
+                .feed(&message, &mut assembled)
+                .ok()
+                .flatten()
+                .map(|message| message.payload)
+        }) else {
+            continue;
+        };
+        let Some(src) = lane.client.get().copied() else {
+            continue;
+        };
+        if !crate::hysteria::pace_datagram(session, payload.len(), stop) {
+            continue;
+        }
+        let (front, tail) = crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
+        let _ = crate::proxy::send_to_two(relay, front, tail, src);
     }
 }
 
@@ -592,6 +633,7 @@ fn server_config(
     config.set_initial_max_streams_uni(crate::quic::MAX_STREAMS);
     if let Some(params) = quic {
         crate::quic::apply_hysteria_quic(&mut config, params, true);
+        crate::quic::apply_hysteria_pacing(&mut config, params);
     }
     Some(config)
 }
@@ -867,6 +909,8 @@ impl UdpLane {
 
 #[derive(Default)]
 struct UdpLane {
+    /// The downlink bucket at the rate this client advertised on its hello, shared by the lane's flows.
+    peer_pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
     sessions: HashSet<u32>,
     flows: HashMap<u32, UdpFlow>,
@@ -919,6 +963,8 @@ struct Inbound {
     auth_buf: Vec<u8>,
     hello_pending: Vec<u8>,
     hello_ok: bool,
+    /// The receive rate the client's hello advertised, held until its hello is answered so a split hello still arms the downlink pacer.
+    peer_recv_bps: u64,
     served: HashSet<u64>,
     wakes: HashMap<u64, Arc<StreamWake>>,
     send: Arc<StreamWake>,
@@ -947,17 +993,30 @@ fn answer_hello(
     conn: &mut QuicheConnection,
     hello: &wire::ClientHello<'_>,
     auths: &[String],
+    brutal_up: u64,
+    brutal_down: u64,
 ) -> Option<(bool, Vec<u8>)> {
     let mut ok = false;
     for auth in auths {
         ok |= crate::proxy::constant_time_eq(auth.as_bytes(), hello.auth);
     }
+    // Each direction negotiates the lesser of this server's configured rate and the peer's advertisement; an unconfigured direction echoes the advertisement as before.
+    let send_bps = if brutal_up > 0 {
+        brutal_up.min(hello.recv_bps)
+    } else {
+        hello.recv_bps
+    };
+    let recv_bps = if brutal_down > 0 {
+        brutal_down.min(hello.send_bps)
+    } else {
+        hello.send_bps
+    };
     let mut reply = Vec::with_capacity(20);
     if wire::encode_server_hello(
         &wire::ServerHello {
             ok,
-            send_bps: hello.recv_bps,
-            recv_bps: hello.send_bps,
+            send_bps,
+            recv_bps,
             message: if ok { b"" } else { b"auth error" },
         },
         &mut reply,
@@ -1023,6 +1082,7 @@ fn open_udp(
     session: u32,
     peer: SocketAddr,
     generation: u64,
+    pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
 ) -> Option<UdpFlow> {
     let target = bind_target(peer)?;
     target.set_read_timeout(Some(UDP_POLL)).ok()?;
@@ -1035,7 +1095,7 @@ fn open_udp(
         let target = Arc::clone(&target);
         let last = Arc::clone(&last);
         let stop = Arc::clone(&stop);
-        move || udp_reader(&shared, &sock, &target, &last, &stop, session)
+        move || udp_reader(&shared, &sock, &target, &last, &stop, pacer, session)
     });
     Some(UdpFlow {
         target,
@@ -1046,9 +1106,15 @@ fn open_udp(
     })
 }
 
-/// A socket that reaches both families, so one association may carry IPv4 and IPv6 destinations.
+/// A socket that reaches both families, so one association may carry IPv4 and IPv6 destinations — unless the flow names a source or socket options, which pin the egress to one family.
 fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    if let Ok(Some(source)) = crate::proxy::flow_source() {
+        return crate::proxy::flow_udp_socket(source.is_ipv6());
+    }
+    if crate::proxy::flow_sockopts().is_some() {
+        return crate::proxy::flow_udp_socket(peer.is_ipv6());
+    }
     let dual = (|| {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
         socket.set_only_v6(false).ok()?;
@@ -1087,12 +1153,14 @@ fn target_addr(sock: &UdpSocket, peer: SocketAddr) -> SocketAddr {
     peer
 }
 
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn udp_reader(
     shared: &Arc<Mutex<QuicheConnection>>,
     sock: &Arc<crate::quic::Datagram>,
     target: &Arc<UdpSocket>,
     last: &Arc<AtomicU64>,
     stop: &AtomicBool,
+    pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
     session: u32,
 ) {
     let mut buf = vec![0u8; UDP_TARGET_BUF];
@@ -1123,6 +1191,11 @@ fn udp_reader(
             break;
         }
         last.store(now_nanos(), Ordering::Relaxed);
+        if let Some(pacer) = &pacer
+            && !crate::hysteria::pace_with(pacer, n, stop)
+        {
+            break;
+        }
         let Ok(mut conn) = shared.lock() else {
             break;
         };
@@ -1397,7 +1470,8 @@ fn resolve_pending(
         resume_lane(&lane);
         return;
     };
-    let Some(mut flow) = open_udp(&shared, &sock, session, peer, token) else {
+    let pacer = lane.lock().ok().and_then(|lane| lane.peer_pacer.clone());
+    let Some(mut flow) = open_udp(&shared, &sock, session, peer, token, pacer) else {
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
@@ -1515,11 +1589,27 @@ fn resolve_dest(
 }
 
 /// Read the binary hello off stream 0 and answer it; `None` when the connection should stop, either to wait for more bytes or because it was refused.
+/// Arm the lane's downlink pacer at the accepted hello's negotiated send rate (the lesser of this server's upload cap and the client's advertised receive rate).
+fn arm_peer_pacer(inbound: &mut Inbound, brutal_up: u64) {
+    let effective = match (brutal_up, inbound.peer_recv_bps) {
+        (0, peer) => peer,
+        (_, 0) => 0,
+        (own, peer) => own.min(peer),
+    };
+    let pacer =
+        (effective >= 65_536).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(effective))));
+    if let Ok(mut lane) = inbound.udp.lock() {
+        lane.peer_pacer = pacer;
+    }
+}
+
 fn authenticate(
     inbound: &mut Inbound,
     auths: &[String],
     conn: &mut QuicheConnection,
     sock: &crate::quic::Datagram,
+    brutal_up: u64,
+    brutal_down: u64,
 ) -> Option<()> {
     if !inbound.hello_pending.is_empty() {
         let Some(pending) = send_hello(conn, &inbound.hello_pending) else {
@@ -1537,6 +1627,7 @@ fn authenticate(
             crate::quic::flush_egress(conn, sock);
             return None;
         }
+        arm_peer_pacer(inbound, brutal_up);
         return Some(());
     }
     if inbound.authed {
@@ -1569,7 +1660,8 @@ fn authenticate(
             return None;
         }
     };
-    let Some((ok, pending)) = answer_hello(conn, &hello, auths) else {
+    inbound.peer_recv_bps = hello.recv_bps;
+    let Some((ok, pending)) = answer_hello(conn, &hello, auths, brutal_up, brutal_down) else {
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
         return None;
@@ -1586,6 +1678,7 @@ fn authenticate(
         crate::quic::flush_egress(conn, sock);
         return None;
     }
+    arm_peer_pacer(inbound, brutal_up);
     Some(())
 }
 
@@ -1613,6 +1706,9 @@ struct Router<'a> {
     auths: &'a [String],
     serve: &'a Serve,
     udp_idle: Duration,
+    /// This server's brutal rates, capping what a hello may negotiate per direction (0 = the peer's advertisement stands, as before).
+    brutal_up: u64,
+    brutal_down: u64,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
     routes: HashMap<Vec<u8>, Inbound>,
     by_initial_dcid: HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
@@ -1657,6 +1753,7 @@ impl Router<'_> {
             auth_buf: Vec::new(),
             hello_pending: Vec::new(),
             hello_ok: false,
+            peer_recv_bps: 0,
             served: HashSet::new(),
             wakes: HashMap::new(),
             send: StreamWake::new(),
@@ -1712,7 +1809,16 @@ impl Router<'_> {
             if !conn.is_established() || conn.is_closed() {
                 return;
             }
-            if authenticate(inbound, auths, &mut conn, sock).is_none() {
+            if authenticate(
+                inbound,
+                auths,
+                &mut conn,
+                sock,
+                self.brutal_up,
+                self.brutal_down,
+            )
+            .is_none()
+            {
                 return;
             }
             if inbound.wakes.len() > 1024 {
@@ -1921,6 +2027,8 @@ fn serve_socket(
         auths,
         serve,
         udp_idle: Duration::from_secs(config.udp_idle),
+        brutal_up: config.quic.as_ref().map_or(0, |params| params.brutal_up),
+        brutal_down: config.quic.as_ref().map_or(0, |params| params.brutal_down),
         plan,
         routes: HashMap::new(),
         by_initial_dcid: HashMap::new(),
@@ -2414,6 +2522,7 @@ mod tests {
                 auth_buf: Vec::new(),
                 hello_pending: Vec::new(),
                 hello_ok: true,
+                peer_recv_bps: 0,
                 served: HashSet::new(),
                 wakes: HashMap::new(),
                 send: StreamWake::new(),
@@ -2441,6 +2550,8 @@ mod tests {
             auths: &auths,
             serve: &handler,
             udp_idle: Duration::from_secs(60),
+            brutal_up: 0,
+            brutal_down: 0,
             plan: None,
             routes: table,
             by_initial_dcid: by_original,
@@ -2508,6 +2619,7 @@ mod tests {
                     auth_buf: Vec::new(),
                     hello_pending: Vec::new(),
                     hello_ok: true,
+                    peer_recv_bps: 0,
                     served: HashSet::new(),
                     wakes: HashMap::new(),
                     send: StreamWake::new(),
@@ -2524,6 +2636,8 @@ mod tests {
                 auths: &auths,
                 serve: &handler,
                 udp_idle,
+                brutal_up: 0,
+                brutal_down: 0,
                 plan: None,
                 routes: by_scid,
                 by_initial_dcid: HashMap::new(),
@@ -2734,7 +2848,7 @@ mod tests {
             let shared = Arc::clone(&shared);
             let sock = Arc::clone(&sock);
             let target = Arc::clone(&target);
-            move || udp_reader(&shared, &sock, &target, &last, &stop, 7)
+            move || udp_reader(&shared, &sock, &target, &last, &stop, None, 7)
         });
         reader.join().expect("the reader ends");
 
@@ -2782,7 +2896,7 @@ mod tests {
             let target = Arc::clone(&target);
             let last = Arc::clone(&last);
             let stop = Arc::clone(&stop);
-            move || udp_reader(&shared, &sock, &target, &last, stop.as_ref(), 7)
+            move || udp_reader(&shared, &sock, &target, &last, stop.as_ref(), None, 7)
         });
         std::thread::sleep(Duration::from_millis(100));
         assert!(!reader.is_finished(), "the reader should be waiting");

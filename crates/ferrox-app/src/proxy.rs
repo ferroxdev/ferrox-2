@@ -2427,6 +2427,18 @@ pub(crate) fn flow_source() -> std::io::Result<Option<IpAddr>> {
     resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
 }
 
+/// The resolved source and socket options a socket-rebinding carrier (hop, rotation) must re-apply on every fresh bind, captured while the dial thread-locals are armed.
+pub(crate) fn flow_bind_settings() -> (
+    Option<IpAddr>,
+    Option<std::sync::Arc<crate::sockopt::SocketOptions>>,
+) {
+    let dial = FlowDial::capture();
+    (
+        resolve_source(dial.source).ok().flatten(),
+        dial.sockopts.clone(),
+    )
+}
+
 /// The options one flow's dial carries, cleared on drop so a pooled lane thread's next flow starts on the bare socket.
 struct DialSockoptsGuard;
 
@@ -6572,8 +6584,13 @@ fn server_proof<'a>(
             || (portal && matches!(&shared.default, Outbound::Block(_)) && !shared.has_freedom())
     } else {
         let redirect = direct_redirect(&shared.default);
-        (matches!(&shared.default, Outbound::Freedom(_))
-            && redirect_proves(redirect, redirect, redirects))
+        (matches!(&shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
+            && redirect_proves(redirect, redirect, redirects)
+            && dial_settings_plain(
+                shared.default_source,
+                shared.default_sockopts.as_ref(),
+                shared.default_strategy,
+            ))
             || (portal && matches!(&shared.default, Outbound::Block(_)) && !shared.has_freedom())
     };
     let blocks = matches!(&shared.default, Outbound::Freedom(lane) if lane.blocks_any());
@@ -6668,8 +6685,13 @@ fn server_proof_for_candidate<'a>(
         direct(default) || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
     } else {
         let redirect = direct_redirect(&shared.default);
-        (matches!(&shared.default, Outbound::Freedom(_))
-            && redirect_proves(redirect, redirect, redirects))
+        (matches!(&shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
+            && redirect_proves(redirect, redirect, redirects)
+            && dial_settings_plain(
+                shared.default_source,
+                shared.default_sockopts.as_ref(),
+                shared.default_strategy,
+            ))
             || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
     };
     let blocks = matches!(&shared.default, Outbound::Freedom(lane) if lane.blocks_any());
@@ -6749,6 +6771,23 @@ fn direct_member(
     direct
 }
 
+/// Whether a freedom lane dials exactly as the bare direct handler dials: no PROXY-protocol header, fragment or noise shaping. (Redirect and final rules are checked separately; the handler implements both.)
+fn lane_plain_except_redirect(lane: &FreedomOut) -> bool {
+    lane.domain == FreedomDomain::AsIs
+        && lane.proxy_protocol == 0
+        && lane.fragment.is_none()
+        && lane.noises.is_empty()
+}
+
+/// Whether the dial settings a tag carries leave the bare direct dial unchanged. Any of them (a bound source, any socket option, a forced family) makes the lane unprovable as direct; the routed path honors them instead.
+fn dial_settings_plain(
+    source: Option<SendThrough>,
+    sockopts: Option<&std::sync::Arc<crate::sockopt::SocketOptions>>,
+    strategy: Option<FreedomDomain>,
+) -> bool {
+    source.is_none() && sockopts.is_none() && matches!(strategy, None | Some(FreedomDomain::AsIs))
+}
+
 fn direct_out(
     shared: &RouteShared,
     tag: &str,
@@ -6759,16 +6798,15 @@ fn direct_out(
 ) -> bool {
     match out {
         Outbound::Freedom(lane) => {
+            let (source, sockopts, strategy) = shared.tag_dial_settings(tag);
             !lane.has_final_rules()
+                && lane_plain_except_redirect(lane)
                 && redirect_proves(
                     lane.redirect.as_ref(),
                     direct_redirect(&shared.default),
                     redirects,
                 )
-                && shared
-                    .tag_dial_settings(tag)
-                    .1
-                    .is_none_or(|options| options.dialer_proxy().is_none())
+                && dial_settings_plain(source, sockopts.as_ref(), strategy)
         }
         Outbound::Group(group) => group
             .members()
@@ -6811,17 +6849,16 @@ fn direct_tag_with(
         if removed {
             return false;
         }
+        let (source, sockopts, strategy) = shared.tag_dial_settings(tag);
         !replaced
             && Some(tag) == shared.default_tag.as_deref()
             && matches!(
                 &shared.default,
                 Outbound::Freedom(lane)
-                    if redirect_proves(lane.redirect.as_ref(), default_redirect, redirects)
+                    if lane_plain_except_redirect(lane)
+                        && redirect_proves(lane.redirect.as_ref(), default_redirect, redirects)
             )
-            && shared
-                .tag_dial_settings(tag)
-                .1
-                .is_none_or(|options| options.dialer_proxy().is_none())
+            && dial_settings_plain(source, sockopts.as_ref(), strategy)
     };
     default_freedom
         || direct_member(
@@ -8121,11 +8158,12 @@ fn serve_accepted(
 pub(crate) fn spawn_carried<F: FnOnce() + Send + 'static>(body: F) {
     let sniffing = crate::sniff::current();
     let access = crate::accesslog::snapshot();
-    // The carried flow reads the waits its caller armed, not the constants a new thread defaults to.
+    let dial = FlowDial::capture();
+    // The carried flow reads the waits and dial settings its caller armed, not the constants a new thread defaults to.
     crate::budgets::spawn(move || {
         crate::sniff::install_current(sniffing);
         let _flow = crate::accesslog::install_snapshot(access);
-        body();
+        dial.run(body);
     });
 }
 
@@ -10517,17 +10555,12 @@ fn serve_singmux_datagram(
         stream.reset();
         return;
     }
-    let bind = if address.is_ipv4() {
-        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
-    };
-    let Ok(socket) = UdpSocket::bind(bind) else {
+    let Some(socket) = flow_datagram(address) else {
         let stream = stream;
         stream.reset();
         return;
     };
-    if socket.connect(address).is_err() || socket.set_read_timeout(Some(RELAY_POLL)).is_err() {
+    if socket.set_read_timeout(Some(RELAY_POLL)).is_err() {
         let stream = stream;
         stream.reset();
         return;
@@ -10661,6 +10694,10 @@ fn serve_singmux_packet_addr(stream: crate::singmux::Stream, direct: bool) {
 }
 
 fn packet_addr_socket() -> Option<UdpSocket> {
+    // A configured source pins the family: a dual-stack socket would let the other family's packets egress from a native address the outbound never named.
+    if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
+        return flow_udp_socket(source.is_ipv6());
+    }
     let dual = (|| {
         use socket2::{Domain, Protocol, Socket, Type};
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
@@ -11279,13 +11316,7 @@ fn dial_network(network: &FallbackNetwork, addr: Option<SocketAddr>) -> Option<F
         }
         FallbackNetwork::Udp { .. } => {
             let addr = addr?;
-            let bind = if addr.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            let udp = UdpSocket::bind(bind).ok()?;
-            udp.connect(addr).ok()?;
+            let udp = flow_datagram(addr)?;
             udp.set_read_timeout(Some(budgets::udp_idle())).ok()?;
             Some(FallbackPeer::Udp(udp))
         }
@@ -11297,7 +11328,13 @@ fn dial_network(network: &FallbackNetwork, addr: Option<SocketAddr>) -> Option<F
 /// The row's host resolved, kept to the family the row's kind spelled: `tcp4` refuses an
 /// address the resolver books for both, the verifier the dialer puts behind a mine-shield.
 fn family_addr(family: u8, host: &str, port: u16) -> Option<SocketAddr> {
-    (host, port).to_socket_addrs().ok()?.find(|addr| {
+    resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })?
+    .into_iter()
+    .find(|addr| {
         family == 0
             || family == u8::from(addr.is_ipv4()) * 4
             || family == u8::from(addr.is_ipv6()) * 6
@@ -11802,11 +11839,8 @@ fn dns_outbound(
 }
 
 pub(crate) fn dns_socket(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(SocketAddr::new(ip, port));
-    }
-    // The SOCKS datagram frame carries an address, so a name resolves before the route sees it.
-    (host, port).to_socket_addrs().ok()?.next()
+    // The SOCKS datagram frame carries an address, so a name resolves before the route sees it — bounded, like the sibling every other caller uses.
+    dns_socket_bounded(host, port, crate::budgets::dial())
 }
 
 pub(crate) fn dns_socket_bounded(
@@ -14036,6 +14070,10 @@ impl MuxFlowLane {
 /// did not. The IPv4 fallback is for a host without IPv6.
 fn bind_direct_mux_udp() -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
+        return flow_udp_socket(source.is_ipv6())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
     let dual = (|| -> std::io::Result<UdpSocket> {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
@@ -18065,7 +18103,11 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
             .map(|ip| SocketAddr::new(ip, port))
             .collect()
     } else {
-        (host, port).to_socket_addrs().ok()?.collect()
+        resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .map(std::iter::Iterator::collect)
+        })?
     };
     if addrs.is_empty() {
         return None;
@@ -23734,7 +23776,7 @@ fn serve_tun_non_native(
         || (cfg!(target_os = "linux") && matches!(tun_mode(stack), crate::tun_stack::Mode::Hybrid));
     if spec.dns_hijack().is_some() && kernel_tcp {
         eprintln!(
-            "tun inbound: the `{stack}` stack hands TCP to the kernel, so `dns_mode` reaches only the flows that stay in userspace"
+            "tun inbound: the `{stack}` stack hands TCP to the kernel; `dns_mode: hijack` rewrites port-53 flows at that edge too, per configured family"
         );
     }
     let owned_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -31576,10 +31618,10 @@ where
         return;
     }
     let mut write = write;
-    let Ok(udp4) = UdpSocket::bind("0.0.0.0:0") else {
+    let Some(udp4) = flow_udp_socket(false) else {
         return;
     };
-    let udp6 = UdpSocket::bind("[::]:0").ok();
+    let udp6 = flow_udp_socket(true);
     for sock in [&udp4].into_iter().chain(udp6.as_ref()) {
         if sock.set_nonblocking(true).is_err() {
             return;
@@ -33839,7 +33881,7 @@ fn freedom_lookup(host: &str, port: u16) -> Option<Vec<std::net::IpAddr>> {
                 stop.as_deref(),
                 move |host, port| {
                     resolver
-                        .lookup(host)
+                        .lookup_client(host)
                         .map(|(ips, _)| {
                             ips.into_iter()
                                 .map(|ip| SocketAddr::new(ip, port))
@@ -33850,7 +33892,7 @@ fn freedom_lookup(host: &str, port: u16) -> Option<Vec<std::net::IpAddr>> {
             )?;
             return Some(addrs.iter().map(std::net::SocketAddr::ip).collect());
         }
-        return resolver.lookup(host).map(|(ips, _)| ips);
+        return resolver.lookup_client(host).map(|(ips, _)| ips);
     }
     let addrs = if let Some(addrs) = cached_lookup(host, port) {
         addrs
@@ -37245,6 +37287,58 @@ fn serve_udp_answer(
     }
 }
 
+/// One unconnected datagram socket in the flow's family: the flow's source and socket options applied before the bind, so a lane with no destination yet still egresses where its outbound says. A configured source of the other family fails closed instead of silently widening to that family, and a dialer-proxy option refuses here (a proxied lane needs its destination, which `flow_datagram` has).
+pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let dial = FlowDial::capture();
+    if dial
+        .sockopts
+        .as_ref()
+        .is_some_and(|options| options.dialer_proxy().is_some())
+    {
+        return None;
+    }
+    let source = resolve_source(dial.source).ok()?;
+    if source.is_some_and(|ip| ip.is_ipv6() != want_v6) {
+        return None;
+    }
+    let domain = if want_v6 { Domain::IPV6 } else { Domain::IPV4 };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let _routes = crate::tun_route::route_read();
+    if let Some(options) = &dial.sockopts {
+        // No destination yet: target-scoped options apply against the wildcard; source, mark and interface carry the egress policy here.
+        let probe = SocketAddr::new(
+            if want_v6 {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        );
+        options.apply_to_datagram(&socket, probe).ok()?;
+    }
+    let bind = match source {
+        Some(ip) => SocketAddr::new(ip, 0),
+        None => SocketAddr::new(
+            if want_v6 {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        ),
+    };
+    socket.bind(&SockAddr::from(bind)).ok()?;
+    Some(UdpSocket::from(socket))
+}
+
+/// One connected datagram socket for a known destination, egressing per the flow's dial settings.
+pub(crate) fn flow_datagram(dest: SocketAddr) -> Option<UdpSocket> {
+    let dial = FlowDial::capture();
+    datagram_uplink(dest, dial.source, dial.sockopts.as_deref()).map(|(socket, _stop)| socket)
+}
+
 /// One datagram socket for a direct destination: the family it dials, the source the outbound
 /// names, and the options the outbound took, all before the first packet.
 fn datagram_uplink(
@@ -38423,15 +38517,10 @@ impl SsUdpLane {
                     return true;
                 }
             }
-            let bound = if self.server.is_ipv6() {
-                UdpSocket::bind("[::]:0")
-            } else {
-                UdpSocket::bind("0.0.0.0:0")
-            };
-            let Ok(uplink) = bound else {
+            let Some(uplink) = flow_datagram(self.server) else {
                 return true;
             };
-            if uplink.connect(self.server).is_err() || uplink.set_nonblocking(true).is_err() {
+            if uplink.set_nonblocking(true).is_err() {
                 return true;
             }
             guard.insert(
@@ -38517,17 +38606,9 @@ impl Ss2022UdpLane {
                     return true;
                 }
             }
-            let bound = if self.server.is_ipv6() {
-                UdpSocket::bind("[::]:0")
-            } else {
-                UdpSocket::bind("0.0.0.0:0")
-            };
-            let Ok(uplink) = bound else {
+            let Some(uplink) = flow_datagram(self.server) else {
                 return true;
             };
-            if uplink.connect(self.server).is_err() {
-                return true;
-            }
             let datagrams = crate::shadowsocks2022::Datagrams::new();
             let source = Arc::new(Mutex::new(Some(src)));
             let done = Arc::new(AtomicBool::new(false));
@@ -38761,17 +38842,10 @@ fn serve_socks_udp_shadowsocks2022(
         Some(server) => server,
         None => return,
     };
-    let bound = if server.is_ipv6() {
-        UdpSocket::bind("[::]:0")
-    } else {
-        UdpSocket::bind("0.0.0.0:0")
-    };
-    let Ok(uplink) = bound else {
+    let Some(uplink) = flow_datagram(server) else {
         return;
     };
-    if uplink.connect(server).is_err()
-        || uplink.set_read_timeout(Some(budgets::udp_idle())).is_err()
-    {
+    if uplink.set_read_timeout(Some(budgets::udp_idle())).is_err() {
         return;
     }
     let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
@@ -40650,16 +40724,11 @@ where
     W: Write + Send + 'static,
 {
     let flow = RelayFinish::new(false, Arc::clone(close), None);
-    let bind = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let Ok(udp) = UdpSocket::bind(bind) else {
+    let Some(udp) = flow_datagram(*target) else {
         close();
         return flow;
     };
-    if udp.connect(target).is_err() || udp.set_read_timeout(Some(RELAY_POLL)).is_err() {
+    if udp.set_read_timeout(Some(RELAY_POLL)).is_err() {
         close();
         return flow;
     }
@@ -93848,6 +93917,28 @@ end
         assert!(direct_tag_with(&plain, "pick", None, false));
     }
 
+    /// A freedom member carrying dial settings or lane shaping the bare direct handler does not apply is not direct: it routes instead, where the settings are honored.
+    #[test]
+    fn a_dial_setting_keeps_a_freedom_member_off_the_direct_lane() {
+        for member in [
+            r#"{"tag":"a","protocol":"freedom","sendThrough":"127.0.0.2"}"#,
+            r#"{"tag":"a","protocol":"freedom","streamSettings":{"sockopt":{"interface":"eth0"}}}"#,
+            r#"{"tag":"a","protocol":"freedom","streamSettings":{"sockopt":{"mark":258}}}"#,
+            r#"{"tag":"a","protocol":"freedom","settings":{"proxyProtocol":1}}"#,
+            r#"{"tag":"a","protocol":"freedom","settings":{"domainStrategy":"forceIPv6"}}"#,
+        ] {
+            let route = group_route(&format!(
+                r#"{{"outbounds":[{member},
+                    {{"tag":"pick","type":"selector","outbounds":["a"]}}
+                ],"routing":{{}}}}"#
+            ));
+            assert!(
+                !direct_tag(&route, "pick"),
+                "member {member} must not prove direct"
+            );
+        }
+    }
+
     /// A member the management API removes is blocked for group flows, not served from the
     /// startup table's stale handler.
     #[test]
@@ -96143,15 +96234,10 @@ mod poll_relay {
         carried: Vec<u8>,
         close: &Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        let bind = if target.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let Ok(udp) = UdpSocket::bind(bind) else {
+        let Some(udp) = super::flow_datagram(*target) else {
             return false;
         };
-        if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
+        if udp.set_nonblocking(true).is_err() {
             return false;
         }
         let Some(worker) = next() else {

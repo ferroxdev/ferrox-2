@@ -868,10 +868,27 @@ impl SocketOptions {
                 })
                 .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?
             }
-            None => (host, port)
-                .to_socket_addrs()
-                .map_err(|e| format!("ech: resolve {host}: {e}"))?
-                .collect(),
+            // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here.
+            None => match crate::dnsapp::installed() {
+                Some(resolver) => resolver
+                    .lookup_local(host)
+                    .map_or_else(Vec::new, |(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect()
+                    }),
+                None => crate::proxy::resolve_bounded(
+                    host,
+                    port,
+                    crate::budgets::dial(),
+                    |host, port| {
+                        (host, port)
+                            .to_socket_addrs()
+                            .map(std::iter::Iterator::collect)
+                    },
+                )
+                .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?,
+            },
         };
         for addr in addrs {
             all.push(addr);
@@ -2172,6 +2189,25 @@ mod tests {
         assert!(parsed(r#"{"tcpKeepAliveIdle":-1}"#).keep_alive_set);
         assert!(!parsed(r#"{"tcpKeepAliveIdle":0}"#).keep_alive_set);
         assert!(!parsed("{}").keep_alive_set);
+    }
+
+    /// A sockopt-carrying dial resolves edge names through the installed resolver, never the bare system resolver just because options exist.
+    #[test]
+    fn a_sockopt_resolve_uses_the_installed_resolver_not_the_system() {
+        if !crate::conn::in_a_quiet_process(
+            "sockopt::tests::a_sockopt_resolve_uses_the_installed_resolver_not_the_system",
+        ) {
+            return;
+        }
+        let root = crate::json::parse(
+            r#"{"dns":{"servers":["udp://127.0.0.1:1"],"hosts":{"edge.test":["192.0.2.9"]}}}"#,
+        )
+        .expect("parses");
+        crate::dnsapp::install(&root).expect("installs");
+        assert_eq!(
+            parsed("{}").resolve_addr("edge.test", 443),
+            Some("192.0.2.9:443".parse().expect("addr"))
+        );
     }
 
     #[test]

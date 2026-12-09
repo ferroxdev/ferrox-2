@@ -2529,15 +2529,14 @@ pub(crate) fn serve_udp_relay(
     if method.is_chacha() || relay_psk.len() != method.key_len() {
         return;
     }
-    let Ok(upstream) = UdpSocket::bind("0.0.0.0:0") else {
+    let Some(upstream) = crate::proxy::flow_udp_socket(false) else {
         return;
     };
     if upstream.set_nonblocking(true).is_err() {
         return;
     }
-    let upstream6 = UdpSocket::bind("[::]:0")
-        .ok()
-        .filter(|socket| socket.set_nonblocking(true).is_ok());
+    let upstream6 =
+        crate::proxy::flow_udp_socket(true).filter(|socket| socket.set_nonblocking(true).is_ok());
     if clients.set_read_timeout(Some(RELAY_POLL)).is_err() {
         return;
     }
@@ -2767,8 +2766,7 @@ fn send_upstream(
     if upstreams.len() >= 4096 && !evict_upstream(upstreams, used) {
         return;
     }
-    let bind = if key.1 { "[::]:0" } else { "0.0.0.0:0" };
-    let Ok(socket) = UdpSocket::bind(bind) else {
+    let Some(socket) = crate::proxy::flow_udp_socket(key.1) else {
         return;
     };
     if socket.set_nonblocking(true).is_err() {

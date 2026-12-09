@@ -869,9 +869,17 @@ pub(crate) fn stun_discover(
     let mut targets: Vec<SocketAddr> = Vec::with_capacity(servers.len());
     for server in servers {
         let (host, port) = split_server(server);
-        let resolved: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-            Ok(iter) => iter.collect(),
-            Err(_) => continue,
+        let Some(resolved) = crate::proxy::resolve_bounded(
+            host.as_str(),
+            port,
+            crate::budgets::dial(),
+            |host, port| {
+                (host, port)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect)
+            },
+        ) else {
+            continue;
         };
         let Some(target) = resolved
             .into_iter()
@@ -1049,9 +1057,17 @@ pub(crate) fn stun_discover_via_state(
     let mut results: Vec<SocketAddr> = Vec::new();
     for server in servers {
         let (host, port) = split_server(server);
-        let resolved: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-            Ok(iter) => iter.collect(),
-            Err(_) => continue,
+        let Some(resolved) = crate::proxy::resolve_bounded(
+            host.as_str(),
+            port,
+            crate::budgets::dial(),
+            |host, port| {
+                (host, port)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect)
+            },
+        ) else {
+            continue;
         };
         let Some(target) = resolved
             .into_iter()

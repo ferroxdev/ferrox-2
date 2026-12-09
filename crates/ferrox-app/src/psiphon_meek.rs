@@ -88,6 +88,12 @@ struct PaddingSender {
     config: PaddingConfig,
     /// The largest request body this connection may send; an empty poll's padding never exceeds it.
     limit: usize,
+    /// The cipher's derivation inputs, kept to rebuild it at a rewound keystream position (the CTR wrapper is not Clone).
+    key: String,
+    cookie: String,
+    direction: Vec<u8>,
+    /// Header bytes this cipher has encrypted since the last rebuild: the snapshot a front-rejected retry restores.
+    consumed: u64,
     padded: Vec<u8>,
 }
 
@@ -103,12 +109,38 @@ impl PaddingSender {
             cipher: padding_cipher(obfuscated_key, cookie, direction)?,
             config,
             limit,
+            key: obfuscated_key.to_owned(),
+            cookie: cookie.to_owned(),
+            direction: direction.to_vec(),
+            consumed: 0,
             padded: Vec::new(),
         })
     }
 
-    /// A non-empty payload gets the no-padding prefix; an empty one may be padded or omitted.
+    /// The keystream position a retry must restore to resend identical bytes.
+    fn snapshot(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Rebuild the cipher and fast-forward it to `consumed`, discarding the intervening keystream.
+    fn restore(&mut self, consumed: u64) -> Result<(), String> {
+        self.cipher = padding_cipher(&self.key, &self.cookie, &self.direction)?;
+        let mut left = consumed;
+        let mut scratch = [0u8; 1024];
+        while left > 0 {
+            let n = left.min(scratch.len() as u64) as usize;
+            self.cipher.apply_keystream(&mut scratch[..n]);
+            left -= n as u64;
+        }
+        self.consumed = consumed;
+        Ok(())
+    }
+
+    /// A non-empty payload gets the no-padding prefix; an empty one may be padded or omitted. A payload past the connection's limit is refused instead of emitted past the shaped cap.
     fn padded(&mut self, body: &[u8]) -> Result<&[u8], String> {
+        if body.len() > self.limit {
+            return Err("psiphon meek padding: payload exceeds request limit".to_owned());
+        }
         self.padded.clear();
         if body.is_empty() {
             if coin_probability(self.config.omit) || self.limit <= 3 {
@@ -120,6 +152,7 @@ impl PaddingSender {
             .min(self.limit - 3);
             let mut header = [1u8, (size >> 8) as u8, size as u8];
             self.cipher.apply_keystream(&mut header);
+            self.consumed += 3;
             self.padded.extend_from_slice(&header);
             self.padded.resize(header.len() + size, 0);
             getrandom::fill(&mut self.padded[header.len()..])
@@ -128,6 +161,7 @@ impl PaddingSender {
         }
         let mut prefix = [0u8];
         self.cipher.apply_keystream(&mut prefix);
+        self.consumed += 1;
         self.padded.push(prefix[0]);
         self.padded.extend_from_slice(body);
         Ok(&self.padded)
@@ -232,13 +266,16 @@ impl PaddingReceiver {
         Ok(())
     }
 
-    /// End-of-body check: a body may end at a frame boundary (or never start: an omitted poll), never mid-frame.
+    /// End-of-body check: a body may end at a frame boundary (or never start: an omitted poll), never mid-frame. A clean finish re-arms the prefix state for the next response, whose frames are padded afresh.
     fn finish(&mut self) -> Result<(), String> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
         match self.state {
-            PadState::Prefix | PadState::Payload => Ok(()),
+            PadState::Prefix | PadState::Payload => {
+                self.state = PadState::Prefix;
+                Ok(())
+            }
             PadState::Size { .. } => {
                 Err(self.poison("psiphon meek padding: truncated size".to_owned()))
             }
@@ -1444,8 +1481,15 @@ impl MeekHttp {
         let mut sender = self.request_padding.take();
         let padded_on = sender.is_some();
         let result = (|| -> Result<usize, String> {
+            // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
+            let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
+            // Owned for the attempt (bounded by the sender's limit check) so a retry can restore the cipher while the identical bytes are resent.
+            let body_owned;
             let body = match sender.as_mut() {
-                Some(sender) => sender.padded(body)?,
+                Some(sender) => {
+                    body_owned = sender.padded(body)?.to_vec();
+                    &body_owned
+                }
                 None => body,
             };
             let mut sink = CountingWriter {
@@ -1457,14 +1501,19 @@ impl MeekHttp {
                 match self.exchange_into(body, &mut sink, max_body) {
                     Ok(()) => break,
                     Err(failure) => {
-                        // A padded attempt that may have reached the server has moved its cipher; resending (identically or re-padded) desyncs the pair, so the relay re-establishes instead.
+                        // A padded attempt that may have reached the server has moved its cipher; only a front rejection (never tunnelled) is safe to resend, with the snapshot restored. Other padded failures re-establish instead.
                         let retry = !self.preconnected
                             && sink.written == 0
                             && attempts < MAX_REQUEST_RETRIES
-                            && !padded_on
-                            && (poll || failure.rejected || self.stream.is_none());
+                            && (failure.rejected
+                                || (!padded_on && (poll || self.stream.is_none())));
                         self.stream = None;
                         if !retry {
+                            return Err(failure.message);
+                        }
+                        if let (Some(sender), Some(snapshot)) = (sender.as_mut(), cipher_snapshot)
+                            && sender.restore(snapshot).is_err()
+                        {
                             return Err(failure.message);
                         }
                         attempts += 1;
@@ -2626,6 +2675,31 @@ mod tests {
         }
     }
 
+    /// A payload past the connection limit is refused before any cipher advances; restoring a pre-pad cipher snapshot re-emits identical bytes for a front-rejected retry.
+    #[test]
+    fn an_over_limit_payload_is_refused_and_a_restored_cipher_repeats_identical_bytes() {
+        let config = PaddingConfig {
+            omit: 0.0,
+            min: 8,
+            max: 16,
+        };
+        let mut sender =
+            PaddingSender::new("key", "cookie", b"requests", config, 16).expect("sender");
+        assert_eq!(
+            sender.padded(&[7u8; 17]),
+            Err("psiphon meek padding: payload exceeds request limit".to_owned())
+        );
+        let snapshot = sender.snapshot();
+        let first = sender.pad(&[7u8; 16]).expect("pads at the limit");
+        assert_eq!(first.len(), 17);
+        sender.restore(snapshot).expect("restores");
+        let second = sender.pad(&[7u8; 16]).expect("pads again");
+        assert_eq!(
+            first, second,
+            "the restored cipher re-emits the identical frame"
+        );
+    }
+
     /// A cookie carries the seed and the encrypted endpoint payload.
     #[test]
     fn a_cookie_carries_a_seed_then_an_encrypted_payload() {
@@ -2970,6 +3044,19 @@ mod tests {
             Err("psiphon meek padding: unknown prefix".to_owned())
         );
         assert_eq!(sink.len(), 0);
+    }
+
+    /// Framing resets between responses: a second padded body through the same receiver strips clean instead of leaking its prefix and padding frames into the payload.
+    #[test]
+    fn a_streaming_strip_resets_framing_between_responses() {
+        let (mut sender, mut receiver) = padding_pair(0.0);
+        for payload in [&b"first"[..], &b"second"[..], &b""[..], &b"fourth"[..]] {
+            let wire = sender.pad(payload).expect("pads");
+            let mut sink = Vec::new();
+            receiver.feed(&wire, &mut sink).expect("feeds");
+            receiver.finish().expect("clean finish");
+            assert_eq!(sink, payload, "payload {payload:?} round-trips in sequence");
+        }
     }
 
     /// An omitted poll (no wire bytes at all) finishes clean with no payload, exactly as the whole-buffer strip reads an empty body.

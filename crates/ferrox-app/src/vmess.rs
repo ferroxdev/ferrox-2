@@ -1,5 +1,5 @@
 use std::io::{IoSlice, Read, Write};
-use std::net::{Shutdown, SocketAddr, UdpSocket};
+use std::net::{Shutdown, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2538,12 +2538,7 @@ fn serve_udp_carried<R, W>(
     R: Read + Send + 'static + crate::proxy::RelayPoll,
     W: Write + Send + 'static,
 {
-    let bind = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let Ok(udp) = UdpSocket::bind(bind) else {
+    let Some(udp) = crate::proxy::flow_datagram(*target) else {
         abandon(close, abort);
         return;
     };
@@ -3034,12 +3029,7 @@ pub(crate) fn serve_vmess_udp(
     prefix: &[u8],
     user: &crate::stats::Meter,
 ) {
-    let bind = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let Ok(udp) = UdpSocket::bind(bind) else {
+    let Some(udp) = crate::proxy::flow_datagram(*target) else {
         return;
     };
     if udp.connect(target).is_err() {
@@ -4503,7 +4493,7 @@ mod tests {
 
         let lens: Vec<usize> = (500..510).collect();
         let (sealed, plain, _recv) = frames(&lens);
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds the target");
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds the target");
         let target_addr = target.local_addr().expect("addr");
         target
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4520,7 +4510,7 @@ mod tests {
         let send = Flow::fresh(Cipher::Chacha, &key, &iv, options, &iv).expect("sends");
         let (_, _, recv) = frames(&lens);
         let close: Close = std::sync::Arc::new(|| {});
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds the uplink");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds the uplink");
         udp.connect(target_addr).expect("connects");
         let meter = crate::stats::Meter::default();
         crate::proxy::pump_vmess_udp(carrier, Vec::new(), &close, &udp, send, recv, &meter);

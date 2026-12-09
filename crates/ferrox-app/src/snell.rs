@@ -5012,12 +5012,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
         let socket = if let Some(socket) = sockets.get(&address) {
             Arc::clone(socket)
         } else {
-            let bound = if address.is_ipv6() {
-                UdpSocket::bind("[::]:0")
-            } else {
-                UdpSocket::bind("0.0.0.0:0")
-            };
-            let Ok(socket) = bound else {
+            let Some(socket) = crate::proxy::flow_datagram(address) else {
                 continue;
             };
             if socket.connect(address).is_err() {

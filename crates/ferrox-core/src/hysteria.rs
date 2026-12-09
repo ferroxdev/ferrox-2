@@ -1081,25 +1081,35 @@ pub fn verify_auth_request(block: &[u8], expected_auth: &str) -> bool {
 
 #[must_use]
 pub fn verify_auth_request_any(block: &[u8], expected_auths: &[&str]) -> bool {
-    let Some(fields) = hpack::qpack_fields(block) else {
-        return false;
-    };
+    verify_auth_request_full(block, expected_auths).is_some()
+}
+
+/// Verified auth plus the client's advertised receive rate (`hysteria-cc-rx`, 0 when absent or malformed): the rate the server paces this client's downlink at.
+#[must_use]
+pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option<u64> {
+    let fields = hpack::qpack_fields(block)?;
     if !(find(&fields, ":method") == Some(b"POST".as_slice())
         && find(&fields, ":authority") == Some(AUTH_AUTHORITY.as_bytes())
         && find(&fields, ":path") == Some(AUTH_PATH.as_bytes()))
     {
-        return false;
+        return None;
     }
-    let Some(value) = find(&fields, AUTH_HEADER) else {
-        return false;
-    };
+    let value = find(&fields, AUTH_HEADER)?;
     let mut ok = false;
     for expected in expected_auths {
         if !expected.is_empty() {
             ok |= constant_time_eq(value, expected.as_bytes());
         }
     }
-    ok
+    if !ok {
+        return None;
+    }
+    Some(
+        find(&fields, CC_RX_HEADER)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+    )
 }
 
 /// Whether a request block carries the shape of a hysteria handshake — a `POST` to the auth path — whatever credential it names. The masquerade server uses it to keep a right-shape, wrong-password attempt refusing exactly as a plain hysteria server would, while any other request (`GET /`, a browser) is answered as the cover site instead.
@@ -1970,6 +1980,21 @@ mod tests {
             (0, 0, 0),
             "4096 whole datagrams take no heap at all"
         );
+    }
+
+    /// The full verify hands the server the client's advertised receive rate; a wrong credential verifies nothing.
+    #[test]
+    fn verify_auth_request_full_reads_the_advertised_receive_rate() {
+        let mut block = Vec::new();
+        build_auth_request("s3cret", 1_310_720, "", &mut block);
+        assert_eq!(
+            verify_auth_request_full(&block, &["s3cret"]),
+            Some(1_310_720)
+        );
+        assert_eq!(verify_auth_request_full(&block, &["wrong"]), None);
+        let mut bare = Vec::new();
+        build_auth_request("s3cret", 0, "", &mut bare);
+        assert_eq!(verify_auth_request_full(&bare, &["s3cret"]), Some(0));
     }
 
     #[test]

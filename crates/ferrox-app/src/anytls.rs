@@ -1871,6 +1871,8 @@ fn frame_header(command: u8, stream: u32, length: usize) -> [u8; HEADER] {
 }
 
 fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
+    // The length field is u16: clamp the payload to it so the header can never understate the bytes written and desync the stream (callers already chunk to MAX_FRAME; this is the seatbelt).
+    let payload = &payload[..payload.len().min(MAX_FRAME)];
     let length = payload.len();
     let head = frame_header(command, stream, length);
     out.reserve(HEADER + length);
@@ -2210,6 +2212,19 @@ fn parse_settings(payload: &[u8]) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    /// An over-long payload is clamped to the u16 length field, so the header always states exactly the bytes that follow it.
+    #[test]
+    fn an_overlong_frame_payload_is_clamped_to_the_length_field() {
+        let mut out = Vec::new();
+        push_frame(&mut out, 1, 7, &vec![0x5au8; MAX_FRAME + 5]);
+        assert_eq!(out.len(), HEADER + MAX_FRAME);
+        assert_eq!(
+            u16::from_be_bytes([out[5], out[6]]),
+            u16::try_from(MAX_FRAME).expect("fits")
+        );
+        assert!(out[HEADER..].iter().all(|byte| *byte == 0x5a));
+    }
 
     struct Sink(Arc<Mutex<Vec<u8>>>);
 

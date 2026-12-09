@@ -119,13 +119,29 @@ enum SinkMsg {
 struct SinkWorker {
     tx: SyncSender<SinkMsg>,
     handle: Option<std::thread::JoinHandle<()>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Marks the writer dead on thread exit (return or panic), so producers stop feeding a disconnected channel.
+struct DoneGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl SinkWorker {
     fn shutdown(mut self) {
-        let _ = self.tx.send(SinkMsg::Shutdown);
+        // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage.
+        let _ = self.tx.try_send(SinkMsg::Shutdown);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = handle.join();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 }
@@ -139,33 +155,62 @@ const BATCH_CAP: usize = 8192;
 fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
     batch.push_str(line);
     if batch.len() >= BATCH_CAP {
-        flush_batch(writer, batch);
+        let _ = flush_batch(writer, batch);
     }
 }
 
-fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+/// Terminate a torn line on `writer` so its file never ends mid-record.
+fn terminate_line(writer: &mut Option<Box<dyn Write + Send>>) {
+    if let Some(w) = writer.as_mut() {
+        let _ = w.write_all(b"\n");
+        let _ = w.flush();
+    }
+}
+
+/// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it.
+fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -> bool {
+    let mut written_any = false;
     if let Some(w) = writer.as_mut() {
         while !batch.is_empty() {
             match w.write(batch.as_bytes()) {
                 Ok(0) | Err(_) => break,
                 Ok(written) => {
+                    written_any = true;
                     batch.drain(..written);
                 }
             }
         }
         // A sink that never accepts again must not grow the batch without bound.
         if batch.len() > 1024 * 1024 {
+            if written_any {
+                let _ = w.write_all(b"\n");
+            }
             batch.clear();
+            batch.shrink_to_fit();
+            let _ = w.flush();
+            return false;
         }
         let _ = w.flush();
+    }
+    batch.is_empty()
+}
+
+/// Abandon a retained suffix at a writer switch or stop: terminate the torn line on the old writer instead of splicing the suffix into the next file or record.
+fn abandon_suffix(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+    if !flush_batch(writer, batch) && !batch.is_empty() {
+        terminate_line(writer);
+        batch.clear();
     }
 }
 
 fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
     let (tx, rx) = mpsc::sync_channel(64);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_done = std::sync::Arc::clone(&done);
     let handle = std::thread::Builder::new()
         .name("ferrox-accesslog".to_owned())
         .spawn(move || {
+            let _done = DoneGuard(thread_done);
             let mut batch = String::new();
             let mut current: Option<Box<dyn Write + Send>> = Some(writer);
             loop {
@@ -178,41 +223,44 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                                     push_line(&mut current, &mut batch, &next);
                                 }
                                 Ok(SinkMsg::Barrier(ack)) => {
-                                    flush_batch(&mut current, &mut batch);
+                                    let _ = flush_batch(&mut current, &mut batch);
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Swap(next, ack)) => {
-                                    flush_batch(&mut current, &mut batch);
+                                    abandon_suffix(&mut current, &mut batch);
                                     current = next;
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Shutdown) => {
-                                    flush_batch(&mut current, &mut batch);
+                                    abandon_suffix(&mut current, &mut batch);
                                     return;
                                 }
                                 Err(_) => break,
                             }
                         }
-                        flush_batch(&mut current, &mut batch);
+                        let _ = flush_batch(&mut current, &mut batch);
                     }
                     Ok(SinkMsg::Barrier(ack)) => {
-                        flush_batch(&mut current, &mut batch);
+                        let _ = flush_batch(&mut current, &mut batch);
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Swap(next, ack)) => {
-                        flush_batch(&mut current, &mut batch);
+                        abandon_suffix(&mut current, &mut batch);
                         current = next;
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Shutdown) | Err(_) => {
-                        flush_batch(&mut current, &mut batch);
+                        abandon_suffix(&mut current, &mut batch);
                         return;
                     }
                 }
             }
         })
         .ok();
-    SinkWorker { tx, handle }
+    if handle.is_none() {
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    SinkWorker { tx, handle, done }
 }
 
 fn lock() -> MutexGuard<'static, Option<Config>> {
@@ -347,17 +395,22 @@ pub(crate) fn restart() -> Result<(), String> {
     let mut slot = sink_slot();
     if slot.is_some() {
         let (ack_tx, ack_rx) = mpsc::channel();
+        // Bounded swap: a writer parked in a blocked write must not hold the slot (and every record behind it) forever.
         match slot
             .as_ref()
             .expect("checked above")
             .tx
-            .send(SinkMsg::Swap(writer, ack_tx))
+            .try_send(SinkMsg::Swap(writer, ack_tx))
         {
             Ok(()) => {
-                let _ = ack_rx.recv();
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
             }
             Err(error) => {
-                let SinkMsg::Swap(next, _) = error.0 else {
+                let message = match error {
+                    mpsc::TrySendError::Full(message)
+                    | mpsc::TrySendError::Disconnected(message) => message,
+                };
+                let SinkMsg::Swap(next, _) = message else {
                     unreachable!("the swap send owns this message shape");
                 };
                 if let Some(old) = slot.take() {
@@ -443,9 +496,30 @@ pub(crate) fn record(
         push_escaped(&mut line, email);
     }
     line.push('\n');
-    let slot = sink_slot();
-    if let Some(worker) = slot.as_ref() {
-        let _ = worker.tx.send(SinkMsg::Line(line));
+    // Clone the sender under a short lock and send outside it: a slow sink stalls this flow's send, never every producer queued on the slot mutex. A dead writer clears the slot so later records short-circuit instead of formatting into a disconnected channel.
+    let (tx, done) = {
+        let slot = sink_slot();
+        let Some(worker) = slot.as_ref() else {
+            return;
+        };
+        (worker.tx.clone(), std::sync::Arc::clone(&worker.done))
+    };
+    if done.load(std::sync::atomic::Ordering::Relaxed) || tx.send(SinkMsg::Line(line)).is_err() {
+        clear_dead_sink(&done);
+    }
+}
+
+/// Drop the slot's worker when it is the dead one `done` names; a newer sink installed meanwhile is left alone.
+fn clear_dead_sink(done: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    if !done.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut slot = sink_slot();
+    if slot
+        .as_ref()
+        .is_some_and(|worker| std::sync::Arc::ptr_eq(&worker.done, done))
+    {
+        *slot = None;
     }
 }
 
@@ -1780,6 +1854,247 @@ mod tests {
         assert!(batch.is_empty(), "the final flush empties the batch");
         let total: usize = sizes.lock().expect("sizes").iter().sum();
         assert_eq!(total, 20 * 512);
+    }
+
+    /// Accepts three bytes, fails twice, then accepts whole writes: the torn-line double.
+    struct TornWriter {
+        received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::io::Write for TornWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match call {
+                0 => {
+                    let n = buf.len().min(3);
+                    self.received
+                        .lock()
+                        .expect("received")
+                        .extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+                1 | 2 => Err(std::io::Error::other("stuck")),
+                _ => {
+                    self.received
+                        .lock()
+                        .expect("received")
+                        .extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A swap over a torn line terminates the old file's line and drops the suffix instead of splicing it into the new file.
+    #[test]
+    fn a_swap_over_a_torn_line_terminates_it_and_drops_the_suffix() {
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = spawn_writer(Box::new(TornWriter {
+            received: std::sync::Arc::clone(&received),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        worker
+            .tx
+            .send(SinkMsg::Line("abcdef\n".to_owned()))
+            .expect("queues");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while received.lock().expect("received").len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first partial write lands"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let next = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next_writer: Option<Box<dyn Write + Send>> =
+            Some(Box::new(SharedVec(std::sync::Arc::clone(&next))));
+        worker
+            .tx
+            .send(SinkMsg::Swap(next_writer, ack_tx))
+            .expect("swaps");
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the swap completes");
+        assert_eq!(
+            received.lock().expect("received").clone(),
+            b"abc\n",
+            "the old file ends at a line boundary"
+        );
+        worker.shutdown();
+    }
+
+    /// A Vec shared behind a mutex, as a Write sink double.
+    struct SharedVec(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedVec {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("shared").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer whose write parks until released.
+    struct BlockingWriter {
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl std::io::Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let (lock, ready) = &*self.gate;
+            let mut released = lock.lock().expect("gate");
+            while !*released {
+                released = ready.wait(released).expect("gate");
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn access_root(path: &std::path::Path) -> Json {
+        let mut quoted = String::new();
+        crate::json::write(&Json::Str(path.to_string_lossy().into_owned()), &mut quoted);
+        crate::json::parse(&format!(r#"{{"log":{{"access":{quoted}}}}}"#)).expect("parses")
+    }
+
+    /// A parked writer stalls only the senders already queued in the channel, never every producer on the slot mutex: a fresh record completes while the channel is full.
+    #[test]
+    fn a_parked_writer_does_not_convoy_record_on_the_slot_mutex() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-parked-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        install(&access_root(&path)).expect("access log installs");
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let mut slot = sink_slot();
+            if let Some(old) = slot.take() {
+                old.shutdown();
+            }
+            *slot = Some(spawn_writer(Box::new(BlockingWriter {
+                gate: std::sync::Arc::clone(&gate),
+            })));
+        }
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        let producer = std::thread::spawn(move || {
+            for index in 0..200 {
+                record(
+                    Some(source),
+                    true,
+                    &format!("198.51.100.7:{}", 40_000 + index),
+                    None,
+                    "",
+                    "",
+                );
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The slot mutex is the convoy point: shutdown acquires it first thing, so its completion while producers are parked in send proves no producer holds it across a channel send.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            shutdown();
+            let _ = done_tx.send(());
+        });
+        let completed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
+        producer.join().expect("producer");
+        shutdown();
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            completed,
+            "shutdown acquires the slot while producers are parked on a full channel"
+        );
+    }
+
+    /// A panicking writer marks the sink done and the slot clears: later records short-circuit instead of feeding a disconnected channel forever.
+    #[test]
+    fn a_dead_writer_clears_the_sink_slot() {
+        struct PanicWriter;
+        impl std::io::Write for PanicWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                panic!("writer boom");
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-dead-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        install(&access_root(&path)).expect("access log installs");
+        {
+            let mut slot = sink_slot();
+            if let Some(old) = slot.take() {
+                old.shutdown();
+            }
+            *slot = Some(spawn_writer(Box::new(PanicWriter)));
+        }
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            record(Some(source), true, &"198.51.100.7:443", None, "", "");
+            if sink_slot().is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dead sink slot clears"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A permanently failing sink past the bound drops the batch and releases its capacity instead of retaining it for the thread's life.
+    #[test]
+    fn an_over_bound_batch_is_dropped_and_shrunk() {
+        struct FailWriter;
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("full"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(FailWriter));
+        let mut batch = String::with_capacity(2 * 1024 * 1024);
+        batch.push_str(&"x".repeat(2 * 1024 * 1024));
+        let clean = flush_batch(&mut writer, &mut batch);
+        assert!(!clean);
+        assert_eq!(batch.len(), 0);
+        assert!(
+            batch.capacity() < 1024,
+            "the dropped batch releases its capacity: {}",
+            batch.capacity()
+        );
     }
 }
 

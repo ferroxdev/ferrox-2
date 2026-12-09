@@ -1894,10 +1894,10 @@ fn serve_udp_stream(
     user: &SsUser,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) {
-    let Ok(v4) = UdpSocket::bind("0.0.0.0:0") else {
+    let Some(v4) = crate::proxy::flow_udp_socket(false) else {
         return;
     };
-    let v6 = UdpSocket::bind("[::]:0").ok();
+    let v6 = crate::proxy::flow_udp_socket(true);
     if v4.set_nonblocking(true).is_err() {
         return;
     }
@@ -2065,14 +2065,13 @@ fn serve_udp_aead(
                         if !make_room_for_source(&mut sources, src, now, SS_UDP_SOURCES) {
                             continue;
                         }
-                        let Ok(v4) = UdpSocket::bind("0.0.0.0:0") else {
+                        let Some(v4) = crate::proxy::flow_udp_socket(false) else {
                             continue;
                         };
                         if v4.set_nonblocking(true).is_err() {
                             continue;
                         }
-                        let v6 = UdpSocket::bind("[::]:0")
-                            .ok()
+                        let v6 = crate::proxy::flow_udp_socket(true)
                             .filter(|sock| sock.set_nonblocking(true).is_ok());
                         let payload = &buf[SEAL_ROOM + payload.start..SEAL_ROOM + payload.end];
                         let uplink = if dest.is_ipv6() {

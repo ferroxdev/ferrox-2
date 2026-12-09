@@ -580,7 +580,7 @@ pub(crate) fn serve(
     wake_write.set_nonblocking(true)?;
     let stack_wake = wake_write.try_clone()?;
     let config = tun_stack::device_config(spec);
-    let dns_hijack = spec.dns_hijack();
+    let dns_hijack = (spec.dns_hijack_v4(), spec.dns_hijack_v6());
     let stack_out = out.clone();
     let stack_failed = Arc::clone(&failed);
     let stack_recycle = recycle.clone();
@@ -716,7 +716,7 @@ fn accept_loop(
     nat: std::sync::Arc<std::sync::Mutex<Nat>>,
     out: crate::proxy::Outbound,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack: (Option<Ipv4Addr>, Option<Ipv6Addr>),
 ) {
     use std::sync::atomic::Ordering;
     use std::thread;
@@ -740,11 +740,20 @@ fn accept_loop(
                 flows.push(thread::spawn(move || {
                     let conn = crate::conn::Connection::Tcp(stream);
                     let destination = crate::proxy::Destination::Address(destination);
-                    let dial = match (dns_hijack, &destination) {
-                        (Some(dns), crate::proxy::Destination::Address(asked))
-                            if asked.port() == 53 =>
-                        {
-                            crate::proxy::Destination::Address(SocketAddr::new(dns, 53))
+                    let dial = match &destination {
+                        crate::proxy::Destination::Address(asked) if asked.port() == 53 => {
+                            let hijacked = match asked {
+                                SocketAddr::V4(_) => {
+                                    dns_hijack.0.map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                                }
+                                SocketAddr::V6(_) => {
+                                    dns_hijack.1.map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                                }
+                            };
+                            hijacked.map_or_else(
+                                || destination.clone(),
+                                crate::proxy::Destination::Address,
+                            )
                         }
                         _ => destination.clone(),
                     };
