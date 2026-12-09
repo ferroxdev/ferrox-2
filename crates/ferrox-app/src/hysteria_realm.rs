@@ -2803,7 +2803,6 @@ mod connect_path_cost {
 #[cfg(test)]
 mod exchange_request_cost {
     use super::*;
-    use std::io::Write as _;
 
     fn old(client: &Client, method: &str, path: &str, token: &str, body: Option<&str>) -> Vec<u8> {
         let host_header = client.host_header();
@@ -2920,7 +2919,6 @@ mod exchange_request_cost {
 #[cfg(test)]
 mod http_exchange_request_cost {
     use super::*;
-    use std::io::Write as _;
 
     fn old(host: &str, port: u16, method: &str, path: &str, body: Option<&[u8]>) -> Vec<u8> {
         let host_header = format!("{host}:{port}");
@@ -3026,7 +3024,6 @@ mod http_exchange_request_cost {
 #[cfg(test)]
 mod soap_action_cost {
     use super::*;
-    use std::io::Write as _;
 
     fn old(host: &str, port: u16, service: &str, action: &str, body: &[u8]) -> Vec<u8> {
         let action = format!("\"{service}#{action}\"");
