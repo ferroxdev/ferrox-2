@@ -1609,6 +1609,7 @@ impl RecordReader {
                     return Ok(0);
                 }
                 Err(error) => {
+                    record.clear();
                     self.cache = record;
                     return Err(error);
                 }
@@ -3033,16 +3034,6 @@ fn parse_request(record: &[u8]) -> Result<(ParsedRequest, usize), String> {
         return Err(format!("snell: bad request version {}", record[0]));
     }
     let command = record[1];
-    if command == CMD_PING {
-        return Ok((
-            ParsedRequest {
-                command,
-                client_id: Vec::new(),
-                destination: None,
-            },
-            3,
-        ));
-    }
     let id_len = record[2] as usize;
     let mut cursor = 3 + id_len;
     if record.len() < cursor {
@@ -3066,7 +3057,7 @@ fn parse_request(record: &[u8]) -> Result<(ParsedRequest, usize), String> {
             cursor += 2;
             Some(parse_host_port(host, port))
         }
-        CMD_UDP => None,
+        CMD_UDP | CMD_PING => None,
         other => return Err(format!("snell: unsupported command {other}")),
     };
     Ok((
@@ -4059,10 +4050,12 @@ impl SnellOut {
                 let mut record: Vec<u8> = Vec::new();
                 let mut guard = reply_reader.lock().unwrap_or_else(PoisonError::into_inner);
                 while let Ok(RecordEnd::Data) = guard.next_record(&mut record) {
-                    if record.len() < 8 {
+                    if !v6 && record.len() < 8 {
                         break;
                     }
-                    let family = record[0];
+                    let Some(&family) = record.first() else {
+                        break;
+                    };
                     if family != 0x04 && family != 0x06 {
                         if v6 {
                             break;
@@ -5397,9 +5390,12 @@ mod tests {
         assert_eq!(parsed.client_id, b"userkey");
         assert_eq!(parsed.destination, Some(dest));
         assert_eq!(consumed, bytes.len());
-        // Ping stops after the command byte.
-        let (ping, _) = parse_request(&[0x01, 0x00, 0x09, b'x']).unwrap();
+        // Ping carries the same client-id frame as every command.
+        let (ping, consumed) = parse_request(&[0x01, 0x00, 0x02, b'i', b'd']).unwrap();
         assert_eq!(ping.command, CMD_PING);
+        assert_eq!(ping.client_id, b"id");
+        assert_eq!(consumed, 5);
+        assert!(parse_request(&[0x01, 0x00, 0x09, b'x']).is_err());
 
         assert_eq!(parse_reply(&[0x00, b'a', b'b']).unwrap(), b"ab".to_vec());
         let refused = parse_reply(&[0x02, 0x06, 0x05, b'b', b'o', b'o', b'm', b'!']);
@@ -5510,6 +5506,40 @@ mod tests {
         );
         assert_eq!(reader.cache.capacity(), held);
         assert_eq!(reader.cache.as_ptr(), held_ptr);
+    }
+
+    #[test]
+    fn v45_reader_does_not_serve_a_torn_record() {
+        let psk = b"test-psk-secret";
+        let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
+        let (sink_writer, sink) = vec_writer();
+        let mut writer = RecordWriter {
+            inner: sink_writer,
+            kind: WriterKind::V4 {
+                cipher: derive_aead(psk, &salt),
+                nonce: Nonce::zero(),
+                salt,
+                salt_sent: false,
+                initial_padding: 0,
+                payload_limit: 0,
+                last_write: 0,
+            },
+            out: Vec::new(),
+            bitset: Vec::new(),
+        };
+        let payload = vec![0x5a_u8; 1024];
+        writer.write(&payload).unwrap();
+        writer.write(&payload).unwrap();
+        let mut bytes = sink.lock().unwrap().clone();
+        bytes.truncate(bytes.len() - 8);
+        let mut reader = RecordReader::v45(Box::new(Cursor::new(bytes)), psk.to_vec(), false);
+        let mut buf = vec![0u8; payload.len()];
+        assert_eq!(reader.read(&mut buf).unwrap(), payload.len());
+        assert!(reader.read(&mut buf).is_err());
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("served {n} bytes from a torn record"),
+        }
     }
 
     fn tcp_pair() -> (Connection, Connection) {
@@ -5733,6 +5763,41 @@ mod tests {
         expected.extend_from_slice(&echo_port.to_be_bytes());
         expected.extend_from_slice(b"udp echo payload");
         assert_eq!(&reply[..n], expected.as_slice());
+    }
+
+    #[test]
+    fn v6_udp_lane_carries_an_empty_datagram() {
+        let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, src)) = echo.recv_from(&mut buf) {
+                let _ = echo.send_to(&buf[..n], src);
+            }
+        });
+        let (port, _accepts) =
+            snell_server(r#"{"settings":{"version":6,"psk":"loopback-psk-v6!","mode":"default"}}"#);
+        let out = snell_client_out(&fill(
+            r#"{"outbounds":[{"protocol":"snell","settings":{"version":6,"psk":"loopback-psk-v6!","mode":"default","server":"127.0.0.1","server_port":@PORT@}}]}"#,
+            port,
+            "",
+            "",
+        ));
+        let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let lane_out = Arc::clone(&out);
+        let lane_relay = relay.try_clone().unwrap();
+        std::thread::spawn(move || lane_out.serve_udp(&lane_relay, None, None));
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        packet.extend_from_slice(&echo_port.to_be_bytes());
+        client.send_to(&packet, relay_addr).unwrap();
+        let mut reply = [0u8; 4096];
+        let (n, _) = client.recv_from(&mut reply).unwrap();
+        assert_eq!(&reply[..n], packet.as_slice());
     }
 
     #[test]
