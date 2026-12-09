@@ -720,7 +720,7 @@ impl Resolver {
         }
     }
 
-    /// Resolve a name through the bootstrap DoH set alone, for the no-resolver path.
+    /// Resolve a name through the bootstrap `DoH` set alone, for the no-resolver path.
     pub(crate) fn bootstrap_lookup(name: &str) -> Option<(Vec<IpAddr>, u32)> {
         Self::bootstrap_resolve(name)
     }

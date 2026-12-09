@@ -1872,7 +1872,7 @@ mod tests {
         let mut settings = settings();
         settings.tun = true;
         settings.dns.tun_dns_hijack = true;
-        settings.dns.tun_dns_hijack_address = "1.1.1.1".to_owned();
+        settings.dns.tun_dns_hijack_address = "192.0.2.53".to_owned();
         let lane = LaneSettings {
             kind: LaneKind::Warp,
             ..LaneSettings::default()
@@ -1882,7 +1882,7 @@ mod tests {
         assert_eq!(value["inbounds"][1]["settings"]["dns_mode"], "hijack");
         assert_eq!(
             value["inbounds"][1]["settings"]["dns_address"][0],
-            "1.1.1.1"
+            "192.0.2.53"
         );
     }
 
