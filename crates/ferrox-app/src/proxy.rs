@@ -11659,19 +11659,6 @@ where
     resolve_bounded_watching(host, port, budget, None, lookup)
 }
 
-pub(crate) fn resolve_bounded_stopping<F>(
-    host: &str,
-    port: u16,
-    budget: Duration,
-    stop: &AtomicBool,
-    lookup: F,
-) -> Option<Vec<SocketAddr>>
-where
-    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-{
-    resolve_bounded_watching(host, port, budget, Some(stop), lookup)
-}
-
 fn resolve_bounded_watching<F>(
     host: &str,
     port: u16,
@@ -17606,16 +17593,32 @@ pub(crate) fn resize_scratch(buf: &mut Vec<u8>, len: usize) {
 }
 
 /// Room for a buffer whose writer fills every byte before any code observes it: an encoder,
-/// seal or draw, never a read target.
-#[allow(
-    clippy::uninit_vec,
-    reason = "every caller writes the whole range before any code reads it"
-)]
+/// seal or draw, never a read target. Zero-initialised: exposing uninitialised bytes as
+/// `&mut [u8]` is UB even when every caller overwrites the range.
 pub(crate) fn unfilled(len: usize) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(len);
-    // SAFETY: the caller writes every byte before the buffer is observed.
-    unsafe { buf.set_len(len) };
-    buf
+    vec![0u8; len]
+}
+
+/// Uninitialised room for a writer that fills every byte through `room_as_mut_bytes` before
+/// `assume_filled` promotes it: the zero pass is skipped without ever exposing uninitialised
+/// bytes as a reference.
+pub(crate) fn uninit_room(len: usize) -> Vec<std::mem::MaybeUninit<u8>> {
+    (0..len).map(|_| std::mem::MaybeUninit::uninit()).collect()
+}
+
+/// The fill view of uninitialised room. SAFETY for callers: `u8` has no invalid bit pattern,
+/// and every byte is written through this slice before any read; the slice must not outlive
+/// the fill.
+pub(crate) fn room_as_mut_bytes(room: &mut [std::mem::MaybeUninit<u8>]) -> &mut [u8] {
+    // SAFETY: see above; the caller fills the whole range before observing it.
+    unsafe { &mut *(std::ptr::from_mut::<[std::mem::MaybeUninit<u8>]>(room) as *mut [u8]) }
+}
+
+/// Promote fully-filled room to bytes. SAFETY for callers: every byte must have been written.
+pub(crate) fn assume_filled(room: Vec<std::mem::MaybeUninit<u8>>) -> Vec<u8> {
+    let (ptr, len, capacity) = room.into_raw_parts();
+    // SAFETY: the caller filled every byte.
+    unsafe { Vec::from_raw_parts(ptr.cast::<u8>(), len, capacity) }
 }
 
 /// Grows a buffer to `len` without losing what it already holds, zeroing only the new tail the
@@ -18101,10 +18104,18 @@ pub(crate) fn with_system_fallback(
                 .collect(),
         );
     }
-    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
-        && let Ok(system) = (host, port).to_socket_addrs()
-    {
-        merge_unique(&mut merged, system.collect());
+    // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline.
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
+        let budget = crate::dnsapp::system_budget(crate::budgets::dial());
+        if !budget.is_zero()
+            && let Some(system) = resolve_bounded(host, port, budget, |host, port| {
+                (host, port)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect)
+            })
+        {
+            merge_unique(&mut merged, system);
+        }
     }
     global_first(merged)
 }
@@ -23343,7 +23354,9 @@ fn tun_prefixes(
 }
 
 /// `dns_mode: hijack` names the resolver a hijacked query rides; `system`, `none`, `forward` and the empty mode leave DNS to the device, and a word outside that set is refused rather than read as a silent forward. xray's `DNS` is its Windows interface resolver and does not redirect port-53 traffic here.
-fn tun_dns_hijack(inbound: &Json) -> Result<Option<IpAddr>, String> {
+fn tun_dns_hijack(
+    inbound: &Json,
+) -> Result<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>), String> {
     let mode = tun_string(inbound, "dns_mode")?;
     let hijack = match mode {
         None | Some("" | "system" | "none" | "forward") => false,
@@ -23365,20 +23378,24 @@ fn tun_dns_hijack(inbound: &Json) -> Result<Option<IpAddr>, String> {
                 "tun inbound: `auto_system_dns_to_gateway` needs a resolver this build can name; set `dns_mode`"
             );
         }
-        return Ok(None);
+        return Ok((None, None));
     }
     let listed = tun_addresses(inbound, "dns_address")?;
-    let mut first = None;
+    let (mut v4, mut v6) = (None, None);
     for text in &listed {
         let (address, _) = crate::tun::parse_address(Some(text), None)?;
         let address = address.ok_or_else(|| format!("`dns_address` `{text}` is not an address"))?;
-        if first.is_none() {
-            first = Some(address);
+        match address {
+            std::net::IpAddr::V4(addr) if v4.is_none() => v4 = Some(addr),
+            std::net::IpAddr::V6(addr) if v6.is_none() => v6 = Some(addr),
+            _ => {}
         }
     }
-    first
-        .map(Some)
-        .ok_or_else(|| "`dns_mode` `hijack` needs a `dns_address`".to_owned())
+    if v4.is_none() && v6.is_none() {
+        Err("`dns_mode` `hijack` needs a `dns_address`".to_owned())
+    } else {
+        Ok((v4, v6))
+    }
 }
 
 /// Parse and validate the TUN spec without opening the device.
@@ -23447,7 +23464,8 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
         "inet6_route_exclude_address",
     )?;
     spec = spec.with_routes(auto_route, routes, exclude);
-    spec = spec.with_dns_hijack(tun_dns_hijack(inbound)?);
+    let (hijack_v4, hijack_v6) = tun_dns_hijack(inbound)?;
+    spec = spec.with_dns_hijacks(hijack_v4, hijack_v6);
     spec = spec.with_fd(tun_fd(inbound)?);
     let tap = tun_bool(inbound, "tap")?.unwrap_or(false);
     if tap && !cfg!(target_os = "macos") {
@@ -23552,8 +23570,17 @@ fn tun_routes(
         }
     }
     let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep).with_pins(&pins);
-    if plan.is_empty() {
-        return Ok(None);
+    if plan.dropped() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "tun inbound: the device carries no family for an explicit route; refusing to capture only part of the config",
+        ));
+    }
+    if plan.is_empty() && plan.keep().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "tun inbound: `auto_route` captured nothing; refusing to report the tunnel up while its traffic leaks around it",
+        ));
     }
     crate::tun_route::Guard::install(interface, &plan).map(Some)
 }
@@ -37621,10 +37648,12 @@ fn dial_dns(target: &SocketAddr, tcp: bool) -> Option<DnsUpstream> {
         let _ = stream.set_read_timeout(Some(DNS_IDLE));
         Some(DnsUpstream::Tcp(stream))
     } else {
-        let Ok(socket) = UdpSocket::bind(SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            0,
-        )) else {
+        let bind_ip = if target.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        };
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)) else {
             return None;
         };
         let Ok(()) = socket.connect(target) else {
@@ -77268,10 +77297,11 @@ mod tests {
             global_id: None,
         };
         let (claimed, counts) = ferrox_core::alloc_count::measure(|| {
-            let mut out = unfilled(frame.frame_len(0));
-            let written = frame.encode_into(None, &mut out);
-            out.truncate(written);
-            out
+            let mut room = uninit_room(frame.frame_len(0));
+            let written = frame.encode_into(None, room_as_mut_bytes(&mut room));
+            let tail = room.split_off(written);
+            drop(tail);
+            assume_filled(room)
         });
         let mut zeroed = vec![0u8; frame.frame_len(0)];
         let written = frame.encode_into(None, &mut zeroed);
@@ -98510,6 +98540,18 @@ mod dns_lane_tests {
             answer.windows(4).any(|piece| piece == [127, 0, 0, 1]),
             "the resolver's loopback record rides the answer"
         );
+    }
+
+    #[test]
+    fn dial_dns_dials_an_ipv6_upstream() {
+        let echo = UdpSocket::bind("[::1]:0").expect("v6 echo binds");
+        let target = echo.local_addr().expect("addr");
+        let mut up = dial_dns(&target, false).expect("a v6 upstream dials");
+        assert!(send_dns_query(&mut up, b"question"));
+        let mut back = [0u8; 64];
+        let (read, from) = echo.recv_from(&mut back).expect("the query arrives");
+        assert_eq!(&back[..read], b"question");
+        echo.send_to(b"answer", from).expect("answers");
     }
 
     /// The v2 records the reference writes for the ends it names: a v4 pair carries twelve

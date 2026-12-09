@@ -60,6 +60,8 @@ pub(crate) struct Session {
     // Written once by `connect` from the auth response and read by the UDP dial that follows: a server that skips the lane header still carries TCP flows, so the flag gates datagrams only, never the connection.
     pub(crate) udp_supported: bool,
     pub(crate) cc_rx: u64,
+    /// The session's one receive-rate bucket at `cc_rx`, shared by its flows and its datagram lane so the aggregate honours the advertised rate.
+    pub(crate) rx_pacer: Option<Arc<Mutex<Pacer>>>,
     /// The pooled connection's one socket reader; `None` on a dial that drives the socket itself.
     pub(crate) driver: Option<Arc<Driver>>,
     /// Wakes a writer whose stream filled its window when the reader has taken a datagram: an ACK frees send capacity, and a 5 ms poll on a loopback ACK is fifty times too coarse.
@@ -239,6 +241,7 @@ impl Driver {
                 migrated,
                 udp_supported: false,
                 cc_rx: 0,
+                rx_pacer: None,
                 driver: None,
                 send_wake: None,
                 keep_alive,
@@ -795,6 +798,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         migrated: Arc::default(),
         udp_supported: false,
         cc_rx: 0,
+        rx_pacer: None,
         driver: None,
         send_wake: None,
         keep_alive,
@@ -810,6 +814,8 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     let (udp, advertised_cc_rx) = post_auth(&session, &dial.config.auth, cc_rx)?;
     session.udp_supported = udp;
     session.cc_rx = advertised_cc_rx;
+    session.rx_pacer =
+        (advertised_cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
     Some(session)
 }
 
@@ -876,15 +882,28 @@ impl Pacer {
         }
     }
 
-    /// Charge one read of `n` bytes; `Some(deficit)` is how long to wait before the next read may proceed.
     #[allow(clippy::cast_precision_loss)]
-    fn charge(&mut self, n: usize) -> Option<Duration> {
-        let now = Instant::now();
+    fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(262_144.0);
+    }
+
+    /// How long a read of `n` bytes must wait for tokens; peeking deducts nothing, so a retry after waiting charges once. `Some` is the deficit.
+    #[allow(clippy::cast_precision_loss)]
+    fn wait_for(&mut self, now: Instant, n: usize) -> Option<Duration> {
+        self.refill(now);
+        if self.rate <= 0.0 {
+            return None;
+        }
+        (self.tokens < n as f64)
+            .then(|| Duration::from_secs_f64((n as f64 - self.tokens) / self.rate))
+    }
+
+    /// Deduct the bytes a completed read actually delivered.
+    #[allow(clippy::cast_precision_loss)]
+    fn commit(&mut self, n: usize) {
         self.tokens -= n as f64;
-        (self.tokens < 0.0).then(|| Duration::from_secs_f64(-self.tokens / self.rate))
     }
 }
 
@@ -962,6 +981,7 @@ impl Flow {
                 migrated: Arc::default(),
                 udp_supported: false,
                 cc_rx: 0,
+                rx_pacer: None,
                 driver: None,
                 send_wake: None,
                 keep_alive: None,
@@ -1057,6 +1077,16 @@ impl Flow {
         Ok(())
     }
 
+    /// Charge the bucket for the bytes this turn delivered; the wait that gated them peeked without deducting.
+    fn commit_paced(&self, n: usize) {
+        if let Some(pacer) = &self.pacer {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit(n);
+        }
+    }
+
     /// One turn of the read loop: bytes when the stream has them, `None` when this turn waited
     /// and found nothing. The relay's fixed lane re-queues on `None`, so a quiet flow hands its
     /// worker back instead of parking it for the life of the stream; `Read` loops over the same
@@ -1070,7 +1100,7 @@ impl Flow {
                 let mut bucket = pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bucket.charge(buf.len())
+                bucket.wait_for(Instant::now(), buf.len())
             };
             if let Some(deficit) = deficit {
                 std::thread::sleep(deficit.min(STREAM_POLL));
@@ -1082,6 +1112,7 @@ impl Flow {
             let n = (self.backlog.len() - self.at).min(buf.len());
             buf[..n].copy_from_slice(&self.backlog[self.at..self.at + n]);
             self.at += n;
+            self.commit_paced(n);
             self.meter.read(n);
             return Ok(Some(n));
         }
@@ -1108,6 +1139,7 @@ impl Flow {
                 }
             };
             if let Some(n) = read {
+                self.commit_paced(n);
                 self.meter.read(n);
                 if n == 0 && self.peer_fin {
                     return Ok(Some(0));
@@ -1206,7 +1238,9 @@ fn open_flow_with_reply(
         peer_fin: false,
         meter: crate::stats::Meter::default(),
         drain: None,
-        pacer: (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx)))),
+        pacer: session.rx_pacer.clone().or_else(|| {
+            (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
+        }),
     })
 }
 
@@ -2501,12 +2535,18 @@ fn wire_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// A datagram address as the wire spells it: a literal needs no resolver, and a hostname is looked up once for the message that names it.
+/// A datagram address as the wire spells it: a literal needs no resolver, and a hostname rides the installed resolver (bounded and cached), never a fresh system lookup per datagram.
 fn target_peer(address: &str) -> Option<SocketAddr> {
-    address
-        .parse()
-        .ok()
-        .or_else(|| address.to_socket_addrs().ok()?.next())
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let (host, port) = address.rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port.parse().ok()?;
+    crate::proxy::resolve_endpoint(host, port)
 }
 
 /// Bring one datagram association up over a target socket of either family, and hand a reader thread the same socket so its replies return over the lane. `None` when no socket can be raised, and the datagram is then dropped.
@@ -2760,6 +2800,31 @@ fn take_reply<'a>(
     Some((destination, src, payload))
 }
 
+/// Pace one completed datagram at the session's advertised `ccRx`: sleep in slices off every lock, `false` when the association stopped mid-wait (the datagram is dropped with the lane).
+fn pace_datagram(session: &Session, n: usize, stop: &AtomicBool) -> bool {
+    let Some(pacer) = &session.rx_pacer else {
+        return true;
+    };
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let deficit = {
+            let mut bucket = pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match bucket.wait_for(Instant::now(), n) {
+                None => {
+                    bucket.commit(n);
+                    return true;
+                }
+                Some(deficit) => deficit,
+            }
+        };
+        std::thread::sleep(deficit.min(Duration::from_millis(5)));
+    }
+}
+
 /// Drive the connection and hand every whole datagram of the flow being relayed back to the relay socket, re-wrapped in the socks5 UDP frame the client sent its first packet in. The drive stays `drive_once`'s, shared with the TCP pump, so writer and reader take the connection lock in the same one-turn shape and neither holds it across a socket wait; the `UDP_POLL` bound is how long a stop flag outlives the reader, since a UDP socket has no shutdown to wake a blocked read.
 fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpSocket) {
     let mut reply_head = Vec::with_capacity(22);
@@ -2778,6 +2843,9 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             else {
                 continue;
             };
+            if !pace_datagram(session, payload.len(), stop) {
+                continue;
+            }
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
             let _ = crate::proxy::send_to_two(relay, front, tail, src);
@@ -3647,6 +3715,60 @@ pub(crate) fn serve_prepared(
 mod tests {
     use super::*;
     use crate::quic::MAX_DATAGRAM;
+
+    /// The bucket's burst is free, a peek deducts nothing, and a retry after waiting is charged once for the bytes delivered.
+    #[test]
+    fn a_pacer_peek_is_free_and_a_completed_read_charges_once() {
+        let start = Instant::now();
+        let mut bucket = Pacer::new(1_000_000);
+        assert_eq!(bucket.wait_for(start, 262_144), None, "the burst is free");
+        bucket.commit(262_144);
+        let deficit = bucket.wait_for(start, 65_536).expect("a deficit");
+        assert_eq!(
+            bucket.wait_for(start, 65_536),
+            Some(deficit),
+            "peeking again deducts nothing"
+        );
+        let later = start + deficit;
+        assert_eq!(
+            bucket.wait_for(later, 65_536),
+            None,
+            "the refill covers one read"
+        );
+        bucket.commit(65_536);
+        assert_eq!(
+            bucket.wait_for(later, 65_536),
+            Some(deficit),
+            "the delivered read was charged exactly once"
+        );
+    }
+
+    /// A peek-sleep-peek loop at a small rate makes progress in virtual time instead of diverging: each retry waits only for the refill since the last peek.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_pacer_retry_loop_makes_progress_at_a_small_rate() {
+        let start = Instant::now();
+        let mut bucket = Pacer::new(1_000_000);
+        let chunk = 65_536usize;
+        let total = 262_144 + 4 * chunk;
+        let mut now = start;
+        let mut delivered = 0usize;
+        while delivered < total {
+            match bucket.wait_for(now, chunk) {
+                None => {
+                    bucket.commit(chunk);
+                    delivered += chunk;
+                }
+                Some(deficit) => now += deficit,
+            }
+        }
+        let waited = now.saturating_duration_since(start);
+        assert!(
+            waited >= Duration::from_secs_f64(4.0 * chunk as f64 / 1_000_000.0 - 0.001)
+                && waited <= Duration::from_secs_f64(4.0 * chunk as f64 / 1_000_000.0 + 0.001),
+            "the loop waits for the refill and no more: {waited:?}"
+        );
+    }
 
     #[test]
     fn a_plain_http_origin_is_not_handed_browser_credentials() {
@@ -5185,6 +5307,7 @@ mod tests {
             migrated: Arc::default(),
             udp_supported: false,
             cc_rx: 0,
+            rx_pacer: None,
             driver: None,
             send_wake: None,
             keep_alive: None,

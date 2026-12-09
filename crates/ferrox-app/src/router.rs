@@ -6196,8 +6196,14 @@ fn resolve_ips_ttl_with(
                 return (Vec::new(), 0);
             }
             crate::dnsapp::Lookup::Failed | crate::dnsapp::Lookup::Skipped => {
-                let (v4, v6) = resolver.families();
-                return resolve_ips_system(host, port, v4, v6);
+                // A configured resolver that cannot answer is authoritative: retrying through the system resolver leaks the name to the ISP. A literal needs no lookup and stays itself.
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    let (v4, v6) = resolver.families();
+                    if (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()) {
+                        return (vec![ip], 0);
+                    }
+                }
+                return (Vec::new(), 0);
             }
         }
     }
@@ -6219,8 +6225,13 @@ pub(crate) fn resolve_ips_script(
             }
             crate::dnsapp::Lookup::Empty => (Vec::new(), 0, Some("empty response".to_owned())),
             crate::dnsapp::Lookup::Skipped | crate::dnsapp::Lookup::Failed => {
-                let (addrs, ttl) = resolve_ips_system(host, port, v4, v6);
-                (addrs, ttl, None)
+                if let Ok(ip) = host.parse::<IpAddr>()
+                    && ((v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                {
+                    (vec![ip], 0, None)
+                } else {
+                    (Vec::new(), 0, None)
+                }
             }
         };
     }
@@ -11062,6 +11073,24 @@ mod tests {
             vec!["192.0.2.7".parse::<IpAddr>().expect("ipv4")],
             "a failed family is not an authoritative empty answer"
         );
+    }
+
+    #[test]
+    fn a_failed_configured_lookup_is_not_retried_through_the_system() {
+        // A nameserver that never answers: the configured resolver fails, and the name must not leak to the system resolver.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        let root = crate::json::parse(&format!(
+            r#"{{"dns":{{"servers":["udp://127.0.0.1:{port}"],"queryStrategy":"UseIP"}}}}"#
+        ))
+        .expect("parses");
+        let resolver = resolver(&root);
+        let (ips, _) = resolve_ips_ttl_with(Some(&resolver), "localhost", 0);
+        assert!(
+            ips.is_empty(),
+            "a failed configured lookup stays empty instead of asking the system: {ips:?}"
+        );
+        drop(socket);
     }
 
     #[test]

@@ -1826,11 +1826,14 @@ fn huffman_len(s: &[u8]) -> usize {
 
 fn generate_tokenish(target_huffman_bytes: usize) -> String {
     let n = (target_huffman_bytes * 10).div_ceil(8);
-    // The draw fills every byte, so the zero pass in front of it was work thrown away; a draw that fails still leaves the pad it always did.
-    let mut raw = crate::proxy::unfilled(n.max(1));
-    if getrandom::fill(&mut raw).is_err() {
-        raw.fill(0);
+    // The draw fills every byte, so the room stays uninitialised until the draw lands; a draw that fails still leaves the pad it always did.
+    let mut raw = crate::proxy::uninit_room(n.max(1));
+    if getrandom::fill(crate::proxy::room_as_mut_bytes(&mut raw)).is_err() {
+        for slot in &mut raw {
+            slot.write(0);
+        }
     }
+    let raw = crate::proxy::assume_filled(raw);
     tokenish_adjust(&raw, target_huffman_bytes)
 }
 

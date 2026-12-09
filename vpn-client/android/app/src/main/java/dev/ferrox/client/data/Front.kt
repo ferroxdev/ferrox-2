@@ -232,6 +232,34 @@ private data class ProxyCredential(val user: String, val pass: String)
 private fun sameSecret(left: String, right: String): Boolean =
     MessageDigest.isEqual(left.toByteArray(Charsets.UTF_8), right.toByteArray(Charsets.UTF_8))
 
+/// RFC 5952 text: `hostAddress` leaves the zero run uncompressed, but a Host header and CONNECT target want `::`.
+private fun ipv6Label(bytes: ByteArray): String {
+    if (bytes.size != 16) return InetAddress.getByAddress(bytes).hostAddress
+    val groups = IntArray(8) {
+        ((bytes[it * 2].toInt() and 0xff) shl 8) or (bytes[it * 2 + 1].toInt() and 0xff)
+    }
+    var bestStart = -1
+    var bestLen = 0
+    var index = 0
+    while (index < 8) {
+        if (groups[index] != 0) {
+            index++
+            continue
+        }
+        val start = index
+        while (index < 8 && groups[index] == 0) index++
+        val length = index - start
+        if (length >= 2 && length > bestLen) {
+            bestStart = start
+            bestLen = length
+        }
+    }
+    if (bestStart < 0) return (0 until 8).joinToString(":") { Integer.toHexString(groups[it]) }
+    val before = (0 until bestStart).joinToString(":") { Integer.toHexString(groups[it]) }
+    val after = (bestStart + bestLen until 8).joinToString(":") { Integer.toHexString(groups[it]) }
+    return "$before::$after"
+}
+
 internal sealed class Target {
     abstract val port: Int
     abstract val label: String
@@ -241,7 +269,7 @@ internal sealed class Target {
     }
 
     class V6(val address: ByteArray, override val port: Int) : Target() {
-        override val label: String = "[${InetAddress.getByAddress(address).hostAddress}]:$port"
+        override val label: String = "[${ipv6Label(address)}]:$port"
     }
 
     class Domain(val host: String, override val port: Int) : Target() {

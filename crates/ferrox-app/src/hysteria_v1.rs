@@ -151,6 +151,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         migrated: Arc::default(),
         udp_supported: true,
         cc_rx: 0,
+        rx_pacer: None,
         driver: None,
         send_wake: None,
         keep_alive,
@@ -1343,6 +1344,35 @@ fn relay_datagrams(
     }
 }
 
+/// Whether the lane's plan blocks this UDP destination, checked before any resolution so a refused name never reaches a resolver.
+fn udp_blocked(lane: &Arc<Mutex<UdpLane>>, host: &str, port: u16) -> bool {
+    lane.lock().is_ok_and(|lane| {
+        lane.plan.as_ref().is_some_and(|plan| {
+            plan.tier2_blocked(
+                &crate::proxy::Destination::Name(host.to_owned(), port),
+                crate::router::Network::Udp,
+            )
+        })
+    })
+}
+
+/// Resolve a UDP target through the installed resolver when one is configured, bounded either way; the system resolver is only the no-config case.
+fn resolve_udp_peer(host: &str, port: u16) -> Option<SocketAddr> {
+    crate::proxy::resolve_bounded(host, port, UDP_RESOLVE_BUDGET, |host, port| {
+        if let Some(resolver) = crate::dnsapp::installed() {
+            return Ok(resolver.lookup(host).map_or_else(Vec::new, |(ips, _)| {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            }));
+        }
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+    .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next())
+}
+
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn resolve_pending(
     lane: Arc<Mutex<UdpLane>>,
@@ -1354,21 +1384,10 @@ fn resolve_pending(
     token: u64,
 ) {
     let mut resolving = Resolving::new(Arc::clone(&lane));
-    let peer = crate::proxy::resolve_bounded(&host, port, UDP_RESOLVE_BUDGET, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })
-    .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next());
-    let blocked = lane.lock().is_ok_and(|lane| {
-        lane.plan.as_ref().is_some_and(|plan| {
-            plan.tier2_blocked(
-                &crate::proxy::Destination::Name(host.clone(), port),
-                crate::router::Network::Udp,
-            )
-        })
-    });
-    let Some(peer) = peer.filter(|_| !blocked) else {
+    // A blocked destination is refused before any resolver sees its name.
+    let blocked = udp_blocked(&lane, &host, port);
+    let peer = (!blocked).then(|| resolve_udp_peer(&host, port)).flatten();
+    let Some(peer) = peer else {
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
@@ -1461,21 +1480,11 @@ fn resolve_dest(
     generation: u64,
 ) {
     let mut resolving = Resolving::new(Arc::clone(&handle));
-    let peer = crate::proxy::resolve_bounded(&host, port, UDP_RESOLVE_BUDGET, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })
-    .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next());
+    let blocked = udp_blocked(&handle, &host, port);
+    let peer = (!blocked).then(|| resolve_udp_peer(&host, port)).flatten();
     let Ok(mut lane) = handle.lock() else {
         return;
     };
-    let blocked = lane.plan.as_ref().is_some_and(|plan| {
-        plan.tier2_blocked(
-            &crate::proxy::Destination::Name(host.clone(), port),
-            crate::router::Network::Udp,
-        )
-    });
     if let Some(flow) = lane.flows.get_mut(&session)
         && flow.generation == generation
         && let Some(at) = flow.assocs.find(&host, port)
@@ -2055,6 +2064,7 @@ mod tests {
             migrated: Arc::default(),
             udp_supported: false,
             cc_rx: 0,
+            rx_pacer: None,
             driver: None,
             send_wake: None,
             keep_alive: None,

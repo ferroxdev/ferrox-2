@@ -132,10 +132,29 @@ impl SinkWorker {
 
 static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 
+/// A batch flushes mid-drain at this size, so a SIGKILL takes at most the queue, one capped batch and caller-held lines.
+const BATCH_CAP: usize = 8192;
+
+/// Append one line, flushing at the cap so a flood cannot grow the in-memory batch without bound.
+fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
+    batch.push_str(line);
+    if batch.len() >= BATCH_CAP {
+        flush_batch(writer, batch);
+    }
+}
+
 fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
     if let Some(w) = writer.as_mut() {
-        if !batch.is_empty() {
-            let _ = w.write_all(batch.as_bytes());
+        while !batch.is_empty() {
+            match w.write(batch.as_bytes()) {
+                Ok(0) | Err(_) => break,
+                Ok(written) => {
+                    batch.drain(..written);
+                }
+            }
+        }
+        // A sink that never accepts again must not grow the batch without bound.
+        if batch.len() > 1024 * 1024 {
             batch.clear();
         }
         let _ = w.flush();
@@ -152,10 +171,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
             loop {
                 match rx.recv() {
                     Ok(SinkMsg::Line(line)) => {
-                        batch.push_str(&line);
+                        push_line(&mut current, &mut batch, &line);
                         loop {
                             match rx.try_recv() {
-                                Ok(SinkMsg::Line(next)) => batch.push_str(&next),
+                                Ok(SinkMsg::Line(next)) => {
+                                    push_line(&mut current, &mut batch, &next);
+                                }
                                 Ok(SinkMsg::Barrier(ack)) => {
                                     flush_batch(&mut current, &mut batch);
                                     let _ = ack.send(());
@@ -1670,6 +1691,95 @@ mod tests {
             & 0o777;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o600, "the access log carries flow metadata");
+    }
+    /// A writer that accepts three bytes once and then fails.
+    struct PartWriter {
+        taken: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        failed: bool,
+    }
+
+    impl std::io::Write for PartWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.failed {
+                return Err(std::io::Error::other("full"));
+            }
+            self.failed = true;
+            let n = buf.len().min(3);
+            self.taken
+                .lock()
+                .expect("taken")
+                .extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sink that fails midway loses nothing it has not written: the suffix stays for the next flush.
+    #[test]
+    fn a_partially_written_batch_keeps_its_unwritten_suffix() {
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(PartWriter {
+            taken: std::sync::Arc::clone(&taken),
+            failed: false,
+        }));
+        let mut batch = String::from("abcdef\n");
+        flush_batch(&mut writer, &mut batch);
+        assert_eq!(batch, "def\n", "the unwritten suffix survives the failure");
+        let received = taken.lock().expect("taken").clone();
+        assert_eq!(received, b"abc");
+        let mut healthy: Option<Box<dyn Write + Send>> = Some(Box::new(std::io::sink()));
+        flush_batch(&mut healthy, &mut batch);
+        assert!(batch.is_empty(), "a healthy sink takes the suffix");
+    }
+
+    /// Records every write size the sink takes.
+    struct RecordingWriter {
+        sizes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl std::io::Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sizes.lock().expect("sizes").push(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A flood flushes mid-batch at the cap: after enough lines the sink has taken a capped write before any end-of-drain flush, bounding what a SIGKILL can take with the batch.
+    #[test]
+    fn a_flood_flushes_mid_batch_at_the_cap() {
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(RecordingWriter {
+            sizes: std::sync::Arc::clone(&sizes),
+        }));
+        let line = format!("{}\n", "x".repeat(511));
+        let mut batch = String::new();
+        for _ in 0..20 {
+            push_line(&mut writer, &mut batch, &line);
+        }
+        let written: usize = sizes.lock().expect("sizes").iter().sum();
+        assert!(
+            written >= 8192,
+            "the sink took a capped batch before the drain ended: {written}"
+        );
+        assert!(
+            sizes
+                .lock()
+                .expect("sizes")
+                .iter()
+                .all(|size| *size <= 8192 + 512),
+            "no write exceeds the cap by more than one line"
+        );
+        flush_batch(&mut writer, &mut batch);
+        assert!(batch.is_empty(), "the final flush empties the batch");
+        let total: usize = sizes.lock().expect("sizes").iter().sum();
+        assert_eq!(total, 20 * 512);
     }
 }
 

@@ -102,6 +102,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.yaml:snakeyaml:2.7")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.biometric:biometric:1.4.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
 

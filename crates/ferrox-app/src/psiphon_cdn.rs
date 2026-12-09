@@ -1550,19 +1550,36 @@ impl ScanState {
         let now_unix = Self::unix_now();
         let now = Instant::now();
         for line in text.lines() {
+            if self.entries.len() >= SCAN_ENTRY_CAP {
+                break;
+            }
             let mut fields = line.split('\t');
             let Some(ip) = fields.next() else { continue };
             let Some(sni) = fields.next() else { continue };
+            // An empty SNI is the reference's implicit scan slot and loads fine; a malformed non-empty name is not a candidate this process recorded.
+            if ip.parse::<std::net::Ipv4Addr>().is_err()
+                || !(sni.is_empty() || is_scan_hostname(sni))
+            {
+                continue;
+            }
             let stamp = |text: Option<&str>| text.and_then(|value| value.parse::<u64>().ok());
             let (success_unix, failure_unix) = (stamp(fields.next()), stamp(fields.next()));
+            // A stamp beyond a small clock skew is forged or corrupt, never "live forever".
             let live = |unix: Option<u64>, ttl: Duration| {
-                unix.filter(|at| Duration::from_secs(now_unix.saturating_sub(*at)) < ttl)
+                unix.filter(|at| {
+                    *at <= now_unix + 300 && Duration::from_secs(now_unix.saturating_sub(*at)) < ttl
+                })
             };
             let success = live(success_unix, SCAN_SUCCESS_TTL);
             let failure = live(failure_unix, SCAN_FAILURE_COOLDOWN);
             if success.is_none() && failure.is_none() {
                 continue;
             }
+            // Rebuild each stamp by its age, so success-then-failure keeps its order across the restart.
+            let at = |unix: u64| {
+                now.checked_sub(Duration::from_secs(now_unix.saturating_sub(unix)))
+                    .unwrap_or(now)
+            };
             let parse = |text: Option<&str>| {
                 text.and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(0)
@@ -1576,8 +1593,8 @@ impl ScanState {
                 key,
                 ScanEntry {
                     candidate,
-                    last_success: success.map(|_| now),
-                    last_failure: failure.map(|_| now),
+                    last_success: success.map(at),
+                    last_failure: failure.map(at),
                     last_success_unix: success,
                     last_failure_unix: failure,
                     success_count: parse(fields.next()),
@@ -1746,6 +1763,70 @@ mod tests {
         assert!(
             skipped.contains(&bad.key()),
             "the failed candidate did not survive the restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reloaded_scan_state_keeps_outcome_order_and_rejects_forged_stamps() {
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| age.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-scan-state-{}-{serial}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("state dir");
+        let now = super::ScanState::unix_now();
+        // Succeeded two minutes ago, failed one minute ago: the later failure decides.
+        let flipped = super::ScanCandidate {
+            ip: "192.0.2.20".to_owned(),
+            sni: "flipped.example".to_owned(),
+        };
+        let forged = super::ScanCandidate {
+            ip: "192.0.2.21".to_owned(),
+            sni: "forged.example".to_owned(),
+        };
+        let lines = [
+            format!(
+                "{}\t{}\t{}\t{}\t1\t1",
+                flipped.ip,
+                flipped.sni,
+                now - 120,
+                now - 60
+            ),
+            format!(
+                "{}\t{}\t{}\t{}\t1\t0",
+                forged.ip,
+                forged.sni,
+                now + 31_536_000,
+                0
+            ),
+            format!("{}\t{}\t{}\t0\t0\t0", "999.1.1.1", "bogus.example", now),
+            format!("{}\t{}\t{}\t0\t0\t0", "192.0.2.22", "-not-a-host-", now),
+            // The implicit empty-SNI scan slot is a candidate this process records.
+            format!("{}\t{}\t{}\t0\t1\t0", "192.0.2.23", "", now),
+        ];
+        std::fs::write(dir.join("cdn-scan.tsv"), lines.join("\n")).expect("writes the cache");
+        let reloaded = super::ScanState::persisted(&dir);
+        let (preferred, skipped, _) = reloaded.hints();
+        assert!(
+            skipped.contains(&flipped.key()),
+            "the later failure survives the restart ahead of the earlier success"
+        );
+        assert!(
+            !preferred.iter().any(|candidate| candidate.ip == flipped.ip),
+            "the flipped candidate is not preferred"
+        );
+        assert!(
+            !preferred.iter().any(|candidate| candidate.ip == forged.ip)
+                && !skipped.contains(&forged.key()),
+            "a far-future stamp is not live forever"
+        );
+        assert_eq!(reloaded.len(), 2, "only the validated live entries load");
+        assert!(
+            preferred
+                .iter()
+                .any(|candidate| candidate.ip == "192.0.2.23"),
+            "the empty-SNI candidate survives the restart too"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

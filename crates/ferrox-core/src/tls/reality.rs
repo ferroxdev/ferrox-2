@@ -330,6 +330,20 @@ impl<S: Stream> Write for RealityServer<S> {
     }
 }
 
+/// Connect to `dest` (`host:port`) inside one budget: the connect runs on a detached thread (resolution included, as the legacy dial always resolved implicitly), and the caller waits at most the budget — a hanging resolver therefore costs the budget, never the calling thread.
+pub(crate) fn connect_bounded(dest: &str, budget: Duration) -> Option<TcpStream> {
+    let owned = dest.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(TcpStream::connect(owned.as_str()).ok());
+            })
+            .ok()?,
+    );
+    rx.recv_timeout(budget).ok().flatten()
+}
+
 /// Dials the cover origin, hands it the hello the server read, and answers with
 /// the splice. The dial is lazy on purpose: an authenticated client never costs
 /// the real site a connection, and neither does a port scanner.
@@ -346,26 +360,9 @@ fn splice<S: Stream>(
         )));
     };
     let refused = |why: &str| TlsError::Other(format!("reality: cover origin, {why}"));
-    let mut target = {
-        // A literal cover address gets the bounded connect; a name resolves inside the legacy connect, as it always has.
-        let literal = dest
-            .rsplit_once(':')
-            .and_then(|(host, port)| {
-                let ip: std::net::IpAddr = host
-                    .strip_prefix('[')
-                    .and_then(|host| host.strip_suffix(']'))
-                    .unwrap_or(host)
-                    .parse()
-                    .ok()?;
-                let port: u16 = port.parse().ok()?;
-                Some(SocketAddr::new(ip, port))
-            })
-            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok());
-        match literal {
-            Some(stream) => stream,
-            None => TcpStream::connect(dest).map_err(|_| refused("unreachable"))?,
-        }
-    };
+    // The cover origin may be a name an unauthenticated probe chooses: resolution and connect share one budget, and a failed bounded attempt never falls through to an unbounded re-dial.
+    let mut target =
+        connect_bounded(dest, Duration::from_secs(10)).ok_or_else(|| refused("unreachable"))?;
     target
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|_| refused("hello"))?;
@@ -2587,6 +2584,27 @@ mod tests {
         let len = u32::try_from(body.len() - 4).unwrap();
         body[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
         body
+    }
+
+    #[test]
+    fn a_bounded_connect_reaches_a_listener_and_refuses_a_closed_port_inside_the_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let dest = format!("127.0.0.1:{port}");
+        assert!(
+            connect_bounded(&dest, Duration::from_secs(5)).is_some(),
+            "a live listener answers"
+        );
+        drop(listener);
+        let started = Instant::now();
+        assert!(
+            connect_bounded(&dest, Duration::from_secs(1)).is_none(),
+            "a closed port refuses"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "the refusal lands inside the budget"
+        );
     }
 
     #[test]
