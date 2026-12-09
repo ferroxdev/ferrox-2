@@ -1343,11 +1343,48 @@ private fun prepareDocument(
     if (!document.containsKey("outbounds")) {
         throw ConfigException("raw config has no `outbounds`")
     }
-    document["inbounds"] = buildJsonArray {
-        add(socksInbound(socksPort))
-        if (tunFd != null) add(tunInbound(settings, tunFd))
+    val kept = mutableListOf<JsonElement>()
+    var tunSeen = false
+    val frontPorts = mutableSetOf<Int>()
+    if (socksPort in 1..65535) frontPorts += socksPort
+    if (settings.localSocksPort in 1..65535) frontPorts += settings.localSocksPort
+    if (settings.localHttpPort in 1..65535) frontPorts += settings.localHttpPort
+    // The front owns this tag, and its enabled ports, so an imported listener on either fights it.
+    val imported = (document["inbounds"] as? JsonArray).orEmpty().filterNot { entry ->
+        val inbound = entry as? JsonObject
+        if (((inbound?.get("tag") as? JsonPrimitive)?.contentOrNull) == "ferrox-client-in") {
+            return@filterNot true
+        }
+        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) == "tun") {
+            return@filterNot false
+        }
+        val port = (inbound?.get("port") as? JsonPrimitive)?.content?.toIntOrNull()
+        port != null && port in frontPorts
     }
+    for (entry in imported) {
+        val inbound = entry as? JsonObject
+        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
+            if (tunFd == null || tunSeen) continue
+            kept += tunInboundWithFd(inbound, tunFd)
+            tunSeen = true
+        } else {
+            kept += entry
+        }
+    }
+    if (tunFd != null && !tunSeen) kept += tunInbound(settings, tunFd)
+    kept += socksInbound(socksPort)
+    document["inbounds"] = JsonArray(kept)
     addMetrics(document, metricsPort)
+}
+
+// The config's own TUN is kept and given the VpnService descriptor; the app still adds its loopback socket for the metering front.
+private fun tunInboundWithFd(inbound: JsonObject, fd: Int): JsonObject {
+    val settings = ((inbound["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()).apply {
+        put("fd", JsonPrimitive(fd))
+    }
+    val copy = inbound.toMutableMap()
+    copy["settings"] = JsonObject(settings)
+    return JsonObject(copy)
 }
 
 private fun addMetrics(

@@ -207,6 +207,58 @@ class ImportTest {
     }
 
     @Test
+    fun importsFlatVlessSettings() {
+        val body = """{"protocol":"vless","tag":"flat","settings":{"address":"edge.example","port":443,"id":"11111111-1111-1111-1111-111111111111"}}"""
+        val result = importText(body)
+        assertTrue(result is ImportResult.Profiles)
+        val profile = (result as ImportResult.Profiles).profiles.single()
+        assertEquals("flat", profile.name)
+        assertEquals(Protocol.VLESS, profile.protocol)
+        assertEquals("edge.example", profile.address)
+        assertEquals(443, profile.port)
+    }
+
+    @Test
+    fun flatSettingsWinBesideVnext() {
+        val body = """{"protocol":"vless","settings":{"address":"edge.example","port":8443,"vnext":[{"address":"other.example","port":443}]}}"""
+        val profile = (importText(body) as ImportResult.Profiles).profiles.single()
+        assertEquals("edge.example", profile.address)
+        assertEquals(8443, profile.port)
+    }
+
+    @Test
+    fun importsTheReportedWorkersDocument() {
+        val body = """
+            {"outbounds":[
+              {"tag":"proxy-1","protocol":"vless","settings":{"address":"15nh2leumh6wx2qmbw.og7smln5hx.workers.dev","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}},
+              {"tag":"proxy-2","protocol":"vless","settings":{"address":"192.0.2.22","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}},
+              {"tag":"direct","protocol":"freedom","settings":{}}
+            ]}
+        """.trimIndent()
+        val result = importText(body)
+        assertTrue(result is ImportResult.Profiles)
+        val profiles = (result as ImportResult.Profiles).profiles
+        assertEquals(listOf("proxy-1", "proxy-2"), profiles.map { it.name })
+        assertEquals(listOf(443, 443), profiles.map { it.port })
+    }
+
+    @Test
+    fun importsARoutedXrayDocumentAsOneProfile() {
+        val body = """
+            {"inbounds":[{"protocol":"mixed","port":10808}],
+             "outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}},{"protocol":"freedom"}],
+             "routing":{"rules":[]},"balancers":[{"tag":"all"}]}
+        """.trimIndent()
+        val result = importText(body)
+        assertTrue(result is ImportResult.Profiles)
+        val profile = (result as ImportResult.Profiles).profiles.single()
+        assertEquals("proxy", profile.name)
+        assertEquals("edge.example", profile.address)
+        assertTrue(profile.raw!!.contains("\"balancers\""))
+        assertTrue(profile.raw!!.contains("\"routing\""))
+    }
+
+    @Test
     fun parsesWireGuardConfig() {
         val body = """
             [Interface]

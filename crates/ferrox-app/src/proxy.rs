@@ -23432,9 +23432,11 @@ fn tun_dns_hijack(
         }
     };
     if !hijack {
-        if !tun_addresses(inbound, "DNS")?.is_empty() {
+        let interface_dns = !tun_addresses(inbound, "DNS")?.is_empty()
+            || !tun_addresses(inbound, "dns")?.is_empty();
+        if interface_dns {
             eprintln!(
-                "tun inbound: `DNS` is xray's interface resolver on Windows; port-53 queries follow the routing rules"
+                "tun inbound: `dns` is xray's interface resolver on Windows; port-53 queries follow the routing rules"
             );
         }
         if tun_bool(inbound, "auto_system_dns_to_gateway")?.unwrap_or(false) {
@@ -23467,7 +23469,10 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
     let stack = tun_stack(inbound);
-    let mtu = tun_u32(inbound, "mtu")?.map(|mtu| mtu as usize);
+    // xray spells this field `MTU`; read its casing beside this build's lowercase name.
+    let mtu = tun_u32(inbound, "mtu")?
+        .or(tun_u32(inbound, "MTU")?)
+        .map(|mtu| mtu as usize);
     let (listed, prefix) = tun_device_addresses(inbound)?;
     let mut addresses = Vec::with_capacity(listed.len());
     for text in &listed {
@@ -23493,8 +23498,9 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     if let Some(on) = tun_bool(inbound, "gso")? {
         spec = spec.with_gso(on);
     }
-    // xray's `auto_system_routing_table` names the tables its half-defaults go into; this build installs the main table and names a table it cannot write.
-    let xray_tables = tun_addresses(inbound, "auto_system_routing_table")?;
+    // xray's `autoSystemRoutingTable` names the tables its half-defaults go into; this build installs the main table and names a table it cannot write.
+    let mut xray_tables = tun_addresses(inbound, "auto_system_routing_table")?;
+    xray_tables.extend(tun_addresses(inbound, "autoSystemRoutingTable")?);
     let mut table_prefixes = Vec::new();
     for named in &xray_tables {
         let prefixed = named.contains('/') || named.parse::<IpAddr>().is_ok();
@@ -52403,10 +52409,11 @@ mod tests {
             "the device is opened with every address the config names"
         );
         let xray = spec(
-            r#"{"name":"xr0","gateway":["198.18.0.1/15"],"DNS":["192.0.2.53"],"auto_system_routing_table":["main"]}"#,
+            r#"{"name":"xr0","MTU":1400,"gateway":["198.18.0.1/15"],"DNS":["192.0.2.53"],"auto_system_routing_table":["main"]}"#,
         )
         .expect("xray's own tun spelling");
         assert_eq!(xray.name(), "xr0");
+        assert_eq!(xray.mtu(), 1400, "`MTU` is xray's casing of `mtu`");
         assert_eq!(
             xray.address(),
             "198.18.0.1".parse::<std::net::IpAddr>().unwrap(),
@@ -52422,13 +52429,13 @@ mod tests {
             "a named system table captures the default"
         );
         let subnets =
-            spec(r#"{"address":"198.18.0.1/15","auto_system_routing_table":["203.0.113.0/24"]}"#)
+            spec(r#"{"address":"198.18.0.1/15","autoSystemRoutingTable":["203.0.113.0/24"]}"#)
                 .expect("a prefix in the system table");
         assert!(
             subnets
                 .route_address()
                 .contains(&("203.0.113.0".parse::<std::net::IpAddr>().unwrap(), 24)),
-            "a prefix in `auto_system_routing_table` is captured"
+            "a prefix in `autoSystemRoutingTable` is captured"
         );
         assert_eq!(
             spec(r#"{"udp_timeout":"5m"}"#)

@@ -117,11 +117,11 @@ const CDN_FASTLY_VERIFY_NAMES: &[&str] = &[
     "githubusercontent.com",
 ];
 const CDN_EDGE_VERIFY_NAMES: &[&str] = &[
-    "a248.e.akamai.net",
-    "a.akamaized.net",
-    "a.akamaized-staging.net",
     "a.akamaihd.net",
     "a.akamaihd-staging.net",
+    "a.akamaized.net",
+    "a.akamaized-staging.net",
+    "a248.e.akamai.net",
     "www.akamai.com",
 ];
 const CDN_EDGE_ADDRESSES: &[(&str, &str)] = &[
@@ -895,7 +895,7 @@ fn cdn_fronting_overrides(custom_sni: Option<&str>) -> Vec<FrontedOverride> {
     let mut provider = cdn_override(
         "fastly-provider",
         "pypi.org",
-        Some("pypi.org"),
+        vec!["pypi.org".to_owned()],
         fastly_names.clone(),
         alpn.clone(),
     );
@@ -905,14 +905,14 @@ fn cdn_fronting_overrides(custom_sni: Option<&str>) -> Vec<FrontedOverride> {
     let mut address = cdn_override(
         "fastly-address",
         "pypi.org",
-        Some("pypi.org"),
+        vec!["pypi.org".to_owned()],
         fastly_names,
         alpn.clone(),
     );
     address.match_dials = static_regex("(?i)(fastly|pypi|python|github)");
     overrides.push(address);
 
-    for (id, address) in CDN_EDGE_ADDRESSES {
+    for (index, (id, address)) in CDN_EDGE_ADDRESSES.iter().enumerate() {
         let mut verify_names = Vec::with_capacity(CDN_EDGE_VERIFY_NAMES.len() + 2);
         if let Some(sni) = custom_sni {
             push_unique(&mut verify_names, sni.to_owned());
@@ -921,13 +921,16 @@ fn cdn_fronting_overrides(custom_sni: Option<&str>) -> Vec<FrontedOverride> {
         for name in CDN_EDGE_VERIFY_NAMES {
             push_unique(&mut verify_names, (*name).to_owned());
         }
-        let mut edge = cdn_override(
-            id,
-            address,
-            custom_sni.or(Some(*address)),
-            verify_names,
-            alpn.clone(),
+        // These edges answer legacy cover names, so keep the configured SNI as a second try only.
+        let mut snis = Vec::with_capacity(2);
+        push_unique(
+            &mut snis,
+            CDN_EDGE_VERIFY_NAMES[index % CDN_EDGE_VERIFY_NAMES.len()].to_owned(),
         );
+        if let Some(sni) = custom_sni {
+            push_unique(&mut snis, sni.to_owned());
+        }
+        let mut edge = cdn_override(id, address, snis, verify_names, alpn.clone());
         edge.match_dials = static_regex(".*");
         overrides.push(edge);
     }
@@ -937,14 +940,14 @@ fn cdn_fronting_overrides(custom_sni: Option<&str>) -> Vec<FrontedOverride> {
 fn cdn_override(
     id: &str,
     dial: &str,
-    sni: Option<&str>,
+    snis: Vec<String>,
     verify_server_names: Vec<String>,
     alpn: Vec<Vec<u8>>,
 ) -> FrontedOverride {
     FrontedOverride {
         override_id: Some(id.to_owned()),
         dials: vec![dial.to_owned()],
-        snis: vec![sni.unwrap_or(dial).to_owned()],
+        snis,
         disable_sni: false,
         alpn,
         match_providers: Vec::new(),
@@ -14956,7 +14959,7 @@ mod tests {
             .find(|fronted| fronted.override_id.as_deref() == Some("edge-a-1"))
             .expect("edge override");
         assert_eq!(edge.dials, vec!["23.215.0.206"]);
-        assert_eq!(edge.snis, vec!["23.215.0.206"]);
+        assert_eq!(edge.snis, vec!["a.akamaihd.net"]);
         assert_eq!(edge.alpn, vec![b"http/1.1".to_vec()]);
         assert_eq!(edge.tls_profile.as_deref(), Some("Chrome-83"));
         assert!(
@@ -14995,7 +14998,7 @@ mod tests {
     }
 
     #[test]
-    fn cdn_fronting_uses_the_configured_sni_for_edge_overrides() {
+    fn cdn_fronting_keeps_the_configured_sni_beside_the_edge_cover() {
         let settings = Settings::from_json(Some(
             &json::parse(r#"{"protocolSelection":"cdn_fronting","cdnSni":["edge.custom"]}"#)
                 .expect("settings"),
@@ -15006,16 +15009,29 @@ mod tests {
             .iter()
             .find(|fronted| fronted.override_id.as_deref() == Some("edge-a-1"))
             .expect("edge override");
-        assert_eq!(edge.snis, vec!["edge.custom"]);
-        assert_eq!(
-            edge.verify_server_names.first().map(String::as_str),
-            Some("edge.custom")
+        assert_eq!(edge.snis, vec!["a.akamaihd.net", "edge.custom"]);
+        assert!(
+            edge.verify_server_names
+                .iter()
+                .any(|name| name == "edge.custom")
         );
         assert!(
             edge.verify_server_names
                 .iter()
                 .any(|name| name == "23.215.0.206")
         );
+        for fronted in settings.fronted_overrides.iter().filter(|fronted| {
+            fronted
+                .override_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("edge-"))
+        }) {
+            assert!(
+                CDN_EDGE_VERIFY_NAMES.contains(&fronted.snis[0].as_str()),
+                "{:?} must lead with a legacy Akamai cover name",
+                fronted.override_id
+            );
+        }
     }
 
     #[test]
@@ -15050,20 +15066,21 @@ mod tests {
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
-        // Several candidates can share the edge IP (builtin scan SNIs beside the override); the override's own candidate is the one carrying its SNI, wherever the shuffle placed it.
+        // Builtin scan SNIs share the edge IP; the override candidate is the one with its verify set.
         let meek = servers
             .iter()
             .filter_map(|server| server.meek.as_ref())
-            .find(|meek| meek.dial == "23.215.0.206" && meek.sni == "front.example")
-            .expect("edge candidate");
-        assert_eq!(meek.sni, "front.example");
+            .find(|meek| {
+                meek.dial == "23.215.0.206"
+                    && meek.sni == "a.akamaihd.net"
+                    && meek
+                        .verify_server_names
+                        .iter()
+                        .any(|name| name == "a248.e.akamai.net")
+            })
+            .expect("edge override candidate");
+        assert_eq!(meek.sni, "a.akamaihd.net");
         assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);
-        assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);
-        assert!(
-            meek.verify_server_names
-                .iter()
-                .any(|name| name == "a248.e.akamai.net")
-        );
         assert_eq!(
             meek.shape.profiles,
             vec![Fingerprint::resolve("Chrome-83").expect("profile")]

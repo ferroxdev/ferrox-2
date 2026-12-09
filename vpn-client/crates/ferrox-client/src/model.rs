@@ -157,6 +157,8 @@ pub enum SubscriptionFormat {
     Clash,
     /// A sing-box JSON document with an `outbounds:` array.
     SingBox,
+    /// An xray-core JSON document with `outbounds` (and optionally inbounds, routing or DNS).
+    Xray,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

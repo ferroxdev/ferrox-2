@@ -808,7 +808,7 @@ define_class!(
             format_label.setFrame(rect(0.0, 116.0, 80.0, 18.0));
             let format = NSPopUpButton::new(mtm);
             format.setFrame(rect(90.0, 108.0, 160.0, 28.0));
-            for label in ["v2rayN", "Clash", "sing-box"] {
+            for label in ["v2rayN", "Clash", "sing-box", "xray"] {
                 format.addItemWithTitle(&NSString::from_str(label));
             }
             format.selectItemAtIndex(subscription_format_index(subscription.format));
@@ -4419,6 +4419,7 @@ fn subscription_format_label(format: SubscriptionFormat) -> &'static str {
         SubscriptionFormat::V2ray => "v2rayN",
         SubscriptionFormat::Clash => "Clash",
         SubscriptionFormat::SingBox => "sing-box",
+        SubscriptionFormat::Xray => "xray",
     }
 }
 
@@ -4427,6 +4428,7 @@ fn subscription_format_index(format: SubscriptionFormat) -> isize {
         SubscriptionFormat::V2ray => 0,
         SubscriptionFormat::Clash => 1,
         SubscriptionFormat::SingBox => 2,
+        SubscriptionFormat::Xray => 3,
     }
 }
 
@@ -4434,6 +4436,7 @@ fn subscription_format_from_index(index: isize) -> SubscriptionFormat {
     match index {
         1 => SubscriptionFormat::Clash,
         2 => SubscriptionFormat::SingBox,
+        3 => SubscriptionFormat::Xray,
         _ => SubscriptionFormat::V2ray,
     }
 }
