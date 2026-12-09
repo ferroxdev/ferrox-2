@@ -585,6 +585,29 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// A binary worth executing: canonicalized, regular, executable, owned by this
+/// user or root, and not writable by group or others.
+fn checked_binary(path: &std::path::Path) -> Option<PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o022 != 0 {
+            return None;
+        }
+        let owner = meta.uid();
+        if owner != unsafe { libc::geteuid() } && owner != 0 {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 /// Resolves the engine binary: an explicit path, then beside this executable,
 /// then the app bundle's `Resources` directory, then `PATH`.
 pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, String> {
@@ -598,13 +621,12 @@ pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, 
     };
     if let Some(path) = explicit {
         let path = PathBuf::from(path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "configured engine path {} is not a file",
-            path.display()
-        ));
+        return checked_binary(&path).ok_or_else(|| {
+            format!(
+                "configured engine path {} is not a trusted executable",
+                path.display()
+            )
+        });
     }
     let mut roots = Vec::new();
     let exe = std::env::current_exe().ok();
@@ -632,14 +654,14 @@ pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, 
     for name in names {
         for root in &roots {
             let candidate = root.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
+            if let Some(path) = checked_binary(&candidate) {
+                return Ok(path);
             }
             #[cfg(windows)]
             {
                 let exe = root.join(format!("{name}.exe"));
-                if exe.is_file() {
-                    return Ok(exe);
+                if let Some(path) = checked_binary(&exe) {
+                    return Ok(path);
                 }
             }
         }
@@ -753,5 +775,42 @@ pub fn validate(
         Ok(text)
     } else {
         Err(text)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::checked_binary;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ferrox-engine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn a_binary_is_trusted_only_when_it_is_executable_and_not_group_writable() {
+        let dir = temp_dir("trusted");
+        let bin = dir.join("bin");
+        std::fs::write(&bin, b"x").expect("write");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(checked_binary(&bin).is_some());
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        assert!(checked_binary(&bin).is_none(), "group-writable was trusted");
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(checked_binary(&bin).is_none(), "non-executable was trusted");
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = dir.join("link");
+        symlink(&bin, &link).expect("symlink");
+        assert!(
+            checked_binary(&link).is_some(),
+            "a symlink to a trusted file was refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
