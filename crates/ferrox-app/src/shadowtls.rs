@@ -543,6 +543,67 @@ impl Read for Reader {
     }
 }
 
+impl Reader {
+    /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
+    /// a second buffer; v1 and v2 keep the generic pump.
+    fn pump_to(&mut self, to: &mut impl Write) {
+        if self.version != Version::V3 {
+            pump(self, to);
+            return;
+        }
+        if self.at < self.pending_end {
+            if to
+                .write_all(&self.frame[self.at..self.pending_end])
+                .is_err()
+            {
+                return;
+            }
+            self.at = self.pending_end;
+        }
+        loop {
+            if read_frame_into(&mut self.io, &mut self.frame).is_err() {
+                send_alert(&mut self.io);
+                break;
+            }
+            let frame = &self.frame;
+            match frame[0] {
+                21 => break,
+                23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
+                    if let Some(ignore) = self.ignore.as_mut() {
+                        ignore.update(&frame[9..]);
+                        if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9]) {
+                            continue;
+                        }
+                        self.ignore = None;
+                    }
+                    let Some(hash) = self.read.as_mut() else {
+                        send_alert(&mut self.io);
+                        break;
+                    };
+                    hash.update(&frame[9..]);
+                    let sum = tag(hash);
+                    if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
+                        send_alert(&mut self.io);
+                        break;
+                    }
+                    hash.update(&sum[..TAG]);
+                    if frame.len() == 9 {
+                        continue;
+                    }
+                    if to.write_all(&frame[9..]).is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    send_alert(&mut self.io);
+                    break;
+                }
+            }
+        }
+        let _ = to.flush();
+    }
+}
+
 struct Writer {
     io: Connection,
     version: Version,
@@ -1260,7 +1321,7 @@ impl ShadowTlsOut {
                     remaining: 0,
                 };
                 let mut out = front_read;
-                pump(&mut reader, &mut out);
+                reader.pump_to(&mut out);
                 let _ = out.shutdown(std::net::Shutdown::Write);
             });
         if read.is_err() {
@@ -2182,7 +2243,7 @@ fn serve_inner(
                 pending_end: 0,
                 remaining: 0,
             };
-            pump(&mut reader, &mut detour);
+            reader.pump_to(&mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
         });
     let spawned_read = std::thread::Builder::new()
@@ -2486,6 +2547,73 @@ mod tests {
         let mut rest = vec![0u8; b"d split across two reads".len()];
         reader.read_exact(&mut rest).unwrap();
         assert_eq!(rest, b"d split across two reads");
+    }
+
+    #[derive(Default)]
+    struct CapturingSink {
+        pointer: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CapturingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !buf.is_empty() {
+                self.pointer = buf.as_ptr() as usize;
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn v3_pump_writes_the_payload_from_the_frame_without_copying_it() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let payload = b"straight from the frame";
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let mut sink = CapturingSink::default();
+        reader.pump_to(&mut sink);
+        assert_eq!(sink.bytes, payload);
+        assert_eq!(
+            sink.pointer,
+            reader.frame.as_ptr() as usize + 9,
+            "the payload is written from the frame buffer, not a second copy"
+        );
+        assert_eq!(reader.frame.len(), 9 + payload.len());
     }
 
     #[test]
