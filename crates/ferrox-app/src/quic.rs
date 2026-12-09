@@ -1100,33 +1100,35 @@ pub(crate) fn rss_kb() -> (u64, u64) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn mem_parts() -> String {
-    let mut parts = String::new();
-    if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
-        for (key, tag) in [
-            ("RssAnon:", "anon_kb"),
-            ("RssFile:", "file_kb"),
-            ("RssShmem:", "shmem_kb"),
-            ("VmPTE:", "pte_kb"),
-        ] {
-            for line in rollup.lines() {
-                if line.starts_with(key) {
-                    if let Some(kb) = line.split_whitespace().nth(1) {
-                        parts.push_str(&format!(" {tag}={kb}"));
-                    }
+    let (mut anon, mut total, mut file) = (0u64, 0u64, 0u64);
+    if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+        for line in smaps.lines() {
+            if let Some(rest) = line.strip_prefix("Rss:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                    total += kb;
+                }
+            } else if let Some(rest) = line.strip_prefix("Anonymous:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                    anon += kb;
+                }
+            } else if let Some(rest) = line.strip_prefix("Shared_Clean:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                    file += kb;
                 }
             }
         }
     }
+    let mut threads = 0u64;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
-            if line.starts_with("Threads:") {
-                if let Some(n) = line.split_whitespace().nth(1) {
-                    parts.push_str(&format!(" threads={n}"));
+            if let Some(rest) = line.strip_prefix("Threads:") {
+                if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                    threads = n;
                 }
             }
         }
     }
-    parts
+    format!(" anon_kb={anon} maprss_kb={total} filecln_kb={file} threads={threads}")
 }
 
 #[cfg(not(target_os = "linux"))]
