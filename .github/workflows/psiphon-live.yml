@@ -159,6 +159,11 @@ jobs:
         run: |
           BIN=target/release/ferrox-app
           if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+          # Bind four distinct free loopback ports up front: a lane must not collide with a
+          # Ferrox VPN already bound there, and a shared runner may have any fixed port taken.
+          # The four sockets stay open until all are printed, so the values are distinct.
+          read -r P_SOCKS P_MIXED P_HTTP P_LISTEN <<<"$(python3 -c 'import socket; h=[socket.socket() for _ in range(4)]; [s.bind(("127.0.0.1",0)) for s in h]; print(" ".join(str(s.getsockname()[1]) for s in h))')"
+          export P_SOCKS P_MIXED P_HTTP P_LISTEN
           : > psiphon-live.log
           : > psiphon-reference.log
           : > psiphon-metrics.tsv
@@ -276,10 +281,10 @@ jobs:
           PSIPHON_REGION="$PSIPHON_REGION" PSIPHON_PROTOCOL="$PSIPHON_PROTOCOL" PSIPHON_WINDOW="$PSIPHON_WINDOW" PSIPHON_LIGHT_ENTRY="$PSIPHON_LIGHT_ENTRY" STATE="$RUNNER_TEMP/psiphon-state" python3 - <<'PY'
           import json, os
           settings = {
-              "listen": "127.0.0.1:1821",
+              "listen": f"127.0.0.1:{os.environ['P_LISTEN']}",
               "dataRootDirectory": os.environ["STATE"],
               "readySeconds": 600,
-              "LocalHttpProxyPort": 10819,
+              "LocalHttpProxyPort": int(os.environ["P_HTTP"]),
           }
           if os.environ.get("PSIPHON_REGION"):
               settings["region"] = os.environ["PSIPHON_REGION"]
@@ -305,8 +310,8 @@ jobs:
               settings["LightProxyTunnelInactiveThresholdMilliseconds"] = 0
           document = {
               "inbounds": [
-                  {"protocol": "socks", "listen": "127.0.0.1", "port": 10808},
-                  {"protocol": "mixed", "listen": "127.0.0.1", "port": 10809},
+                  {"protocol": "socks", "listen": "127.0.0.1", "port": int(os.environ["P_SOCKS"])},
+                  {"protocol": "mixed", "listen": "127.0.0.1", "port": int(os.environ["P_MIXED"])},
               ],
               "outbounds": [{"protocol": "psiphon", "settings": settings}],
           }
@@ -325,8 +330,8 @@ jobs:
               "ClientPlatform": "Linux",
               "ClientVersion": "1",
               "DataRootDirectory": os.environ["STATE"],
-              "LocalSocksProxyPort": 10808,
-              "LocalHttpProxyPort": 10809,
+              "LocalSocksProxyPort": int(os.environ["P_SOCKS"]),
+              "LocalHttpProxyPort": int(os.environ["P_MIXED"]),
               "RemoteServerListUrl": url,
               "RemoteServerListURLs": [{"URL": base64.b64encode(url.encode()).decode()}],
               "RemoteServerListSignaturePublicKey": key,
@@ -392,11 +397,11 @@ jobs:
           if lane_exited; then
             lane_report
             FAILED="$FAILED native(exited)"
-          elif ! wait_front socks 10808 600; then
+          elif ! wait_front socks "$P_SOCKS" 600; then
             echo "the native lane carried no trace through its socks front in 600s" >&2
             lane_report
             FAILED="$FAILED native(socks ready)"
-          elif ! wait_front http 10819 600; then
+          elif ! wait_front http "$P_HTTP" 600; then
             echo "the native lane's own HTTP edge carried no trace in 600s" >&2
             lane_report
             FAILED="$FAILED native(http ready)"
@@ -423,11 +428,11 @@ jobs:
             echo "::error::the direct leg established no SSH/OSSH tunnel" >&2
             FAILED="$FAILED native(direct)"
           fi
-          trace_front socks 10808 "native socks" || echo "::warning::native socks trace failed"
-          fetch_mb socks 10808 psiphon-socks.bin "native socks" || FAILED="$FAILED native(socks)"
-          trace_front http 10819 "native http" || echo "::warning::native http trace failed"
-          fetch_mb http 10819 psiphon-http.bin "native http" || FAILED="$FAILED native(http)"
-          fetch_mb socks 10808 psiphon-socks-warm.bin "native socks warm" || FAILED="$FAILED native(socks warm)"
+          trace_front socks "$P_SOCKS" "native socks" || echo "::warning::native socks trace failed"
+          fetch_mb socks "$P_SOCKS" psiphon-socks.bin "native socks" || FAILED="$FAILED native(socks)"
+          trace_front http "$P_HTTP" "native http" || echo "::warning::native http trace failed"
+          fetch_mb http "$P_HTTP" psiphon-http.bin "native http" || FAILED="$FAILED native(http)"
+          fetch_mb socks "$P_SOCKS" psiphon-socks-warm.bin "native socks warm" || FAILED="$FAILED native(socks warm)"
           if [ -n "${PSIPHON_LIGHT_ENTRY:-}" ] && ! grep -q 'light proxy carried speed.cloudflare.com:443' psiphon-live.log; then
             echo "native light FAILED: the ten-megabyte legs did not use the light proxy" >&2
             FAILED="$FAILED native(light)"
@@ -435,8 +440,8 @@ jobs:
           # The CPU window matches the reference's three ten-megabyte legs; the mixed leg
           # still gates, but it is extra work and stays outside the ratio.
           sample_process "native done" "$LANE_PID"
-          trace_front mixed 10809 "native mixed" || echo "::warning::native mixed trace failed"
-          fetch_mb mixed 10809 psiphon-mixed.bin "native mixed" || FAILED="$FAILED native(mixed)"
+          trace_front mixed "$P_MIXED" "native mixed" || echo "::warning::native mixed trace failed"
+          fetch_mb mixed "$P_MIXED" psiphon-mixed.bin "native mixed" || FAILED="$FAILED native(mixed)"
           # A pool is only exercised by concurrent flows; eight downloads are the
           # aggregate gate when the dispatch asks for more than one tunnel.
           if [ "${PSIPHON_POOL:-1}" -gt 1 ]; then
@@ -456,7 +461,7 @@ jobs:
             PAR_START=$(python3 -c 'import time; print(time.time())')
             PAR_PIDS=""
             for index in 1 2 3 4 5 6 7 8; do
-              via socks 10808 --fail --max-time 300 -sS -o "$PAR_DIR/$index" \
+              via socks "$P_SOCKS" --fail --max-time 300 -sS -o "$PAR_DIR/$index" \
                 'https://speed.cloudflare.com/__down?bytes=10000000' &
               PAR_PIDS="$PAR_PIDS $!"
             done
@@ -482,7 +487,7 @@ jobs:
           fi
 
           python3 - <<'PY' || FAILED="$FAILED udp(dns)"
-          import random, socket, struct, sys
+          import os, random, socket, struct, sys
 
           def read_exact(sock, size):
               data = b""
@@ -493,7 +498,7 @@ jobs:
                   data += chunk
               return data
 
-          control = socket.create_connection(("127.0.0.1", 10808), timeout=30)
+          control = socket.create_connection(("127.0.0.1", int(os.environ["P_SOCKS"])), timeout=30)
           control.sendall(b"\x05\x01\x00")
           if read_exact(control, 2) != b"\x05\x00":
               sys.exit("socks front refused the greeting")
@@ -554,14 +559,14 @@ jobs:
           LANE_PID=$!
           LANE_LABEL=reference
           READY_AT=$SECONDS
-          if ! wait_front socks 10808 420; then
+          if ! wait_front socks "$P_SOCKS" 420; then
             echo "::warning::the pinned console client carried no trace in 420s"
             tail -n 60 psiphon-reference.log >&2 || true
             echo "reference failed 0 0 0" >> psiphon-legs.tsv
           else
             REF_FAILED=""
             REF_HTTP=""
-            if wait_front http 10809 120; then
+            if wait_front http "$P_MIXED" 120; then
               REF_HTTP=1
             else
               echo "::warning::the console client's HTTP proxy carried no trace in 120s"
@@ -571,13 +576,13 @@ jobs:
               printf 'reference ready 0 %s 0\n' "$((SECONDS - READY_AT))" >> psiphon-legs.tsv
             fi
             sample_process "reference ready" "$LANE_PID"
-            trace_front socks 10808 "reference socks" || REF_FAILED="$REF_FAILED socks(trace)"
-            fetch_mb socks 10808 reference-socks.bin "reference socks" || REF_FAILED="$REF_FAILED socks"
+            trace_front socks "$P_SOCKS" "reference socks" || REF_FAILED="$REF_FAILED socks(trace)"
+            fetch_mb socks "$P_SOCKS" reference-socks.bin "reference socks" || REF_FAILED="$REF_FAILED socks"
             if [ -n "$REF_HTTP" ]; then
-              trace_front http 10809 "reference http" || REF_FAILED="$REF_FAILED http(trace)"
-              fetch_mb http 10809 reference-http.bin "reference http" || REF_FAILED="$REF_FAILED http"
+              trace_front http "$P_MIXED" "reference http" || REF_FAILED="$REF_FAILED http(trace)"
+              fetch_mb http "$P_MIXED" reference-http.bin "reference http" || REF_FAILED="$REF_FAILED http"
             fi
-            fetch_mb socks 10808 reference-socks-warm.bin "reference socks warm" || REF_FAILED="$REF_FAILED socks(warm)"
+            fetch_mb socks "$P_SOCKS" reference-socks-warm.bin "reference socks warm" || REF_FAILED="$REF_FAILED socks(warm)"
             sample_process "reference done" "$LANE_PID"
             if [ -n "$REF_FAILED" ]; then
               echo "::warning::the console client's legs failed:$REF_FAILED"
