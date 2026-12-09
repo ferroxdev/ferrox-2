@@ -308,7 +308,7 @@ fn read_secret(flag: &str, path: &str) -> String {
             "--{flag} wants at most 64 KiB; nothing was started."
         ));
     }
-    text.trim_end_matches(|c| c == '\r' || c == '\n').to_owned()
+    text.trim_end_matches(['\r', '\n']).to_owned()
 }
 
 /// A secret is named once, either inline or in a file; naming it twice is refused.
