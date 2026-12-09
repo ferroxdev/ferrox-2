@@ -5,12 +5,20 @@ plugins {
 }
 
 val androidKeystoreFile = providers.environmentVariable("ANDROID_KEYSTORE_FILE").orNull
+val allowDebugSigning = providers.environmentVariable("FERROX_ANDROID_DEBUG_SIGNING")
+    .orNull
+    ?.lowercase()
+    ?.let { it == "1" || it == "true" || it == "yes" || it == "on" }
+    ?: false
 val releaseRequested = gradle.startParameter.taskNames.any { task ->
     val name = task.substringAfter(':').lowercase()
     name.contains("release") || name == "build" || name == "assemble" || name == "bundle"
 }
-if (releaseRequested && androidKeystoreFile.isNullOrBlank()) {
-    throw GradleException("ANDROID_KEYSTORE_FILE is required to sign a release APK; refusing the debug key")
+if (releaseRequested && androidKeystoreFile.isNullOrBlank() && !allowDebugSigning) {
+    throw GradleException(
+        "ANDROID_KEYSTORE_FILE is required to sign a release APK; set it, or set " +
+            "FERROX_ANDROID_DEBUG_SIGNING=1 to sign this build with the debug key",
+    )
 }
 
 android {
@@ -50,7 +58,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (androidKeystoreFile.isNullOrBlank()) {
+                signingConfigs.getByName("debug")
+            } else {
+                signingConfigs.getByName("release")
+            }
         }
     }
 

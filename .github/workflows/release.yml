@@ -286,6 +286,9 @@ jobs:
             umask 077
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "FERROX_ANDROID_DEBUG_SIGNING=1" >> "$GITHUB_ENV"
+            echo "::warning title=android signing::ANDROID_KEYSTORE_BASE64 is not set; the release APK will be signed with the debug key"
           fi
       - name: build the release APKs
         working-directory: vpn-client/android
