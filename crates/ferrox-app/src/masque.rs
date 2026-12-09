@@ -2852,6 +2852,7 @@ fn io(
     if stats_probe {
         let (rss_kb, hwm_kb) = quic::rss_kb();
         eprintln!("quicstats cli-start rss_kb={rss_kb} hwm_kb={hwm_kb}{}", quic::mem_parts());
+        eprintln!("quicstats cli-vma{}", quic::top_vmas(8));
     }
     let mut stats_at = Instant::now();
     let mut iter_ns = 0u128;

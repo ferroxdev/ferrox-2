@@ -1136,6 +1136,54 @@ pub(crate) fn mem_parts() -> String {
     String::new()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn top_vmas(n: usize) -> String {
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return String::new();
+    };
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut rss = 0u64;
+    for line in smaps.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let header = toks.first().is_some_and(|a| a.contains('-'))
+            && toks
+                .get(1)
+                .is_some_and(|p| p.len() == 4 && (p.starts_with('r') || p.starts_with('-')));
+        if header {
+            if let Some(path) = cur.take() {
+                if rss > 0 {
+                    rows.push((rss, path));
+                }
+            }
+            rss = 0;
+            if toks.get(5).is_some_and(|p| p.starts_with('/')) {
+                cur = Some(toks[5..].join(" "));
+            }
+        } else if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                rss = kb;
+            }
+        }
+    }
+    if let Some(path) = cur.take() {
+        if rss > 0 {
+            rows.push((rss, path));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = String::new();
+    for (kb, path) in rows.into_iter().take(n) {
+        out.push_str(&format!(" [{kb}KB {path}]"));
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn top_vmas(_n: usize) -> String {
+    String::new()
+}
+
 pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
     sock.retry_held();
     if sock.held.holding.load(Ordering::Relaxed) {
