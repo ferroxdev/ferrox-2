@@ -885,7 +885,7 @@ impl Pacer {
     pub(crate) fn new(rate_bps: u64) -> Self {
         Self {
             rate: rate_bps as f64,
-            tokens: 262_144.0.min(rate_bps as f64),
+            tokens: (262_144.0f64).min(rate_bps as f64),
             last: Instant::now(),
         }
     }

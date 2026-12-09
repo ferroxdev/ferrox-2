@@ -1494,14 +1494,12 @@ impl MeekHttp {
             let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
             let cookie_snapshot = self.cookie.as_ref().map(|(_, value)| value.clone());
             // Owned for the attempt (bounded by the sender's limit check) so a retry can restore the cipher while the identical bytes are resent.
-            let mut body_owned = Vec::new();
-            let mut body = match sender.as_mut() {
-                Some(sender) => {
-                    body_owned = sender.padded(body)?.to_vec();
-                    &body_owned[..]
-                }
-                None => body,
-            };
+            let mut owned: Option<Vec<u8>> = None;
+            let mut body = body;
+            if let Some(sender) = sender.as_mut() {
+                owned = Some(sender.padded(body)?.to_vec());
+                body = owned.as_deref().unwrap_or(&[]);
+            }
             let mut sink = CountingWriter {
                 inner: sink,
                 written: 0,
@@ -1533,9 +1531,8 @@ impl MeekHttp {
                                 if sender.rekey(new_cookie).is_err() {
                                     return Err(failure.message);
                                 }
-                                body = &[];
-                                body_owned = sender.padded(raw_body)?.to_vec();
-                                body = &body_owned;
+                                owned = Some(sender.padded(raw_body)?.to_vec());
+                                body = owned.as_deref().unwrap_or(&[]);
                             } else if let Some(snapshot) = cipher_snapshot
                                 && sender.restore(snapshot).is_err()
                             {
