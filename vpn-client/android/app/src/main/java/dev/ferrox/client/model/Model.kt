@@ -247,6 +247,7 @@ data class LaneSettings(
     @SerialName("warp_mode") val warpMode: String = "auto",
     @SerialName("chain_warp") val chainWarp: Boolean = false,
     @SerialName("udp_via") val udpVia: String = "",
+    @SerialName("psiphon_protocol") val psiphonProtocol: String = "",
 )
 
 @Serializable
@@ -395,6 +396,7 @@ data class ExitInfo(
     val ip: String = "",
     val countryCode: String = "",
     val warp: Boolean = false,
+    val latencyMs: Int = 0,
 )
 
 data class AppState(

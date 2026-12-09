@@ -228,6 +228,7 @@ private fun psiphonLane(
         if (udp) put("listen", "127.0.0.1:0")
         if (lane.region.isNotEmpty()) put("region", lane.region.uppercase())
         if (lane.kind == LaneKind.PSIPHON_CDN) put("protocolSelection", "cdn_fronting")
+        if (lane.psiphonProtocol.isNotEmpty()) put("protocolSelection", lane.psiphonProtocol)
         upstream?.let { put("upstreamProxy", it) }
     }
     return buildJsonObject {

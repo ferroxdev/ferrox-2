@@ -122,6 +122,7 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
                 label = { Text(t("tun_dns_hijack_address")) },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                enabled = tunHijack,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = {

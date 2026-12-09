@@ -358,7 +358,8 @@ fun HomeScreen(
                         Text(
                             t("exit") + " ${exit.ip}" +
                                 (if (exit.countryCode.isNotBlank()) " · ${exit.countryCode}" else "") +
-                                (if (exit.warp) " · WARP" else ""),
+                                (if (exit.warp) " · WARP" else "") +
+                                (if (exit.latencyMs > 0) " · ${exit.latencyMs} ms" else ""),
                         )
                     }
                 }
