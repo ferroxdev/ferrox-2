@@ -1278,6 +1278,34 @@ impl ShadowTlsOut {
                 ignore: None,
             }
         };
+        // One thread drives both directions over a poll, so the client leg never hands a request to
+        // a second thread and wakes it to write the reply.
+        #[cfg(unix)]
+        if state.version == Version::V3 && !state.io.has_mask() && !client.has_mask() {
+            if let (Ok(plain), Ok(sealed)) = (client.try_clone(), state.io.try_clone()) {
+                let prefix = std::mem::take(&mut state.prefix);
+                let spawned = std::thread::Builder::new()
+                    .name("ferrox-shadowtls-relay".to_owned())
+                    .spawn(move || {
+                        let _ = relay_framed(
+                            plain,
+                            sealed,
+                            keys.write,
+                            Some(keys.read),
+                            keys.ignore,
+                            prefix,
+                            &[],
+                        );
+                    });
+                if spawned.is_ok() {
+                    return;
+                }
+                eprintln!("shadowtls outbound: cannot spawn the relay thread");
+                let _ = state.io.shutdown(std::net::Shutdown::Both);
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
         let Some(raw_read) = state.io.try_clone().ok() else {
             eprintln!("shadowtls outbound: cannot duplicate the tunnel for the reader");
             return;
@@ -1444,6 +1472,7 @@ pub(crate) fn serve_inbound(
             let Ok(client) = stream else {
                 continue;
             };
+            let _ = client.set_nodelay(true);
             if active.load(Ordering::SeqCst) >= 1024 {
                 continue;
             }
@@ -2222,6 +2251,25 @@ fn serve_inner(
     };
     let first = leftover.unwrap_or_default();
     let _ = upstream.shutdown(std::net::Shutdown::Both);
+    #[cfg(unix)]
+    if version == Version::V3
+        && !client.has_mask()
+        && !detour.has_mask()
+        && read_hash.is_some()
+        && write_hash.is_some()
+    {
+        if let (Ok(plain), Ok(sealed)) = (detour.try_clone(), client.try_clone()) {
+            return relay_framed(
+                plain,
+                sealed,
+                write_hash.as_ref().expect("v3 names the write key").clone(),
+                Some(read_hash.as_ref().expect("v3 names the read key").clone()),
+                None,
+                Vec::new(),
+                &first,
+            );
+        }
+    }
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
@@ -2267,6 +2315,482 @@ fn serve_inner(
         let _ = detour.shutdown(std::net::Shutdown::Both);
     }
     Ok(())
+}
+
+/// The widest framed record the downlink window holds: the writer's own plaintext ceiling plus a
+/// header and a tag, so a peer cannot name a frame the window cannot buffer.
+#[cfg(unix)]
+const DOWN_CAP: usize = 5 + TAG + MAX_PLAIN;
+
+#[cfg(unix)]
+fn would_block(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+#[cfg(unix)]
+fn poll_ready(rows: &mut [libc::pollfd], timeout: libc::c_int) -> io::Result<bool> {
+    loop {
+        let count = libc::nfds_t::try_from(rows.len()).unwrap_or(libc::nfds_t::MAX);
+        let ready = unsafe { libc::poll(rows.as_mut_ptr(), count, timeout) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// What one relay step did: move bytes, or wait for the socket to be ready.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Leg {
+    Progress,
+    Wait,
+}
+
+/// One shadowtls v3 relay on a single thread: the plaintext socket and the framed tunnel are polled
+/// together, so a request is read, sealed and written and its reply is opened and written without a
+/// second thread — a round trip never changes threads, which is where the latency went.
+#[cfg(unix)]
+#[allow(clippy::struct_excessive_bools)]
+struct FramedRelay {
+    plain: Connection,
+    sealed: Connection,
+    encode: Hmac,
+    decode: Option<Hmac>,
+    ignore: Option<Hmac>,
+    up: Vec<u8>,
+    up_at: usize,
+    up_end: usize,
+    head: [u8; 5 + TAG],
+    head_at: usize,
+    body_at: usize,
+    body_end: usize,
+    up_busy: bool,
+    up_fin: bool,
+    sealed_write_closed: bool,
+    down: Vec<u8>,
+    down_at: usize,
+    down_end: usize,
+    down_fin: bool,
+    plain_write_closed: bool,
+    rec_start: usize,
+    rec_total: usize,
+    rec_at: usize,
+    rec_end: usize,
+    rec_active: bool,
+}
+
+#[cfg(unix)]
+impl FramedRelay {
+    fn new(
+        mut plain: Connection,
+        sealed: Connection,
+        encode: Hmac,
+        decode: Option<Hmac>,
+        ignore: Option<Hmac>,
+        down_seed: Vec<u8>,
+        to_plain_seed: &[u8],
+    ) -> io::Result<Self> {
+        let _ = plain.set_nodelay(true);
+        let _ = sealed.set_nodelay(true);
+        if !to_plain_seed.is_empty() {
+            plain.write_all(to_plain_seed)?;
+        }
+        sealed.set_nonblocking(true)?;
+        plain.set_nonblocking(true)?;
+        let mut down = vec![0u8; DOWN_CAP];
+        let seed = down_seed.len().min(DOWN_CAP);
+        down[..seed].copy_from_slice(&down_seed[..seed]);
+        Ok(Self {
+            plain,
+            sealed,
+            encode,
+            decode,
+            ignore,
+            up: vec![0u8; MAX_PLAIN],
+            up_at: 0,
+            up_end: 0,
+            head: [0u8; 5 + TAG],
+            head_at: 0,
+            body_at: 0,
+            body_end: 0,
+            up_busy: false,
+            up_fin: false,
+            sealed_write_closed: false,
+            down,
+            down_at: 0,
+            down_end: seed,
+            down_fin: false,
+            plain_write_closed: false,
+            rec_start: 0,
+            rec_total: 0,
+            rec_at: 0,
+            rec_end: 0,
+            rec_active: false,
+        })
+    }
+
+    fn run(mut self) -> io::Result<()> {
+        let stall = crate::budgets::relay_stall();
+        let mut quiet_since = Instant::now();
+        loop {
+            if self.drain()? {
+                quiet_since = Instant::now();
+            }
+            if self.finished() {
+                break;
+            }
+            let left = stall.saturating_sub(quiet_since.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let timeout = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+            if !self.wait(timeout)? {
+                break;
+            }
+            quiet_since = Instant::now();
+        }
+        let _ = self.sealed.shutdown(std::net::Shutdown::Both);
+        let _ = self.plain.shutdown(std::net::Shutdown::Both);
+        Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.sealed_write_closed && self.plain_write_closed
+    }
+
+    fn down_room(&self) -> bool {
+        self.down_end < self.down.len() || self.down_at > 0
+    }
+
+    /// Apply every step the sockets answer without waiting: read, seal, write the plaintext leg and
+    /// open, write the framed leg until both need a readiness wake. `true` when bytes or state moved.
+    fn drain(&mut self) -> io::Result<bool> {
+        let mut moved = false;
+        loop {
+            let mut advanced = false;
+            if self.rec_active {
+                if matches!(self.write_down()?, Leg::Progress) {
+                    advanced = true;
+                    moved = true;
+                }
+            }
+            if self.up_busy {
+                if matches!(self.write_up()?, Leg::Progress) {
+                    advanced = true;
+                    moved = true;
+                }
+            }
+            if !self.rec_active && !self.down_fin {
+                if matches!(self.open_down()?, Leg::Progress) {
+                    advanced = true;
+                    moved = true;
+                }
+            }
+            if !self.up_busy && self.up_at < self.up_end {
+                self.seal_up();
+                advanced = true;
+                moved = true;
+            }
+            if !self.up_busy && self.up_at == self.up_end && !self.up_fin {
+                if matches!(self.read_up()?, Leg::Progress) {
+                    advanced = true;
+                    moved = true;
+                }
+            }
+            if !self.rec_active && !self.down_fin && self.down_room() {
+                if matches!(self.read_down()?, Leg::Progress) {
+                    advanced = true;
+                    moved = true;
+                }
+            }
+            if self.up_fin
+                && !self.up_busy
+                && self.up_at == self.up_end
+                && !self.sealed_write_closed
+            {
+                let _ = self.sealed.shutdown(std::net::Shutdown::Write);
+                self.sealed_write_closed = true;
+                advanced = true;
+                moved = true;
+            }
+            if self.down_fin && !self.rec_active && !self.plain_write_closed {
+                let _ = self.plain.shutdown(std::net::Shutdown::Write);
+                self.plain_write_closed = true;
+                advanced = true;
+                moved = true;
+            }
+            if !advanced || self.finished() {
+                break;
+            }
+        }
+        Ok(moved)
+    }
+
+    fn wait(&mut self, timeout: libc::c_int) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut rows = [
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut count = 0usize;
+        if !self.up_fin && !self.up_busy && self.up_at == self.up_end {
+            rows[count] = libc::pollfd {
+                fd: self.plain.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+        }
+        if self.up_busy {
+            rows[count] = libc::pollfd {
+                fd: self.sealed.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            count += 1;
+        }
+        if !self.down_fin && !self.rec_active && self.down_room() {
+            rows[count] = libc::pollfd {
+                fd: self.sealed.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+        }
+        if self.rec_active {
+            rows[count] = libc::pollfd {
+                fd: self.plain.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        poll_ready(&mut rows[..count], timeout)
+    }
+
+    fn read_up(&mut self) -> io::Result<Leg> {
+        match self.plain.read(&mut self.up[..]) {
+            Ok(0) => {
+                self.up_fin = true;
+                Ok(Leg::Progress)
+            }
+            Ok(read) => {
+                self.up_at = 0;
+                self.up_end = read;
+                Ok(Leg::Progress)
+            }
+            Err(error) if would_block(&error) => Ok(Leg::Wait),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn seal_up(&mut self) {
+        let body = &self.up[self.up_at..self.up_end];
+        self.encode.update(body);
+        let sum = tag(&self.encode);
+        let body_len = TAG + body.len();
+        self.head[0] = 23;
+        self.head[1] = 3;
+        self.head[2] = 3;
+        self.head[3] = (body_len >> 8) as u8;
+        self.head[4] = (body_len & 0xff) as u8;
+        self.head[5..].copy_from_slice(&sum[..TAG]);
+        self.encode.update(&sum[..TAG]);
+        self.head_at = 0;
+        self.body_at = self.up_at;
+        self.body_end = self.up_end;
+        self.up_at = self.up_end;
+        self.up_busy = true;
+    }
+
+    fn write_up(&mut self) -> io::Result<Leg> {
+        let written = {
+            let head = &self.head[self.head_at..];
+            let body = &self.up[self.body_at..self.body_end];
+            let parts = [IoSlice::new(head), IoSlice::new(body)];
+            match self.sealed.write_vectored(&parts) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(written) => written,
+                Err(error) if would_block(&error) => return Ok(Leg::Wait),
+                Err(error) => return Err(error),
+            }
+        };
+        let head_remaining = self.head.len() - self.head_at;
+        if written < head_remaining {
+            self.head_at += written;
+        } else {
+            self.head_at = self.head.len();
+            self.body_at += written - head_remaining;
+        }
+        if self.head_at == self.head.len() && self.body_at == self.body_end {
+            self.up_busy = false;
+            if self.up_at == self.up_end {
+                self.up_at = 0;
+                self.up_end = 0;
+            }
+        }
+        Ok(Leg::Progress)
+    }
+
+    fn read_down(&mut self) -> io::Result<Leg> {
+        if self.down_at > 0 {
+            self.down.copy_within(self.down_at..self.down_end, 0);
+            self.down_end -= self.down_at;
+            self.down_at = 0;
+        }
+        if self.down_end == self.down.len() {
+            return Err(io::Error::other(
+                "shadowtls v3: record exceeds the relay window",
+            ));
+        }
+        match self.sealed.read(&mut self.down[self.down_end..]) {
+            Ok(0) => {
+                self.down_fin = true;
+                Ok(Leg::Progress)
+            }
+            Ok(read) => {
+                self.down_end += read;
+                Ok(Leg::Progress)
+            }
+            Err(error) if would_block(&error) => Ok(Leg::Wait),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_down(&mut self) -> io::Result<Leg> {
+        let at = self.down_at;
+        if self.down_end - at < 5 {
+            return Ok(Leg::Wait);
+        }
+        let length = usize::from(u16::from_be_bytes([self.down[at + 3], self.down[at + 4]]));
+        let total = 5 + length;
+        if total > DOWN_CAP {
+            return Err(io::Error::other(
+                "shadowtls v3: record exceeds the relay window",
+            ));
+        }
+        if self.down_end - at < total {
+            return Ok(Leg::Wait);
+        }
+        let tag_bytes = if length >= TAG {
+            [
+                self.down[at + 5],
+                self.down[at + 6],
+                self.down[at + 7],
+                self.down[at + 8],
+            ]
+        } else {
+            [0u8; TAG]
+        };
+        match self.down[at] {
+            21 => {
+                self.down_fin = true;
+                self.down_at = at + total;
+                Ok(Leg::Progress)
+            }
+            23 if length >= TAG && self.down[at + 1] == 3 && self.down[at + 2] == 3 => {
+                if let Some(ignore) = self.ignore.as_mut() {
+                    ignore.update(&self.down[at + 9..at + total]);
+                    if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &tag_bytes) {
+                        self.down_at = at + total;
+                        return Ok(Leg::Progress);
+                    }
+                }
+                self.ignore = None;
+                let Some(decode) = self.decode.as_mut() else {
+                    return Err(io::Error::other("shadowtls v3: no record key"));
+                };
+                decode.update(&self.down[at + 9..at + total]);
+                let sum = tag(decode);
+                if !crate::proxy::constant_time_eq(&sum[..TAG], &tag_bytes) {
+                    return Err(io::Error::other("shadowtls v3: application HMAC mismatch"));
+                }
+                decode.update(&sum[..TAG]);
+                self.rec_start = at;
+                self.rec_total = total;
+                self.rec_at = at + 9;
+                self.rec_end = at + total;
+                if self.rec_at == self.rec_end {
+                    self.down_at = at + total;
+                } else {
+                    self.rec_active = true;
+                }
+                Ok(Leg::Progress)
+            }
+            _ => Err(io::Error::other("shadowtls v3: unexpected record type")),
+        }
+    }
+
+    fn write_down(&mut self) -> io::Result<Leg> {
+        let at = self.rec_at;
+        let end = self.rec_end;
+        match self.plain.write(&self.down[at..end]) {
+            Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(written) => {
+                self.rec_at = at + written;
+                if self.rec_at == self.rec_end {
+                    self.down_at = self.rec_start + self.rec_total;
+                    self.rec_active = false;
+                }
+                Ok(Leg::Progress)
+            }
+            Err(error) if would_block(&error) => Ok(Leg::Wait),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn relay_framed(
+    plain: Connection,
+    sealed: Connection,
+    encode: Hmac,
+    decode: Option<Hmac>,
+    ignore: Option<Hmac>,
+    down_seed: Vec<u8>,
+    to_plain_seed: &[u8],
+) -> io::Result<()> {
+    FramedRelay::new(
+        plain,
+        sealed,
+        encode,
+        decode,
+        ignore,
+        down_seed,
+        to_plain_seed,
+    )?
+    .run()
 }
 
 #[cfg(test)]
@@ -3086,6 +3610,73 @@ mod tests {
             handshake_timeout(first).unwrap(),
             Some(DEFAULT_HANDSHAKE_TIMEOUT)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_poll_relay_seals_and_opens_both_ways() {
+        fn seal(hash: &mut Hmac, payload: &[u8]) -> Vec<u8> {
+            hash.update(payload);
+            let sum = tag(hash);
+            hash.update(&sum[..TAG]);
+            let mut out = vec![23, 3, 3];
+            let len = TAG + payload.len();
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            out.extend_from_slice(&sum[..TAG]);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn open(hash: &mut Hmac, frame: &[u8]) -> Vec<u8> {
+            let len = usize::from(u16::from_be_bytes([frame[3], frame[4]]));
+            let payload = frame[5 + TAG..5 + len].to_vec();
+            hash.update(&payload);
+            let sum = tag(hash);
+            assert_eq!(&sum[..TAG], &frame[5..9], "record tag");
+            hash.update(&sum[..TAG]);
+            payload
+        }
+        let (mut app, relay_plain) = tcp_pair();
+        let (mut wire, relay_sealed) = tcp_pair();
+        let _ = wire.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = app.set_read_timeout(Some(Duration::from_secs(10)));
+        let password = "secret";
+        let random = [7u8; 32];
+        let mut seal_key = context(password);
+        seal_key.update(&random);
+        seal_key.update(b"C");
+        let mut open_key = context(password);
+        open_key.update(&random);
+        open_key.update(b"S");
+        let relay = std::thread::spawn(move || {
+            relay_framed(
+                relay_plain,
+                relay_sealed,
+                seal_key,
+                Some(open_key),
+                None,
+                Vec::new(),
+                &[],
+            )
+            .unwrap();
+        });
+        let mut peer_read = context(password);
+        peer_read.update(&random);
+        peer_read.update(b"C");
+        let mut peer_write = context(password);
+        peer_write.update(&random);
+        peer_write.update(b"S");
+        app.write_all(b"ping").unwrap();
+        app.flush().unwrap();
+        let frame = read_frame(&mut wire).unwrap();
+        assert_eq!(open(&mut peer_read, &frame), b"ping");
+        wire.write_all(&seal(&mut peer_write, b"pong")).unwrap();
+        wire.flush().unwrap();
+        let mut reply = [0u8; 4];
+        app.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+        drop(app);
+        drop(wire);
+        relay.join().unwrap();
     }
 }
 
