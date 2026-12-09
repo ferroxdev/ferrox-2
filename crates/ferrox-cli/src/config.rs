@@ -961,21 +961,23 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
             for (source, target) in [
                 ("mtu", "mtu"),
                 ("tti", "tti"),
-                ("uplinkcapacity", "uplinkCapacity"),
-                ("downlinkcapacity", "downlinkCapacity"),
-                ("congestion", "congestion"),
-                ("readbuffersize", "readBufferSize"),
-                ("writebuffersize", "writeBufferSize"),
+                ("uplinkCapacity", "uplinkCapacity"),
+                ("downlinkCapacity", "downlinkCapacity"),
+                ("readBufferSize", "readBufferSize"),
+                ("writeBufferSize", "writeBufferSize"),
             ] {
                 if let Ok(value) = get(source).parse::<u64>() {
                     settings.insert(target.to_owned(), json!(value));
                 }
             }
+            if let Ok(value) = get("congestion").parse::<bool>() {
+                settings.insert("congestion".to_owned(), json!(value));
+            }
             stream.insert("kcpSettings".to_owned(), Value::Object(settings));
         }
         "quic" => {
             let security = {
-                let value = get("quicsecurity");
+                let value = get("quicSecurity");
                 if value.is_empty() {
                     if host_header.is_empty() {
                         "none".to_owned()
@@ -1087,10 +1089,16 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
                 );
             }
             if !get("cs").is_empty() {
-                tls.insert("cipherSuites".to_owned(), json!(get("cs")));
+                tls.insert(
+                    "cipherSuites".to_owned(),
+                    json!(get("cs").split(',').collect::<Vec<_>>()),
+                );
             }
             if !get("cp").is_empty() {
-                tls.insert("curvePreferences".to_owned(), json!(get("cp")));
+                tls.insert(
+                    "curvePreferences".to_owned(),
+                    json!(get("cp").split(',').collect::<Vec<_>>()),
+                );
             }
             if matches!(
                 get("esr").to_lowercase().as_str(),
