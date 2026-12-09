@@ -221,12 +221,12 @@ fn checksum_accumulate(data: &[u8], adding: bool, accumulator: &mut i32) {
     if adding {
         for word in words {
             let word = u32::from_be_bytes(*word);
-            *accumulator -= (word >> 16) as i32 + (word & 0xffff) as i32;
+            *accumulator -= (word >> 16).cast_signed() + (word & 0xffff).cast_signed();
         }
     } else {
         for word in words {
             let word = u32::from_be_bytes(*word);
-            *accumulator += (word >> 16) as i32 + (word & 0xffff) as i32;
+            *accumulator += (word >> 16).cast_signed() + (word & 0xffff).cast_signed();
         }
     }
 }
