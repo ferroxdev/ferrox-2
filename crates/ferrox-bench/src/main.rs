@@ -61,6 +61,7 @@ fn iters_for(n: usize) -> u64 {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     declared: String,
     config: Option<String>,
@@ -86,6 +87,8 @@ struct Args {
     comparator_baseline: Option<String>,
     cpu_vendor: String,
     allow_single_engine: bool,
+    /// The reference runs no server of its own, so the memory row prices peak PSS.
+    reference_client_only: bool,
 }
 
 const DEFAULT_REPEATS: usize = 3;
@@ -188,6 +191,7 @@ fn parse_args() -> Args {
     let mut comparator_baseline = None;
     let mut cpu_vendor = String::from("any");
     let mut allow_single_engine = false;
+    let mut reference_client_only = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--reference" => declared = flag_value(&mut args, "--reference"),
@@ -278,6 +282,7 @@ fn parse_args() -> Args {
             }
             "--cpu-vendor" => cpu_vendor = flag_value(&mut args, "--cpu-vendor"),
             "--allow-single-engine" => allow_single_engine = true,
+            "--reference-client-only" => reference_client_only = true,
             "--server-pid" => {
                 server_pid = Some(
                     flag_value(&mut args, "--server-pid")
@@ -330,6 +335,7 @@ fn parse_args() -> Args {
         comparator_baseline,
         cpu_vendor,
         allow_single_engine,
+        reference_client_only,
     }
 }
 
@@ -879,6 +885,7 @@ fn gate5_section(args: &Args) -> Result<Gate5, String> {
         Path::new(&args.output_dir),
         !args.no_ceiling,
         args.allow_single_engine,
+        args.reference_client_only,
     )
     .map_err(|e| e.to_string())?;
     let report = comparison.report_with_baseline(baseline.as_ref());

@@ -829,6 +829,11 @@ while read -r id traffic connections iterations payload duration_ms; do
       continue
     }
     client_args=(--outbound-config "$(cat "$celldir/client.json")")
+    # A reference that cannot serve this cell has no co-resident twin, so the memory row prices
+    # each client's own charge instead of charging ferrox for the binary its server shares.
+    if matrix_engine_skip_reason "$reference_engine" "$id" server >/dev/null; then
+      client_args+=(--reference-client-only)
+    fi
     reference_seen=0
     reference_skipped=""
     for have in ${cell_engines[@]+"${cell_engines[@]}"}; do

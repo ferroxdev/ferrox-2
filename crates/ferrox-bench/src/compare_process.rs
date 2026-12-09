@@ -267,6 +267,9 @@ pub struct Comparison {
     pub failures: Vec<(String, String)>,
     pub skipped: Vec<(String, String)>,
     pub machine: String,
+    /// Whether the reference runs no server of its own: a candidate that serves itself then maps
+    /// its binary twice, and peak RSS would charge the client for code pages its server shares.
+    pub reference_client_only: bool,
 }
 
 /// Whether every matched repeat moves bytes and spans enough cpu for a per-GiB ratio to resolve
@@ -533,6 +536,40 @@ impl Comparison {
             .collect()
     }
 
+    /// The memory row's metric and cells: where the reference serves nothing it cannot share the
+    /// candidate's binary, so peak RSS would charge the client for code its own server maps too.
+    fn memory_cells(
+        &self,
+        candidate: &str,
+        reference: &str,
+    ) -> (&'static str, Vec<Cell>, Vec<Cell>) {
+        if self.reference_client_only
+            && let (Some(candidate_pss), Some(reference_pss)) =
+                (self.pss_cells(candidate), self.pss_cells(reference))
+        {
+            return ("peak pss", candidate_pss, reference_pss);
+        }
+        (
+            "peak rss",
+            self.rss_cells(candidate),
+            self.rss_cells(reference),
+        )
+    }
+
+    /// Peak PSS one per repeat, or nothing when any repeat lacks it: a paired ratio over runs that
+    /// did not all report compares different runs.
+    fn pss_cells(&self, engine: &str) -> Option<Vec<Cell>> {
+        self.runs(engine)
+            .iter()
+            .map(|run| {
+                run.pss_mib().map(|value| Cell {
+                    run_index: run.repeat,
+                    value,
+                })
+            })
+            .collect()
+    }
+
     /// Median round-trip microseconds, one per repeat, or nothing when any repeat lacks them.
     fn latency_cells(&self, engine: &str) -> Vec<Cell> {
         let runs = self.runs(engine);
@@ -717,6 +754,8 @@ impl Comparison {
                 let latency = self.latency_cells(candidate).len() == self.runs(candidate).len()
                     && self.latency_cells(reference).len() == self.runs(reference).len()
                     && !self.runs(candidate).is_empty();
+                let (memory, memory_candidate, memory_reference) =
+                    self.memory_cells(candidate, reference);
                 let mut specs = vec![
                     (
                         format!("throughput ({candidate} vs {reference})"),
@@ -742,13 +781,13 @@ impl Comparison {
                     ),
                     (
                         format!(
-                            "peak rss ({candidate} vs {reference}, {:.0}% tolerance)",
+                            "{memory} ({candidate} vs {reference}, {:.0}% tolerance)",
                             stats::RSS_TOLERANCE * 100.0
                         ),
                         Direction::Lower,
                         stats::bootstrap_ci(&stats::paired_ratios(
-                            &self.rss_cells(candidate),
-                            &self.rss_cells(reference),
+                            &memory_candidate,
+                            &memory_reference,
                             Direction::Lower,
                         )),
                         true,
@@ -1373,7 +1412,7 @@ impl Comparison {
              A per-GiB row gates only over runs that price one: one tick of the sampler is {} ms, \
              so a rate the {:.0}% tolerance can resolve takes {} ms of cpu, and a shorter span \
              measures the tick instead of the engine. Such a row reports with that reason while \
-             the throughput and peak rss rows — same repeats, no per-GiB unit — still decide the \
+             the throughput and memory rows — same repeats, no per-GiB unit — still decide the \
              job, so an unpriced row never hides a missing engine.\n\
              Where another engine ran beside the reference, the engine under test also \
              carries one `throughput (engine vs comparator)` row per peer, and those rows \
@@ -1603,6 +1642,7 @@ pub fn run(
     out_dir: &Path,
     measure_ceiling: bool,
     single_engine: bool,
+    reference_client_only: bool,
 ) -> Result<Comparison, Error> {
     if engines.is_empty() {
         return Err(Error::Invalid(
@@ -1742,6 +1782,7 @@ pub fn run(
         failures,
         skipped,
         machine: machine_description(),
+        reference_client_only,
     })
 }
 
@@ -2487,6 +2528,7 @@ mod tests {
             Path::new("/tmp/x"),
             false,
             false,
+            false,
         )
         .expect_err("one engine is not a comparison");
         assert!(err.to_string().contains("at least two engines"));
@@ -2571,6 +2613,83 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// Three repeats with a distance between peak RSS and peak PSS, the shape a candidate that
+    /// serves from the same binary has: the pair the kernel splits across both mappings.
+    fn synth_shared_engine(engine: &'static str, runs: [(u64, u64, u64, u64); 3]) -> EngineRuns {
+        EngineRuns {
+            engine,
+            dialect: parity::Dialect::Xray,
+            runs: runs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mibs, cpu_millis, rss_kib, pss_kib))| {
+                    let mut run = synth_run(mibs, cpu_millis, rss_kib);
+                    run.repeat = i + 1;
+                    run.outcome.peak_pss_kib = Some(pss_kib);
+                    run
+                })
+                .collect(),
+        }
+    }
+
+    /// A reference that runs no server of its own cannot share the candidate's binary, so the
+    /// same numbers fail on peak RSS (the client is charged for code its server also maps) and
+    /// pass on peak PSS (each process's own charge).
+    #[test]
+    fn a_client_only_reference_prices_its_own_peak_pss() {
+        let comparison = |client_only: bool| Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![
+                synth_shared_engine(
+                    "aether",
+                    [
+                        (100, 6000, 21_400, 18_000),
+                        (101, 6100, 21_500, 18_050),
+                        (102, 6200, 21_600, 18_100),
+                    ],
+                ),
+                synth_shared_engine(
+                    "ferrox",
+                    [
+                        (100, 6000, 31_000, 18_200),
+                        (101, 6100, 31_100, 18_250),
+                        (102, 6200, 31_200, 18_300),
+                    ],
+                ),
+            ],
+            ceilings_mib_s: Vec::new(),
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+            reference_client_only: client_only,
+        };
+        let pss = comparison(true).gate();
+        assert!(
+            pss.passed,
+            "peak PSS is each process's own charge: {:?}",
+            pss.lines
+        );
+        assert!(
+            pss.lines.iter().any(|line| line.starts_with("peak pss")),
+            "the row names the metric it priced: {:?}",
+            pss.lines
+        );
+        let rss = comparison(false).gate();
+        assert!(
+            !rss.passed,
+            "peak RSS charges the client for its server's share of one binary: {:?}",
+            rss.lines
+        );
+        assert!(
+            rss.lines.iter().any(|line| line.starts_with("peak rss")),
+            "{:?}",
+            rss.lines
+        );
     }
 
     /// Three repeats whose runs cross a fraction of a mebibyte, the shape of a setup scenario:
@@ -2958,6 +3077,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -2989,6 +3109,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3035,6 +3156,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3067,6 +3189,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3105,6 +3228,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3151,6 +3275,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3192,6 +3317,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         assert!(
             !comparison.gate().passed,
@@ -3221,6 +3347,7 @@ mod tests {
             skipped: vec![("ferrox".to_owned(), "no binary".to_owned())],
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(!gate.passed, "the engine under test never ran");
@@ -3256,6 +3383,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3296,6 +3424,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3343,6 +3472,7 @@ mod tests {
                 skipped: Vec::new(),
                 ceiling_failures: Vec::new(),
                 machine: "test".into(),
+                reference_client_only: false,
             };
             assert!(
                 !comparison.gate().passed,
@@ -3394,6 +3524,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let gate = comparison.gate();
         assert!(
@@ -3425,6 +3556,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let text = comparison
             .comparison_json("vless-raw-down-1")
@@ -3535,6 +3667,7 @@ mod tests {
                 "hysteria is not a carrier sing-box has at its pin".to_owned(),
             )],
             machine: "test".into(),
+            reference_client_only: false,
         };
         let report = comparison.report();
         assert!(
@@ -3579,6 +3712,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         }
     }
 
@@ -3671,6 +3805,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let cpu = gated_row(&comparison, "cpu per GiB");
         assert!(
@@ -3705,6 +3840,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let cpu = gated_row(&comparison, "cpu per GiB");
         assert!(
@@ -3742,6 +3878,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         };
         let round = comparison
             .rows()
@@ -3787,6 +3924,7 @@ mod tests {
             skipped: Vec::new(),
             ceiling_failures: Vec::new(),
             machine: "test".into(),
+            reference_client_only: false,
         }
     }
 
@@ -4174,6 +4312,7 @@ mod tests {
             &workload(),
             0,
             Path::new("/tmp/x"),
+            false,
             false,
             false,
         )
