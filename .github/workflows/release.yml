@@ -262,6 +262,7 @@ jobs:
           fi
           yes | "$sdkmanager" --licenses >/dev/null || true
           "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -282,14 +283,13 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            umask 077
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
-          else
-            echo "FERROX_ANDROID_DEBUG_SIGNING=1" >> "$GITHUB_ENV"
-            echo "::warning title=android signing::ANDROID_KEYSTORE_BASE64 is not set; the release APK will be signed with the debug key"
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error title=android signing::ANDROID_KEYSTORE_BASE64 is not set; refusing to publish an uninstallable APK"
+            exit 1
           fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
       - name: build the release APKs
         working-directory: vpn-client/android
         env:
@@ -297,6 +297,15 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: verify the signed APKs
+        shell: bash
+        working-directory: vpn-client/android
+        run: |
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for apk in app/build/outputs/apk/release/app-*-release.apk; do
+            "$tools/apksigner" verify --verbose --print-certs "$apk"
+            "$tools/zipalign" -c -p 4 "$apk"
+          done
       - name: name the APKs for the release
         shell: bash
         env:
