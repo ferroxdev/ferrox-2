@@ -11,6 +11,7 @@ pub enum Action {
     Down,
     Status,
     Ports,
+    Exit,
     Tun,
     Login,
     Logout,
@@ -424,6 +425,10 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "ports" => {
                 command(&mut options, Action::Ports, &mut command_seen);
+                index += 1;
+            }
+            "exit" => {
+                command(&mut options, Action::Exit, &mut command_seen);
                 index += 1;
             }
             "tun" => {
@@ -1221,6 +1226,7 @@ commands
   serve      start the lane in this terminal, until Ctrl-C
   down       stop the lane and clear the system proxy it set (--all: every lane)
   status     show the lane (--instance NAME for one of several), then its exit
+  exit       print the exit ip, country, WARP and latency through the running front
   ports      print the port map and the settings to type
   tun        the TUN engines and what each one needs
   version    print the release binary's version

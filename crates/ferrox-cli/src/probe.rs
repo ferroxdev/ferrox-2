@@ -23,7 +23,6 @@ fn candidates() -> Vec<PathBuf> {
         vec![
             PathBuf::from("/usr/bin/curl"),
             PathBuf::from("/usr/local/bin/curl"),
-            PathBuf::from("curl"),
         ]
     }
 }
@@ -44,16 +43,15 @@ fn curl_command(binary: &std::path::Path, args: &[String], timeout: u64) -> Comm
     command
 }
 
-/// The first curl candidate that exists: absolute locations only on Windows, where a bare name would search the working directory.
+/// The first curl candidate that exists; every path is absolute, so `PATH`
+/// cannot substitute a different binary.
 pub(crate) fn curl_binary() -> Option<PathBuf> {
-    candidates()
-        .into_iter()
-        .find(|binary| !binary.is_absolute() || binary.is_file())
+    candidates().into_iter().find(|binary| binary.is_file())
 }
 
 fn curl(args: &[String], timeout: u64) -> String {
     for binary in candidates() {
-        if binary.is_absolute() && !binary.exists() {
+        if !binary.exists() {
             continue;
         }
         let output = curl_command(&binary, args, timeout).output();
@@ -115,6 +113,26 @@ pub fn carries_trace(answer: &str) -> bool {
     answer
         .lines()
         .any(|line| line.starts_with("ip=") || line.starts_with("loc="))
+}
+
+/// The exit summary a `status`/`exit` prints: ip, country, WARP and the measured round-trip.
+pub fn exit_summary(answer: &str, latency_ms: u128) -> String {
+    let (mut ip, mut loc, mut warp) = ("", "", "");
+    for line in answer.lines() {
+        if let Some(value) = line.strip_prefix("ip=") {
+            ip = value.trim();
+        } else if let Some(value) = line.strip_prefix("loc=") {
+            loc = value.trim();
+        } else if let Some(value) = line.strip_prefix("warp=") {
+            warp = value.trim();
+        }
+    }
+    let loc = loc.to_uppercase();
+    if warp.is_empty() {
+        format!("ip={ip} loc={loc} latency_ms={latency_ms}")
+    } else {
+        format!("ip={ip} loc={loc} warp={warp} latency_ms={latency_ms}")
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +210,22 @@ mod tests {
         assert_eq!(
             exit_line("ip=203.0.113.7\nloc=nl\n"),
             "ip=203.0.113.7 loc=nl"
+        );
+    }
+
+    #[test]
+    fn an_exit_summary_carries_ip_loc_warp_and_latency() {
+        assert_eq!(
+            exit_summary("fl=1\nip=192.0.2.1\nloc=nl\nwarp=on\n", 42),
+            "ip=192.0.2.1 loc=NL warp=on latency_ms=42"
+        );
+    }
+
+    #[test]
+    fn an_exit_summary_omits_an_absent_warp_line() {
+        assert_eq!(
+            exit_summary("ip=192.0.2.1\nloc=de\n", 7),
+            "ip=192.0.2.1 loc=DE latency_ms=7"
         );
     }
 }

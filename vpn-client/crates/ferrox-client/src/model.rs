@@ -230,6 +230,7 @@ impl RoutingRule {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DnsSettings {
     #[serde(default)]
     pub servers: Vec<String>,
@@ -243,10 +244,18 @@ pub struct DnsSettings {
     pub cache: bool,
     #[serde(default)]
     pub split: bool,
+    #[serde(default)]
+    pub tun_dns_hijack: bool,
+    #[serde(default = "hijack_address_default")]
+    pub tun_dns_hijack_address: String,
 }
 
 fn cache_default() -> bool {
     true
+}
+
+fn hijack_address_default() -> String {
+    "1.1.1.1".to_owned()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +403,7 @@ pub struct LaneSettings {
     pub warp_mode: String,
     pub chain_warp: bool,
     pub udp_via: String,
+    pub psiphon_protocol: String,
 }
 
 impl Default for LaneSettings {
@@ -406,6 +416,7 @@ impl Default for LaneSettings {
             warp_mode: "auto".to_owned(),
             chain_warp: false,
             udp_via: String::new(),
+            psiphon_protocol: String::new(),
         }
     }
 }
@@ -534,6 +545,8 @@ impl Default for Settings {
                 fake_dns: false,
                 cache: true,
                 split: false,
+                tun_dns_hijack: false,
+                tun_dns_hijack_address: "1.1.1.1".to_owned(),
             },
             lane: LaneSettings::default(),
             selected_profile: None,

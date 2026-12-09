@@ -124,6 +124,7 @@ pub enum Event {
         ip: String,
         country: String,
         warp: bool,
+        latency_ms: u32,
     },
     Shutdown,
 }

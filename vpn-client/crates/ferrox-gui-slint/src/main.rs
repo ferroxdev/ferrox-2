@@ -808,6 +808,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             fake_dns: form.fake_dns,
             cache: form.cache,
             split: form.split,
+            tun_dns_hijack: form.tun_hijack,
+            tun_dns_hijack_address: form.tun_hijack_address.to_string(),
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
@@ -1065,7 +1067,12 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
                 &state.toast_seq,
             );
         }
-        Event::ExitInfo { ip, country, warp } => {
+        Event::ExitInfo {
+            ip,
+            country,
+            warp,
+            latency_ms,
+        } => {
             let mut label = ip.clone();
             if !country.is_empty() {
                 label.push_str(" · ");
@@ -1074,6 +1081,9 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
             if warp {
                 label.push_str(" · WARP");
             }
+            label.push_str(" · ");
+            label.push_str(&latency_ms.to_string());
+            label.push_str(" ms");
             ui.set_exit_info(label.into());
         }
         Event::Error(message) => {
@@ -1263,6 +1273,7 @@ fn lane_from_ui(ui: &AppWindow) -> LaneSettings {
         udp_via: ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"]
             [usize::try_from(ui.get_lane_udp_index()).unwrap_or(0).min(5)]
         .to_owned(),
+        psiphon_protocol: ui.get_lane_psiphon_protocol().to_string(),
     }
 }
 
@@ -1303,12 +1314,15 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_lane_warp_mode_index(lane_warp_mode_index(&settings.lane.warp_mode));
     ui.set_lane_chain_warp(settings.lane.chain_warp);
     ui.set_lane_udp_index(lane_udp_index(&settings.lane.udp_via));
+    ui.set_lane_psiphon_protocol(settings.lane.psiphon_protocol.clone().into());
     ui.set_dns_servers(settings.dns.servers.join(", ").into());
     ui.set_dns_doh(settings.dns.doh_servers.join(", ").into());
     ui.set_dns_dot(settings.dns.dot_servers.join(", ").into());
     ui.set_dns_fake(settings.dns.fake_dns);
     ui.set_dns_cache(settings.dns.cache);
     ui.set_dns_split(settings.dns.split);
+    ui.set_dns_tun_hijack(settings.dns.tun_dns_hijack);
+    ui.set_dns_tun_hijack_address(settings.dns.tun_dns_hijack_address.clone().into());
     let rows: Vec<RouteRow> = settings
         .routing
         .iter()

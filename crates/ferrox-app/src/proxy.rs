@@ -12161,6 +12161,22 @@ fn resolve_name_all_watching(
         })?;
         remember_lookup(host, port, &addrs)
     };
+    // No installed resolver is the bare system answer a hijacked network poisons; prefer a bootstrap global, else keep it.
+    if crate::proxy::is_public_hostname(host)
+        && !addrs
+            .iter()
+            .any(|addr| crate::proxy::is_global_ip(addr.ip()))
+        && let Some((ips, _)) = crate::dnsapp::Resolver::bootstrap_lookup(host)
+    {
+        let global: Vec<SocketAddr> = ips
+            .into_iter()
+            .filter(|ip| crate::proxy::is_global_ip(*ip))
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        if !global.is_empty() {
+            return Some(Arc::from(global));
+        }
+    }
     Some(addrs)
 }
 
