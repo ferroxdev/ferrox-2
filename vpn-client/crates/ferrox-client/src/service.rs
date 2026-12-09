@@ -29,6 +29,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 2000;
+/// A literal Cloudflare edge for the trace, so a hijacked resolver cannot answer with a private address.
+const TRACE_IP: [u8; 4] = [104, 16, 132, 229];
 const TICK: Duration = Duration::from_millis(500);
 const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
@@ -1712,9 +1714,9 @@ fn fetch_exit(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let host = "www.cloudflare.com";
-    let mut request = vec![5u8, 1, 0, 3, u8::try_from(host.len()).unwrap_or(0)];
-    request.extend_from_slice(host.as_bytes());
+    // A literal target beside the Host name keeps a hijacked resolver from faking this check.
+    let mut request = vec![5u8, 1, 0, 1];
+    request.extend_from_slice(&TRACE_IP);
     request.extend_from_slice(&80u16.to_be_bytes());
     stream
         .write_all(&request)

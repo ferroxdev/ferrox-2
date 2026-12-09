@@ -1675,11 +1675,13 @@ class FerroxClient(context: Context) {
             val method = ByteArray(2)
             input.readFully(method)
             if (method[1].toInt() != 0) throw IOException("the front refused authentication")
-            val host = "www.cloudflare.com"
-            val name = host.toByteArray(Charsets.US_ASCII)
+            // Dial the trace by literal address and keep the name in the Host
+            // header, so a hijacked resolver cannot make a working lane read
+            // as dead.
+            val traceIp = byteArrayOf(104, 16, 132.toByte(), 229.toByte())
             val connect = ByteArrayOutputStream()
-            connect.write(byteArrayOf(5, 1, 0, 3, name.size.toByte()))
-            connect.write(name)
+            connect.write(byteArrayOf(5, 1, 0, 1))
+            connect.write(traceIp)
             connect.write(byteArrayOf(0, 80))
             out.write(connect.toByteArray())
             out.flush()

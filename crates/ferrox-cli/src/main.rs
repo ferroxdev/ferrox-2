@@ -777,8 +777,14 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
             );
             return Flow::Skip;
         }
+        if probe::front_listening(&host, port) {
+            println!(
+                "the {front} front is listening on {port}, but its trace target was blocked; the lane is left running and its exit is unverified."
+            );
+            return Flow::Carry;
+        }
         println!(
-            "NOT CONNECTED: the {front} front is listening on {port}, but no flow got through it."
+            "NOT CONNECTED: the {front} front is not listening on {port}, so no flow got through it."
         );
         diagnose(options, paths);
         return Flow::Fail;

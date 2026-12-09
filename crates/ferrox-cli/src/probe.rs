@@ -1,6 +1,7 @@
 //! One trace through a front proves a lane carries bytes. The probe is curl on
 //! every platform: Windows ships it, and the two proxy spellings are the same.
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -67,31 +68,68 @@ fn curl(args: &[String], timeout: u64) -> String {
     String::new()
 }
 
-fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
+const TRACE_HOST: &str = "www.cloudflare.com";
+const TRACE_IP: &str = "104.16.132.229";
+const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+
+fn proxy_args(
+    front: &str,
+    host: &str,
+    port: u16,
+    url: &str,
+    connect_to: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["-s".to_owned()];
     if front == "socks" {
-        args.push("--socks5-hostname".to_owned());
+        args.push(
+            if connect_to.is_some() {
+                "--socks5"
+            } else {
+                "--socks5-hostname"
+            }
+            .to_owned(),
+        );
         args.push(format!("{host}:{port}"));
     } else {
         args.push("-x".to_owned());
         args.push(format!("http://{host}:{port}"));
     }
+    if let Some(target) = connect_to {
+        args.push("--connect-to".to_owned());
+        args.push(format!("{TRACE_HOST}:443:{target}:443"));
+    }
     args.push(url.to_owned());
-    curl(&args, timeout)
+    args
+}
+
+fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
+    curl(&proxy_args(front, host, port, url, None), timeout)
+}
+
+/// A trace whose connection target is a literal address: a network that answers
+/// a private or loopback address for the trace name cannot fake this probe.
+fn through_proxy_at(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
+    curl(&proxy_args(front, host, port, url, Some(TRACE_IP)), timeout)
 }
 
 pub fn probe_front(front: &str, host: &str, port: u16, timeout: u64) -> String {
-    through_proxy(
-        front,
-        host,
-        port,
-        "https://www.cloudflare.com/cdn-cgi/trace",
-        timeout,
-    )
+    through_proxy_at(front, host, port, TRACE_URL, timeout)
 }
 
 pub fn probe_plain(front: &str, host: &str, port: u16, timeout: u64) -> String {
     through_proxy(front, host, port, "http://example.com/", timeout)
+}
+
+/// Whether the local front accepts a connection, which separates a dead front
+/// from a live one whose trace target the network blocks.
+pub fn front_listening(host: &str, port: u16) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(addresses) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addresses.into_iter().any(|address| {
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3)).is_ok()
+    })
 }
 
 pub fn exit_line(answer: &str) -> String {
@@ -227,5 +265,24 @@ mod tests {
             exit_summary("ip=192.0.2.1\nloc=de\n", 7),
             "ip=192.0.2.1 loc=DE latency_ms=7"
         );
+    }
+
+    #[test]
+    fn a_trace_dials_a_literal_address_instead_of_the_name() {
+        let args = proxy_args("socks", "127.0.0.1", 1080, TRACE_URL, Some(TRACE_IP));
+        assert!(args.iter().any(|arg| arg == "--socks5"));
+        assert!(!args.iter().any(|arg| arg == "--socks5-hostname"));
+        let target = format!("{TRACE_HOST}:443:{TRACE_IP}:443");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--connect-to", target.as_str()])
+        );
+    }
+
+    #[test]
+    fn a_plain_probe_still_lets_the_front_resolve() {
+        let args = proxy_args("socks", "127.0.0.1", 1080, "http://example.com/", None);
+        assert!(args.iter().any(|arg| arg == "--socks5-hostname"));
+        assert!(!args.iter().any(|arg| arg == "--connect-to"));
     }
 }
