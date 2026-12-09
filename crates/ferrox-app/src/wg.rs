@@ -2644,7 +2644,7 @@ fn deliver_data(
             && let Some(lane) = table.get(&port)
         {
             let packet = wg_stack::LanePacket {
-                bytes: inner,
+                bytes: bytes::Bytes::from(inner),
                 at,
                 recycle: recycle.filter(|_| at != 0).cloned(),
             };
@@ -2656,7 +2656,7 @@ fn deliver_data(
     }
     let _ = to_stack.send(Packet {
         peer: peers[index].config.public,
-        bytes: inner,
+        bytes: bytes::Bytes::from(inner),
         at,
     });
 }
@@ -4274,7 +4274,7 @@ mod tests {
                         .get(&datagram.source_port)
                         .expect("the exchange reserved a route")
                         .send(wg_stack::LanePacket {
-                            bytes: inner,
+                            bytes: bytes::Bytes::from(inner),
                             at: 0,
                             recycle: None,
                         })

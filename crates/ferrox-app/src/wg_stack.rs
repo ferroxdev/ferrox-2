@@ -136,7 +136,7 @@ static NEXT_FRAGMENT_ID: AtomicU32 = AtomicU32::new(1);
 /// One decrypted inner packet and the peer that authenticated it.
 pub(crate) struct Packet {
     pub(crate) peer: [u8; 32],
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: bytes::Bytes,
     /// The inner IP packet starts at this offset in `bytes`; the prefix before it is retained.
     pub(crate) at: usize,
 }
@@ -193,7 +193,7 @@ pub(crate) type UdpRoutes = Arc<Mutex<HashMap<u16, Sender<LanePacket>>>>;
 /// packet starts at, and the pool that owns the buffer, so the lane reads the packet where it lies
 /// and hands the buffer back instead of a copy outliving a dropped original.
 pub(crate) struct LanePacket {
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
     pub at: usize,
     pub recycle: Option<Sender<Vec<u8>>>,
 }
@@ -204,7 +204,7 @@ impl LanePacket {
     }
 
     /// The packet's buffer, without returning it to the pool: the caller keeps it.
-    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+    pub(crate) fn into_bytes(mut self) -> bytes::Bytes {
         self.recycle = None;
         std::mem::take(&mut self.bytes)
     }
@@ -213,7 +213,8 @@ impl LanePacket {
 impl Drop for LanePacket {
     fn drop(&mut self) {
         if let Some(recycle) = self.recycle.take() {
-            let _ = recycle.send(std::mem::take(&mut self.bytes));
+            // Only a loopback slot is pooled here; the buffer arrived as `Bytes` from a QUIC datagram, so handing it back as a `Vec` is the cold conversion this path pays.
+            let _ = recycle.send(self.bytes.to_vec());
         }
     }
 }
@@ -221,7 +222,7 @@ impl Drop for LanePacket {
 /// An in-memory IP device: the reader pushes inner packets into `rx`, and every
 /// packet `smoltcp` emits is left in `tx` for the tunnel writer.
 struct QueueDevice {
-    rx: VecDeque<(Vec<u8>, usize)>,
+    rx: VecDeque<(bytes::Bytes, usize)>,
     tx: VecDeque<Vec<u8>>,
     mtu: usize,
     headroom: usize,
@@ -243,7 +244,7 @@ impl QueueDevice {
     }
 
     /// Queue an inner packet, recycling the oldest slot when the queue is full.
-    fn push(&mut self, packet: Vec<u8>, at: usize) {
+    fn push(&mut self, packet: bytes::Bytes, at: usize) {
         if self.rx.len() >= RX_PACKETS
             && let Some((buffer, at)) = self.rx.pop_front()
         {
@@ -253,14 +254,14 @@ impl QueueDevice {
     }
 
     /// Return a receive slot to the batch, leaving copied payloads alone.
-    fn recycle(&self, buffer: Vec<u8>, at: usize) {
+    fn recycle(&self, buffer: bytes::Bytes, at: usize) {
         if at != self.headroom {
             return;
         }
         if let Some(recycle) = &self.tun_recycle {
-            let _ = recycle.try_send(buffer);
+            let _ = recycle.try_send(buffer.to_vec());
         } else if let Some(recycle) = &self.recycle {
-            let _ = recycle.send(buffer);
+            let _ = recycle.send(buffer.to_vec());
         }
     }
 
@@ -279,7 +280,7 @@ impl QueueDevice {
 
 /// The receive token that reads past a transport header and returns the slot.
 struct QueueRx {
-    buffer: Vec<u8>,
+    buffer: bytes::Bytes,
     at: usize,
     recycle: Option<Sender<Vec<u8>>>,
     tun_recycle: Option<SyncSender<Vec<u8>>>,
@@ -299,7 +300,7 @@ impl RxToken for QueueRx {
 impl Drop for QueueRx {
     /// Return the slot to the batch once smoltcp has consumed it.
     fn drop(&mut self) {
-        let buffer = std::mem::take(&mut self.buffer);
+        let buffer = std::mem::take(&mut self.buffer).to_vec();
         if let Some(recycle) = self.tun_recycle.take() {
             let _ = recycle.try_send(buffer);
         } else if let Some(recycle) = self.recycle.take() {
@@ -1239,6 +1240,16 @@ fn lower_syn_mss(packet: &mut [u8], at: usize, mtu: usize) {
     }
 }
 
+/// Whether the segment is a TCP SYN, the only packet `lower_syn_mss` rewrites.
+fn is_syn(packet: &[u8]) -> bool {
+    let Some((ip_header, _, _)) = tcp_view(packet) else {
+        return false;
+    };
+    packet
+        .get(ip_header + 13)
+        .is_some_and(|flags| flags & 0x02 != 0)
+}
+
 fn lower_syn_ack_mss(packet: &mut [u8], at: usize, mtu: usize) {
     let Some((ip_header, _, _)) = tcp_view(&packet[at..]) else {
         return;
@@ -1443,7 +1454,7 @@ fn receive_client(stack: &mut ClientStack, packet: Packet) {
         }
         Reassembled::Complete(bytes) => {
             stack.device.recycle(packet.bytes, at);
-            bytes
+            bytes::Bytes::from(bytes)
         }
     };
     if inner_protocol(&bytes[at..]) == Some(PROTOCOL_TCP) {
@@ -1783,7 +1794,7 @@ impl ClientStack {
     /// Hand a complete UDP packet to the lane waiting on its destination port, in the buffer the
     /// tunnel read it into: the lane returns that buffer to the pool. `Some` is the packet back
     /// when no lane takes it.
-    fn deliver_udp(&self, packet: Vec<u8>, at: usize) -> Option<Vec<u8>> {
+    fn deliver_udp(&self, packet: bytes::Bytes, at: usize) -> Option<bytes::Bytes> {
         let Some(datagram) = udp_from_packet(&packet[at..]) else {
             return Some(packet);
         };
@@ -2207,13 +2218,18 @@ impl ServerStack {
             }
             Reassembled::Complete(bytes) => {
                 self.device.recycle(packet.bytes, at);
-                bytes
+                bytes::Bytes::from(bytes)
             }
         };
         let protocol = inner_protocol(&bytes[at..]);
         match protocol {
             Some(PROTOCOL_TCP) => {
-                lower_syn_mss(&mut bytes, at, self.syn_mss_mtu);
+                // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                if is_syn(&bytes[at..]) {
+                    let mut owned = bytes.to_vec();
+                    lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
+                    bytes = bytes::Bytes::from(owned);
+                }
                 self.device.push(bytes, at);
             }
             Some(PROTOCOL_UDP) => {
@@ -3842,7 +3858,7 @@ mod tests {
                 .cloned()
                 .expect("the query's route")
                 .send(LanePacket {
-                    bytes: packet,
+                    bytes: bytes::Bytes::from(packet),
                     at: 0,
                     recycle: None,
                 })
@@ -4416,7 +4432,7 @@ mod tests {
         packets_tx
             .send(Packet {
                 peer: [0u8; 32],
-                bytes: echo_v4([10, 0, 0, 1], [10, 0, 0, 2], b"ping"),
+                bytes: bytes::Bytes::from(echo_v4([10, 0, 0, 1], [10, 0, 0, 2], b"ping")),
                 at: 0,
             })
             .expect("a queued echo");
@@ -4547,7 +4563,7 @@ mod tests {
             ));
             stack.receive(Packet {
                 peer: [0x11; 32],
-                bytes: inner,
+                bytes: bytes::Bytes::from(inner),
                 at: 0,
             });
         }
@@ -4735,7 +4751,7 @@ mod tests {
             LAST_SERVER_DATAGRAM.with(|sent| sent.set(None));
             stack.receive(Packet {
                 peer: [0x11; 32],
-                bytes: inner,
+                bytes: bytes::Bytes::from(inner),
                 at: 0,
             });
             let (head, sent) = LAST_SERVER_DATAGRAM
@@ -5105,7 +5121,7 @@ mod tests {
 
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: echo_v4([10, 13, 0, 2], [10, 13, 0, 1], b"ping"),
+            bytes: bytes::Bytes::from(echo_v4([10, 13, 0, 2], [10, 13, 0, 1], b"ping")),
             at: 0,
         });
         let reply = replies.try_recv().expect("a reply");
@@ -5124,7 +5140,7 @@ mod tests {
 
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: echo_v4([10, 13, 0, 2], [10, 13, 0, 9], b"ping"),
+            bytes: bytes::Bytes::from(echo_v4([10, 13, 0, 2], [10, 13, 0, 9], b"ping")),
             at: 0,
         });
         assert!(replies.try_recv().is_err(), "an address it does not own");
@@ -5163,7 +5179,7 @@ mod tests {
         let destination = [192, 0, 2, 1];
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment(source, 1234, destination, 80, 1000, 0, 0x02),
+            bytes: bytes::Bytes::from(tcp_segment(source, 1234, destination, 80, 1000, 0, 0x02)),
             at: 0,
         });
         stack.poll();
@@ -5178,7 +5194,7 @@ mod tests {
         );
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment(
+            bytes: bytes::Bytes::from(tcp_segment(
                 source,
                 1234,
                 destination,
@@ -5186,7 +5202,7 @@ mod tests {
                 1001,
                 server_sequence + 1,
                 0x10,
-            ),
+            )),
             at: 0,
         });
         stack.poll();
@@ -5235,7 +5251,7 @@ mod tests {
         let destination = [192, 0, 2, 1];
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment(source, 1234, destination, 80, 1000, 0, 0x02),
+            bytes: bytes::Bytes::from(tcp_segment(source, 1234, destination, 80, 1000, 0, 0x02)),
             at: 0,
         });
         stack.poll();
@@ -5250,7 +5266,7 @@ mod tests {
         );
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment_data(
+            bytes: bytes::Bytes::from(tcp_segment_data(
                 source,
                 1234,
                 destination,
@@ -5258,12 +5274,12 @@ mod tests {
                 1001,
                 server_sequence + 1,
                 b"x",
-            ),
+            )),
             at: 0,
         });
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment(
+            bytes: bytes::Bytes::from(tcp_segment(
                 source,
                 1234,
                 destination,
@@ -5271,7 +5287,7 @@ mod tests {
                 1002,
                 server_sequence + 1,
                 0x11,
-            ),
+            )),
             at: 0,
         });
         stack.poll();
@@ -5308,7 +5324,7 @@ mod tests {
         let destination = [192, 0, 2, 1];
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: syn_with_mss(65_495, 0x02),
+            bytes: bytes::Bytes::from(syn_with_mss(65_495, 0x02)),
             at: 0,
         });
         stack.poll();
@@ -5323,7 +5339,7 @@ mod tests {
         );
         stack.receive(Packet {
             peer: [0u8; 32],
-            bytes: tcp_segment(
+            bytes: bytes::Bytes::from(tcp_segment(
                 source,
                 1234,
                 destination,
@@ -5331,7 +5347,7 @@ mod tests {
                 1001,
                 server_sequence + 1,
                 0x10,
-            ),
+            )),
             at: 0,
         });
 
@@ -5362,7 +5378,15 @@ mod tests {
                 got.extend_from_slice(&data);
                 stack.receive(Packet {
                     peer: [0u8; 32],
-                    bytes: tcp_segment(source, 1234, destination, 80, 1001, want, 0x10),
+                    bytes: bytes::Bytes::from(tcp_segment(
+                        source,
+                        1234,
+                        destination,
+                        80,
+                        1001,
+                        want,
+                        0x10,
+                    )),
                     at: 0,
                 });
             }
@@ -5652,7 +5676,7 @@ mod tests {
         let mut stack = ServerStack::new(&device(&["10.13.0.1"], false), to_tunnel, out, 0);
         stack.receive(Packet {
             peer: [0x11; 32],
-            bytes: syn_with_mss(1240, 0x02),
+            bytes: bytes::Bytes::from(syn_with_mss(1240, 0x02)),
             at: 0,
         });
         let (queued, at) = stack.device.rx.front().expect("the SYN reaches the stack");
@@ -5677,7 +5701,7 @@ mod tests {
         let mut stack = ServerStack::new(&device(&["10.13.0.1"], false), to_tunnel, out, 0);
         stack.receive(Packet {
             peer: [0x11; 32],
-            bytes: syn_with_mss(65_495, 0x02),
+            bytes: bytes::Bytes::from(syn_with_mss(65_495, 0x02)),
             at: 0,
         });
         let (queued, at) = stack.device.rx.front().expect("the SYN reaches the stack");
@@ -5694,7 +5718,7 @@ mod tests {
         let mut stack = ServerStack::new(&config, to_tunnel, out, 0);
         stack.receive(Packet {
             peer: [0x11; 32],
-            bytes: syn_with_mss(65_495, 0x02),
+            bytes: bytes::Bytes::from(syn_with_mss(65_495, 0x02)),
             at: 0,
         });
         let (queued, at) = stack.device.rx.front().expect("the SYN reaches the stack");
@@ -5755,7 +5779,7 @@ mod tests {
                     &mut stack,
                     Packet {
                         peer: [0u8; 32],
-                        bytes: fragment,
+                        bytes: bytes::Bytes::from(fragment),
                         at: 0,
                     },
                 );
@@ -6242,7 +6266,7 @@ mod tests {
             ferrox_core::foxy::connectip::icmp_too_large(&inner, 1170).expect("a v4 answer");
         stack.receive(Packet {
             peer: [7u8; 32],
-            bytes: too_big,
+            bytes: bytes::Bytes::from(too_big),
             at: 0,
         });
         assert_eq!(
@@ -6462,7 +6486,7 @@ mod client_tests {
             .get(&port)
             .expect("lane")
             .send(LanePacket {
-                bytes: reply,
+                bytes: bytes::Bytes::from(reply),
                 at: 0,
                 recycle: None,
             })
@@ -6538,7 +6562,7 @@ mod client_tests {
             .get(&port)
             .expect("lane")
             .send(LanePacket {
-                bytes: reply,
+                bytes: bytes::Bytes::from(reply),
                 at: 0,
                 recycle: None,
             })
@@ -6755,7 +6779,7 @@ mod client_tests {
             .get(&source_port)
             .expect("lane")
             .send(LanePacket {
-                bytes: reply,
+                bytes: bytes::Bytes::from(reply),
                 at: 0,
                 recycle: None,
             })
@@ -6787,7 +6811,7 @@ mod client_tests {
             .get(&port)
             .expect("lane")
             .send(LanePacket {
-                bytes: reply,
+                bytes: bytes::Bytes::from(reply),
                 at: 0,
                 recycle: None,
             })
@@ -6938,7 +6962,7 @@ mod client_tests {
             &mut stack,
             Packet {
                 peer: [0u8; 32],
-                bytes: too_big,
+                bytes: bytes::Bytes::from(too_big),
                 at: 0,
             },
         );
@@ -7009,7 +7033,7 @@ mod client_tests {
             &mut stack,
             Packet {
                 peer: [0u8; 32],
-                bytes: too_big,
+                bytes: bytes::Bytes::from(too_big),
                 at: 0,
             },
         );
@@ -7066,7 +7090,7 @@ mod client_tests {
             &mut stack,
             Packet {
                 peer: [0x11; 32],
-                bytes: too_big,
+                bytes: bytes::Bytes::from(too_big),
                 at: 0,
             },
         );
@@ -7123,7 +7147,7 @@ mod client_tests {
             &mut stack,
             Packet {
                 peer: [0x11; 32],
-                bytes: too_big,
+                bytes: bytes::Bytes::from(too_big),
                 at: 0,
             },
         );

@@ -2968,10 +2968,7 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
 }
 
 /// Take one queued datagram under the connection lock and release it before the caller relays, so the driver never waits behind a socket send.
-pub(crate) fn recv_one<T>(
-    shared: &Mutex<T>,
-    next: impl FnOnce(&mut T) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
+pub(crate) fn recv_one<T, B>(shared: &Mutex<T>, next: impl FnOnce(&mut T) -> Option<B>) -> Option<B> {
     let mut guard = shared.lock().ok()?;
     next(&mut guard)
 }

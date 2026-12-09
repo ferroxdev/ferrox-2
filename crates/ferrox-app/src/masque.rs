@@ -2718,14 +2718,13 @@ impl Stream {
             return Err("masque: the edge closed the connection".to_owned());
         }
         self.read_stream(conn)?;
-        while let Ok(mut datagram) = conn.dgram_recv_buf() {
+        while let Ok(datagram) = conn.dgram_recv_buf() {
             let Some((stream, packet)) = connectip::datagram_split(&datagram) else {
                 continue;
             };
             if stream == self.id {
                 let offset = datagram.len() - packet.len();
-                datagram.drain(..offset);
-                if !self.stash(datagram) {
+                if !self.stash(datagram[offset..].to_vec()) {
                     return Err(
                         "masque: the edge sent too many datagrams before assigning an address"
                             .to_owned(),
@@ -2885,7 +2884,7 @@ fn io(
                 Emission::TooLarge(icmp) => {
                     let _ = to_stack.send(Packet {
                         peer: [0u8; 32],
-                        bytes: icmp,
+                        bytes: bytes::Bytes::from(icmp),
                         at: 0,
                     });
                 }
@@ -2972,7 +2971,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
     match delivery(routes, packet) {
         Some(Delivery::Udp(lane)) => {
             let _ = lane.send(wg_stack::LanePacket {
-                bytes: packet.to_vec(),
+                bytes: bytes::Bytes::copy_from_slice(packet),
                 at: 0,
                 recycle: None,
             });
@@ -2980,7 +2979,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
         Some(Delivery::Stack) => {
             let _ = to_stack.send(Packet {
                 peer: [0u8; 32],
-                bytes: packet.to_vec(),
+                bytes: bytes::Bytes::copy_from_slice(packet),
                 at: 0,
             });
         }
@@ -2989,7 +2988,12 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
 }
 
 /// Hand a datagram's inner packet to the stack or a UDP lane, retaining the prefix the stack records as its offset.
-fn deliver_owned(to_stack: &Sender<Packet>, routes: &UdpRoutes, datagram: Vec<u8>, offset: usize) {
+fn deliver_owned(
+    to_stack: &Sender<Packet>,
+    routes: &UdpRoutes,
+    datagram: bytes::Bytes,
+    offset: usize,
+) {
     let Some(to) = delivery(routes, &datagram[offset..]) else {
         return;
     };
@@ -4284,7 +4288,7 @@ fn worker(
                     OwnedSend::TooLarge(icmp) => {
                         let _ = shared.packets.send(Packet {
                             peer: [0u8; 32],
-                            bytes: icmp,
+                            bytes: bytes::Bytes::from(icmp),
                             at: 0,
                         });
                         break;
@@ -5075,7 +5079,7 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
         Some(Forward::Stack) => {
             let _ = shared.packets.send(Packet {
                 peer: peer_key(addrs),
-                bytes: packet.to_vec(),
+                bytes: bytes::Bytes::copy_from_slice(packet),
                 at: 0,
             });
         }
@@ -5095,7 +5099,7 @@ fn forward_owned(
     shared: &Arc<Shared>,
     spec: &ServerSpec,
     addrs: &[IpAddr],
-    datagram: Vec<u8>,
+    datagram: bytes::Bytes,
     offset: usize,
 ) {
     let Some(to) = forward_to(shared, spec, addrs, &datagram[offset..]) else {
@@ -6005,8 +6009,13 @@ mod tests {
         let offset = datagram.len() - packet.len();
         let packet_base = datagram[offset..].as_ptr();
         let length = datagram.len();
-        let capacity = datagram.capacity();
-        forward_owned(&shared, &spec, &[owner], datagram, offset);
+        forward_owned(
+            &shared,
+            &spec,
+            &[owner],
+            bytes::Bytes::from(datagram),
+            offset,
+        );
         let forwarded = packets_rx.recv().expect("forwarded");
         assert_eq!(forwarded.at, offset);
         assert_eq!(&forwarded.bytes[forwarded.at..], packet.as_slice());
@@ -6020,11 +6029,6 @@ mod tests {
             forwarded.bytes[forwarded.at..].as_ptr(),
             packet_base,
             "the packet starts at its prefix, not at a moved copy"
-        );
-        assert_eq!(
-            forwarded.bytes.capacity(),
-            capacity,
-            "the buffer did not grow on its way to the stack"
         );
     }
 
@@ -6041,8 +6045,7 @@ mod tests {
         let offset = datagram.len() - packet.len();
         let packet_base = datagram[offset..].as_ptr();
         let length = datagram.len();
-        let capacity = datagram.capacity();
-        deliver_owned(&to_stack, &routes, datagram, offset);
+        deliver_owned(&to_stack, &routes, bytes::Bytes::from(datagram), offset);
         let delivered = stack_rx.recv().expect("delivered");
         assert_eq!(delivered.at, offset);
         assert_eq!(&delivered.bytes[delivered.at..], packet.as_slice());
@@ -6056,11 +6059,6 @@ mod tests {
             delivered.bytes[delivered.at..].as_ptr(),
             packet_base,
             "the packet starts at its prefix, not at a moved copy"
-        );
-        assert_eq!(
-            delivered.bytes.capacity(),
-            capacity,
-            "the buffer did not grow on its way to the stack"
         );
     }
 
@@ -6091,7 +6089,7 @@ mod tests {
         let base = datagram.as_ptr();
         let offset = datagram.len() - packet.len();
         let prefix = datagram[..offset].to_vec();
-        deliver_owned(&to_stack, &routes, datagram, offset);
+        deliver_owned(&to_stack, &routes, bytes::Bytes::from(datagram), offset);
         let handed = lanes.recv().expect("the lane's packet");
         assert_eq!(handed.at, offset, "the prefix stays an offset");
         assert_eq!(
@@ -6107,14 +6105,9 @@ mod tests {
         );
 
         // The shape this replaced: drain the prefix, moving every packet byte forward.
-        let mut drained = handed.bytes.clone();
-        let moved = drained.len() - offset;
-        drained.drain(..offset);
-        assert_eq!(
-            drained.as_slice(),
-            packet.as_slice(),
-            "the old shape fronted it"
-        );
+        let drained = handed.bytes.slice(offset..);
+        let moved = handed.bytes.len() - offset;
+        assert_eq!(&drained[..], packet.as_slice(), "the old shape fronted it");
         assert_eq!(moved, packet.len(), "and moved every packet byte");
         assert_eq!(
             &handed.bytes[offset..],
@@ -6167,7 +6160,7 @@ mod tests {
         connectip::datagram_prefix(4, &mut datagram);
         datagram.extend_from_slice(&packet);
         let offset = datagram.len() - packet.len();
-        deliver_owned(&to_stack, &routes, datagram, offset);
+        deliver_owned(&to_stack, &routes, bytes::Bytes::from(datagram), offset);
         let delivered = stack_rx.recv().expect("delivered from its datagram");
         assert_eq!(delivered.at, offset);
         assert_eq!(&delivered.bytes[delivered.at..], packet.as_slice());
