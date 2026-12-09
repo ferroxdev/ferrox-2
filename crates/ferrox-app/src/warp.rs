@@ -222,6 +222,7 @@ struct WarpSpec {
     cooldown: Duration,
     noize: crate::noize::NoizeSettings,
     quic_v2: bool,
+    large_segments: bool,
     xmux: Option<crate::json::Json>,
     gool: GoolSettings,
     mim: MimSettings,
@@ -538,6 +539,10 @@ impl WarpSpec {
         let noize =
             crate::noize::NoizeSettings::from_settings_with(settings, env.var, env.present)?;
         let quic_v2 = quic_v2_enabled(settings, (env.var)("AETHER_QUIC_V2").as_deref());
+        let large_segments = settings
+            .get("largeSegments")
+            .and_then(crate::json::Json::as_bool)
+            .unwrap_or(false);
         let xmux = settings
             .get("masque")
             .and_then(|masque| masque.get("xmux"))
@@ -585,6 +590,7 @@ impl WarpSpec {
             cooldown: edge.cooldown,
             noize,
             quic_v2,
+            large_segments,
             xmux,
             gool,
             mim,
@@ -846,6 +852,7 @@ impl WarpSpec {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            large_segments: false,
             xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
@@ -2798,6 +2805,10 @@ fn masque_outbound(identity: &Identity, spec: &WarpSpec) -> Result<crate::json::
         ("port", crate::json::Json::Num(f64::from(spec.masque_port))),
         ("remoteDNS", address_json(&spec.dns)),
         ("mtu", crate::json::Json::Num(f64::from(spec.mtu))),
+        (
+            "largeSegments",
+            crate::json::Json::Bool(spec.large_segments),
+        ),
     ]);
     Ok(obj_pairs(vec![
         ("protocol", string("masque")),
@@ -4618,6 +4629,7 @@ pub(crate) fn one_tap(
         cooldown: Duration::from_secs(COOLDOWN_SECS),
         noize: crate::noize::NoizeSettings::from_cli(peers.noize, peers.no_profile_retry),
         quic_v2: !peers.no_quic_v2,
+        large_segments: false,
         xmux: None,
         gool: GoolSettings {
             wiw_outer,
@@ -5077,6 +5089,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            large_segments: false,
             xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
@@ -5247,6 +5260,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            large_segments: false,
             xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
@@ -5345,6 +5359,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            large_segments: false,
             xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
@@ -5407,6 +5422,49 @@ mod tests {
             "the WARP MASQUE half carries the lane pool"
         );
         crate::masque::MasqueOut::new(&outbound).expect("the carrier reads the pool");
+    }
+
+    #[test]
+    fn the_warps_masque_half_carries_large_segments_as_an_opt_in() {
+        let settings =
+            crate::json::parse(r#"{"mode":"masque","register":true,"largeSegments":true}"#)
+                .expect("settings");
+        assert!(
+            WarpSpec::from(&settings)
+                .expect("a warp spec")
+                .large_segments,
+            "the warp spec keeps the opt-in"
+        );
+        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let identity = Identity {
+            masque: Some(MasqueIdentity {
+                private: key.serialize_der(),
+                server: decode_pem(&key.public_key_pem()).expect("the server key"),
+                addresses: vec!["172.16.0.2".parse().expect("a v4 address")],
+            }),
+            ..sample_identity()
+        };
+        let mut spec = sample_spec();
+        assert!(
+            !masque_outbound(&identity, &spec)
+                .expect("the MASQUE half")
+                .get("settings")
+                .and_then(|settings| settings.get("largeSegments"))
+                .and_then(crate::json::Json::as_bool)
+                .expect("the flag"),
+            "an absent setting leaves the tunnel MSS"
+        );
+        spec.large_segments = true;
+        let outbound = masque_outbound(&identity, &spec).expect("the MASQUE half");
+        assert!(
+            outbound
+                .get("settings")
+                .and_then(|settings| settings.get("largeSegments"))
+                .and_then(crate::json::Json::as_bool)
+                .expect("the flag"),
+            "the WARP MASQUE half carries the opt-in"
+        );
+        crate::masque::MasqueOut::new(&outbound).expect("the carrier reads the opt-in");
     }
 
     #[test]

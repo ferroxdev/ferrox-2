@@ -2070,7 +2070,7 @@ struct ServerStack {
     to_tunnel: ToTunnel,
     out: Outbound,
     addresses: Vec<IpAddr>,
-    mtu: usize,
+    syn_mss_mtu: usize,
     reassembly: Reassembly,
     fragment: usize,
     started: StdInstant,
@@ -2124,6 +2124,11 @@ impl ServerStack {
         add_addresses(&mut iface, &config.addresses);
         add_default_routes(&mut iface, &config.addresses);
         iface.set_any_ip(true);
+        let syn_mss_mtu = if config.large_segments {
+            INNER_MTU
+        } else {
+            config.mtu
+        };
         let (dial_tx, dial_rx) = std::sync::mpsc::channel();
         Self {
             device,
@@ -2138,7 +2143,7 @@ impl ServerStack {
             to_tunnel: to_tunnel.into(),
             out,
             addresses: config.addresses.clone(),
-            mtu: config.mtu,
+            syn_mss_mtu,
             reassembly: Reassembly::default(),
             fragment,
             started: StdInstant::now(),
@@ -2180,7 +2185,7 @@ impl ServerStack {
         let protocol = inner_protocol(&bytes[at..]);
         match protocol {
             Some(PROTOCOL_TCP) => {
-                lower_syn_mss(&mut bytes, at, self.mtu);
+                lower_syn_mss(&mut bytes, at, self.syn_mss_mtu);
                 self.device.push(bytes, at);
             }
             Some(PROTOCOL_UDP) => {
@@ -2313,7 +2318,7 @@ impl ServerStack {
             let Some(mut packet) = self.device.tx.pop_front() else {
                 break;
             };
-            lower_syn_ack_mss(&mut packet, self.headroom, self.mtu);
+            lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {}
                 Flush::Blocked(packet) => {
@@ -5597,6 +5602,37 @@ mod tests {
         let (queued, at) = stack.device.rx.front().expect("the SYN reaches the stack");
         assert_eq!(tcp_mss(&queued[*at..]), 1_380);
         assert!(tcp_checksum_verifies(&queued[*at..]));
+    }
+
+    #[test]
+    fn the_server_keeps_a_large_syn_mss_when_large_segments_is_on() {
+        let (to_tunnel, tunneled) = std::sync::mpsc::channel();
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let mut config = device(&["10.13.0.1"], false);
+        config.large_segments = true;
+        let mut stack = ServerStack::new(&config, to_tunnel, out, 0);
+        stack.receive(Packet {
+            peer: [0x11; 32],
+            bytes: syn_with_mss(65_495, 0x02),
+            at: 0,
+        });
+        let (queued, at) = stack.device.rx.front().expect("the SYN reaches the stack");
+        assert_eq!(
+            tcp_mss(&queued[*at..]),
+            65_495,
+            "the opt-in keeps the peer's segment size"
+        );
+        assert!(tcp_checksum_verifies(&queued[*at..]));
+        stack.poll();
+        let answer = tunneled
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the SYN-ACK");
+        assert_eq!(
+            tcp_mss(&answer),
+            65_495,
+            "the opt-in advertises the inner MSS"
+        );
+        assert!(tcp_checksum_verifies(&answer));
     }
 
     /// A completed fragment is handed to the lane that asked for the datagram.
