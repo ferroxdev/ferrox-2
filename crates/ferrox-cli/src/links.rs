@@ -367,7 +367,7 @@ fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
         (decoded, share.host.clone(), share.port)
     };
     let (method, password) = credentials.split_once(':').ok_or_else(|| {
-        "an ss link is ss://METHOD:PASSWORD@HOST:PORT; nothing was started.".to_owned()
+        "an ss link is ss://method:password@host:port; nothing was started.".to_owned()
     })?;
     Ok(json!({
         "protocol": "shadowsocks",

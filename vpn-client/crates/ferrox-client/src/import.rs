@@ -122,6 +122,13 @@ fn pick_name(share: &Share, fallback: &str) -> String {
     }
 }
 
+fn plain_profile(share: &Share, name: &str, protocol: Protocol) -> Profile {
+    let mut profile = Profile::new(pick_name(share, name), protocol);
+    profile.address.clone_from(&share.host);
+    profile.port = share.port;
+    profile
+}
+
 /// Parses one share link. A recognised scheme whose fields do not parse is an
 /// error; an unknown scheme is reported by name, never dialled as direct.
 pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
@@ -157,66 +164,16 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
             profile.protocol = Protocol::Shadowsocks2022;
             profile
         }
-        "hysteria2" | "hy2" => {
-            let mut profile = Profile::new(pick_name(&share, "Hysteria2"), Protocol::Hysteria2);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "hysteria" | "hy" => {
-            let mut profile = Profile::new(pick_name(&share, "Hysteria"), Protocol::Hysteria);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "tuic" => {
-            let mut profile = Profile::new(pick_name(&share, "TUIC"), Protocol::Tuic);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "anytls" => {
-            let mut profile = Profile::new(pick_name(&share, "AnyTLS"), Protocol::AnyTls);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "shadowtls" => {
-            let mut profile = Profile::new(pick_name(&share, "ShadowTLS"), Protocol::ShadowTls);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "snell" => {
-            let mut profile = Profile::new(pick_name(&share, "Snell"), Protocol::Snell);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "naive+https" | "naive+http" | "naive" => {
-            let mut profile = Profile::new(pick_name(&share, "Naive"), Protocol::Naive);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "wireguard" | "wg" => {
-            let mut profile = Profile::new(pick_name(&share, "WireGuard"), Protocol::Wireguard);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "socks" | "socks5" | "socks5h" => {
-            let mut profile = Profile::new(pick_name(&share, "SOCKS"), Protocol::Socks);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
-        "http" | "https" => {
-            let mut profile = Profile::new(pick_name(&share, "HTTP"), Protocol::Http);
-            profile.address.clone_from(&share.host);
-            profile.port = share.port;
-            profile
-        }
+        "hysteria2" | "hy2" => plain_profile(&share, "Hysteria2", Protocol::Hysteria2),
+        "hysteria" | "hy" => plain_profile(&share, "Hysteria", Protocol::Hysteria),
+        "tuic" => plain_profile(&share, "TUIC", Protocol::Tuic),
+        "anytls" => plain_profile(&share, "AnyTLS", Protocol::AnyTls),
+        "shadowtls" => plain_profile(&share, "ShadowTLS", Protocol::ShadowTls),
+        "snell" => plain_profile(&share, "Snell", Protocol::Snell),
+        "naive+https" | "naive+http" | "naive" => plain_profile(&share, "Naive", Protocol::Naive),
+        "wireguard" | "wg" => plain_profile(&share, "WireGuard", Protocol::Wireguard),
+        "socks" | "socks5" | "socks5h" => plain_profile(&share, "SOCKS", Protocol::Socks),
+        "http" | "https" => plain_profile(&share, "HTTP", Protocol::Http),
         other => {
             return Err(ImportError(format!(
                 "unsupported share scheme `{other}`: add it as a raw outbound"
@@ -582,8 +539,7 @@ mod tests {
 
     #[test]
     fn a_snell_link_parses() {
-        let profile =
-            parse_link("snell://the-psk@example.com:8388?version=5#S").expect("snell");
+        let profile = parse_link("snell://the-psk@example.com:8388?version=5#S").expect("snell");
         assert_eq!(profile.protocol, Protocol::Snell);
         assert_eq!(profile.address, "example.com");
         assert_eq!(profile.port, 8388);

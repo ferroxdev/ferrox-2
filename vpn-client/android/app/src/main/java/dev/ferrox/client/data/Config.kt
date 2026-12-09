@@ -438,6 +438,10 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         "hysteria" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "anytls" -> Protocol.ANYTLS
+        "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
+        "naive" -> Protocol.NAIVE
+        "snell" -> Protocol.SNELL
         "wireguard" -> Protocol.WIREGUARD
         "socks" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
@@ -454,6 +458,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
         Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
         Protocol.WIREGUARD -> value.str("private_key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
@@ -481,6 +486,14 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
             value.str("congestion_control")?.let { params["congestion"] = it }
             value.str("udp_relay_mode")?.let { params["udp_relay_mode"] = it }
             if (value.bool("zero_rtt_handshake") == true) params["zero_rtt_handshake"] = "1"
+        }
+        Protocol.SNELL -> {
+            value.int("version")?.let { params["version"] = it.toString() }
+            value.str("obfs")?.let { params["obfs"] = it }
+            value.str("obfs_host")?.let { params["obfs-host"] = it }
+            value.str("obfs_uri")?.let { params["obfs-uri"] = it }
+            value.str("userkey")?.let { params["userkey"] = it }
+            if (value.bool("reuse") == true) params["reuse"] = "1"
         }
         Protocol.WIREGUARD -> {
             (value.str("peer_public_key") ?: peer?.str("public_key"))?.let { params["publickey"] = it }
@@ -543,6 +556,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         "anytls" -> Protocol.ANYTLS
         "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
         "naive" -> Protocol.NAIVE
+        "snell" -> Protocol.SNELL
         "wireguard" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
@@ -560,6 +574,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
         Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
@@ -599,6 +614,12 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
             if (value.bool("zero-rtt") == true || value.bool("zero_rtt_handshake") == true) {
                 params["zero_rtt_handshake"] = "1"
             }
+        }
+        Protocol.SNELL -> {
+            value.int("version")?.let { params["version"] = it.toString() }
+            value.str("obfs")?.let { params["obfs"] = it }
+            (value.str("obfs-host") ?: value.str("obfs_host"))?.let { params["obfs-host"] = it }
+            if (value.bool("reuse") == true) params["reuse"] = "1"
         }
         Protocol.WIREGUARD -> {
             value.str("public-key")?.let { params["publickey"] = it }
@@ -755,6 +776,7 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.ANYTLS -> anytlsOutbound(share)
     Protocol.SHADOWTLS -> shadowtlsOutbound(share)
     Protocol.NAIVE -> naiveOutbound(share)
+    Protocol.SNELL -> snellOutbound(share)
     Protocol.WIREGUARD -> wireguardOutbound(share)
     Protocol.UNKNOWN -> throw ConfigException("an unknown protocol needs a raw outbound")
 }
@@ -1100,6 +1122,27 @@ private fun naiveOutbound(share: Share): JsonObject {
             put("security", "tls")
             put("tlsSettings", tls)
         })
+    }
+}
+
+private fun snellOutbound(share: Share): JsonObject {
+    val psk = share.userinfo.ifEmpty { get(share, "psk") ?: "" }
+    val version = get(share, "version")?.toIntOrNull() ?: 4
+    val settings = buildJsonObject {
+        put("version", version)
+        put("psk", psk)
+        put("server", share.host)
+        put("server_port", share.port)
+        (get(share, "userkey") ?: get(share, "user_key"))?.let { put("userkey", it) }
+        if (truthy(get(share, "reuse"))) put("reuse", true)
+        (get(share, "obfs") ?: get(share, "obfs_mode"))?.let { put("obfs_mode", it) }
+        (get(share, "obfs-host") ?: get(share, "obfs_host"))?.let { put("obfs_host", it) }
+        (get(share, "obfs-uri") ?: get(share, "obfs_uri"))?.let { put("obfs_uri", it) }
+        get(share, "mode")?.let { put("mode", it) }
+    }
+    return buildJsonObject {
+        put("protocol", "snell")
+        put("settings", settings)
     }
 }
 

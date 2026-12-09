@@ -180,6 +180,7 @@ fun parseLink(rawLink: String): Profile? {
         "anytls" -> Protocol.ANYTLS
         "shadowtls" -> Protocol.SHADOWTLS
         "naive+https", "naive+http", "naive" -> Protocol.NAIVE
+        "snell" -> Protocol.SNELL
         "wireguard", "wg" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http", "https" -> Protocol.HTTP
@@ -403,6 +404,7 @@ private fun defaultPort(protocol: Protocol, scheme: String): Int = when {
     scheme == "https" -> 443
     scheme == "http" -> 80
     protocol == Protocol.SHADOWSOCKS || protocol == Protocol.SHADOWSOCKS2022 -> 8388
+    protocol == Protocol.SNELL -> 8388
     protocol == Protocol.WIREGUARD -> 51820
     protocol == Protocol.SOCKS -> 1080
     protocol == Protocol.HTTP -> 8080
@@ -460,6 +462,7 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "anytls" -> Protocol.ANYTLS
     "shadowtls" -> Protocol.SHADOWTLS
     "naive" -> Protocol.NAIVE
+    "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
     "socks", "socks5" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
@@ -599,6 +602,7 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     "anytls" -> Protocol.ANYTLS
     "shadowtls" -> Protocol.SHADOWTLS
     "naive" -> Protocol.NAIVE
+    "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP

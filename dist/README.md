@@ -108,12 +108,13 @@ Every share link this build dials goes through the same one command; anything be
 ./ferrox-cli.sh up --vmess host:443 --uuid ID
 ./ferrox-cli.sh up --trojan host:443 --password PW
 ./ferrox-cli.sh up --ss host:8388 --method aes-256-gcm --password PW
+./ferrox-cli.sh up --link 'snell://psk@host:8388?version=5'
 ./ferrox-cli.sh up --config mine.json
 ```
 
 Add `--vpn` on any platform to capture the whole host (it needs root/Administrator); without it, point apps at the fronts.
 
-Here the server is in the link or the `HOST:PORT` — unlike Foxy, these lanes dial the server you name. An invocation that cannot start the lane it names is refused before anything runs: `up --vless` with no link prints the example, `up --vmess` without `--uuid` names the missing id, and a rejected `up` leaves a lane that is already carrying traffic untouched.
+Here the server is in the link or the `HOST:PORT` — unlike Foxy, these lanes dial the server you name. `--link` takes any scheme the apps accept: `vless`, `vmess`, `trojan`, `ss`/`ss2022`, `hysteria`/`hysteria2`, `tuic`, `anytls`, `shadowtls`, `snell`, `naive`, `wireguard`, `socks` and `http`. An invocation that cannot start the lane it names is refused before anything runs: `up --vless` with no link prints the example, `up --vmess` without `--uuid` names the missing id, and a rejected `up` leaves a lane that is already carrying traffic untouched.
 
 The Psiphon lane is native: `./ferrox-cli.sh up --psiphon --vpn` (or `./ferrox-cli.sh up --psiphon` with apps pointed at the fronts) fetches the signed server list and speaks OSSH/SSH itself, with no `psiphon-tunnel-core` and no account. `--psiphon-cdn` asks for CDN fronting and beast mode in one flag; `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the two settings directly. A fronted entry is dialled through its CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH with one line, and conduit still needs volunteer relays. The public private-compartment id is the default; `--psiphon-compartment ID` overrides it.
 
