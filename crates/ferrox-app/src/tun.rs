@@ -6006,6 +6006,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_hijack_only_rewrites_the_family_it_configured() {
         let (a, _peer) = peer_with_deadline().unwrap();

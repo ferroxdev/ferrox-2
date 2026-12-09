@@ -1823,7 +1823,9 @@ mod tests {
         );
         assert_eq!(reloaded.len(), 2, "only the validated live entries load");
         assert!(
-            preferred.iter().any(|candidate| candidate.ip == "192.0.2.23"),
+            preferred
+                .iter()
+                .any(|candidate| candidate.ip == "192.0.2.23"),
             "the empty-SNI candidate survives the restart too"
         );
         let _ = std::fs::remove_dir_all(&dir);
