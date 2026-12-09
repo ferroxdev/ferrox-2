@@ -493,11 +493,10 @@ mod hop {
 
     fn avg(tag: usize) -> u64 {
         let count = CNT[tag].load(Ordering::Relaxed);
-        if count == 0 {
-            0
-        } else {
-            SUM[tag].load(Ordering::Relaxed) / count
-        }
+        SUM[tag]
+            .load(Ordering::Relaxed)
+            .checked_div(count)
+            .unwrap_or(0)
     }
 
     pub(super) fn summary() -> String {
