@@ -598,6 +598,7 @@ def main():
     parser.add_argument("--target-url", default=os.environ.get("WARP_PARITY_URL") or DEFAULT_TARGET)
     parser.add_argument("--bytes", type=int, default=134217728)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--local-only", action="store_true")
     args = parser.parse_args()
     if args.repeats < 1:
         fail("--repeats must be positive")
@@ -669,7 +670,7 @@ def main():
         local_url = ("127.0.0.1", http_port, f"http://127.0.0.1:{http_port}/target.bin")
         edge_pin = None
         def measure_pair(provenance, identity, cert, key, cloud_v4, cloud_v6):
-            for local in (True, False):
+            for local in ((True,) if args.local_only else (True, False)):
                 v4, v6 = (LOCAL_V4, LOCAL_V6) if local else (cloud_v4, cloud_v6)
                 server = "local" if local else "cloudflare"
                 pin = local_pin if local else ((identity.get("masque") or {}).get("publicKey") or edge_pin or edge_spki(args.edge, args.sni))
@@ -760,7 +761,7 @@ def main():
             stop_process(local_http, local_log)
         if local_server is not None and server_log is not None:
             stop_process(local_server, server_log)
-    for server in ("local", "cloudflare"):
+    for server in (("local",) if args.local_only else ("local", "cloudflare")):
         for provenance in ("ferrox", "aether"):
             for engine in ("ferrox", "aether"):
                 if not any(

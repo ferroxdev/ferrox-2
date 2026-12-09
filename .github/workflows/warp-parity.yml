@@ -117,6 +117,20 @@ jobs:
               --repeats 3 \
               --no-build \
               --bench-bin target/release/ferrox-bench || true
+            if ! command -v valgrind >/dev/null; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+            fi
+            chmod +x scripts/ferrox-massif.sh
+            mkdir -p target/warp-parity/massif
+            FERROX_REAL_BIN="$PWD/target/release/ferrox-app.real" \
+              MASSIF_DIR="$PWD/target/warp-parity/massif" \
+              timeout 1200 python3 scripts/run-warp-parity.py \
+                --ferrox-app "$PWD/scripts/ferrox-massif.sh" \
+                --ferrox-bench target/release/ferrox-bench \
+                --aether "$AETHER_BIN" \
+                --local-only --bytes 16777216 --repeats 1 \
+                --out target/warp-parity/massif-run || true
+            ls -la target/warp-parity/massif || true
             mv -f target/release/ferrox-app.real target/release/ferrox-app
             for f in target/warp-parity/wchan/app.*.txt; do
               echo "=== $f ==="
@@ -164,6 +178,8 @@ jobs:
             target/warp-parity/results.json
             target/warp-parity/wchan/
             target/warp-parity/quicstats/
+            target/warp-parity/massif/
+            target/warp-parity/massif-run/
             target/warp-parity/local-nested/
             target/warp-parity/logs/
             target/warp-parity/runs/**/logs/
