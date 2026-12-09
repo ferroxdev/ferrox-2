@@ -1278,33 +1278,34 @@ impl ShadowTlsOut {
                 ignore: None,
             }
         };
-        // One thread drives both directions over a poll, so the client leg never hands a request to
-        // a second thread and wakes it to write the reply.
+        // One poll thread drives both directions, so the client leg never wakes a second thread.
         #[cfg(unix)]
-        if state.version == Version::V3 && !state.io.has_mask() && !client.has_mask() {
-            if let (Ok(plain), Ok(sealed)) = (client.try_clone(), state.io.try_clone()) {
-                let prefix = std::mem::take(&mut state.prefix);
-                let spawned = std::thread::Builder::new()
-                    .name("ferrox-shadowtls-relay".to_owned())
-                    .spawn(move || {
-                        let _ = relay_framed(
-                            plain,
-                            sealed,
-                            keys.write,
-                            Some(keys.read),
-                            keys.ignore,
-                            prefix,
-                            &[],
-                        );
-                    });
-                if spawned.is_ok() {
-                    return;
-                }
-                eprintln!("shadowtls outbound: cannot spawn the relay thread");
-                let _ = state.io.shutdown(std::net::Shutdown::Both);
-                let _ = client.shutdown(std::net::Shutdown::Both);
+        if state.version == Version::V3
+            && !state.io.has_mask()
+            && !client.has_mask()
+            && let (Ok(plain), Ok(sealed)) = (client.try_clone(), state.io.try_clone())
+        {
+            let prefix = std::mem::take(&mut state.prefix);
+            let spawned = std::thread::Builder::new()
+                .name("ferrox-shadowtls-relay".to_owned())
+                .spawn(move || {
+                    let _ = relay_framed(
+                        plain,
+                        sealed,
+                        keys.write,
+                        Some(keys.read),
+                        keys.ignore,
+                        &prefix,
+                        &[],
+                    );
+                });
+            if spawned.is_ok() {
                 return;
             }
+            eprintln!("shadowtls outbound: cannot spawn the relay thread");
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
         }
         let Some(raw_read) = state.io.try_clone().ok() else {
             eprintln!("shadowtls outbound: cannot duplicate the tunnel for the reader");
@@ -2255,20 +2256,19 @@ fn serve_inner(
     if version == Version::V3
         && !client.has_mask()
         && !detour.has_mask()
-        && read_hash.is_some()
-        && write_hash.is_some()
+        && let Some(write) = write_hash.as_ref()
+        && let Some(read) = read_hash.as_ref()
+        && let (Ok(plain), Ok(sealed)) = (detour.try_clone(), client.try_clone())
     {
-        if let (Ok(plain), Ok(sealed)) = (detour.try_clone(), client.try_clone()) {
-            return relay_framed(
-                plain,
-                sealed,
-                write_hash.as_ref().expect("v3 names the write key").clone(),
-                Some(read_hash.as_ref().expect("v3 names the read key").clone()),
-                None,
-                Vec::new(),
-                &first,
-            );
-        }
+        return relay_framed(
+            plain,
+            sealed,
+            write.clone(),
+            Some(read.clone()),
+            None,
+            &[],
+            &first,
+        );
     }
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
@@ -2397,7 +2397,7 @@ impl FramedRelay {
         encode: Hmac,
         decode: Option<Hmac>,
         ignore: Option<Hmac>,
-        down_seed: Vec<u8>,
+        down_seed: &[u8],
         to_plain_seed: &[u8],
     ) -> io::Result<Self> {
         let _ = plain.set_nodelay(true);
@@ -2478,40 +2478,38 @@ impl FramedRelay {
         let mut moved = false;
         loop {
             let mut advanced = false;
-            if self.rec_active {
-                if matches!(self.write_down()?, Leg::Progress) {
-                    advanced = true;
-                    moved = true;
-                }
+            if self.rec_active && matches!(self.write_down()?, Leg::Progress) {
+                advanced = true;
+                moved = true;
             }
-            if self.up_busy {
-                if matches!(self.write_up()?, Leg::Progress) {
-                    advanced = true;
-                    moved = true;
-                }
+            if self.up_busy && matches!(self.write_up()?, Leg::Progress) {
+                advanced = true;
+                moved = true;
             }
-            if !self.rec_active && !self.down_fin {
-                if matches!(self.open_down()?, Leg::Progress) {
-                    advanced = true;
-                    moved = true;
-                }
+            if !self.rec_active && !self.down_fin && matches!(self.open_down()?, Leg::Progress) {
+                advanced = true;
+                moved = true;
             }
             if !self.up_busy && self.up_at < self.up_end {
                 self.seal_up();
                 advanced = true;
                 moved = true;
             }
-            if !self.up_busy && self.up_at == self.up_end && !self.up_fin {
-                if matches!(self.read_up()?, Leg::Progress) {
-                    advanced = true;
-                    moved = true;
-                }
+            if !self.up_busy
+                && self.up_at == self.up_end
+                && !self.up_fin
+                && matches!(self.read_up()?, Leg::Progress)
+            {
+                advanced = true;
+                moved = true;
             }
-            if !self.rec_active && !self.down_fin && self.down_room() {
-                if matches!(self.read_down()?, Leg::Progress) {
-                    advanced = true;
-                    moved = true;
-                }
+            if !self.rec_active
+                && !self.down_fin
+                && self.down_room()
+                && matches!(self.read_down()?, Leg::Progress)
+            {
+                advanced = true;
+                moved = true;
             }
             if self.up_fin
                 && !self.up_busy
@@ -2778,7 +2776,7 @@ fn relay_framed(
     encode: Hmac,
     decode: Option<Hmac>,
     ignore: Option<Hmac>,
-    down_seed: Vec<u8>,
+    down_seed: &[u8],
     to_plain_seed: &[u8],
 ) -> io::Result<()> {
     FramedRelay::new(
@@ -3654,7 +3652,7 @@ mod tests {
                 seal_key,
                 Some(open_key),
                 None,
-                Vec::new(),
+                &[],
                 &[],
             )
             .unwrap();
