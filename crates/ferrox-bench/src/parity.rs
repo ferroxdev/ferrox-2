@@ -1240,7 +1240,26 @@ fn measure_once(
         dialect,
         request.traffic.udp(),
     )?;
-    std::fs::write(&config_path, &config_text).map_err(io("writing the engine config"))?;
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&config_path)
+            .map_err(io("writing the engine config"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io("writing the engine config"))?;
+        }
+        file.write_all(config_text.as_bytes())
+            .map_err(io("writing the engine config"))?;
+    }
 
     let started = Instant::now();
     drop(probe);

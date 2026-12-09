@@ -1499,6 +1499,7 @@ impl Service {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(15)))
                     .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
+                    .https_only(true)
                     .build()
                     .into();
                 let result = agent
@@ -1806,40 +1807,52 @@ fn subscription_host(url: &str) -> Result<String, String> {
     Ok(host.to_owned())
 }
 
+/// Whether an address is this machine, a private/link-local network, or a cloud
+/// metadata endpoint. Shared by the literal and the resolved-name checks.
+fn ip_refuses_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4_refuses_local(v4),
+        std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xff00) == 0xff00
+                || v6.to_ipv4_mapped().is_some_and(v4_refuses_local)
+        }
+    }
+}
+
+fn v4_refuses_local(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || v4.octets()[0] == 0
+        // The 100.64/10 range carries cloud metadata and carrier NAT.
+        || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+}
+
 /// Whether a host names this machine or a private/link-local network: a subscription
 /// fetch must never reach the loopback, the LAN, or a cloud metadata endpoint by URL.
 fn subscription_refuses_local(host: &str) -> bool {
+    use std::net::ToSocketAddrs as _;
     let host = host.trim_end_matches('.');
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                    || v4.is_multicast()
-                    || v4.octets()[0] == 0
-            }
-            std::net::IpAddr::V6(v6) => {
-                let segments = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (segments[0] & 0xfe00) == 0xfc00
-                    || (segments[0] & 0xffc0) == 0xfe80
-                    || (segments[0] & 0xff00) == 0xff00
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_loopback()
-                            || v4.is_private()
-                            || v4.is_link_local()
-                            || v4.is_unspecified()
-                    })
-            }
-        };
+        return ip_refuses_local(ip);
+    }
+    // Resolving closes `localtest.me`/`nip.io`, which the literal check missed.
+    if let Ok(addrs) = (host, 0u16).to_socket_addrs()
+        && addrs.into_iter().any(|addr| ip_refuses_local(addr.ip()))
+    {
+        return true;
     }
     // Integer/hex/shorthand IPv4 (2130706433, 0x7f000001, 127.1) evade std's parser but resolve local.
     !host.is_empty()
@@ -1926,6 +1939,38 @@ mod tests {
                 error.contains("local address") || error.contains("unsupported scheme"),
                 "{url}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_that_resolves_to_loopback_is_refused() {
+        use super::subscription_refuses_local;
+        use std::net::ToSocketAddrs as _;
+        let resolves_loopback = |host: &str| {
+            (host, 0u16)
+                .to_socket_addrs()
+                .is_ok_and(|mut addrs| addrs.any(|addr| addr.ip().is_loopback()))
+        };
+        // Skip where DNS is unavailable rather than flaking on an air-gapped runner.
+        for host in ["127.0.0.1.nip.io", "localtest.me"] {
+            if resolves_loopback(host) {
+                assert!(subscription_refuses_local(host), "{host} was not refused");
+            }
+        }
+    }
+
+    #[test]
+    fn cgnat_and_metadata_are_refused() {
+        use super::subscription_refuses_local;
+        use std::net::Ipv4Addr;
+        let address = |a, b, c, d| Ipv4Addr::new(a, b, c, d).to_string();
+        for host in [(100, 64, 0, 1), (100, 100, 100, 200), (100, 127, 255, 254)] {
+            let host = address(host.0, host.1, host.2, host.3);
+            assert!(subscription_refuses_local(&host), "{host} was not refused");
+        }
+        for host in [(100, 63, 255, 255), (100, 128, 0, 0)] {
+            let host = address(host.0, host.1, host.2, host.3);
+            assert!(!subscription_refuses_local(&host), "{host} was refused");
         }
     }
 

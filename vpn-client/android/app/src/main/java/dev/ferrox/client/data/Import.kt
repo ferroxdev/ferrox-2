@@ -74,7 +74,13 @@ fun importText(text: String, hint: ImportHint = ImportHint.AUTO): ImportResult {
         }
     }
 
-    if (looksLikeSubscriptionUrl(trimmed)) return ImportResult.SubscriptionUrl(trimmed)
+    if (looksLikeSubscriptionUrl(trimmed)) {
+        return if (trimmed.startsWith("https://", ignoreCase = true)) {
+            ImportResult.SubscriptionUrl(trimmed)
+        } else {
+            ImportResult.Error("Subscription URLs must use https://")
+        }
+    }
 
     if (trimmed.contains("://")) {
         val result = parseLinks(trimmed)
@@ -132,7 +138,12 @@ fun parseLinks(text: String): ImportResult.Profiles {
         if (link.isEmpty()) continue
         val profile = parseLink(link)
         if (profile == null) {
-            warnings += "Skipped ${link.take(24)}"
+            val scheme = link.substringBefore("://")
+            warnings += if (link.contains("://") && scheme.isNotEmpty() && scheme.all { it.isLetter() }) {
+                "Skipped a $scheme link"
+            } else {
+                "Skipped a malformed link"
+            }
         } else {
             profiles += profile
         }

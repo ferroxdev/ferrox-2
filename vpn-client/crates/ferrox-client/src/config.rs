@@ -775,6 +775,7 @@ fn veepn_regions() -> Result<Vec<LaneRegion>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
         .build()
         .into();
     let mut response = agent

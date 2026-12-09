@@ -18,6 +18,44 @@ use std::time::{Duration, Instant};
 
 type Shared<T> = Arc<Mutex<T>>;
 
+fn private_temp_file(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir();
+    let mut last = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name taken");
+    for attempt in 0..16u32 {
+        let candidate = if attempt == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{name}.{}.{attempt}", std::process::id()))
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        set_private_mode(&mut options);
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+#[cfg(unix)]
+fn set_private_mode(options: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_: &mut std::fs::OpenOptions) {}
+
 #[derive(Clone)]
 struct LogItem {
     row: LogRow,
@@ -428,11 +466,14 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         };
         match ferrox_client::qr::png(&link) {
             Ok(bytes) => {
-                let path = std::env::temp_dir().join(format!("ferrox-qr-{id}.png"));
-                if let Err(error) = std::fs::write(&path, bytes) {
-                    show_toast(&ui, format!("qr: {error}"), 2, &s.toast_seq);
-                    return;
-                }
+                let name = format!("ferrox-qr-{id}.png");
+                let path = match private_temp_file(&name, &bytes) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        show_toast(&ui, format!("qr: {error}"), 2, &s.toast_seq);
+                        return;
+                    }
+                };
                 let loaded = slint::Image::load_from_path(&path);
                 let _ = std::fs::remove_file(&path);
                 match loaded {
