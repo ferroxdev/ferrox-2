@@ -56,6 +56,7 @@ fn percent_decode(text: &str) -> String {
         .into_owned()
 }
 
+#[derive(Clone)]
 pub(crate) struct Share {
     pub(crate) userinfo: String,
     pub(crate) host: String,

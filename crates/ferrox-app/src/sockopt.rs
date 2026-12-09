@@ -875,14 +875,16 @@ impl SocketOptions {
                     port,
                 )]
             }
-            None => match crate::dnsapp::installed() {
-                Some(resolver) => resolver
-                    .lookup_local(host)
-                    .map_or_else(Vec::new, |(ips, _)| {
-                        ips.into_iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect()
-                    }),
+            None => match crate::dnsapp::installed()
+                .and_then(|resolver| resolver.lookup_local(host))
+                .map(|(ips, _)| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|addrs| !addrs.is_empty())
+            {
+                Some(addrs) => addrs,
                 None => crate::proxy::resolve_bounded(
                     host,
                     port,
@@ -1184,11 +1186,12 @@ pub(crate) fn resolve_datagram(
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(resolver) = crate::dnsapp::installed() {
-        return resolver
+    if let Some(resolver) = crate::dnsapp::installed()
+        && let Some(addr) = resolver
             .lookup_local(host)
             .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
-            .ok_or_else(|| format!("ech: {host} resolved to nothing"));
+    {
+        return Ok(addr);
     }
     crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
         (host, port)

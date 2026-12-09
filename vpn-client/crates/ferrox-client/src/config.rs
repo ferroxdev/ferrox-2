@@ -1396,6 +1396,11 @@ fn stream_from_share(share: &Share) -> Value {
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 tls["fingerprint"] = Value::String(fp.to_owned());
             }
+            if let Some(pin) =
+                get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pinned_peer_cert_sha256"))
+            {
+                tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+            }
             stream["tlsSettings"] = tls;
         }
         "reality" => {
@@ -1559,15 +1564,22 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
 }
 
 fn trojan_outbound(share: &Share) -> Value {
-    let (password, _) = userinfo(share);
+    // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
+    let mut owned = share.clone();
+    if get(&owned, "security").is_none()
+        && get(&owned, "tls").is_none()
+        && get(&owned, "pbk").is_none()
+    {
+        owned.params.insert("security".to_owned(), "tls".to_owned());
+    }
     json!({
         "protocol": "trojan",
         "settings": {"servers": [{
             "address": &share.host,
             "port": share.port,
-            "password": password
+            "password": share.userinfo.as_str()
         }]},
-        "streamSettings": stream_from_share(share)
+        "streamSettings": stream_from_share(&owned)
     })
 }
 
@@ -1639,6 +1651,9 @@ fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
     }
     if let Some(obfs) = get(share, "obfs") {
         tls["obfs"] = Value::String(obfs.to_owned());
+    }
+    if let Some(obfs_password) = get(share, "obfs-password") {
+        tls["obfs-password"] = Value::String(obfs_password.to_owned());
     }
     json!({
         "protocol": "hysteria",
@@ -1799,13 +1814,39 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         .or_else(|| get(share, "public-key"))
         .or_else(|| get(share, "peer"))
         .ok_or_else(|| "wireguard: `publickey` is required".to_owned())?;
-    let endpoint = get(share, "endpoint")
-        .map_or_else(|| format!("{}:{}", share.host, share.port), str::to_owned);
+    let endpoint = get(share, "endpoint").map_or_else(
+        || {
+            if share.host.contains(':') {
+                format!("[{}]:{}", share.host, share.port)
+            } else {
+                format!("{}:{}", share.host, share.port)
+            }
+        },
+        str::to_owned,
+    );
     let mut settings = json!({
         "secretKey": secret,
         "address": get(share, "address").map_or_else(|| vec!["10.0.0.2/32".to_owned()], |value| value.split(',').map(str::to_owned).collect::<Vec<_>>()),
         "peers": [{"publicKey": public, "endpoint": endpoint}]
     });
+    if let Some(psk) = get(share, "presharedkey")
+        .or_else(|| get(share, "pre-shared-key"))
+        .or_else(|| get(share, "psk"))
+    {
+        settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
+    }
+    if let Some(reserved) = get(share, "reserved") {
+        settings["peers"][0]["reserved"] = json!(
+            reserved
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(allowed) = get(share, "allowedIPs") {
+        settings["peers"][0]["allowedIPs"] =
+            json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
+    }
     if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
         settings["mtu"] = json!(mtu);
     }

@@ -2598,13 +2598,12 @@ fn resolve_host_port_bounded(host: &str, port: u16) -> io::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(resolver) = crate::dnsapp::installed() {
-        return resolver
+    if let Some(resolver) = crate::dnsapp::installed()
+        && let Some(addr) = resolver
             .lookup_local(host)
             .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing")
-            });
+    {
+        return Ok(addr);
     }
     crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
         (host, port)

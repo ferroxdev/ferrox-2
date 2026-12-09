@@ -2173,13 +2173,24 @@ impl ServerStack {
         if destination.port() != 53 {
             return destination;
         }
+        // Single-family config still hijacks the other family's queries (to the configured resolver): leaving them unhijacked silently defeats `dns_mode: hijack` for that family.
         match destination {
             SocketAddr::V4(_) => self
                 .dns_hijack_v4
-                .map_or(destination, |dns| SocketAddr::new(IpAddr::V4(dns), 53)),
+                .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                .or_else(|| {
+                    self.dns_hijack_v6
+                        .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                })
+                .unwrap_or(destination),
             SocketAddr::V6(_) => self
                 .dns_hijack_v6
-                .map_or(destination, |dns| SocketAddr::new(IpAddr::V6(dns), 53)),
+                .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                .or_else(|| {
+                    self.dns_hijack_v4
+                        .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                })
+                .unwrap_or(destination),
         }
     }
 

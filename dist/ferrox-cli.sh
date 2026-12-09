@@ -2092,6 +2092,8 @@ def hysteria(share, version):
         tls["allowInsecure"] = True
     if get(share, "obfs"):
         tls["obfs"] = get(share, "obfs")
+    if get(share, "obfs-password"):
+        tls["obfs-password"] = get(share, "obfs-password")
     return {"protocol": "hysteria", "settings": settings, "streamSettings": {
         "network": "hysteria", "security": "tls", "tlsSettings": tls,
         "hysteriaSettings": {"version": version}}}
@@ -2200,9 +2202,11 @@ else:
             "address": share["host"], "port": share["port"], "users": [user]}]},
             "streamSettings": stream(share)}
     elif scheme == "trojan":
+        if not get(share, "security") and not get(share, "tls") and not get(share, "pbk"):
+            share["params"]["security"] = "tls"
         document = {"protocol": "trojan", "settings": {"servers": [{
             "address": share["host"], "port": share["port"],
-            "password": share["user"].split(":", 1)[0]}]},
+            "password": share["user"]}]},
             "streamSettings": stream(share)}
     elif scheme in ("ss", "shadowsocks", "ss2022"):
         document = shadowsocks(share)

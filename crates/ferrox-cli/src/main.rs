@@ -469,6 +469,13 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         eprintln!("ferrox-cli: {error}");
         return 1;
     }
+    // Validate the new outbound before stopping a running lane: a rejected `up` leaves the traffic-carrying lane untouched.
+    if options.outbound != Some(Outbound::Config)
+        && let Err(error) = config::build_outbound(options, paths, account.as_ref())
+    {
+        eprintln!("ferrox-cli: {error}");
+        return 1;
+    }
     if lane::running(paths) {
         println!(
             "a lane{} is already running (pid {}); stopping it first.",
