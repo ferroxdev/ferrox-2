@@ -346,10 +346,8 @@ pub fn secure_dir(path: &Path) -> std::io::Result<()> {
         let owner = meta.uid();
         let ours = trusted_owner(owner);
         if ours {
-            if mode & 0o077 != 0 {
-                if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+            if mode & 0o077 != 0 && unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                return Err(std::io::Error::last_os_error());
             }
             if created || mode & 0o077 != 0 {
                 hand_back(path);
@@ -499,6 +497,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_private_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
         let serial = TEMP.fetch_add(1, Ordering::Relaxed);
         let base =
             std::env::temp_dir().join(format!("ferrox-secure-{}-{serial}", std::process::id()));
@@ -508,7 +507,6 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).expect("link");
         assert!(secure_dir(&link).is_err(), "a symlinked dir is refused");
         assert!(secure_dir(&target).is_ok(), "a real dir is accepted");
-        use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&target)
             .expect("meta")
             .permissions()

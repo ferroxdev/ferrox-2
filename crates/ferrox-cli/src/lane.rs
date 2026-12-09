@@ -346,6 +346,16 @@ fn config_dir_is_private(_path: &Path) -> bool {
 }
 
 pub fn lock(paths: &Paths) -> Result<File, String> {
+    if paths
+        .conf_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !config_dir_is_private(&paths.conf_dir))
+    {
+        return Err(format!(
+            "{} is readable by other accounts; point FERROX_CONF_DIR at a private directory instead; nothing was started.",
+            paths.conf_dir.display()
+        ));
+    }
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
     secure_dir(&paths.state_dir)
