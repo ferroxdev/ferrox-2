@@ -2648,6 +2648,15 @@ fn wire_addr(addr: SocketAddr) -> SocketAddr {
 static RESOLVING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
+/// Clears a name's in-flight marker when its background resolution ends, however it ends.
+struct ResolvingGuard(String);
+
+impl Drop for ResolvingGuard {
+    fn drop(&mut self) {
+        resolving().remove(&self.0);
+    }
+}
+
 fn resolving() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
     RESOLVING
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -2673,12 +2682,6 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
     if resolving().insert(key.clone()) {
         let host = host.to_owned();
         let guard_key = key.clone();
-        struct ResolvingGuard(String);
-        impl Drop for ResolvingGuard {
-            fn drop(&mut self) {
-                resolving().remove(&self.0);
-            }
-        }
         let spawned = std::thread::Builder::new()
             .name("ferrox-resolve-peer".to_owned())
             .spawn(move || {

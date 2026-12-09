@@ -747,7 +747,7 @@ fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
             // Recompute the IPv4 header checksum over the rewritten length.
             segment[10..12].copy_from_slice(&[0, 0]);
             let mut sum: u32 = 0;
-            for pair in segment[..tcp_at].chunks_exact(2) {
+            for pair in segment[..tcp_at].as_chunks::<2>().0 {
                 sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
             }
             while sum >> 16 != 0 {
