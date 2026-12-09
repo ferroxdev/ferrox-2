@@ -300,11 +300,11 @@ impl RxToken for QueueRx {
 impl Drop for QueueRx {
     /// Return the slot to the batch once smoltcp has consumed it.
     fn drop(&mut self) {
-        let buffer = Vec::from(std::mem::take(&mut self.buffer));
+        let buffer = std::mem::take(&mut self.buffer);
         if let Some(recycle) = self.tun_recycle.take() {
-            let _ = recycle.try_send(buffer);
+            let _ = recycle.try_send(Vec::from(buffer));
         } else if let Some(recycle) = self.recycle.take() {
-            let _ = recycle.send(buffer);
+            let _ = recycle.send(Vec::from(buffer));
         }
     }
 }

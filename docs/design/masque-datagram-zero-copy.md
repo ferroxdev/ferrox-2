@@ -114,9 +114,10 @@ that frames a stack output must drop the headroom:
    `stack_packet(raw)` (9 zero bytes + the inner packet). `forward_owned` previously drained
    its incoming prefix and moved the buffer; it now stages one canonical buffer instead — see
    "What was not removed".
-6. `masque_h2.rs` `gather` (the h2 server's downlink) strips `DATAGRAM_PREFIX_MAX` from stack
-   output before framing the capsule; the h2 *client* (`run` 6-arg, raw local-stack output,
-   headroom 0) is untouched.
+6. `masque_h2.rs` `gather` and `masque_h1.rs` `Session::run` (the h1/h2 server downlink) strip
+   `DATAGRAM_PREFIX_MAX` from stack output before framing the capsule (h1 only for the
+   CONNECT-IP `outgoing` lane; its CONNECT-UDP lane reserves no headroom). The h2 *client*
+   (`run` 6-arg, raw local-stack output, headroom 0) is untouched.
 
 The client upload path, `lane_send`, `ClientStack`, and the wireguard cell are byte-for-byte
 unchanged.
@@ -127,9 +128,29 @@ unchanged.
   headroom buffer where it previously reused the received buffer with `Vec::drain`. This is a
   cold path (inter-client routing; not on the single-client download cell) and one allocation,
   not the per-datagram hot path.
-- The `Owned::Full` retry (QUIC datagram queue momentarily full) re-materialises the buffer with
-  `Bytes::to_vec`, one copy; the old path copied on *every* attempt, so the full path is still no
-  worse and the normal path is now zero-copy.
+- The `Owned::Full` retry (QUIC datagram queue momentarily full) hands the un-sliced buffer back
+  with `Vec::from(full)`, reclaiming the same allocation rather than a fresh one. The bytes crate's
+  reclaim copies the slice to the buffer base; the full buffer already starts there, so that copy is
+  a no-op. The old path allocated and copied on *every* attempt; the normal path is now zero-copy.
+
+## The receive side (this PR, beyond the send decision)
+
+The same slice carries a received datagram as `bytes::Bytes` through the stack instead of a
+`Vec` (`Packet.bytes`, `LanePacket.bytes`), so a datagram the QUIC library hands over as a slice
+reaches a lane or the stack without a `to_vec` at the boundary. On release the buffer is converted
+to a `Vec` only when the carrier supplies a pool: WireGuard's `wg_stack::client`/`server` pass one,
+and the reclaim returns the buffer with `Vec::from(bytes)`, which reclaims the same allocation (no
+realloc) and self-copies to the base because the packet starts there. The masque client and server
+pass `None`, so the received `Bytes` is dropped in place and pays no conversion — the copy the stack
+never needed, which would otherwise cancel the ingest saving on the masque download. The witnesses
+are `a_queue_token_returns_the_received_buffer` (client slot) and
+`a_delivered_datagram_is_the_pool_slot`: both assert the returned pointer is the original base and
+the capacity does not grow.
+
+Residue: `Bytes::from(Vec)` with spare tail capacity stores a 24-byte `Box<Shared>` beside the
+untouched bytes (no byte copy); an exact-capacity Vec is promotable with no extra allocation. The
+same headroom layout requires the h1 `Session::run` (CONNECT-IP only; the CONNECT-UDP lane reserves
+none) and the h2 `gather` to strip `DATAGRAM_PREFIX_MAX` from stack output before framing.
 
 ## Why this cannot regress the wireguard cell
 
@@ -142,6 +163,11 @@ unchanged.
 - Every server->tunnel producer (`QueueTx`, `answer_echo`, `server_udp`, `spawn_lane_reader`)
   already reserves `headroom` bytes at the front; setting it to `DATAGRAM_PREFIX_MAX` keeps
   them consistent and only moves the inner offset from 0 to 9 everywhere at once.
+
+What was not removed: WireGuard supplies a loopback pool, so its received `Bytes` is reclaimed as
+a `Vec` on release with one self-copy; the masque client and server pass no pool and drop the
+`Bytes` in place. That is one memmove per received WireGuard packet, still faster than the
+comparator and inside the matrix's run-to-run spread.
 
 ## Proof required before landing
 
@@ -159,6 +185,7 @@ unchanged.
 
 ## Rollback
 
-The change is isolated to `quic.rs`, the free `server` wrapper, `connectip.rs`, and the
-server send path in `masque.rs`. Reverting those four files restores the copied send with no
-data migration.
+The send decision is isolated to `quic.rs`, the free `server` wrapper, `connectip.rs`, and the
+server send path in `masque.rs`; the receive carry adds `wg_stack.rs`, `wg.rs`, `tun_stack.rs`,
+`hysteria.rs`, and `tuic.rs`. Reverting those files restores the copied send and the `Vec` stack
+with no data migration.
