@@ -1811,16 +1811,7 @@ fn subscription_host(url: &str) -> Result<String, String> {
 /// metadata endpoint. Shared by the literal and the resolved-name checks.
 fn ip_refuses_local(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || v4.octets()[0] == 0
-        }
+        std::net::IpAddr::V4(v4) => v4_refuses_local(v4),
         std::net::IpAddr::V6(v6) => {
             let segments = v6.segments();
             v6.is_loopback()
@@ -1828,11 +1819,22 @@ fn ip_refuses_local(ip: std::net::IpAddr) -> bool {
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
                 || (segments[0] & 0xff00) == 0xff00
-                || v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                })
+                || v6.to_ipv4_mapped().is_some_and(v4_refuses_local)
         }
     }
+}
+
+fn v4_refuses_local(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || v4.octets()[0] == 0
+        // 100.64.0.0/10 carries cloud metadata (100.100.100.200) and carrier NAT.
+        || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
 }
 
 /// Whether a host names this machine or a private/link-local network: a subscription
@@ -1954,6 +1956,17 @@ mod tests {
             if resolves_loopback(host) {
                 assert!(subscription_refuses_local(host), "{host} was not refused");
             }
+        }
+    }
+
+    #[test]
+    fn cgnat_and_metadata_are_refused() {
+        use super::subscription_refuses_local;
+        for host in ["100.64.0.1", "100.100.100.200", "100.127.255.254"] {
+            assert!(subscription_refuses_local(host), "{host} was not refused");
+        }
+        for host in ["100.63.255.255", "100.128.0.0"] {
+            assert!(!subscription_refuses_local(host), "{host} was refused");
         }
     }
 
