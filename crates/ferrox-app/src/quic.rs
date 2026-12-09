@@ -1098,6 +1098,42 @@ pub(crate) fn rss_kb() -> (u64, u64) {
     (0, 0)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn mem_parts() -> String {
+    let mut parts = String::new();
+    if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        for (key, tag) in [
+            ("RssAnon:", "anon_kb"),
+            ("RssFile:", "file_kb"),
+            ("RssShmem:", "shmem_kb"),
+            ("VmPTE:", "pte_kb"),
+        ] {
+            for line in rollup.lines() {
+                if line.starts_with(key) {
+                    if let Some(kb) = line.split_whitespace().nth(1) {
+                        parts.push_str(&format!(" {tag}={kb}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("Threads:") {
+                if let Some(n) = line.split_whitespace().nth(1) {
+                    parts.push_str(&format!(" threads={n}"));
+                }
+            }
+        }
+    }
+    parts
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn mem_parts() -> String {
+    String::new()
+}
+
 pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
     sock.retry_held();
     if sock.held.holding.load(Ordering::Relaxed) {

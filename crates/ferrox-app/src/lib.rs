@@ -740,7 +740,7 @@ fn argv_strings(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<St
 pub fn cli_main() {
     if std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let (rss_kb, hwm_kb) = crate::quic::rss_kb();
-        eprintln!("quicstats proc base rss_kb={rss_kb} hwm_kb={hwm_kb}");
+        eprintln!("quicstats proc base rss_kb={rss_kb} hwm_kb={hwm_kb}{}", crate::quic::mem_parts());
     }
     let args = match argv_strings(std::env::args_os().skip(1)) {
         Ok(args) => args,
