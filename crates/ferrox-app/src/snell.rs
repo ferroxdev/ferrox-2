@@ -1352,12 +1352,7 @@ impl RecordReader {
         }
     }
 
-    fn read_v45(&mut self, out: &mut Vec<u8>) -> io::Result<RecordEnd> {
-        let mut header = [0u8; HEADER_CIPHER];
-        if !self.read_exact_eof(&mut header)? {
-            self.set_flag(FLAG_TRANSPORT_EOF);
-            return Ok(RecordEnd::TransportEof);
-        }
+    fn open_header(&mut self, header: &mut [u8; HEADER_CIPHER]) -> io::Result<(usize, usize)> {
         let tag: [u8; TAG_LEN] = header[HEADER_PLAIN..].try_into().expect("tag");
         let cipher = self.cipher.as_ref().expect("cipher");
         Self::open_at(
@@ -1370,43 +1365,64 @@ impl RecordReader {
         if header[0] != VERSION_BYTE {
             return Err(invalid("snell: bad header version"));
         }
-        let (padding_len, payload_len) = parse_header(&header);
+        Ok(parse_header(header))
+    }
+
+    /// Reads the v4/v5 padding, then the payload and its tag, into `dst`; it
+    /// un-interleaves the in-band padding and opens the payload in place.
+    fn read_body(
+        &mut self,
+        padding_len: usize,
+        payload_len: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        if padding_len > 0 {
+            self.padding.clear();
+            self.padding.resize(padding_len, 0);
+            let mut padding = std::mem::take(&mut self.padding);
+            if !self.read_exact_eof(&mut padding)? {
+                self.padding = padding;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: eof in padding",
+                ));
+            }
+            if !self.read_exact_eof(dst)? {
+                self.padding = padding;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: eof in payload",
+                ));
+            }
+            swap_interleave(&mut padding, dst);
+            self.padding = padding;
+        } else if !self.read_exact_eof(dst)? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "snell: eof in payload",
+            ));
+        }
+        let tag: [u8; TAG_LEN] = dst[payload_len..].try_into().expect("tag");
+        let cipher = self.cipher.as_ref().expect("cipher");
+        Self::open_at(cipher, &mut self.nonce, &[], &mut dst[..payload_len], &tag)
+    }
+
+    fn read_v45(&mut self, out: &mut Vec<u8>) -> io::Result<RecordEnd> {
+        let mut header = [0u8; HEADER_CIPHER];
+        if !self.read_exact_eof(&mut header)? {
+            self.set_flag(FLAG_TRANSPORT_EOF);
+            return Ok(RecordEnd::TransportEof);
+        }
+        let (padding_len, payload_len) = self.open_header(&mut header)?;
         if payload_len == 0 {
             if self.v4_trailing_check && !self.inner.buffer().is_empty() {
                 return Err(invalid("snell: zero chunk has trailing data"));
             }
             return Ok(RecordEnd::ZeroChunk);
         }
-        self.padding.clear();
-        self.padding.resize(padding_len, 0);
-        let padding_scratch = std::mem::take(&mut self.padding);
-        let mut padding = padding_scratch;
-        if !padding.is_empty() && !self.read_exact_eof(&mut padding)? {
-            self.padding = padding;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "snell: eof in padding",
-            ));
-        }
-        out.resize(payload_len + TAG_LEN, 0);
-        if !self.read_exact_eof(out)? {
-            self.padding = padding;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "snell: eof in payload",
-            ));
-        }
-        if !padding.is_empty() {
-            swap_interleave(&mut padding, out);
-        }
-        self.padding = padding;
-        let tag: [u8; TAG_LEN] = out[payload_len..].try_into().expect("tag");
-        let cipher = self.cipher.as_ref().expect("cipher");
-        let nonce = &mut self.nonce;
-        match cipher.open_in_place(nonce.bytes(), &[], &mut out[..payload_len], &tag) {
-            Some(_) => nonce.increase(),
-            None => return Err(invalid("snell: open record payload failed")),
-        }
+        let need = payload_len + TAG_LEN;
+        out.resize(need, 0);
+        self.read_body(padding_len, payload_len, &mut out[..need])?;
         out.truncate(payload_len);
         Ok(RecordEnd::Data)
     }
@@ -1417,42 +1433,19 @@ impl RecordReader {
             self.set_flag(FLAG_TRANSPORT_EOF);
             return Ok(RecordEnd::TransportEof);
         }
-        let tag: [u8; TAG_LEN] = header[HEADER_PLAIN..].try_into().expect("tag");
-        let cipher = self.cipher.as_ref().expect("cipher");
-        Self::open_at(
-            cipher,
-            &mut self.nonce,
-            &[],
-            &mut header[..HEADER_PLAIN],
-            &tag,
-        )?;
-        if header[0] != VERSION_BYTE {
-            return Err(invalid("snell: bad header version"));
-        }
+        let (padding_len, payload_len) = self.open_header(&mut header)?;
         if header[1] != 0 || header[2] != 0 {
             return Err(invalid("snell: reserved header octet is non-zero"));
         }
-        let (padding_len, payload_len) = parse_header(&header);
         if padding_len != 0 {
             return Err(invalid("snell: unexpected padding in non-default record"));
         }
         if payload_len == 0 {
             return Ok(RecordEnd::ZeroChunk);
         }
-        out.resize(payload_len + TAG_LEN, 0);
-        if !self.read_exact_eof(out)? {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "snell: eof in payload",
-            ));
-        }
-        let tag: [u8; TAG_LEN] = out[payload_len..].try_into().expect("tag");
-        let cipher = self.cipher.as_ref().expect("cipher");
-        let nonce = &mut self.nonce;
-        match cipher.open_in_place(nonce.bytes(), &[], &mut out[..payload_len], &tag) {
-            Some(_) => nonce.increase(),
-            None => return Err(invalid("snell: open record payload failed")),
-        }
+        let need = payload_len + TAG_LEN;
+        out.resize(need, 0);
+        self.read_body(0, payload_len, &mut out[..need])?;
         out.truncate(payload_len);
         Ok(RecordEnd::Data)
     }
@@ -1574,8 +1567,153 @@ impl RecordReader {
         self.read_record_into(out)
     }
 
-    /// Stream read over the cache: zero chunk and clean transport EOF both
-    /// read as end of stream; a torn record is an error.
+    /// Lands the next record in `buf` when it fits, reading the payload
+    /// straight into the caller's bytes instead of the cache; returns `None`
+    /// when it staged the record in the cache instead. Shaped records stay
+    /// on the cache path.
+    #[allow(clippy::too_many_lines)]
+    fn read_direct(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if self.kind == ReaderKind::Shaped {
+            return Ok(None);
+        }
+        self.ensure_cipher()?;
+        let mut header = [0u8; HEADER_CIPHER];
+        let header_len = match self.kind {
+            ReaderKind::Raw => HEADER_PLAIN,
+            _ => HEADER_CIPHER,
+        };
+        if !self.read_exact_eof(&mut header[..header_len])? {
+            self.set_flag(FLAG_TRANSPORT_EOF);
+            self.set_flag(FLAG_READ_CLOSED);
+            return Ok(Some(0));
+        }
+        let (padding_len, payload_len) = match self.kind {
+            ReaderKind::Raw => {
+                if header[0] != VERSION_BYTE {
+                    return Err(invalid("snell: bad header version"));
+                }
+                if header[1] != 0 || header[2] != 0 {
+                    return Err(invalid("snell: reserved header octet is non-zero"));
+                }
+                let (padding_len, payload_len) = parse_header(&header);
+                if padding_len != 0 {
+                    return Err(invalid("snell: unexpected padding in non-default record"));
+                }
+                (padding_len, payload_len)
+            }
+            ReaderKind::Unshaped => {
+                let (padding_len, payload_len) = self.open_header(&mut header)?;
+                if header[1] != 0 || header[2] != 0 {
+                    return Err(invalid("snell: reserved header octet is non-zero"));
+                }
+                if padding_len != 0 {
+                    return Err(invalid("snell: unexpected padding in non-default record"));
+                }
+                (padding_len, payload_len)
+            }
+            ReaderKind::V45 => self.open_header(&mut header)?,
+            ReaderKind::Shaped => unreachable!(),
+        };
+        if payload_len == 0 {
+            if self.kind == ReaderKind::V45
+                && self.v4_trailing_check
+                && !self.inner.buffer().is_empty()
+            {
+                return Err(invalid("snell: zero chunk has trailing data"));
+            }
+            self.set_flag(FLAG_READ_CLOSED);
+            self.set_flag(FLAG_ZERO_CHUNK);
+            return Ok(Some(0));
+        }
+        if self.kind == ReaderKind::Raw {
+            if payload_len <= buf.len() {
+                if !self.read_exact_eof(&mut buf[..payload_len])? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "snell: eof in payload",
+                    ));
+                }
+                return Ok(Some(payload_len));
+            }
+            let mut record = std::mem::take(&mut self.cache);
+            record.clear();
+            record.resize(payload_len, 0);
+            let result = self.read_exact_eof(&mut record[..payload_len]);
+            match result {
+                Ok(true) => {
+                    self.cache = record;
+                    self.at = 0;
+                    return Ok(None);
+                }
+                Ok(false) => {
+                    record.clear();
+                    self.cache = record;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "snell: eof in payload",
+                    ));
+                }
+                Err(error) => {
+                    record.clear();
+                    self.cache = record;
+                    return Err(error);
+                }
+            }
+        }
+        let need = payload_len + TAG_LEN;
+        if need <= buf.len() {
+            self.read_body(padding_len, payload_len, &mut buf[..need])?;
+            return Ok(Some(payload_len));
+        }
+        let mut record = std::mem::take(&mut self.cache);
+        record.clear();
+        record.resize(need, 0);
+        match self.read_body(padding_len, payload_len, &mut record[..need]) {
+            Ok(()) => {
+                record.truncate(payload_len);
+                self.cache = record;
+                self.at = 0;
+                Ok(None)
+            }
+            Err(error) => {
+                record.clear();
+                self.cache = record;
+                Err(error)
+            }
+        }
+    }
+
+    fn fill_cache(&mut self) -> io::Result<()> {
+        let mut record = std::mem::take(&mut self.cache);
+        record.clear();
+        self.at = 0;
+        match self.read_record_into(&mut record) {
+            Ok(RecordEnd::Data) => {
+                self.cache = record;
+                Ok(())
+            }
+            Ok(RecordEnd::ZeroChunk) => {
+                self.cache = record;
+                self.set_flag(FLAG_READ_CLOSED);
+                self.set_flag(FLAG_ZERO_CHUNK);
+                Ok(())
+            }
+            Ok(RecordEnd::TransportEof) => {
+                self.cache = record;
+                self.set_flag(FLAG_READ_CLOSED);
+                Ok(())
+            }
+            Err(error) => {
+                record.clear();
+                self.cache = record;
+                Err(error)
+            }
+        }
+    }
+
+    /// Stream read: zero chunk and clean transport EOF both read as end of
+    /// stream; a torn record is an error. A record that fits `buf` is opened
+    /// in place there, bypassing the cache.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.at < self.cache.len() {
@@ -1591,28 +1729,12 @@ impl RecordReader {
             if self.flag(FLAG_READ_CLOSED) {
                 return Ok(0);
             }
-            let mut record = std::mem::take(&mut self.cache);
-            self.at = 0;
-            match self.read_record_into(&mut record) {
-                Ok(RecordEnd::Data) => {
-                    self.cache = record;
-                }
-                Ok(RecordEnd::ZeroChunk) => {
-                    self.cache = record;
-                    self.set_flag(FLAG_READ_CLOSED);
-                    self.set_flag(FLAG_ZERO_CHUNK);
-                    return Ok(0);
-                }
-                Ok(RecordEnd::TransportEof) => {
-                    self.cache = record;
-                    self.set_flag(FLAG_READ_CLOSED);
-                    return Ok(0);
-                }
-                Err(error) => {
-                    record.clear();
-                    self.cache = record;
-                    return Err(error);
-                }
+            if self.kind == ReaderKind::Shaped {
+                self.fill_cache()?;
+                continue;
+            }
+            if let Some(n) = self.read_direct(buf)? {
+                return Ok(n);
             }
         }
     }
@@ -3787,6 +3909,11 @@ impl SnellOut {
             session.close();
             return;
         };
+        // A download-only flow never writes, so the connect request cannot wait for the first upload.
+        if Self::session_write(self, &session, &request, true).is_err() {
+            session.close();
+            return;
+        }
         let shared = Arc::new(FlowShared {
             failed: AtomicBool::new(false),
             finished: AtomicUsize::new(0),
@@ -3803,31 +3930,11 @@ impl SnellOut {
         let writer = std::thread::Builder::new()
             .name("ferrox-snell-write".to_owned())
             .spawn(move || {
-                let mut first = true;
                 let mut buf = vec![0u8; PUMP_BUFFER];
                 loop {
                     match client_read.read(&mut buf) {
                         Ok(0) => {
-                            let result = if first {
-                                match Self::session_write(
-                                    &writer_out,
-                                    &writer_session,
-                                    &request,
-                                    true,
-                                ) {
-                                    Ok(()) => {
-                                        let mut slot = writer_session
-                                            .writer
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        match slot.as_mut() {
-                                            Some(w) => w.write_zero(),
-                                            None => Err(invalid("snell: no writer")),
-                                        }
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            } else {
+                            let result = {
                                 let mut slot = writer_session
                                     .writer
                                     .lock()
@@ -3844,16 +3951,9 @@ impl SnellOut {
                             break;
                         }
                         Ok(n) => {
-                            let result = if first {
-                                let mut payload = Vec::with_capacity(request.len() + n);
-                                payload.extend_from_slice(&request);
-                                payload.extend_from_slice(&buf[..n]);
-                                Self::session_write(&writer_out, &writer_session, &payload, true)
-                            } else {
-                                Self::session_write(&writer_out, &writer_session, &buf[..n], false)
-                            };
-                            first = false;
-                            if result.is_err() {
+                            if Self::session_write(&writer_out, &writer_session, &buf[..n], false)
+                                .is_err()
+                            {
                                 writer_shared.failed.store(true, Ordering::SeqCst);
                                 writer_session.close();
                                 break;
@@ -5504,6 +5604,53 @@ mod tests {
     }
 
     #[test]
+    fn stream_read_lands_in_the_callers_buffer() {
+        let psk = b"test-psk-secret";
+        let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
+        let (sink_writer, sink) = vec_writer();
+        let mut writer = RecordWriter {
+            inner: sink_writer,
+            kind: WriterKind::V4 {
+                cipher: derive_aead(psk, &salt),
+                nonce: Nonce::zero(),
+                salt,
+                salt_sent: false,
+                initial_padding: 0,
+                payload_limit: 0,
+                last_write: 0,
+            },
+            out: Vec::new(),
+            bitset: Vec::new(),
+        };
+        let payload = vec![0x5a_u8; 1024];
+        writer.write(&payload).unwrap();
+        writer.write(&payload).unwrap();
+        let bytes = sink.lock().unwrap().clone();
+        let mut reader = RecordReader::v45(Box::new(Cursor::new(bytes)), psk.to_vec(), false);
+        let mut buf = vec![0u8; payload.len() + TAG_LEN];
+        let base = buf.as_ptr();
+        let capacity = buf.capacity();
+        assert_eq!(reader.read(&mut buf).unwrap(), payload.len());
+        let returned = &buf[..payload.len()];
+        assert_eq!(returned, &payload[..]);
+        assert_eq!(returned.as_ptr(), base);
+        assert_eq!(buf.as_ptr(), base);
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(
+            reader.cache.len(),
+            0,
+            "the record was opened in the caller's buffer, not staged"
+        );
+        assert_eq!(reader.cache.capacity(), 0);
+        let (read, counts) = ferrox_core::alloc_count::measure(|| reader.read(&mut buf));
+        assert_eq!(read.unwrap(), payload.len());
+        assert_eq!(&buf[..payload.len()], &payload[..]);
+        assert_eq!(counts.allocs, 0, "the second record allocates nothing");
+        assert_eq!(reader.cache.len(), 0);
+        assert_eq!(reader.cache.capacity(), 0);
+    }
+
+    #[test]
     fn v45_reader_does_not_serve_a_torn_record() {
         let psk = b"test-psk-secret";
         let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
@@ -5562,6 +5709,25 @@ mod tests {
                             }
                         }
                     }
+                });
+            }
+        });
+        port
+    }
+
+    fn greeting_server(payload: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    if stream.write_all(&payload).is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 1024];
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
                 });
             }
         });
@@ -5636,6 +5802,39 @@ mod tests {
         assert_eq!(drive_flow(&out, echo_port, payload), payload);
         let big: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
         assert_eq!(drive_flow(&out, echo_port, &big), big);
+    }
+
+    #[test]
+    fn v4_client_downloads_without_uploading() {
+        let greeting: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let target_port = greeting_server(greeting.clone());
+        let (port, _accepts) =
+            snell_server(r#"{"settings":{"version":5,"psk":"loopback-psk-one"}}"#);
+        let out = snell_client_out(&fill(
+            r#"{"outbounds":[{"protocol":"snell","settings":{"version":4,"psk":"loopback-psk-one","server":"127.0.0.1","server_port":@PORT@}}]}"#,
+            port,
+            "",
+            "",
+        ));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        app.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let target = Destination::Address(SocketAddr::from(([127, 0, 0, 1], target_port)));
+        let dial_out = Arc::clone(&out);
+        let handle = std::thread::spawn(move || dial_out.dial(&Connection::Tcp(server), &target));
+        let mut got = Vec::new();
+        let mut buf = [0u8; 8192];
+        while got.len() < greeting.len() {
+            match app.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = app.shutdown(Shutdown::Both);
+        let _ = handle.join();
+        assert_eq!(got, greeting);
     }
 
     #[test]
