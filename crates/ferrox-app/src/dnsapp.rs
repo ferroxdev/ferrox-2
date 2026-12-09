@@ -1502,8 +1502,8 @@ impl Resolver {
                 }
             }
         }
-        if in_lookup() {
-            // Nested inside an outer lookup on this thread: the cache above already answered what it could; a network fetch from here is the resolver resolving its own server — refuse it and let the caller fall back bounded.
+        if IN_LOOKUP.with(|depth| depth.get() >= 2) {
+            // Nested inside an outer lookup on this thread (the primary lookup runs at depth 1): the cache above already answered what it could; a network fetch from here is the resolver resolving its own server — refuse it and let the caller fall back bounded.
             return Self::stale_answer(stale, Instant::now());
         }
         let fetched = self.fetch(index, name, family, force_local, target);

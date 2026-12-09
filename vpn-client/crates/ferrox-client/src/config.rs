@@ -1805,6 +1805,7 @@ fn naive_outbound(share: &Share) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn wireguard_outbound(share: &Share) -> Result<Value, String> {
     let secret = share.userinfo.as_str();
     if secret.is_empty() {

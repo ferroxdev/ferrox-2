@@ -1216,7 +1216,7 @@ impl MeekFailure {
         Self {
             message: format!("psiphon meek status {status}"),
             // Only front rejections prove the body never reached the origin's padding cipher; a 5xx may have been forwarded (origin advanced), so its identical resend would desync.
-            rejected: matches!(status, 403 | 407 | 429),
+            rejected: matches!(status, 400 | 403 | 407 | 429),
             retry_after: None,
         }
     }
