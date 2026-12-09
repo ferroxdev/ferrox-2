@@ -72,11 +72,10 @@ fn build_request(
     port: Option<u16>,
     token: &str,
     soap_action: Option<(&str, &str)>,
-    content_type: &str,
-    body: Option<&[u8]>,
+    body: Option<(&str, &[u8])>,
 ) -> Vec<u8> {
     let mut request =
-        Vec::with_capacity(256 + host.len() + token.len() + body.map_or(0, <[u8]>::len));
+        Vec::with_capacity(256 + host.len() + token.len() + body.map_or(0, |(_, body)| body.len()));
     request.extend_from_slice(method.as_bytes());
     request.push(b' ');
     request.extend_from_slice(path.as_bytes());
@@ -99,7 +98,7 @@ fn build_request(
         request.extend_from_slice(action.as_bytes());
         request.extend_from_slice(b"\"\r\n");
     }
-    if let Some(body) = body {
+    if let Some((content_type, body)) = body {
         request.extend_from_slice(b"Content-Type: ");
         request.extend_from_slice(content_type.as_bytes());
         request.extend_from_slice(b"\r\nContent-Length: ");
@@ -107,7 +106,7 @@ fn build_request(
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"Connection: close\r\n\r\n");
-    if let Some(body) = body {
+    if let Some((_, body)) = body {
         request.extend_from_slice(body);
     }
     request
@@ -231,8 +230,7 @@ impl Client {
             None,
             token,
             None,
-            "application/json",
-            body.map(str::as_bytes),
+            body.map(|body| ("application/json", body.as_bytes())),
         );
         stream.write_all(&request).ok()?;
         stream.flush().ok()?;
@@ -1738,8 +1736,7 @@ fn http_exchange(
         Some(port),
         "",
         soap_action,
-        "text/xml",
-        body,
+        body.map(|body| ("text/xml", body)),
     );
     stream.write_all(&request).ok()?;
     stream.flush().ok()?;
@@ -2842,8 +2839,7 @@ mod exchange_request_cost {
                     None,
                     std::hint::black_box(token),
                     None,
-                    "application/json",
-                    body.map(str::as_bytes),
+                    body.map(|body| ("application/json", body.as_bytes())),
                 )
                 .len(),
             );
@@ -2903,8 +2899,7 @@ mod exchange_request_cost {
                     None,
                     token,
                     None,
-                    "application/json",
-                    body.map(str::as_bytes)
+                    body.map(|body| ("application/json", body.as_bytes()))
                 ),
                 old(&client, method, path, token, body)
             );
@@ -2959,8 +2954,7 @@ mod http_exchange_request_cost {
                     Some(port),
                     "",
                     None,
-                    "text/xml",
-                    body,
+                    body.map(|body| ("text/xml", body)),
                 )
                 .len(),
             );
@@ -3008,8 +3002,7 @@ mod http_exchange_request_cost {
                     Some(1900),
                     "",
                     None,
-                    "text/xml",
-                    body
+                    body.map(|body| ("text/xml", body))
                 ),
                 old("192.0.2.1", 1900, method, path, body)
             );
@@ -3058,8 +3051,7 @@ mod soap_action_cost {
                     Some(port),
                     "",
                     Some((std::hint::black_box(service), std::hint::black_box(action))),
-                    "text/xml",
-                    Some(body),
+                    Some(("text/xml", body)),
                 )
                 .len(),
             );
@@ -3105,8 +3097,7 @@ mod soap_action_cost {
                 Some(1900),
                 "",
                 Some((service, action)),
-                "text/xml",
-                Some(body)
+                Some(("text/xml", body))
             ),
             old("192.0.2.1", 1900, service, action, body)
         );
