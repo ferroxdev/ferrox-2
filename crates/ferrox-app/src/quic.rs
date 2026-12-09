@@ -1104,15 +1104,15 @@ pub(crate) fn mem_parts() -> String {
     if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
         for line in smaps.lines() {
             if let Some(rest) = line.strip_prefix("Rss:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
                     total += kb;
                 }
             } else if let Some(rest) = line.strip_prefix("Anonymous:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
                     anon += kb;
                 }
             } else if let Some(rest) = line.strip_prefix("Shared_Clean:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
                     file += kb;
                 }
             }
@@ -1122,7 +1122,7 @@ pub(crate) fn mem_parts() -> String {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("Threads:") {
-                if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
                     threads = n;
                 }
             }
