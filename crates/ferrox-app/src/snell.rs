@@ -1624,6 +1624,41 @@ impl RecordReader {
             self.set_flag(FLAG_ZERO_CHUNK);
             return Ok(Some(0));
         }
+        if self.kind == ReaderKind::Raw {
+            if payload_len <= buf.len() {
+                if !self.read_exact_eof(&mut buf[..payload_len])? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "snell: eof in payload",
+                    ));
+                }
+                return Ok(Some(payload_len));
+            }
+            let mut record = std::mem::take(&mut self.cache);
+            record.clear();
+            record.resize(payload_len, 0);
+            let result = self.read_exact_eof(&mut record[..payload_len]);
+            match result {
+                Ok(true) => {
+                    self.cache = record;
+                    self.at = 0;
+                    return Ok(None);
+                }
+                Ok(false) => {
+                    record.clear();
+                    self.cache = record;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "snell: eof in payload",
+                    ));
+                }
+                Err(error) => {
+                    record.clear();
+                    self.cache = record;
+                    return Err(error);
+                }
+            }
+        }
         let need = payload_len + TAG_LEN;
         if need <= buf.len() {
             self.read_body(padding_len, payload_len, &mut buf[..need])?;
@@ -3915,13 +3950,8 @@ impl SnellOut {
                             break;
                         }
                         Ok(n) => {
-                            if Self::session_write(
-                                &writer_out,
-                                &writer_session,
-                                &buf[..n],
-                                false,
-                            )
-                            .is_err()
+                            if Self::session_write(&writer_out, &writer_session, &buf[..n], false)
+                                .is_err()
                             {
                                 writer_shared.failed.store(true, Ordering::SeqCst);
                                 writer_session.close();
@@ -5777,7 +5807,8 @@ mod tests {
     fn v4_client_downloads_without_uploading() {
         let greeting: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
         let target_port = greeting_server(greeting.clone());
-        let (port, _accepts) = snell_server(r#"{"settings":{"version":5,"psk":"loopback-psk-one"}}"#);
+        let (port, _accepts) =
+            snell_server(r#"{"settings":{"version":5,"psk":"loopback-psk-one"}}"#);
         let out = snell_client_out(&fill(
             r#"{"outbounds":[{"protocol":"snell","settings":{"version":4,"psk":"loopback-psk-one","server":"127.0.0.1","server_port":@PORT@}}]}"#,
             port,
