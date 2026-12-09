@@ -3078,7 +3078,7 @@ fn send_owned_datagram(
     // `headroom` is at least DATAGRAM_PREFIX_MAX, which no varint-and-context prefix exceeds, so the prefix lands in the reserved bytes before the packet.
     let (full, datagram) = frame_owned_datagram(stream, packet, headroom, overhead);
     match conn.dgram_send_buf(datagram) {
-        Err(quiche::Error::Done) => OwnedSend::Full(full.to_vec()),
+        Err(quiche::Error::Done) => OwnedSend::Full(Vec::from(full)),
         _ => OwnedSend::Queued,
     }
 }

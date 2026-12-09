@@ -213,8 +213,8 @@ impl LanePacket {
 impl Drop for LanePacket {
     fn drop(&mut self) {
         if let Some(recycle) = self.recycle.take() {
-            // Only a loopback slot is pooled here; the buffer arrived as `Bytes` from a QUIC datagram, so handing it back as a `Vec` is the cold conversion this path pays.
-            let _ = recycle.send(self.bytes.to_vec());
+            // Only a loopback slot is pooled here; the `Bytes` still owns its allocation, so `Vec::from` hands the same buffer back without a copy.
+            let _ = recycle.send(Vec::from(std::mem::take(&mut self.bytes)));
         }
     }
 }
@@ -259,9 +259,9 @@ impl QueueDevice {
             return;
         }
         if let Some(recycle) = &self.tun_recycle {
-            let _ = recycle.try_send(buffer.to_vec());
+            let _ = recycle.try_send(Vec::from(buffer));
         } else if let Some(recycle) = &self.recycle {
-            let _ = recycle.send(buffer.to_vec());
+            let _ = recycle.send(Vec::from(buffer));
         }
     }
 
@@ -300,7 +300,7 @@ impl RxToken for QueueRx {
 impl Drop for QueueRx {
     /// Return the slot to the batch once smoltcp has consumed it.
     fn drop(&mut self) {
-        let buffer = std::mem::take(&mut self.buffer).to_vec();
+        let buffer = Vec::from(std::mem::take(&mut self.buffer));
         if let Some(recycle) = self.tun_recycle.take() {
             let _ = recycle.try_send(buffer);
         } else if let Some(recycle) = self.recycle.take() {
@@ -2226,7 +2226,7 @@ impl ServerStack {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
                 if is_syn(&bytes[at..]) {
-                    let mut owned = bytes.to_vec();
+                    let mut owned = Vec::from(bytes);
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
                     bytes = bytes::Bytes::from(owned);
                 }
@@ -4141,7 +4141,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the client's SYN");
         assert_eq!(syn[9], 6, "the inner packet is TCP");
-        stack.device.push(syn_ack(&syn), 0);
+        stack.device.push(bytes::Bytes::from(syn_ack(&syn)), 0);
         stack.poll();
         assert_eq!(
             stack
@@ -4301,7 +4301,7 @@ mod tests {
             client_sequence + 1,
             b"straight",
         );
-        stack.device.push(packet, 0);
+        stack.device.push(bytes::Bytes::from(packet), 0);
         let now = stack.now();
         stack.iface.poll(now, &mut stack.device, &mut stack.sockets);
         let socket = stack.sockets.get_mut::<TcpSocket>(stack.flows[0].handle);
@@ -4339,7 +4339,7 @@ mod tests {
             client_sequence + 1,
             b"straight",
         );
-        stack.device.push(packet, 0);
+        stack.device.push(bytes::Bytes::from(packet), 0);
         let now = stack.now();
         stack.iface.poll(now, &mut stack.device, &mut stack.sockets);
         let socket = stack.sockets.get_mut::<TcpSocket>(stack.flows[0].handle);
@@ -4416,7 +4416,7 @@ mod tests {
         let syn = tunnel
             .recv_timeout(Duration::from_secs(5))
             .expect("the client's SYN");
-        stack.device.push(syn_ack(&syn), 0);
+        stack.device.push(bytes::Bytes::from(syn_ack(&syn)), 0);
         stack.poll();
         assert_eq!(
             stack
@@ -6884,7 +6884,7 @@ mod client_tests {
         buffer[16..19].copy_from_slice(b"tcp");
         let base = buffer.as_ptr();
         let capacity = buffer.capacity();
-        device.push(buffer, 16);
+        device.push(bytes::Bytes::from(buffer), 16);
         let (token, _) = device.receive(Instant::from_millis(0)).expect("a token");
         token.consume(|bytes| assert_eq!(&bytes[..3], b"tcp"));
         let back = recycled.try_recv().expect("the slot comes back");
