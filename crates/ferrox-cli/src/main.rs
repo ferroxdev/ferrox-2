@@ -12,6 +12,7 @@ mod args;
 mod config;
 mod credentials;
 mod lane;
+mod links;
 mod locations;
 mod paths;
 mod probe;

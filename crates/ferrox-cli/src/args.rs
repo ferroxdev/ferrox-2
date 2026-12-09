@@ -32,6 +32,7 @@ pub enum Outbound {
     Vmess,
     Trojan,
     Ss,
+    Link,
     Config,
 }
 
@@ -97,6 +98,7 @@ pub struct Options {
     pub trojan: String,
     pub ss: String,
     pub ss_method: String,
+    pub link: String,
     pub email: String,
     pub password: String,
     pub code: String,
@@ -160,6 +162,7 @@ impl Default for Options {
             trojan: String::new(),
             ss: String::new(),
             ss_method: "aes-256-gcm".to_owned(),
+            link: String::new(),
             email: String::new(),
             password: String::new(),
             code: String::new(),
@@ -901,6 +904,17 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 options.ss_method = need(&args, index, "method", "a shadowsocks method").to_owned();
                 index += 2;
             }
+            "--link" => {
+                options.outbound = Some(Outbound::Link);
+                options.link = need(
+                    &args,
+                    index,
+                    "link",
+                    "a vless://, vmess://, trojan://, ss://, tuic://, anytls://, shadowtls://, snell://, hysteria2://, naive:// or wireguard:// share link",
+                )
+                .to_owned();
+                index += 2;
+            }
             "--config" => {
                 options.outbound = Some(Outbound::Config);
                 options.config_file = need(&args, index, "config", "a JSON config path").to_owned();
@@ -1353,6 +1367,9 @@ outbound (choose one)
   --trojan HOST:PORT --password PW
   --password-file FILE   the password from FILE, or - for standard input
   --ss HOST:PORT --method METHOD --password PW
+  --link URL             any share link: vless, vmess, trojan, ss/ss2022,
+                         hysteria/2, tuic, anytls, shadowtls, snell, naive,
+                         wireguard, socks or http
   --config FILE          any JSON config this binary serves, used verbatim
 
 foxy options

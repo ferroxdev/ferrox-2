@@ -367,6 +367,7 @@ pub fn build_outbound(
         Some(Outbound::Vmess) => vmess_outbound(options),
         Some(Outbound::Trojan) => trojan_outbound(options),
         Some(Outbound::Ss) => ss_outbound(options),
+        Some(Outbound::Link) => crate::links::outbound(&options.link),
         Some(Outbound::Config) | None => Err("no outbound chosen".to_owned()),
     }
 }

@@ -187,6 +187,12 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
             profile.port = share.port;
             profile
         }
+        "snell" => {
+            let mut profile = Profile::new(pick_name(&share, "Snell"), Protocol::Snell);
+            profile.address.clone_from(&share.host);
+            profile.port = share.port;
+            profile
+        }
         "naive+https" | "naive+http" | "naive" => {
             let mut profile = Profile::new(pick_name(&share, "Naive"), Protocol::Naive);
             profile.address.clone_from(&share.host);
@@ -465,6 +471,7 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "tuic" => Protocol::Tuic,
             "anytls" => Protocol::AnyTls,
             "shadowtls" => Protocol::ShadowTls,
+            "snell" => Protocol::Snell,
             "naive" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "socks5" | "socks" => Protocol::Socks,
@@ -514,6 +521,7 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "tuic" => Protocol::Tuic,
             "anytls" => Protocol::AnyTls,
             "shadowtls" => Protocol::ShadowTls,
+            "snell" => Protocol::Snell,
             "naive" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "socks" => Protocol::Socks,
@@ -570,6 +578,15 @@ mod tests {
             parse_link("trojan://secret@example.com:443?sni=example.com#T").expect("trojan");
         assert_eq!(profile.protocol, Protocol::Trojan);
         assert_eq!(profile.port, 443);
+    }
+
+    #[test]
+    fn a_snell_link_parses() {
+        let profile =
+            parse_link("snell://the-psk@example.com:8388?version=5#S").expect("snell");
+        assert_eq!(profile.protocol, Protocol::Snell);
+        assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.port, 8388);
     }
 
     #[test]
