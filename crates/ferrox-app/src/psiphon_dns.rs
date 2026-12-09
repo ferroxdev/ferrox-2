@@ -929,7 +929,12 @@ fn system_addresses(
     deadline: Option<Instant>,
 ) -> io::Result<Vec<SocketAddr>> {
     let Some(deadline) = deadline else {
-        return Ok((host, port).to_socket_addrs()?.collect());
+        return crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .map(std::iter::Iterator::collect)
+        })
+        .ok_or_else(|| io::Error::from(std::io::ErrorKind::NotFound));
     };
     deadline_timeout(Some(deadline), Duration::MAX)?;
     let slot = acquire_resolver_slot(deadline)?;

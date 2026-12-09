@@ -34,6 +34,27 @@ mod pure {
             .collect()
     }
 
+    /// The key of one `KEY=value` env pair (the whole pair when it has no `=`).
+    #[allow(
+        dead_code,
+        reason = "exercised by host tests; called from the android JNI path"
+    )]
+    pub(crate) fn env_key(pair: &str) -> &str {
+        pair.split('=').next().unwrap_or(pair)
+    }
+
+    /// Pairs whose key is not `key`, order preserved.
+    #[allow(
+        dead_code,
+        reason = "exercised by host tests; called from the android JNI path"
+    )]
+    pub(crate) fn without_key(pairs: Vec<String>, key: &str) -> Vec<String> {
+        pairs
+            .into_iter()
+            .filter(|pair| env_key(pair) != key)
+            .collect()
+    }
+
     /// Env pairs with the last value per key kept, in last-occurrence order.
     #[allow(
         dead_code,
@@ -75,7 +96,9 @@ pub(crate) mod android {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    static LOG_FD: Mutex<Option<i32>> = Mutex::new(None);
+    /// Log read-ends by engine pid: overlapping spawns never cross-attribute or close each other's pump.
+    static LOG_FDS: std::sync::OnceLock<Mutex<std::collections::HashMap<i32, i32>>> =
+        std::sync::OnceLock::new();
 
     unsafe extern "C" {
         static environ: *mut *mut c_char;
@@ -122,7 +145,7 @@ pub(crate) mod android {
 
     fn make_pipe() -> Option<(i32, i32)> {
         let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
             Some((fds[0], fds[1]))
         } else {
             None
@@ -173,30 +196,40 @@ pub(crate) mod android {
         }
     }
 
-    /// Merged environment: the inherited pairs the overrides do not name, then the deduped overrides.
-    fn envp(overrides: &[String]) -> Result<Vec<CString>, ()> {
-        let overrides = pure::dedupe_env(overrides);
+    /// Merged environment: the inherited pairs the overrides do not name, then the deduped overrides. When a tunnel fd is handed over, any inherited or overridden `FERROX_TUN_FD` is dropped so exactly the real one (appended by `spawn`) survives — `getenv` returns the first match.
+    fn envp(overrides: &[String], drop_tun: bool) -> Result<Vec<CString>, ()> {
+        let mut overrides = pure::dedupe_env(overrides);
+        if drop_tun {
+            overrides = pure::without_key(overrides, "FERROX_TUN_FD");
+        }
         let keys: Vec<&str> = overrides
             .iter()
             .map(|pair| pair.split('=').next().unwrap_or(pair.as_str()))
             .collect();
         let mut merged: Vec<CString> = Vec::new();
-        unsafe {
+        // Snapshot the pointer array first: reading each string in place while another thread setenvs is a torn-read window.
+        let snapshot: Vec<*mut c_char> = unsafe {
+            let mut out = Vec::new();
             let mut index = 0;
             loop {
                 let ptr = *environ.add(index);
                 if ptr.is_null() {
                     break;
                 }
-                let existing = std::ffi::CStr::from_ptr(ptr);
-                let owned = existing.to_string_lossy();
-                let name = owned.split('=').next().unwrap_or("");
-                if !keys.contains(&name)
-                    && let Ok(value) = CString::new(existing.to_bytes())
-                {
-                    merged.push(value);
-                }
+                out.push(ptr);
                 index += 1;
+            }
+            out
+        };
+        for ptr in snapshot {
+            let existing = unsafe { std::ffi::CStr::from_ptr(ptr) };
+            let owned = existing.to_string_lossy();
+            let name = owned.split('=').next().unwrap_or("");
+            if (drop_tun && name == "FERROX_TUN_FD") || keys.contains(&name) {
+                continue;
+            }
+            if let Ok(value) = CString::new(existing.to_bytes()) {
+                merged.push(value);
             }
         }
         merged.extend(pure::c_strings(&overrides)?);
@@ -213,7 +246,7 @@ pub(crate) mod android {
             return Err(-1);
         }
         let c_argv = pure::c_strings(argv).map_err(|_| -1)?;
-        let mut c_env = envp(env_pairs).map_err(|_| -1)?;
+        let mut c_env = envp(env_pairs, tun_fd >= 0).map_err(|_| -1)?;
         if tun_fd >= 0
             && let Ok(value) = CString::new(format!("FERROX_TUN_FD={tun_fd}"))
         {
@@ -226,6 +259,18 @@ pub(crate) mod android {
             }
         } else {
             (-1, -1)
+        };
+        // Exec verdict pipe: the child writes its errno here when execve fails; a successful exec closes the write end (O_CLOEXEC) and the parent's read hits EOF. The parent therefore never reports a pid for a binary that never ran.
+        let Some((err_read, err_write)) = make_pipe() else {
+            if capture {
+                unsafe { libc::close(read_fd) };
+            }
+            return Err(-1);
+        };
+        let null_fd = if capture {
+            unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) }
+        } else {
+            -1
         };
         let mut argv_ptrs: Vec<*const c_char> = c_argv
             .iter()
@@ -240,12 +285,19 @@ pub(crate) mod android {
         let pid = unsafe { vfork() };
         if pid == 0 {
             unsafe {
+                libc::close(err_read);
                 if capture {
                     libc::dup2(write_fd, 1);
                     libc::dup2(write_fd, 2);
                     libc::close(read_fd);
                     if write_fd > 2 {
                         libc::close(write_fd);
+                    }
+                    if null_fd >= 0 {
+                        libc::dup2(null_fd, 0);
+                        if null_fd > 2 {
+                            libc::close(null_fd);
+                        }
                     }
                 }
                 if tun_fd >= 0 {
@@ -255,13 +307,53 @@ pub(crate) mod android {
                     }
                 }
                 libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(127);
+                let bytes = errno.to_ne_bytes();
+                let _ = libc::write(
+                    err_write,
+                    std::ptr::addr_of!(bytes).cast::<libc::c_void>(),
+                    bytes.len(),
+                );
                 libc::_exit(127);
             }
+        }
+        unsafe { libc::close(err_write) };
+        if null_fd >= 0 {
+            unsafe { libc::close(null_fd) };
         }
         if capture {
             unsafe { libc::close(write_fd) };
         }
         if pid < 0 {
+            unsafe { libc::close(err_read) };
+            if capture {
+                unsafe { libc::close(read_fd) };
+            }
+            return Err(-1);
+        }
+        let mut verdict = [0u8; 4];
+        let mut got = 0usize;
+        while got < verdict.len() {
+            let read = unsafe {
+                libc::read(
+                    err_read,
+                    verdict[got..].as_mut_ptr().cast::<libc::c_void>(),
+                    verdict.len() - got,
+                )
+            };
+            if read > 0 {
+                got += read as usize;
+            } else if read == 0 {
+                break;
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        unsafe { libc::close(err_read) };
+        if got == verdict.len() {
+            let _ = wait_pid(pid, true);
             if capture {
                 unsafe { libc::close(read_fd) };
             }
@@ -316,8 +408,11 @@ pub(crate) mod android {
         }
     }
 
-    fn log_slot() -> std::sync::MutexGuard<'static, Option<i32>> {
-        LOG_FD.lock().unwrap_or_else(|poison| poison.into_inner())
+    fn log_fds() -> std::sync::MutexGuard<'static, std::collections::HashMap<i32, i32>> {
+        LOG_FDS
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn spawn_inner(
@@ -335,7 +430,7 @@ pub(crate) mod android {
         };
         match spawn(&argv, &env_pairs, tun_fd, true) {
             Ok((pid, read_fd)) => {
-                let displaced = log_slot().replace(read_fd);
+                let displaced = log_fds().insert(pid, read_fd);
                 if let Some(old) = displaced {
                     unsafe { libc::close(old) };
                 }
@@ -396,8 +491,8 @@ pub(crate) mod android {
         };
         let budget = Duration::from_millis(u64::try_from(timeout_ms.max(1)).unwrap_or(1));
         let deadline = Instant::now() + budget;
+        // Spawn failure (the command never ran) returns null with no exception: the Kotlin side falls back to its process launch only for this signal, never for a command that ran and failed.
         let Ok((pid, read_fd)) = spawn(&argv, &env_pairs, -1, true) else {
-            let _ = env.throw_new("java/lang/Exception", "spawn failed");
             return std::ptr::null_mut();
         };
         let (mut collected, overflowed, timed_out) = if read_fd >= 0 {
@@ -455,8 +550,23 @@ pub(crate) mod android {
     pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeTakeLogFd(
         _env: JNIEnv,
         _this: JClass,
+        pid: jint,
     ) -> jint {
-        std::panic::catch_unwind(|| log_slot().take().unwrap_or(-1)).unwrap_or(-1)
+        std::panic::catch_unwind(|| log_fds().remove(&pid).unwrap_or(-1)).unwrap_or(-1)
+    }
+
+    /// Close a raw fd this shim handed out (for the adopt-failure path, where no `FileDescriptor` wrapper exists).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeCloseFd(
+        _env: JNIEnv,
+        _this: JClass,
+        fd: jint,
+    ) {
+        let _ = std::panic::catch_unwind(|| {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        });
     }
 
     #[unsafe(no_mangle)]
@@ -497,6 +607,8 @@ pub(crate) mod android {
 }
 
 #[cfg(target_os = "android")]
+pub use android::Java_dev_ferrox_client_data_Engine_nativeCloseFd;
+#[cfg(target_os = "android")]
 pub use android::Java_dev_ferrox_client_data_Engine_nativeIsRunning;
 #[cfg(target_os = "android")]
 pub use android::Java_dev_ferrox_client_data_Engine_nativeRunCommand;
@@ -516,6 +628,19 @@ mod tests {
         let values = vec!["ok".to_owned(), "a\0b".to_owned()];
         assert!(pure::c_strings(&values).is_err());
         assert!(pure::c_strings(&["ok".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn without_key_drops_only_the_named_key() {
+        let pairs: Vec<String> = ["FERROX_TUN_FD=99", "A=1", "FERROX_TUN_FDX=2"]
+            .iter()
+            .map(|pair| (*pair).to_owned())
+            .collect();
+        assert_eq!(
+            pure::without_key(pairs, "FERROX_TUN_FD"),
+            vec!["A=1".to_owned(), "FERROX_TUN_FDX=2".to_owned()]
+        );
+        assert_eq!(pure::env_key("NOEQUALS"), "NOEQUALS");
     }
 
     #[test]

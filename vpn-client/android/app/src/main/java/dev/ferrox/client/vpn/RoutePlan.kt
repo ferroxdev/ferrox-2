@@ -6,8 +6,8 @@ import java.net.InetAddress
 internal data class RouteCidr(val address: String, val prefix: Int)
 
 internal object RoutePlan {
-    fun included(exclude: List<String>, ipv6: Boolean): List<RouteCidr> {
-        val families = if (ipv6) listOf(32, 128) else listOf(32)
+    fun included(exclude: List<String>): List<RouteCidr> {
+        val families = listOf(32, 128)
         val routes = mutableListOf<RouteCidr>()
         for (bits in families) {
             val blocked = exclude.mapNotNull { parse(it, bits) }

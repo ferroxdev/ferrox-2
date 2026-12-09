@@ -1282,6 +1282,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Tuic => Ok(tuic_outbound(&share)),
         Protocol::AnyTls => Ok(anytls_outbound(&share)),
         Protocol::ShadowTls => Ok(shadowtls_outbound(&share)),
+        Protocol::Snell => Ok(snell_outbound(&share)),
         Protocol::Naive => Ok(naive_outbound(&share)),
         Protocol::Wireguard => wireguard_outbound(&share),
         Protocol::Unknown => Err("an unknown protocol needs a raw outbound".to_owned()),
@@ -1654,6 +1655,42 @@ fn shadowtls_outbound(share: &Share) -> Value {
     })
 }
 
+fn snell_outbound(share: &Share) -> Value {
+    let psk = if share.userinfo.is_empty() {
+        get(share, "psk").unwrap_or_default().to_owned()
+    } else {
+        share.userinfo.clone()
+    };
+    let version = get(share, "version")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(4);
+    let mut settings = json!({
+        "version": version,
+        "psk": psk,
+        "server": &share.host,
+        "server_port": share.port,
+    });
+    if let Some(userkey) = get(share, "userkey").or_else(|| get(share, "user_key")) {
+        settings["userkey"] = Value::String(userkey.to_owned());
+    }
+    if truthy(get(share, "reuse")) {
+        settings["reuse"] = Value::Bool(true);
+    }
+    if let Some(obfs) = get(share, "obfs").or_else(|| get(share, "obfs_mode")) {
+        settings["obfs_mode"] = Value::String(obfs.to_owned());
+    }
+    if let Some(host) = get(share, "obfs-host").or_else(|| get(share, "obfs_host")) {
+        settings["obfs_host"] = Value::String(host.to_owned());
+    }
+    if let Some(uri) = get(share, "obfs-uri").or_else(|| get(share, "obfs_uri")) {
+        settings["obfs_uri"] = Value::String(uri.to_owned());
+    }
+    if let Some(mode) = get(share, "mode") {
+        settings["mode"] = Value::String(mode.to_owned());
+    }
+    json!({"protocol": "snell", "settings": settings})
+}
+
 fn naive_outbound(share: &Share) -> Value {
     let (username, password) = userinfo(share);
     let sni = get(share, "sni").unwrap_or(share.host.as_str());
@@ -1895,6 +1932,29 @@ mod tests {
             value["outbounds"][0]["settings"]["servers"][0]["password"],
             "secret"
         );
+    }
+
+    #[test]
+    fn a_snell_link_becomes_a_snell_outbound() {
+        let profile = Profile {
+            link: Some(
+                "snell://the-psk@example.com:8388?version=5&obfs=http&obfs-host=cdn.example&reuse=true#S"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Snell,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["protocol"], "snell");
+        assert_eq!(outbound["settings"]["version"], 5);
+        assert_eq!(outbound["settings"]["psk"], "the-psk");
+        assert_eq!(outbound["settings"]["server"], "example.com");
+        assert_eq!(outbound["settings"]["server_port"], 8388);
+        assert_eq!(outbound["settings"]["obfs_mode"], "http");
+        assert_eq!(outbound["settings"]["obfs_host"], "cdn.example");
+        assert_eq!(outbound["settings"]["reuse"], true);
     }
 
     #[test]

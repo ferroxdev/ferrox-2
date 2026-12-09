@@ -668,8 +668,8 @@ fn uot_socks_frame(target: &Destination, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn uot_bind(family: &str) -> Option<UdpSocket> {
-    let socket = UdpSocket::bind(family).ok()?;
+fn uot_bind(want_v6: bool) -> Option<UdpSocket> {
+    let socket = crate::proxy::flow_udp_socket(want_v6)?;
     socket.set_nonblocking(true).ok()?;
     Some(socket)
 }
@@ -792,8 +792,8 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::R
         stream.abort();
         return;
     }
-    let udp4 = uot_bind("0.0.0.0:0");
-    let udp6 = uot_bind("[::]:0");
+    let udp4 = uot_bind(false);
+    let udp6 = uot_bind(true);
     if udp4.is_none() && udp6.is_none() {
         stream.abort();
         return;

@@ -2956,6 +2956,9 @@ pub(crate) struct Hopper {
     remote: bool,
     interval_ms: (u64, u64),
     bind: &'static str,
+    /// The dial's resolved source and socket options, re-applied on every rotation rebind so a moved flow egresses where the outbound says.
+    source: Option<IpAddr>,
+    sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
     /// The socket the dial opened with, kept so a poisoned schedule lock — unreachable
     /// while the guarded sections panic-free — can still carry a fixed flow.
     anchor: Arc<UdpSocket>,
@@ -2989,6 +2992,7 @@ impl Hopper {
         let port = ferrox_core::hysteria::pick_next(&ports, server.port(), entropy() as usize);
         let until = Instant::now()
             + Duration::from_millis(ferrox_core::hysteria::stay_ms(interval_ms, entropy()));
+        let (source, sockopts) = crate::proxy::flow_bind_settings();
         Ok(Self {
             server,
             ports,
@@ -2997,6 +3001,8 @@ impl Hopper {
             remote: true,
             interval_ms,
             bind,
+            source,
+            sockopts,
             timeout: Mutex::new(None),
             anchor,
             state: Mutex::new(HopState {
@@ -3036,10 +3042,12 @@ impl Hopper {
         } else {
             server.port()
         };
+        let (source, sockopts) = crate::proxy::flow_bind_settings();
         if first
             .local_addr()
             .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6())
-            && let Ok(sock) = bind_datagram_plain(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
+            && let Some(sock) =
+                Self::bind_hopped((source, sockopts.clone()), SocketAddr::new(ip, port))
         {
             current = Arc::new(sock);
         }
@@ -3057,6 +3065,8 @@ impl Hopper {
             } else {
                 "0.0.0.0:0"
             },
+            source,
+            sockopts,
             timeout: Mutex::new(None),
             anchor,
             state: Mutex::new(HopState {
@@ -3067,6 +3077,49 @@ impl Hopper {
                 linger: Vec::new(),
             }),
         })
+    }
+
+    /// Bind a rotated socket egressing per the dial's captured source and options; a dialer-proxy option or a source of the other family refuses (no plain fallback may widen the egress).
+    fn bind_hopped(
+        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
+        dest: SocketAddr,
+    ) -> Option<UdpSocket> {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let (source, sockopts) = settings;
+        if sockopts
+            .as_ref()
+            .is_some_and(|options| options.dialer_proxy().is_some())
+        {
+            return None;
+        }
+        if source.is_some_and(|ip| ip.is_ipv6() != dest.is_ipv6()) {
+            return None;
+        }
+        let domain = if dest.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let _routes = crate::tun_route::route_read();
+        if let Some(options) = &sockopts {
+            options.apply_to_datagram(&socket, dest).ok()?;
+            crate::sockopt::apply_underlay(Some(options.as_ref()), &socket, dest, false).ok()?;
+        }
+        let bind = match source {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None => SocketAddr::new(
+                if dest.is_ipv6() {
+                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                } else {
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                },
+                0,
+            ),
+        };
+        socket.bind(&SockAddr::from(bind)).ok()?;
+        Some(UdpSocket::from(socket))
     }
 
     /// Stamp the dial's current read timeout onto a freshly bound socket, so a
@@ -3118,7 +3171,17 @@ impl Hopper {
                     .current
                     .local_addr()
                     .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6());
-            if rebind && let Ok(sock) = bind_datagram_plain(bind) {
+            let settings_captured = self.source.is_some() || self.sockopts.is_some();
+            let rebound = Self::bind_hopped(
+                (self.source, self.sockopts.clone()),
+                SocketAddr::new(ip, port),
+            )
+            .or_else(|| {
+                (!settings_captured)
+                    .then(|| bind_datagram_plain(bind).ok())
+                    .flatten()
+            });
+            if rebind && let Some(sock) = rebound {
                 self.apply_timeout(&sock);
                 let linger = now + Duration::from_millis(HOP_LINGER);
                 let left = std::mem::replace(&mut state.current, Arc::new(sock));
