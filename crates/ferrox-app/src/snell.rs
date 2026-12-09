@@ -3873,6 +3873,11 @@ impl SnellOut {
             session.close();
             return;
         };
+        // A download-only flow never writes, so the connect request cannot wait for the first upload.
+        if Self::session_write(self, &session, &request, true).is_err() {
+            session.close();
+            return;
+        }
         let shared = Arc::new(FlowShared {
             failed: AtomicBool::new(false),
             finished: AtomicUsize::new(0),
@@ -3889,31 +3894,11 @@ impl SnellOut {
         let writer = std::thread::Builder::new()
             .name("ferrox-snell-write".to_owned())
             .spawn(move || {
-                let mut first = true;
                 let mut buf = vec![0u8; PUMP_BUFFER];
                 loop {
                     match client_read.read(&mut buf) {
                         Ok(0) => {
-                            let result = if first {
-                                match Self::session_write(
-                                    &writer_out,
-                                    &writer_session,
-                                    &request,
-                                    true,
-                                ) {
-                                    Ok(()) => {
-                                        let mut slot = writer_session
-                                            .writer
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        match slot.as_mut() {
-                                            Some(w) => w.write_zero(),
-                                            None => Err(invalid("snell: no writer")),
-                                        }
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            } else {
+                            let result = {
                                 let mut slot = writer_session
                                     .writer
                                     .lock()
@@ -3930,16 +3915,14 @@ impl SnellOut {
                             break;
                         }
                         Ok(n) => {
-                            let result = if first {
-                                let mut payload = Vec::with_capacity(request.len() + n);
-                                payload.extend_from_slice(&request);
-                                payload.extend_from_slice(&buf[..n]);
-                                Self::session_write(&writer_out, &writer_session, &payload, true)
-                            } else {
-                                Self::session_write(&writer_out, &writer_session, &buf[..n], false)
-                            };
-                            first = false;
-                            if result.is_err() {
+                            if Self::session_write(
+                                &writer_out,
+                                &writer_session,
+                                &buf[..n],
+                                false,
+                            )
+                            .is_err()
+                            {
                                 writer_shared.failed.store(true, Ordering::SeqCst);
                                 writer_session.close();
                                 break;
@@ -5701,6 +5684,25 @@ mod tests {
         port
     }
 
+    fn greeting_server(payload: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    if stream.write_all(&payload).is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 1024];
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+        port
+    }
+
     fn snell_server(inbound_json: &str) -> (u16, Arc<AtomicUsize>) {
         let parsed: Json = crate::json::parse(inbound_json).unwrap();
         let cfg = server_config(&parsed, true).unwrap();
@@ -5769,6 +5771,38 @@ mod tests {
         assert_eq!(drive_flow(&out, echo_port, payload), payload);
         let big: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
         assert_eq!(drive_flow(&out, echo_port, &big), big);
+    }
+
+    #[test]
+    fn v4_client_downloads_without_uploading() {
+        let greeting: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let target_port = greeting_server(greeting.clone());
+        let (port, _accepts) = snell_server(r#"{"settings":{"version":5,"psk":"loopback-psk-one"}}"#);
+        let out = snell_client_out(&fill(
+            r#"{"outbounds":[{"protocol":"snell","settings":{"version":4,"psk":"loopback-psk-one","server":"127.0.0.1","server_port":@PORT@}}]}"#,
+            port,
+            "",
+            "",
+        ));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        app.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let target = Destination::Address(SocketAddr::from(([127, 0, 0, 1], target_port)));
+        let dial_out = Arc::clone(&out);
+        let handle = std::thread::spawn(move || dial_out.dial(&Connection::Tcp(server), &target));
+        let mut got = Vec::new();
+        let mut buf = [0u8; 8192];
+        while got.len() < greeting.len() {
+            match app.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = app.shutdown(Shutdown::Both);
+        let _ = handle.join();
+        assert_eq!(got, greeting);
     }
 
     #[test]
