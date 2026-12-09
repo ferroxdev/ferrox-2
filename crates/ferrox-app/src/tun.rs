@@ -736,6 +736,11 @@ fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
         let last = end == payload.len();
         let mut segment = Vec::with_capacity(header_len + (end - at));
         segment.extend_from_slice(&packet[..header_len]);
+        segment[2..4].copy_from_slice(
+            &u16::try_from(header_len + (end - at))
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
         let seq = tcp.seq.wrapping_add(at as u32);
         segment[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
         if !last {

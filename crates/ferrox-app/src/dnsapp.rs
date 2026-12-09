@@ -1034,6 +1034,21 @@ impl Resolver {
     }
 
     fn lookup_inner(self: &Arc<Self>, name: &str, fake_enabled: bool, force_local: bool) -> Lookup {
+        // Reentrancy guard: a transport dial below may resolve its server through sockopt/conn helpers that consult this resolver again on the same thread. The nested call fails fast (callers fall back to the bounded system resolve) instead of recursing to stack overflow.
+        thread_local! {
+            static IN_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        struct LookupGuard;
+        impl Drop for LookupGuard {
+            fn drop(&mut self) {
+                IN_LOOKUP.with(|flag| flag.set(false));
+            }
+        }
+        if IN_LOOKUP.with(|flag| flag.get()) {
+            return Lookup::Failed;
+        }
+        IN_LOOKUP.with(|flag| flag.set(true));
+        let _guard = LookupGuard;
         let (v4, v6) = self.strategy.families();
         self.lookup_with(name, v4, v6, fake_enabled, force_local)
     }
