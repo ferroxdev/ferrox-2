@@ -3213,7 +3213,10 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
     name_entry.set_text(&sub.name);
     let url_entry = Entry::new();
     url_entry.set_text(&sub.url);
-    let format_combo = combo(&["V2ray", "Clash", "SingBox"], format_index(sub.format));
+    let format_combo = combo(
+        &["V2ray", "Clash", "SingBox", "Xray"],
+        format_index(sub.format),
+    );
     let auto_spin = spin(
         0,
         10080,
@@ -3280,6 +3283,7 @@ fn format_index(format: SubscriptionFormat) -> usize {
         SubscriptionFormat::V2ray => 0,
         SubscriptionFormat::Clash => 1,
         SubscriptionFormat::SingBox => 2,
+        SubscriptionFormat::Xray => 3,
     }
 }
 
@@ -3287,6 +3291,7 @@ fn format_from_index(index: Option<u32>) -> SubscriptionFormat {
     match index {
         Some(1) => SubscriptionFormat::Clash,
         Some(2) => SubscriptionFormat::SingBox,
+        Some(3) => SubscriptionFormat::Xray,
         _ => SubscriptionFormat::V2ray,
     }
 }

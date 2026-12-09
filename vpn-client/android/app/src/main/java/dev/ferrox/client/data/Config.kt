@@ -1343,11 +1343,32 @@ private fun prepareDocument(
     if (!document.containsKey("outbounds")) {
         throw ConfigException("raw config has no `outbounds`")
     }
-    document["inbounds"] = buildJsonArray {
-        add(socksInbound(socksPort))
-        if (tunFd != null) add(tunInbound(settings, tunFd))
+    val kept = mutableListOf<JsonElement>()
+    var tunSeen = false
+    for (entry in (document["inbounds"] as? JsonArray).orEmpty()) {
+        val inbound = entry as? JsonObject
+        if (inbound?.string("protocol") == "tun") {
+            if (tunFd == null || tunSeen) continue
+            kept += tunInboundWithFd(inbound, tunFd)
+            tunSeen = true
+        } else {
+            kept += entry
+        }
     }
+    if (tunFd != null && !tunSeen) kept += tunInbound(settings, tunFd)
+    kept += socksInbound(socksPort)
+    document["inbounds"] = JsonArray(kept)
     addMetrics(document, metricsPort)
+}
+
+// The config's own TUN is kept and given the VpnService descriptor; the app still adds its loopback socket for the metering front.
+private fun tunInboundWithFd(inbound: JsonObject, fd: Int): JsonObject {
+    val settings = ((inbound["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()).apply {
+        put("fd", JsonPrimitive(fd))
+    }
+    val copy = inbound.toMutableMap()
+    copy["settings"] = JsonObject(settings)
+    return JsonObject(copy)
 }
 
 private fun addMetrics(

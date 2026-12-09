@@ -485,21 +485,17 @@ fun parseXrayConfig(text: String): ImportResult {
     val outbounds = (root["outbounds"] as? JsonArray)
         ?: (if (root.containsKey("protocol")) JsonArray(listOf(root)) else null)
         ?: return ImportResult.Error("The config has no outbounds")
+    if (carriesRoutingShape(root)) {
+        val profile = wholeConfigProfile(root, outbounds)
+            ?: return ImportResult.Error("No usable xray outbounds")
+        return ImportResult.Profiles(listOf(profile))
+    }
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
     for (outbound in outbounds) {
         val obj = outbound as? JsonObject ?: continue
         val name = obj.string("protocol")?.lowercase() ?: continue
-        val protocol = when (name) {
-            "vless" -> Protocol.VLESS
-            "vmess" -> Protocol.VMESS
-            "trojan" -> Protocol.TROJAN
-            "shadowsocks" -> Protocol.SHADOWSOCKS
-            "wireguard" -> Protocol.WIREGUARD
-            "socks" -> Protocol.SOCKS
-            "http" -> Protocol.HTTP
-            else -> continue
-        }
+        val protocol = xrayProtocol(name) ?: continue
         val settings = obj["settings"] as? JsonObject
         val endpoint = xrayEndpoint(protocol, settings)
         if (endpoint == null) {
@@ -524,13 +520,55 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
         val endpoint = (peers.firstOrNull() as? JsonObject)?.string("endpoint") ?: return null
         return parseHostPort(endpoint)
     }
+    if (settings == null) return null
+    if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) {
+        endpointOf(settings)?.let { return it }
+    }
     val key = if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) "vnext" else "servers"
-    val entries = settings?.get(key) as? JsonArray ?: return null
-    val first = entries.firstOrNull() as? JsonObject ?: return null
-    val address = first.string("address")?.takeIf { it.isNotBlank() } ?: return null
-    val port = first.int("port") ?: return null
+    val first = (settings[key] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
+    return endpointOf(first)
+}
+
+// xray's simplified VLESS/VMess form puts `address`/`port` on `settings` itself, and it wins whenever `address` is set, even beside a `vnext`.
+private fun endpointOf(entry: JsonObject): Pair<String, Int>? {
+    val address = entry.string("address")?.takeIf { it.isNotBlank() } ?: return null
+    val port = entry.int("port") ?: return null
     if (port !in 1..65535) return null
     return address to port
+}
+
+private fun xrayProtocol(name: String): Protocol? = when (name) {
+    "vless" -> Protocol.VLESS
+    "vmess" -> Protocol.VMESS
+    "trojan" -> Protocol.TROJAN
+    "shadowsocks" -> Protocol.SHADOWSOCKS
+    "wireguard" -> Protocol.WIREGUARD
+    "socks" -> Protocol.SOCKS
+    "http" -> Protocol.HTTP
+    else -> null
+}
+
+private val XRAY_WHOLE_KEYS =
+    listOf("inbounds", "routing", "dns", "balancers", "burstObservatory", "observatory", "policy", "stats")
+
+// A document that carries its own entry points, routing, DNS or balancer runs as one profile so none of it is dropped.
+private fun carriesRoutingShape(root: JsonObject): Boolean = XRAY_WHOLE_KEYS.any { root.containsKey(it) }
+
+private fun wholeConfigProfile(root: JsonObject, outbounds: JsonArray): Profile? {
+    for (outbound in outbounds) {
+        val obj = outbound as? JsonObject ?: continue
+        val name = obj.string("protocol")?.lowercase() ?: continue
+        val protocol = xrayProtocol(name) ?: continue
+        val endpoint = xrayEndpoint(protocol, obj["settings"] as? JsonObject) ?: continue
+        return Profile(
+            name = obj.string("tag")?.takeIf { it.isNotBlank() } ?: protocol.label,
+            protocol = protocol,
+            address = endpoint.first,
+            port = endpoint.second,
+            raw = root.toString(),
+        )
+    }
+    return null
 }
 
 private fun parseHostPort(value: String): Pair<String, Int>? {
