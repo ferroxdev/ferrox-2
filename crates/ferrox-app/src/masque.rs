@@ -2849,6 +2849,10 @@ fn io(
     let mut unsent: Option<Vec<u8>> = None;
     let mut keepalive_at = keepalive.map(|period| Instant::now() + period);
     let stats_probe = std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if stats_probe {
+        let (rss_kb, hwm_kb) = quic::rss_kb();
+        eprintln!("quicstats cli-start rss_kb={rss_kb} hwm_kb={hwm_kb}");
+    }
     let mut stats_at = Instant::now();
     let mut iter_ns = 0u128;
     let mut recv_ns = 0u128;
