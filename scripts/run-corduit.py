@@ -50,7 +50,7 @@ def main():
         fail("the SOCKS inbound has no port")
     outbound = next(
         (item for item in doc.get("outbounds") or []
-         if item.get("protocol") in ("vless", "vmess", "trojan", "shadowsocks")),
+         if item.get("protocol") in ("vless", "vmess", "trojan", "shadowsocks", "snell")),
         None,
     )
     if outbound is None:
@@ -121,6 +121,21 @@ def main():
         options["password"] = server.get("password")
         options["cipher"] = server.get("method")
         options["udp"] = True
+    elif protocol == "snell":
+        psk = settings.get("psk")
+        if not psk:
+            fail("the Snell outbound names no pre-shared key")
+        options["psk"] = psk
+        options["version"] = settings.get("version") or 4
+        obfs = settings.get("obfs_mode") or settings.get("obfs")
+        if obfs in ("http", "tls"):
+            options["obfs"] = obfs
+            if settings.get("obfs_host"):
+                options["obfs-host"] = settings["obfs_host"]
+            if settings.get("obfs_uri"):
+                options["obfs-uri"] = settings["obfs_uri"]
+        elif obfs not in (None, "", "none"):
+            fail(f"corduit's Snell has no {obfs} obfs")
     config = {
         "general": {
             "socks_port": port,

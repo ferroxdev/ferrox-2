@@ -327,6 +327,9 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
+    if web_scheme(url).is_none() {
+        return Err("refusing to open a URL that is not http or https".to_owned());
+    }
     #[cfg(target_os = "macos")]
     {
         run("open", &[url]).map(|_| ())
@@ -337,13 +340,18 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        run("cmd", &["/C", "start", "", url]).map(|_| ())
+        run("rundll32", &["url.dll,FileProtocolHandler", url]).map(|_| ())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = url;
         Err("opening a URL is not implemented on this platform".to_owned())
     }
+}
+
+fn web_scheme(url: &str) -> Option<&str> {
+    let (scheme, _) = url.split_once("://")?;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(scheme)
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {
@@ -366,5 +374,19 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Err("revealing a path is not implemented on this platform".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_scheme;
+
+    #[test]
+    fn only_web_urls_are_opened() {
+        assert_eq!(web_scheme("https://a.example/x"), Some("https"));
+        assert_eq!(web_scheme("HTTP://a.example"), Some("HTTP"));
+        assert_eq!(web_scheme("file:///etc/passwd"), None);
+        assert_eq!(web_scheme("javascript:alert(1)"), None);
+        assert_eq!(web_scheme("a.example"), None);
     }
 }

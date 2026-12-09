@@ -401,6 +401,34 @@ def convert(document):
         outbound["server"] = server["address"]
         outbound["server_port"] = server["port"]
         outbound["password"] = server["password"]
+    elif protocol == "snell":
+        version = settings.get("version", source.get("version"))
+        if version not in (4, 6):
+            raise ValueError("sing-box at this pin carries Snell v4 and v6 outbounds")
+        server = (settings.get("servers") or [{}])[0]
+        outbound["server"] = (
+            server.get("address") or server.get("server")
+            or settings.get("address") or settings.get("server") or source.get("server")
+        )
+        outbound["server_port"] = (
+            server.get("port") or server.get("server_port")
+            or settings.get("port") or settings.get("server_port")
+            or source.get("server_port") or source.get("port")
+        )
+        outbound["version"] = version
+        outbound["psk"] = settings.get("psk") or source.get("psk")
+        userkey = settings.get("userkey") or settings.get("user_key") or source.get("userkey")
+        if userkey:
+            outbound["userkey"] = userkey
+        if settings.get("reuse"):
+            outbound["reuse"] = True
+        if version == 4:
+            if settings.get("obfs_mode"):
+                outbound["obfs_mode"] = settings["obfs_mode"]
+            if settings.get("obfs_host"):
+                outbound["obfs_host"] = settings["obfs_host"]
+        if version == 6 and settings.get("mode"):
+            outbound["mode"] = settings["mode"]
     elif protocol == "tuic":
         server = _first(settings.get("servers"), "`servers`")
         outbound["server"] = server["address"]
@@ -588,6 +616,33 @@ def _server_inbound(inbound):
         detour = inbound.get("detour") or settings.get("detour")
         if detour:
             converted["detour"] = detour
+        return converted
+    if protocol == "snell":
+        settings = inbound.get("settings") or {}
+        version = settings.get("version", inbound.get("version"))
+        if version not in (5, 6):
+            raise ValueError("sing-box at this pin carries Snell v5 and v6 inbounds")
+        converted = {
+            "type": "snell",
+            "tag": inbound.get("tag", "snell-in"),
+            "listen": inbound.get("listen", "127.0.0.1"),
+            "listen_port": inbound["port"],
+            "version": version,
+            "psk": settings.get("psk", ""),
+        }
+        users = settings.get("users")
+        if isinstance(users, list) and users:
+            converted["users"] = [
+                {
+                    "name": user.get("name", f"user-{index}"),
+                    "userkey": user.get("userkey", ""),
+                }
+                for index, user in enumerate(users)
+            ]
+        if version == 5 and settings.get("obfs_mode"):
+            converted["obfs_mode"] = settings["obfs_mode"]
+        if version == 6 and settings.get("mode"):
+            converted["mode"] = settings["mode"]
         return converted
     if protocol == "anytls":
         settings = inbound.get("settings") or {}
