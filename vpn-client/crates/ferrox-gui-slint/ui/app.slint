@@ -604,6 +604,14 @@ export component AppWindow inherits Window {
     in-out property <string> edit-path: "";
     in-out property <string> edit-security: "";
     in-out property <bool> edit-enabled: true;
+
+    pure function default-port(protocol: int) -> int {
+        if (protocol == 3 || protocol == 4 || protocol == 10) { return 8388; }
+        if (protocol == 12) { return 51820; }
+        if (protocol == 13) { return 1080; }
+        if (protocol == 14) { return 8080; }
+        return 443;
+    }
     in-out property <bool> connected: false;
     in-out property <bool> connecting: false;
     in-out property <string> failed-message: "";
@@ -2209,6 +2217,7 @@ export component AppWindow inherits Window {
                         width: 100%;
                         model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SOCKS", "HTTP"];
                         current-index <=> root.edit-protocol;
+                        selected(value) => { root.edit-port = root.default-port(value); }
                     }
                     FieldLabel { text: "NAME"; }
                     LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-name; placeholder-text: "Profile name"; }

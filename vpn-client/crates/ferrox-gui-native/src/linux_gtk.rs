@@ -2967,6 +2967,18 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         }
     });
     let port_spin = spin(0, 65535, port_value);
+    {
+        let port_spin = port_spin.clone();
+        let previous = Rc::new(std::cell::Cell::new(protocol));
+        protocol_combo.connect_changed(move |combo| {
+            let next = protocol_at(combo.active().unwrap_or(0));
+            let old = previous.replace(next);
+            let current = spin_value(&port_spin);
+            if current == 0 || current == default_port(old) {
+                port_spin.set_value(f64::from(default_port(next)));
+            }
+        });
+    }
     let userinfo_entry = Entry::new();
     userinfo_entry.set_text(
         &fields

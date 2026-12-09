@@ -570,7 +570,12 @@ private fun ProfileEditorDialog(
                     label = I18n.t(language, "protocol"),
                     value = protocol,
                     options = Protocol.entries.map { it.label to it },
-                    onSelect = { protocol = it },
+                    onSelect = { next ->
+                        if (port.isBlank() || port == defaultSharePort(protocol).toString()) {
+                            port = defaultSharePort(next).toString()
+                        }
+                        protocol = next
+                    },
                 )
                 OutlinedTextField(
                     value = address,
