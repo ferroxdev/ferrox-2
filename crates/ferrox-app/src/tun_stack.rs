@@ -466,7 +466,7 @@ fn spawn_queue(
     #[cfg(not(unix))]
     let wake_write = ();
     let config = device_config(spec);
-    let dns_hijack = spec.dns_hijack();
+    let dns_hijack = (spec.dns_hijack_v4(), spec.dns_hijack_v6());
     let stack_out = out.clone();
     let failed = Arc::new(AtomicBool::new(false));
     let stack_failed = Arc::clone(&failed);

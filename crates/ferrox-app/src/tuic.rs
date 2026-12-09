@@ -1949,11 +1949,6 @@ fn reserve_socket(sockets: &AtomicUsize) -> bool {
 
 impl UdpAssoc {
     fn socket_for(&mut self, target: SocketAddr) -> Option<&UdpSocket> {
-        let bind = if target.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
         let slot = if target.is_ipv4() {
             &mut self.v4
         } else {
@@ -1963,7 +1958,7 @@ impl UdpAssoc {
             if !reserve_socket(&self.sockets) {
                 return None;
             }
-            if let Ok(socket) = UdpSocket::bind(bind) {
+            if let Some(socket) = crate::proxy::flow_udp_socket(target.is_ipv6()) {
                 let _ = socket.set_nonblocking(true);
                 *slot = Some(socket);
             } else {

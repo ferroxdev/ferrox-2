@@ -1569,12 +1569,12 @@ pub(crate) fn serve_tun_device(
     out: Outbound,
     recycle: Option<SyncSender<Vec<u8>>>,
     headroom: usize,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack: (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>),
     wake: std::os::unix::net::UnixStream,
     failed: Arc<AtomicBool>,
 ) {
-    let mut stack =
-        ServerStack::new_tun(&config, to_tunnel, out, headroom).with_dns_hijack(dns_hijack);
+    let mut stack = ServerStack::new_tun(&config, to_tunnel, out, headroom)
+        .with_dns_hijacks(dns_hijack.0, dns_hijack.1);
     stack.device.tun_recycle = recycle;
     let _ = wake.set_nonblocking(true);
     loop {
@@ -1615,11 +1615,11 @@ pub(crate) fn serve_tun_device(
     out: Outbound,
     recycle: Option<SyncSender<Vec<u8>>>,
     headroom: usize,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack: (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>),
     failed: Arc<AtomicBool>,
 ) {
-    let mut stack =
-        ServerStack::new_tun(&config, to_tunnel, out, headroom).with_dns_hijack(dns_hijack);
+    let mut stack = ServerStack::new_tun(&config, to_tunnel, out, headroom)
+        .with_dns_hijacks(dns_hijack.0, dns_hijack.1);
     stack.device.tun_recycle = recycle;
     loop {
         if failed.load(Ordering::Relaxed) {
@@ -2074,7 +2074,8 @@ struct ServerStack {
     reassembly: Reassembly,
     fragment: usize,
     started: StdInstant,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack_v4: Option<std::net::Ipv4Addr>,
+    dns_hijack_v6: Option<std::net::Ipv6Addr>,
     workers: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     dial_tx: std::sync::mpsc::Sender<(SocketHandle, Option<Connection>)>,
@@ -2147,7 +2148,8 @@ impl ServerStack {
             reassembly: Reassembly::default(),
             fragment,
             started: StdInstant::now(),
-            dns_hijack: None,
+            dns_hijack_v4: None,
+            dns_hijack_v6: None,
             workers: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
             dial_tx,
@@ -2156,15 +2158,28 @@ impl ServerStack {
     }
 
     /// `dns_mode: hijack`: a port-53 flow dials the resolver while the answer keeps the address the device asked for, rendered from the key's target.
-    fn with_dns_hijack(mut self, dns: Option<IpAddr>) -> Self {
-        self.dns_hijack = dns;
+    /// The per-family hijack resolvers a dual-stack config names.
+    fn with_dns_hijacks(
+        mut self,
+        v4: Option<std::net::Ipv4Addr>,
+        v6: Option<std::net::Ipv6Addr>,
+    ) -> Self {
+        self.dns_hijack_v4 = v4;
+        self.dns_hijack_v6 = v6;
         self
     }
 
     fn hijack(&self, destination: SocketAddr) -> SocketAddr {
-        match self.dns_hijack {
-            Some(dns) if destination.port() == 53 => SocketAddr::new(dns, destination.port()),
-            _ => destination,
+        if destination.port() != 53 {
+            return destination;
+        }
+        match destination {
+            SocketAddr::V4(_) => self
+                .dns_hijack_v4
+                .map_or(destination, |dns| SocketAddr::new(IpAddr::V4(dns), 53)),
+            SocketAddr::V6(_) => self
+                .dns_hijack_v6
+                .map_or(destination, |dns| SocketAddr::new(IpAddr::V6(dns), 53)),
         }
     }
 
@@ -4499,7 +4514,7 @@ mod tests {
         let (to_tunnel, _replies) = std::sync::mpsc::channel();
         let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
         let mut stack = ServerStack::new(&config, to_tunnel, out, 0)
-            .with_dns_hijack(Some("127.0.0.1".parse().unwrap()));
+            .with_dns_hijacks(Some("127.0.0.1".parse().unwrap()), None);
         let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
         for asked in ["203.0.113.7", "203.0.113.8"] {
             let mut inner = Vec::new();
@@ -4552,7 +4567,7 @@ mod tests {
         let (to_tunnel, _replies) = std::sync::mpsc::channel();
         let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
         let stack = ServerStack::new(&config, to_tunnel, out, 0)
-            .with_dns_hijack(Some("127.0.0.1".parse().unwrap()));
+            .with_dns_hijacks(Some("127.0.0.1".parse().unwrap()), None);
         assert_eq!(
             stack.hijack("203.0.113.7:53".parse().expect("asked")),
             "127.0.0.1:53".parse().expect("resolver")
@@ -4560,6 +4575,46 @@ mod tests {
         assert_eq!(
             stack.hijack("203.0.113.7:443".parse().expect("asked")),
             "203.0.113.7:443".parse().expect("asked")
+        );
+    }
+
+    /// A hijack resolver applies only to its own family: a v4-only config never rewrites IPv6 port-53 flows into the v4 resolver, and vice versa.
+    #[test]
+    fn a_hijack_resolver_applies_only_to_its_own_family() {
+        let config = DeviceConfig {
+            secret: [0u8; 32],
+            addresses: vec!["10.0.0.1".parse().unwrap()],
+            peers: Vec::new(),
+            mtu: 1420,
+            reserved: [0u8; 3],
+            is_client: Some(false),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let (to_tunnel, _replies) = std::sync::mpsc::channel();
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let v4_stack = ServerStack::new(&config, to_tunnel.clone(), out.clone(), 0)
+            .with_dns_hijacks(Some("203.0.113.53".parse().unwrap()), None);
+        assert_eq!(
+            v4_stack.hijack("192.0.2.8:53".parse().expect("asked")),
+            "203.0.113.53:53".parse().expect("resolver")
+        );
+        assert_eq!(
+            v4_stack.hijack("[2001:db8::53]:53".parse().expect("asked")),
+            "[2001:db8::53]:53".parse().expect("asked"),
+            "a v6 query is not rewritten into the v4 resolver"
+        );
+        let v6_stack = ServerStack::new(&config, to_tunnel, out, 0)
+            .with_dns_hijacks(None, Some("2001:db8::54".parse().unwrap()));
+        assert_eq!(
+            v6_stack.hijack("192.0.2.8:53".parse().expect("asked")),
+            "192.0.2.8:53".parse().expect("asked"),
+            "a v4 query is not rewritten into the v6 resolver"
+        );
+        assert_eq!(
+            v6_stack.hijack("[2001:db8::53]:53".parse().expect("asked")),
+            "[2001:db8::54]:53".parse().expect("resolver")
         );
     }
 

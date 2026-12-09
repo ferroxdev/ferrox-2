@@ -11,7 +11,7 @@ use crate::router::{Assets, DomainMatcher, IpMatcher, add_domain, asset_dirs, ip
 use ferrox_core::dns::{Edns, build_query, parse_answer};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
@@ -676,6 +676,11 @@ impl Resolver {
                 Self::bootstrap_resolve(name)
             }
         })
+    }
+
+    /// A client-requested target name: the configured resolver is authoritative, so a private or filtered answer stands and the name is never re-asked of the bootstrap set the operator did not choose.
+    pub(crate) fn lookup_client(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
+        self.lookup_inner(name, false, false).records()
     }
 
     /// Whether this resolver is the TUN's hijack address, which is reachable only while its
@@ -1816,10 +1821,17 @@ fn system_lookup(name: &str, v4: bool, v6: bool) -> Lookup {
         };
         addrs
     } else {
-        let Ok(addrs) = (name, 0u16).to_socket_addrs() else {
+        let Some(addrs) =
+            crate::proxy::resolve_bounded(name, 0, crate::budgets::dial(), |name, _| {
+                use std::net::ToSocketAddrs;
+                (name, 0u16)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect)
+            })
+        else {
             return Lookup::Failed;
         };
-        addrs.collect()
+        addrs
     };
     let mut ips: Vec<IpAddr> = addrs
         .into_iter()

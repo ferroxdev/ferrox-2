@@ -1055,7 +1055,16 @@ impl PsiphonOut {
             }
         }
         for (host, port) in fronts {
-            if let Ok(addresses) = (host.as_str(), port).to_socket_addrs() {
+            if let Some(addresses) = crate::proxy::resolve_bounded(
+                host.as_str(),
+                port,
+                crate::budgets::dial(),
+                |host, port| {
+                    (host, port)
+                        .to_socket_addrs()
+                        .map(std::iter::Iterator::collect)
+                },
+            ) {
                 for address in addresses {
                     push(address);
                 }
@@ -15038,10 +15047,11 @@ mod tests {
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
+        // Several candidates can share the edge IP (builtin scan SNIs beside the override); the override's own candidate is the one carrying its SNI, wherever the shuffle placed it.
         let meek = servers
             .iter()
             .filter_map(|server| server.meek.as_ref())
-            .find(|meek| meek.dial == "23.215.0.206")
+            .find(|meek| meek.dial == "23.215.0.206" && meek.sni == "front.example")
             .expect("edge candidate");
         assert_eq!(meek.sni, "front.example");
         assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);

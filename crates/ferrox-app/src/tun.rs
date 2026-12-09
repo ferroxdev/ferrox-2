@@ -2556,6 +2556,8 @@ struct Leg {
     stop: Arc<AtomicBool>,
     /// The last outbound datagram on this leg: a one-way flow's leg lives while it keeps sending.
     heard: Arc<Mutex<Instant>>,
+    /// Every destination this leg has sent to: an endpoint-independent leg renders a reply only from one of these, never from an invented source.
+    sent: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
     relay: Option<SocketAddr>,
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     association: Option<SocketAddr>,
@@ -2974,6 +2976,7 @@ impl Handler {
                     };
                     let stop = Arc::new(AtomicBool::new(false));
                     let heard = Arc::new(Mutex::new(Instant::now()));
+                    let sent = Arc::new(Mutex::new(std::collections::HashSet::new()));
                     let socket = Arc::new(open_leg(
                         &self.device,
                         relay,
@@ -2988,6 +2991,7 @@ impl Handler {
                         control,
                         &stop,
                         Arc::clone(&heard),
+                        Arc::clone(&sent),
                     )?);
                     self.legs.watch(&stop);
                     vacant.insert(Leg {
@@ -2995,6 +2999,7 @@ impl Handler {
                         socket: Arc::clone(&socket),
                         stop: Arc::clone(&stop),
                         heard,
+                        sent,
                         relay: direct,
                         association,
                     });
@@ -3014,7 +3019,14 @@ impl Handler {
         let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
         let sent = crate::proxy::send_two(&leg, front, tail);
         self.frame = frame;
-        if sent.is_err() {
+        if sent.is_ok() {
+            let table = self.legs.table();
+            if let Some(entry) = table.get(&key)
+                && let Ok(mut sent_set) = entry.sent.lock()
+            {
+                sent_set.insert(target);
+            }
+        } else {
             let mut table = self.legs.table();
             if table.get(&key).is_some_and(|leg| leg.id == id) {
                 table.remove(&key);
@@ -3873,6 +3885,7 @@ fn open_leg(
     control: Option<Connection>,
     stop: &Arc<AtomicBool>,
     heard: Arc<Mutex<Instant>>,
+    sent: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
 ) -> io::Result<UdpSocket> {
     let leg = crate::proxy::relay_leg_armed(relay, idle)?;
     let reader = leg.try_clone()?;
@@ -3908,10 +3921,7 @@ fn open_leg(
                 armed = Some(wanted);
             }
             let n = match reader.recv(&mut buf) {
-                Ok(n) => {
-                    last_heard = std::time::Instant::now();
-                    n
-                }
+                Ok(n) => n,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -3937,6 +3947,17 @@ fn open_leg(
             if expected.is_some_and(|expected| source != Some(expected)) {
                 continue;
             }
+            // Endpoint-independent legs render only replies from a destination this leg sent to; anything else is invented by the relay path.
+            if expected.is_none()
+                && !eim_accepts(
+                    &sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    source,
+                )
+            {
+                continue;
+            }
             let Some((endpoint, source_port)) =
                 shown.or(source).map(|addr| (addr.ip(), addr.port()))
             else {
@@ -3957,6 +3978,7 @@ fn open_leg(
             if dev_writer.write_packet(&out).is_err() {
                 break;
             }
+            last_heard = std::time::Instant::now();
         }
         let _ = ended.send(Ended::Datagram(key, id));
     });
@@ -3964,6 +3986,11 @@ fn open_leg(
         workers.add(worker);
     }
     Ok(leg)
+}
+
+/// Whether an endpoint-independent leg renders a reply claiming `source`: only destinations the leg itself sent to, never an invented address.
+fn eim_accepts(sent: &std::collections::HashSet<SocketAddr>, source: Option<SocketAddr>) -> bool {
+    source.is_some_and(|source| sent.contains(&source))
 }
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
@@ -5983,6 +6010,27 @@ mod tests {
         assert_eq!(got, expected, "the dial set is the reference's own");
     }
 
+    /// An endpoint-independent leg renders a reply only from a destination it sent to.
+    #[test]
+    fn an_endpoint_independent_leg_accepts_only_sent_to_sources() {
+        let sent: std::collections::HashSet<SocketAddr> = ["192.0.2.8:53".parse().expect("addr")]
+            .into_iter()
+            .collect();
+        assert!(eim_accepts(
+            &sent,
+            Some("192.0.2.8:53".parse().expect("addr"))
+        ));
+        assert!(!eim_accepts(
+            &sent,
+            Some("203.0.113.99:53".parse().expect("addr"))
+        ));
+        assert!(!eim_accepts(
+            &sent,
+            Some("192.0.2.8:5353".parse().expect("addr"))
+        ));
+        assert!(!eim_accepts(&sent, None));
+    }
+
     /// A name-carrying UDP reply source comes from the configured resolver in the leg's family, never the host system resolver.
     #[test]
     fn a_name_reply_source_comes_from_the_configured_resolver() {
@@ -7866,6 +7914,7 @@ mod tests {
                 socket,
                 stop: Arc::clone(&stop),
                 heard: Arc::new(Mutex::new(Instant::now())),
+                sent: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 relay: None,
                 association: None,
             },

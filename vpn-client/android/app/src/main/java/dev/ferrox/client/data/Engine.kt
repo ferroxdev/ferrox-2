@@ -10,7 +10,6 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Settings
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -58,13 +57,16 @@ class Engine(
 
     private external fun nativeSpawn(argv: Array<String>, envPairs: Array<String>, tunFd: Int): Int
 
-    private external fun nativeTakeLogFd(): Int
+    // The log read-end for one spawned pid, taken once by its pump; -1 when that spawn stored none.
+    private external fun nativeTakeLogFd(pid: Int): Int
+
+    private external fun nativeCloseFd(fd: Int)
 
     private external fun nativeStop(pid: Int): Boolean
 
     private external fun nativeIsRunning(pid: Int): Boolean
 
-    // The native side enforces timeoutMs as a deadline and caps collected output at 1 MiB, killing the child on either breach.
+    // The native side enforces timeoutMs as a deadline and caps collected output at 1 MiB, killing the child on either breach. Log fds are taken by pid, so overlapping spawns never cross-attribute pumps.
     private external fun nativeRunCommand(argv: Array<String>, envPairs: Array<String>, timeoutMs: Int): String?
 
     private fun processPid(process: Process): Int =
@@ -149,7 +151,7 @@ class Engine(
             if (pid > 0) {
                 val tunReady = AtomicBoolean(false)
                 val tunFailed = AtomicBoolean(false)
-                startNativeLogPump(tunReady, tunFailed)
+                startNativeLogPump(tunReady, tunFailed, pid)
                 if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed, generation)) {
                     if (generation != startGeneration.get()) {
                         runCatching { nativeStop(pid) }
@@ -273,13 +275,17 @@ class Engine(
         }
     }
 
-    private fun startNativeLogPump(ready: AtomicBoolean, failed: AtomicBoolean) {
-        val fd = runCatching { nativeTakeLogFd() }.getOrDefault(-1)
+    private fun startNativeLogPump(ready: AtomicBoolean, failed: AtomicBoolean, pid: Int) {
+        val fd = runCatching { nativeTakeLogFd(pid) }.getOrDefault(-1)
         if (fd < 0) return
-        val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: return
+        val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: run {
+            // The fd was already taken from the native slot; leaving it open leaks it for the process life.
+            runCatching { nativeCloseFd(fd) }
+            return
+        }
         val thread = Thread {
             runCatching {
-                FileInputStream(descriptor.fileDescriptor).bufferedReader().useLines { lines ->
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         noteTunLine(line, ready, failed)
                         onLog(line)
@@ -289,7 +295,11 @@ class Engine(
         }
         thread.name = "ferrox-engine-log"
         thread.isDaemon = true
-        thread.start()
+        val started = runCatching { thread.start() }
+        if (started.isFailure) {
+            runCatching { descriptor.close() }
+            runCatching { nativeStop(pid) }
+        }
     }
 
     private fun stopProcess(process: Process, stopFile: File) {
@@ -394,7 +404,8 @@ class Engine(
                     if (out != null) return out
                     onLog("engine command via spawn returned nothing; falling back")
                 } catch (error: Exception) {
-                    onLog("engine command via spawn failed: ${error.message}; falling back")
+                    // The native side throws only for commands that ran and failed (timeout, overflow, invalid arguments); re-running one under another launcher repeats its side effects and its wait.
+                    throw EngineException("engine command via spawn failed: ${error.message}")
                 }
             }
         }
@@ -427,16 +438,14 @@ class Engine(
             err.start()
             if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
                 process.destroyForcibly()
-                lastError = EngineException("ferrox-app did not answer within ${timeoutMs / 1000} s")
-                continue
+                throw EngineException("ferrox-app did not answer within ${timeoutMs / 1000} s")
             }
             out.join(1_000)
             err.join(1_000)
             if (process.exitValue() != 0) {
-                lastError = EngineException(
+                throw EngineException(
                     stderr.trim().ifEmpty { "ferrox-app exited with ${process.exitValue()}" },
                 )
-                continue
             }
             return stdout
         }
