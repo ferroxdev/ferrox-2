@@ -580,8 +580,8 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
     }
 }
 
-/// The dial pair: `peers[0]` for WireGuard, xray's simplified `settings.address` for VLESS and VMess
-/// (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
+/// The dial pair: `peers[0]` for `WireGuard`, xray's simplified `settings.address` for `VLESS` and
+/// `VMess` (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
 fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String, u16)> {
     let settings = settings?;
     if matches!(protocol, Protocol::Wireguard) {
