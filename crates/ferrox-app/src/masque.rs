@@ -3239,7 +3239,7 @@ pub(crate) fn serve_inbound(
         reserved: [0u8; 3],
         is_client: Some(false),
         no_kernel_tun: true,
-        large_segments: false,
+        large_segments: spec.large_segments,
         dns: Vec::new(),
     };
     let stack_out = out.clone();
@@ -3321,7 +3321,7 @@ fn serve_cleartext_inbound(
         reserved: [0u8; 3],
         is_client: Some(false),
         no_kernel_tun: true,
-        large_segments: false,
+        large_segments: spec.large_segments,
         dns: Vec::new(),
     };
     let stack_out = out.clone();
@@ -3341,6 +3341,7 @@ pub(crate) struct ServerSpec {
     pool: AddressPool,
     mtu: usize,
     mtu_named: bool,
+    large_segments: bool,
     pub(crate) warp: bool,
     pub(crate) tcp_mask: Option<ferrox_core::finalmask::Chain>,
     pub(crate) udp_mask: Option<ferrox_core::kcp::Mask>,
@@ -3359,6 +3360,7 @@ impl std::fmt::Debug for ServerSpec {
             .field("pool", &self.pool)
             .field("mtu", &self.mtu)
             .field("mtu_named", &self.mtu_named)
+            .field("large_segments", &self.large_segments)
             .field("warp", &self.warp)
             .field("quic", &self.quic)
             .field("tcp_mask", &self.tcp_mask.is_some())
@@ -3426,6 +3428,10 @@ impl ServerSpec {
             .get("mtu")
             .and_then(Json::as_u32)
             .is_some_and(|mtu| mtu > 0);
+        let large_segments = settings
+            .get("largeSegments")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         let stream = inbound.get("streamSettings");
         let quic = crate::config::hysteria_quic_params(stream)
             .map_err(|why| format!("masque quicParams: {why}"))?;
@@ -3452,6 +3458,7 @@ impl ServerSpec {
             pool,
             mtu,
             mtu_named,
+            large_segments,
             warp,
             tcp_mask,
             udp_mask: (!udp_mask.is_empty() || !udp_filters.is_empty() || udp_noise.is_some())
@@ -3715,6 +3722,7 @@ pub(crate) fn test_spec() -> ServerSpec {
         pool: test_pool(),
         mtu: DEFAULT_MTU,
         mtu_named: false,
+        large_segments: false,
         warp: false,
         tcp_mask: None,
         udp_mask: None,
@@ -5791,6 +5799,7 @@ mod tests {
             pool: AddressPool::default(),
             mtu: DEFAULT_MTU,
             mtu_named: false,
+            large_segments: false,
             warp: false,
             tcp_mask: None,
             udp_mask: None,
@@ -5873,6 +5882,7 @@ mod tests {
             pool: AddressPool::default(),
             mtu: DEFAULT_MTU,
             mtu_named: false,
+            large_segments: false,
             warp: false,
             tcp_mask: None,
             udp_mask: None,
