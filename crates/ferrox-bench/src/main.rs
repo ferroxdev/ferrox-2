@@ -61,6 +61,7 @@ fn iters_for(n: usize) -> u64 {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     declared: String,
     config: Option<String>,
