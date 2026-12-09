@@ -1067,7 +1067,12 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
                 &state.toast_seq,
             );
         }
-        Event::ExitInfo { ip, country, warp } => {
+        Event::ExitInfo {
+            ip,
+            country,
+            warp,
+            latency_ms,
+        } => {
             let mut label = ip.clone();
             if !country.is_empty() {
                 label.push_str(" · ");
@@ -1076,6 +1081,7 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
             if warp {
                 label.push_str(" · WARP");
             }
+            label.push_str(&format!(" · {latency_ms} ms"));
             ui.set_exit_info(label.into());
         }
         Event::Error(message) => {
@@ -1265,6 +1271,7 @@ fn lane_from_ui(ui: &AppWindow) -> LaneSettings {
         udp_via: ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"]
             [usize::try_from(ui.get_lane_udp_index()).unwrap_or(0).min(5)]
         .to_owned(),
+        psiphon_protocol: ui.get_lane_psiphon_protocol().to_string(),
     }
 }
 
@@ -1305,6 +1312,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_lane_warp_mode_index(lane_warp_mode_index(&settings.lane.warp_mode));
     ui.set_lane_chain_warp(settings.lane.chain_warp);
     ui.set_lane_udp_index(lane_udp_index(&settings.lane.udp_via));
+    ui.set_lane_psiphon_protocol(settings.lane.psiphon_protocol.clone().into());
     ui.set_dns_servers(settings.dns.servers.join(", ").into());
     ui.set_dns_doh(settings.dns.doh_servers.join(", ").into());
     ui.set_dns_dot(settings.dns.dot_servers.join(", ").into());

@@ -166,6 +166,7 @@ struct ControllerIvars {
     lane_warp_mode: Retained<NSPopUpButton>,
     lane_chain: Retained<NSButton>,
     lane_udp: Retained<NSPopUpButton>,
+    lane_psiphon: Retained<NSTextField>,
     lane_refresh: Retained<NSButton>,
     lane_apply: Retained<NSButton>,
     foxy_email: Retained<NSTextField>,
@@ -1318,6 +1319,7 @@ impl Controller {
             warp_mode: lane_warp_mode_from_index(controls.lane_warp_mode.indexOfSelectedItem()),
             chain_warp: controls.lane_chain.state() == NSControlStateValueOn,
             udp_via: lane_udp_from_index(controls.lane_udp.indexOfSelectedItem()),
+            psiphon_protocol: controls.lane_psiphon.stringValue().to_string(),
         }
     }
 
@@ -1635,6 +1637,10 @@ impl Controller {
         ] {
             lane_udp.addItemWithTitle(&NSString::from_str(label));
         }
+
+        let lane_psiphon = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        lane_psiphon.setFrame(rect(660.0, 149.0, 210.0, 28.0));
+        lane_psiphon.setPlaceholderString(Some(&NSString::from_str("psiphon protocol")));
 
         let lane_refresh = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -2560,6 +2566,7 @@ impl Controller {
         profiles_panel.addSubview(&lane_chain);
         profiles_panel.addSubview(&lane_warp_mode);
         profiles_panel.addSubview(&lane_udp);
+        profiles_panel.addSubview(&lane_psiphon);
         profiles_panel.addSubview(&lane_refresh);
         profiles_panel.addSubview(&lane_apply);
         profiles_panel.addSubview(&foxy_email);
@@ -2827,6 +2834,7 @@ impl Controller {
             lane_warp_mode,
             lane_chain,
             lane_udp,
+            lane_psiphon,
             lane_refresh,
             lane_apply,
             foxy_email,
@@ -3378,6 +3386,9 @@ impl Controller {
                     .dns_tun_hijack_address
                     .setStringValue(&NSString::from_str(&settings.dns.tun_dns_hijack_address));
                 self.ivars()
+                    .dns_tun_hijack_address
+                    .setEnabled(settings.dns.tun_dns_hijack);
+                self.ivars()
                     .dns_summary
                     .setStringValue(&NSString::from_str(&format!(
                         "{} plain · {} DoH · {} DoT · fake DNS {} · cache {} · split {}",
@@ -3783,9 +3794,14 @@ impl Controller {
                 });
                 self.push_log(format!("tools: {title} copied"));
             }
-            Event::ExitInfo { ip, country, warp } => {
+            Event::ExitInfo {
+                ip,
+                country,
+                warp,
+                latency_ms,
+            } => {
                 self.push_log(format!(
-                    "exit {ip}{}{}",
+                    "exit {ip}{}{} · {latency_ms} ms",
                     if country.is_empty() {
                         String::new()
                     } else {

@@ -76,6 +76,7 @@ struct Widgets {
     lanes_carrier: ComboBoxText,
     lanes_warp: ComboBoxText,
     lanes_udp: ComboBoxText,
+    lanes_psiphon: Entry,
     lanes_chain: Switch,
     lanes_current: Label,
     foxy_email: Entry,
@@ -341,11 +342,16 @@ impl GuiState {
                 self.diagnostics = format!("{title}: {text}");
                 self.home_dirty = true;
             }
-            Event::ExitInfo { ip, country, warp } => {
+            Event::ExitInfo {
+                ip,
+                country,
+                warp,
+                latency_ms,
+            } => {
                 self.exit_info = if warp {
-                    format!("{ip} · {country} · WARP")
+                    format!("{ip} · {country} · WARP · {latency_ms} ms")
                 } else {
-                    format!("{ip} · {country}")
+                    format!("{ip} · {country} · {latency_ms} ms")
                 };
                 self.home_dirty = true;
             }
@@ -584,6 +590,7 @@ fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<
         lanes_carrier: lanes_w.carrier,
         lanes_warp: lanes_w.warp,
         lanes_udp: lanes_w.udp,
+        lanes_psiphon: lanes_w.psiphon,
         lanes_chain: lanes_w.chain,
         lanes_current: lanes_w.current,
         foxy_email: lanes_w.foxy_email,
@@ -1254,6 +1261,13 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
     let tun_hijack_address = Entry::new();
     tun_hijack_address.set_placeholder_text(Some("1.1.1.1"));
     page.append(&tun_hijack_address);
+    tun_hijack_address.set_sensitive(tun_hijack.is_active());
+    {
+        let address = tun_hijack_address.clone();
+        tun_hijack.connect_active_notify(move |switch| {
+            address.set_sensitive(switch.is_active());
+        });
+    }
     let save = Button::with_label("Save DNS");
     save.add_css_class("suggested-action");
     save.set_halign(gtk4::Align::Start);
@@ -1368,6 +1382,7 @@ struct LanesWidgets {
     carrier: ComboBoxText,
     warp: ComboBoxText,
     udp: ComboBoxText,
+    psiphon: Entry,
     chain: Switch,
     current: Label,
     foxy_email: Entry,
@@ -1488,6 +1503,18 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         options_row.append(&cell);
     }
     page.append(&options_row);
+    let psiphon = Entry::new();
+    psiphon.set_placeholder_text(Some("auto / direct / cdn_fronting"));
+    let psiphon_row = GtkBox::new(Orientation::Horizontal, 8);
+    psiphon_row.append(&Label::new(Some("Psiphon protocol")));
+    psiphon_row.append(&psiphon);
+    page.append(&psiphon_row);
+    {
+        let state = Rc::clone(state);
+        psiphon.connect_changed(move |entry| {
+            state.borrow_mut().settings.lane.psiphon_protocol = entry.text().to_string();
+        });
+    }
     {
         let state = Rc::clone(state);
         carrier.connect_changed(move |combo| {
@@ -1626,6 +1653,7 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
             carrier,
             warp,
             udp,
+            psiphon,
             chain,
             current,
             foxy_email,
@@ -2061,6 +2089,8 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
     w.dns_tun_hijack.set_active(settings.dns.tun_dns_hijack);
     w.dns_tun_hijack_address
         .set_text(&settings.dns.tun_dns_hijack_address);
+    w.dns_tun_hijack_address
+        .set_sensitive(settings.dns.tun_dns_hijack);
     w.lanes_kind
         .set_active(Some(lane_kind_index(settings.lane.kind)));
     w.lanes_region.set_text(&settings.lane.region);
@@ -2071,6 +2101,7 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
         .set_active(Some(lane_warp_mode_index(&settings.lane.warp_mode)));
     w.lanes_udp
         .set_active(Some(lane_udp_index(&settings.lane.udp_via)));
+    w.lanes_psiphon.set_text(&settings.lane.psiphon_protocol);
     w.lanes_chain.set_active(settings.lane.chain_warp);
     w.lanes_current
         .set_text(&format!("Current: {}", settings.lane.kind.label()));

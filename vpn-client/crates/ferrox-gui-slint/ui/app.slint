@@ -692,6 +692,7 @@ export component AppWindow inherits Window {
     in-out property <int> lane-warp-mode-index: 0;
     in-out property <bool> lane-chain-warp: false;
     in-out property <int> lane-udp-index: 0;
+    in-out property <string> lane-psiphon-protocol: "";
     in-out property <[string]> lane-regions: [];
     in-out property <string> exit-info: "";
     in-out property <string> foxy-email: "";
@@ -1635,11 +1636,11 @@ export component AppWindow inherits Window {
                             GridLayout {
                                 spacing: 6px;
                                 Row {
-                                    GhostButton { text: "Cloudflare"; height: 30px; clicked => { root.dns-servers = "1.1.1.1, 1.0.0.1"; root.dns-doh = "https://cloudflare-dns.com/dns-query"; } }
-                                    GhostButton { text: "Google"; height: 30px; clicked => { root.dns-servers = "8.8.8.8, 8.8.4.4"; root.dns-doh = "https://dns.google/dns-query"; } }
+                                    GhostButton { text: "Cloudflare"; height: 30px; clicked => { root.dns-servers = "1.1.1.1, 1.0.0.1"; root.dns-doh = "https://cloudflare-dns.com/dns-query"; root.dns-dot = ""; } }
+                                    GhostButton { text: "Google"; height: 30px; clicked => { root.dns-servers = "8.8.8.8, 8.8.4.4"; root.dns-doh = "https://dns.google/dns-query"; root.dns-dot = ""; } }
                                 }
                                 Row {
-                                    GhostButton { text: "Quad9"; height: 30px; clicked => { root.dns-servers = "9.9.9.9, 149.112.112.112"; root.dns-doh = "https://dns.quad9.net/dns-query"; } }
+                                    GhostButton { text: "Quad9"; height: 30px; clicked => { root.dns-servers = "9.9.9.9, 149.112.112.112"; root.dns-doh = "https://dns.quad9.net/dns-query"; root.dns-dot = ""; } }
                                     GhostButton { text: "Clear"; height: 30px; clicked => { root.dns-servers = ""; root.dns-doh = ""; root.dns-dot = ""; } }
                                 }
                             }
@@ -2348,6 +2349,13 @@ export component AppWindow inherits Window {
                                     spacing: 5px;
                                     FieldLabel { text: "UNDERLAY"; }
                                     Toggle { text: "Chain through WARP"; checked <=> root.lane-chain-warp; }
+                                }
+                            }
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "PSIPHON PROTOCOL"; }
+                                    LineEdit { height: 38px; text <=> root.lane-psiphon-protocol; placeholder-text: "auto / direct / cdn_fronting"; }
                                 }
                             }
                         }
