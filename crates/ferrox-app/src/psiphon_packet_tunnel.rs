@@ -181,31 +181,27 @@ fn parse(packet: &[u8]) -> Option<View> {
 fn global_unicast(address: &[u8]) -> bool {
     match address.len() {
         4 => {
-            let address: [u8; 4] = address.try_into().expect("ipv4 octets");
-            global_unicast4(u32::from_be_bytes(address))
+            let first = address[0];
+            !(address == [0, 0, 0, 0]
+                || first == 127
+                || (first == 169 && address[1] == 254)
+                || address == [255, 255, 255, 255]
+                || first & 0xf0 == 0xe0)
         }
         16 => {
-            let address: [u8; 16] = address.try_into().expect("ipv6 octets");
-            let word = u128::from_be_bytes(address);
-            if word >> 32 == 0xffff {
-                let low = u32::try_from(word & u128::from(u32::MAX)).expect("low word");
-                return global_unicast4(low);
+            if address[..10].iter().all(|byte| *byte == 0)
+                && address[10] == 0xff
+                && address[11] == 0xff
+            {
+                return global_unicast(&address[12..]);
             }
-            !(word == 0
-                || word == 1
+            !(address.iter().all(|byte| *byte == 0)
+                || address == Ipv6Addr::LOCALHOST.octets()
                 || address[0] == 0xff
                 || (address[0] == 0xfe && address[1] & 0xc0 == 0x80))
         }
         _ => false,
     }
-}
-
-fn global_unicast4(word: u32) -> bool {
-    !(word == 0
-        || word >> 24 == 127
-        || word >> 16 == 0xa9fe
-        || word == u32::MAX
-        || word >> 28 == 0xe)
 }
 
 fn checked_address(packet: &[u8], address: std::ops::Range<usize>, wanted: [u8; 4]) -> bool {
@@ -217,16 +213,18 @@ fn checked_address6(packet: &[u8], address: std::ops::Range<usize>, wanted: [u8;
 }
 
 fn checksum_accumulate(data: &[u8], adding: bool, accumulator: &mut i32) {
-    let words = data.as_chunks::<4>().0;
-    if adding {
-        for word in words {
-            let word = u32::from_be_bytes(*word);
-            *accumulator -= (word >> 16).cast_signed() + (word & 0xffff).cast_signed();
-        }
-    } else {
-        for word in words {
-            let word = u32::from_be_bytes(*word);
-            *accumulator += (word >> 16).cast_signed() + (word & 0xffff).cast_signed();
+    for word in data.as_chunks::<4>().0 {
+        let [high, low] = [
+            u16::from_be_bytes([word[0], word[1]]),
+            u16::from_be_bytes([word[2], word[3]]),
+        ];
+        let (high, low) = (i32::from(high), i32::from(low));
+        if adding {
+            *accumulator -= low;
+            *accumulator -= high;
+        } else {
+            *accumulator += low;
+            *accumulator += high;
         }
     }
 }
@@ -674,134 +672,5 @@ mod tests {
         assert!(Dns::parse("not-an-address", "").is_err());
         assert!(Dns::parse("", "not-an-address").is_err());
         assert!(Dns::parse("", "::ffff:192.0.2.1").is_err());
-    }
-}
-
-#[cfg(test)]
-mod math_order8_cost {
-    fn old_global_unicast(address: &[u8]) -> bool {
-        match address.len() {
-            4 => {
-                let first = address[0];
-                !(address == [0, 0, 0, 0]
-                    || first == 127
-                    || (first == 169 && address[1] == 254)
-                    || address == [255, 255, 255, 255]
-                    || first & 0xf0 == 0xe0)
-            }
-            16 => {
-                if address[..10].iter().all(|byte| *byte == 0)
-                    && address[10] == 0xff
-                    && address[11] == 0xff
-                {
-                    return old_global_unicast(&address[12..]);
-                }
-                !(address.iter().all(|byte| *byte == 0)
-                    || address == std::net::Ipv6Addr::LOCALHOST.octets()
-                    || address[0] == 0xff
-                    || (address[0] == 0xfe && address[1] & 0xc0 == 0x80))
-            }
-            _ => false,
-        }
-    }
-
-    #[inline(never)]
-    fn unicast_fast(address: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(super::global_unicast(std::hint::black_box(
-                address,
-            ))));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn unicast_old(address: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(old_global_unicast(std::hint::black_box(
-                address,
-            ))));
-        }
-        total
-    }
-
-    fn old_checksum_accumulate(data: &[u8], adding: bool, accumulator: &mut i32) {
-        for word in data.as_chunks::<4>().0 {
-            let high = u16::from_be_bytes([word[0], word[1]]);
-            let low = u16::from_be_bytes([word[2], word[3]]);
-            let (high, low) = (i32::from(high), i32::from(low));
-            if adding {
-                *accumulator -= low;
-                *accumulator -= high;
-            } else {
-                *accumulator += low;
-                *accumulator += high;
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn checksum_fast(data: &[u8], adding: bool, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut accumulator = 0i32;
-            super::checksum_accumulate(
-                std::hint::black_box(data),
-                std::hint::black_box(adding),
-                &mut accumulator,
-            );
-            total = total.wrapping_add(usize::try_from(accumulator.unsigned_abs()).expect("fits"));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn checksum_old(data: &[u8], adding: bool, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut accumulator = 0i32;
-            old_checksum_accumulate(
-                std::hint::black_box(data),
-                std::hint::black_box(adding),
-                &mut accumulator,
-            );
-            total = total.wrapping_add(usize::try_from(accumulator.unsigned_abs()).expect("fits"));
-        }
-        total
-    }
-
-    #[test]
-    fn the_unicast_check_costs_one_word() {
-        let addresses = [
-            [0, 0, 0, 0].as_slice(),
-            &[127, 0, 0, 1],
-            &[169, 254, 1, 1],
-            &[224, 0, 0, 1],
-            &[8, 8, 8, 8],
-            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8],
-            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1],
-            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        ];
-        for address in addresses {
-            assert_eq!(super::global_unicast(address), old_global_unicast(address));
-        }
-        let global = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        assert_eq!(unicast_fast(&global, 16), unicast_old(&global, 16));
-        let data = vec![0x5au8; 1500];
-        for adding in [false, true] {
-            let mut fast = 0i32;
-            let mut old = 0i32;
-            super::checksum_accumulate(&data, adding, &mut fast);
-            old_checksum_accumulate(&data, adding, &mut old);
-            assert_eq!(fast, old);
-            assert_eq!(
-                checksum_fast(&data, adding, 3),
-                checksum_old(&data, adding, 3)
-            );
-        }
     }
 }

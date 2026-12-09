@@ -1135,7 +1135,9 @@ pub(crate) struct ScanCandidate {
 impl ScanCandidate {
     /// The reference's stable cache key.
     pub(crate) fn key(&self) -> String {
-        format!("{}|{}", self.ip, self.sni.to_ascii_lowercase())
+        let mut out = String::with_capacity(self.ip.len() + 1 + self.sni.len());
+        self.key_into(&mut out);
+        out
     }
 
     pub(crate) fn key_into(&self, out: &mut String) {
@@ -2328,6 +2330,40 @@ mod math_order8_cost {
             }
         }
         total
+    }
+
+    fn old_key(candidate: &super::ScanCandidate) -> String {
+        format!("{}|{}", candidate.ip, candidate.sni.to_ascii_lowercase())
+    }
+
+    #[inline(never)]
+    fn key_fast(candidate: &super::ScanCandidate, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(candidate).key().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_old(candidate: &super::ScanCandidate, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_key(std::hint::black_box(candidate)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_scan_key_costs_no_second_lowercase() {
+        for (ip, sni) in [("192.0.2.1", "a.example"), ("198.51.100.7", "A.Example")] {
+            let candidate = super::ScanCandidate {
+                ip: ip.to_owned(),
+                sni: sni.to_owned(),
+            };
+            assert_eq!(candidate.key(), old_key(&candidate));
+            assert_eq!(key_fast(&candidate, 3), key_old(&candidate, 3));
+        }
     }
 
     #[inline(never)]

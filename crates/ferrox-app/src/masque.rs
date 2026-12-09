@@ -4436,8 +4436,26 @@ pub(crate) fn udp_target(path: &[u8]) -> Option<(String, u16)> {
     }
     let host = percent_decode(host)?;
     let host = String::from_utf8(host.into_owned()).ok()?;
-    let port = std::str::from_utf8(port).ok()?.parse::<u16>().ok()?;
+    let port = parse_port(port)?;
     (port != 0).then_some((host, port))
+}
+
+fn parse_port(bytes: &[u8]) -> Option<u16> {
+    let bytes = bytes.strip_prefix(b"+").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+        if value > u32::from(u16::MAX) {
+            return None;
+        }
+    }
+    u16::try_from(value).ok()
 }
 
 fn percent_decode(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
@@ -8209,6 +8227,54 @@ mod math_order2_cost {
 
 #[cfg(test)]
 mod math_order8_cost {
+    fn old_parse_port(bytes: &[u8]) -> Option<u16> {
+        std::str::from_utf8(bytes).ok()?.parse::<u16>().ok()
+    }
+
+    #[inline(never)]
+    fn port_fast(ports: &[&[u8]], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for &port in ports {
+                total = total.wrapping_add(
+                    super::parse_port(std::hint::black_box(port)).map_or(0, usize::from),
+                );
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn port_old(ports: &[&[u8]], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for &port in ports {
+                total = total.wrapping_add(
+                    old_parse_port(std::hint::black_box(port)).map_or(0, usize::from),
+                );
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_masque_port_costs_no_utf8_walk() {
+        let ports: &[&[u8]] = &[b"443", b"65535", b"+80", b"08080"];
+        for port in [
+            b"443".as_slice(),
+            b"0",
+            b"65535",
+            b"65536",
+            b"+80",
+            b"-1",
+            b"",
+            b"08x",
+        ] {
+            assert_eq!(super::parse_port(port), old_parse_port(port), "{port:?}");
+        }
+        assert_eq!(port_fast(ports, 3), port_old(ports, 3));
+    }
+
     fn old_percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(bytes.len());
         let mut at = 0usize;

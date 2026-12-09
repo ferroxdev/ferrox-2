@@ -2111,26 +2111,28 @@ fn authority_host(host: &str, port: u16) -> String {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
-    if !bytes.contains(&b'%') {
+    let Some(first) = ferrox_core::foxy::octet_in(bytes, 0, b'%') else {
         return text.to_owned();
-    }
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
+    out.extend_from_slice(&bytes[..first]);
+    let mut at = first;
+    loop {
+        if let Some(hex) = bytes.get(at + 1..at + 3)
+            && let Some(byte) = hex_pair(hex[0], hex[1])
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(b'%');
+            at += 1;
+        }
         let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
             out.extend_from_slice(&bytes[at..]);
             break;
         };
         out.extend_from_slice(&bytes[at..hit]);
-        if let Some(hex) = bytes.get(hit + 1..hit + 3)
-            && let Some(byte) = hex_pair(hex[0], hex[1])
-        {
-            out.push(byte);
-            at = hit + 3;
-        } else {
-            out.push(b'%');
-            at = hit + 1;
-        }
+        at = hit;
     }
     match String::from_utf8(out) {
         Ok(text) => text,
@@ -2138,14 +2140,30 @@ fn percent_decode(text: &str) -> String {
     }
 }
 
+const HEX_NIBBLE: [u8; 256] = {
+    let mut table = [u8::MAX; 256];
+    let mut digit = 0u8;
+    while digit < 10 {
+        table[(b'0' + digit) as usize] = digit;
+        digit += 1;
+    }
+    let mut digit = 0u8;
+    while digit < 6 {
+        table[(b'a' + digit) as usize] = digit + 10;
+        table[(b'A' + digit) as usize] = digit + 10;
+        digit += 1;
+    }
+    table
+};
+
 fn hex_pair(high: u8, low: u8) -> Option<u8> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    Some((digit(high)? << 4) | digit(low)?)
+    let high = HEX_NIBBLE[usize::from(high)];
+    let low = HEX_NIBBLE[usize::from(low)];
+    if high == u8::MAX || low == u8::MAX {
+        None
+    } else {
+        Some((high << 4) | low)
+    }
 }
 
 /// One established SSH connection; clones of a channel share it.
@@ -9364,6 +9382,16 @@ mod bytes_cost {
 
 #[cfg(test)]
 mod math_order8_cost {
+    fn old_hex_pair(high: u8, low: u8) -> Option<u8> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        Some((digit(high)? << 4) | digit(low)?)
+    }
+
     fn percent_copy_old(text: &str) -> String {
         let bytes = text.as_bytes();
         if !bytes.contains(&b'%') {
@@ -9378,7 +9406,7 @@ mod math_order8_cost {
             };
             out.extend_from_slice(&bytes[at..hit]);
             if let Some(hex) = bytes.get(hit + 1..hit + 3)
-                && let Some(byte) = super::hex_pair(hex[0], hex[1])
+                && let Some(byte) = old_hex_pair(hex[0], hex[1])
             {
                 out.push(byte);
                 at = hit + 3;

@@ -818,17 +818,17 @@ carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_
 carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::fast
 carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::slow
 
-# math-order8: word masks, borrowed decodes, hoisted scan plans and single-drain batches.
+# math-order8: borrowed decodes, hoisted scan plans, single-drain batches and table hex.
 carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::percent_fast
 carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::percent_old
 carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::path_fast
 carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::path_old
-carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::unicast_fast
-carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::unicast_old
-carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::checksum_fast
-carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::checksum_old
+carrier-masque  masque::math_order8_cost::the_masque_port_costs_no_utf8_walk  ferrox_app::masque::math_order8_cost::port_fast
+carrier-masque  masque::math_order8_cost::the_masque_port_costs_no_utf8_walk  ferrox_app::masque::math_order8_cost::port_old
 carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_plan_costs_one_hash_per_loop  ferrox_app::psiphon_cdn::math_order8_cost::plan_fast
 carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_plan_costs_one_hash_per_loop  ferrox_app::psiphon_cdn::math_order8_cost::plan_old
+carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_key_costs_no_second_lowercase  ferrox_app::psiphon_cdn::math_order8_cost::key_fast
+carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_key_costs_no_second_lowercase  ferrox_app::psiphon_cdn::math_order8_cost::key_old
 engine-router  router_script::lua::math_order8_cost::the_script_lowercase_costs_no_char_walk  ferrox_app::router_script::lua::math_order8_cost::lower_fast
 engine-router  router_script::lua::math_order8_cost::the_script_lowercase_costs_no_char_walk  ferrox_app::router_script::lua::math_order8_cost::lower_old_probe
 engine-api  accesslog::math_order8_cost::the_access_batch_costs_one_drain  ferrox_app::accesslog::math_order8_cost::flush_fast
