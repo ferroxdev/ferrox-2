@@ -7154,17 +7154,27 @@ mod tests {
         let got = frames.lock().unwrap().clone();
         assert!(got[0].ends_with(b"one"), "the first destination framed");
         assert!(got[1].ends_with(b"two"), "the second destination framed");
-        for (destination, payload) in [
-            ([198, 51, 100, 7], &b"one"[..]),
-            ([203, 0, 113, 9], &b"two"[..]),
-        ] {
+        // Both destinations are answered on one leg; a datagram lane does not promise the replies keep their order.
+        let mut replies = std::collections::HashMap::new();
+        for _ in 0..2 {
             let n = next_datagram(&mut peer, &mut buf);
             let (ip, body) = ipv4_head(&buf[..n]).unwrap();
-            assert_eq!((ip.source, ip.destination), (destination, SCRIPT_CLIENT));
             let (udp, echoed) = udp_head(body).unwrap();
-            assert_eq!((udp.source_port, udp.destination_port), (53, 51500));
-            assert_eq!(echoed, payload);
+            assert_eq!(
+                (ip.destination, udp.source_port, udp.destination_port),
+                (SCRIPT_CLIENT, 53, 51500)
+            );
+            replies.insert(ip.source, echoed.to_vec());
         }
+        assert_eq!(replies.len(), 2, "one answer per destination");
+        assert_eq!(
+            replies.get(&[198, 51, 100, 7]).map(Vec::as_slice),
+            Some(&b"one"[..])
+        );
+        assert_eq!(
+            replies.get(&[203, 0, 113, 9]).map(Vec::as_slice),
+            Some(&b"two"[..])
+        );
     }
 
     /// Without the flag a destination gets its own leg, the shape every other front's datagram dial has.
