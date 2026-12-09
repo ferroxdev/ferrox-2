@@ -55,6 +55,7 @@ const POOL_MAX_AGE: Duration = Duration::from_secs(180);
 const WAITING_DISCARD_LIMIT: usize = 0x80001;
 const MAX_CONNECTIONS: usize = 256;
 const PUMP_BUFFER: usize = 16 * 1024;
+const PUMP_HEADROOM: usize = HEADER_CIPHER;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
@@ -2285,6 +2286,69 @@ impl RecordWriter {
         limit.clamp(1, MAX_PAYLOAD_V6_I64) as usize
     }
 
+    fn write_v4_batched(&mut self, payload: &[u8], limit: usize) -> io::Result<usize> {
+        self.out.clear();
+        for chunk in payload.chunks(limit) {
+            let pad = match &self.kind {
+                WriterKind::V4 {
+                    salt_sent,
+                    initial_padding,
+                    ..
+                } => {
+                    if *salt_sent {
+                        0
+                    } else {
+                        *initial_padding
+                    }
+                }
+                _ => unreachable!(),
+            };
+            self.frame_v4(chunk, pad);
+        }
+        let out = std::mem::take(&mut self.out);
+        let result = self.inner.write_all(&out);
+        self.out = out;
+        result?;
+        Ok(payload.len())
+    }
+
+    /// Frame one v4 record in place: the header goes into the caller's front headroom and the payload is
+    /// sealed where it was read, so the pump's bytes reach the socket without a staging copy. Falls back to
+    /// [`Self::write_v4_batched`] on the first record (salt + initial padding) or while a read outgrows the
+    /// still-growing frame limit, where the record does not fit the reserved headroom.
+    fn write_in_place(&mut self, buf: &mut [u8], head: usize, n: usize) -> io::Result<()> {
+        if !matches!(&self.kind, WriterKind::V4 { .. }) {
+            self.write(&buf[head..head + n])?;
+            return Ok(());
+        }
+        let now = now_unix();
+        let limit = self.v4_next_limit(now);
+        let salt_sent = matches!(
+            &self.kind,
+            WriterKind::V4 {
+                salt_sent: true,
+                ..
+            }
+        );
+        if !salt_sent || n > limit {
+            self.write_v4_batched(&buf[head..head + n], limit)?;
+            return Ok(());
+        }
+        let hdr = head - HEADER_CIPHER;
+        {
+            let (front, rest) = buf.split_at_mut(head);
+            let WriterKind::V4 { cipher, nonce, .. } = &mut self.kind else {
+                unreachable!()
+            };
+            front[hdr..hdr + HEADER_PLAIN].copy_from_slice(&header_plain(0, n));
+            let tag = Self::seal_into(cipher, nonce, &[], &mut front[hdr..hdr + HEADER_PLAIN]);
+            front[hdr + HEADER_PLAIN..hdr + HEADER_CIPHER].copy_from_slice(&tag);
+            let tag = Self::seal_into(cipher, nonce, &[], &mut rest[..n]);
+            rest[n..n + TAG_LEN].copy_from_slice(&tag);
+        }
+        self.inner.write_all(&buf[hdr..head + n + TAG_LEN])
+    }
+
     fn write(&mut self, payload: &[u8]) -> io::Result<usize> {
         if payload.is_empty() {
             return Ok(0);
@@ -2293,29 +2357,7 @@ impl RecordWriter {
             WriterKind::V4 { .. } => {
                 let now = now_unix();
                 let limit = self.v4_next_limit(now);
-                self.out.clear();
-                for chunk in payload.chunks(limit) {
-                    let pad = match &self.kind {
-                        WriterKind::V4 {
-                            salt_sent,
-                            initial_padding,
-                            ..
-                        } => {
-                            if *salt_sent {
-                                0
-                            } else {
-                                *initial_padding
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    self.frame_v4(chunk, pad);
-                }
-                let out = std::mem::take(&mut self.out);
-                let result = self.inner.write_all(&out);
-                self.out = out;
-                result?;
-                Ok(payload.len())
+                self.write_v4_batched(payload, limit)
             }
             WriterKind::V5 { .. } => {
                 let mut rest = payload;
@@ -3900,6 +3942,37 @@ impl SnellOut {
         Ok(())
     }
 
+    fn session_write_in_place(
+        out: &Arc<SnellOut>,
+        session: &Arc<ClientSession>,
+        buf: &mut [u8],
+        head: usize,
+        n: usize,
+    ) -> io::Result<()> {
+        let mut slot = session
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(writer) = slot.as_mut() {
+            return writer.write_in_place(buf, head, n);
+        }
+        let half = session
+            .writer_half
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| invalid("snell: session writer half missing"))?;
+        let writer = first_writer_v6(
+            out.obfs_writer(half),
+            out.mode,
+            &out.psk,
+            out.profile.as_ref(),
+            &buf[head..head + n],
+        )?;
+        *slot = Some(writer);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn dial(self: &Arc<Self>, client: &Connection, target: &Destination) {
         let Some(session) = self.acquire() else {
@@ -3930,9 +4003,12 @@ impl SnellOut {
         let writer = std::thread::Builder::new()
             .name("ferrox-snell-write".to_owned())
             .spawn(move || {
-                let mut buf = vec![0u8; PUMP_BUFFER];
+                let v4 = writer_out.version == 4;
+                let head = if v4 { PUMP_HEADROOM } else { 0 };
+                let cap = if v4 { MAX_PAYLOAD_V45 } else { MAX_PAYLOAD_V6 };
+                let mut buf = vec![0u8; head + cap + TAG_LEN];
                 loop {
-                    match client_read.read(&mut buf) {
+                    match client_read.read(&mut buf[head..head + cap]) {
                         Ok(0) => {
                             let result = {
                                 let mut slot = writer_session
@@ -3951,9 +4027,18 @@ impl SnellOut {
                             break;
                         }
                         Ok(n) => {
-                            if Self::session_write(&writer_out, &writer_session, &buf[..n], false)
-                                .is_err()
-                            {
+                            let step = if v4 {
+                                Self::session_write_in_place(
+                                    &writer_out,
+                                    &writer_session,
+                                    &mut buf,
+                                    head,
+                                    n,
+                                )
+                            } else {
+                                Self::session_write(&writer_out, &writer_session, &buf[..n], false)
+                            };
+                            if step.is_err() {
                                 writer_shared.failed.store(true, Ordering::SeqCst);
                                 writer_session.close();
                                 break;
@@ -5191,6 +5276,26 @@ mod tests {
         (Box::new(VecWriter(Arc::clone(&sink))), sink)
     }
 
+    #[derive(Debug)]
+    struct ProbeWriter {
+        bytes: std::sync::Arc<Mutex<Vec<u8>>>,
+        ptr: std::sync::Arc<Mutex<usize>>,
+    }
+
+    impl Write for ProbeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            *self.ptr.lock().unwrap_or_else(PoisonError::into_inner) = buf.as_ptr() as usize;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn blake2b_variable_matches_independent_vectors() {
         assert_eq!(
@@ -5560,6 +5665,63 @@ mod tests {
             writer.write(&payload).unwrap();
             assert_eq!(writer.out.capacity(), held);
         }
+    }
+
+    fn sent_v4_writer(inner: Box<dyn Write + Send>) -> RecordWriter {
+        let psk = b"in-place-psk";
+        let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
+        RecordWriter {
+            inner,
+            kind: WriterKind::V4 {
+                cipher: derive_aead(psk, &salt),
+                nonce: Nonce::zero(),
+                salt,
+                salt_sent: true,
+                initial_padding: 0,
+                payload_limit: MAX_PAYLOAD_V45_I64,
+                last_write: now_unix(),
+            },
+            out: Vec::new(),
+            bitset: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn in_place_v4_record_matches_the_batched_write_and_skips_the_copy() {
+        let payload = vec![0x5a_u8; 10_000];
+        let n = payload.len();
+
+        let probe_bytes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let probe_ptr = std::sync::Arc::new(Mutex::new(0usize));
+        let mut in_place = sent_v4_writer(Box::new(ProbeWriter {
+            bytes: std::sync::Arc::clone(&probe_bytes),
+            ptr: std::sync::Arc::clone(&probe_ptr),
+        }));
+        let mut pump = vec![0u8; PUMP_HEADROOM + MAX_PAYLOAD_V45 + TAG_LEN];
+        pump[PUMP_HEADROOM..PUMP_HEADROOM + n].copy_from_slice(&payload);
+        let base = pump.as_ptr() as usize;
+        in_place
+            .write_in_place(&mut pump, PUMP_HEADROOM, n)
+            .unwrap();
+
+        let (sink_writer, batched) = vec_writer();
+        let mut out_of_place = sent_v4_writer(sink_writer);
+        out_of_place.write(&payload).unwrap();
+
+        let probe_bytes = probe_bytes.lock().unwrap().clone();
+        assert_eq!(
+            probe_bytes,
+            batched.lock().unwrap().clone(),
+            "the in-place record is byte-identical to the batched write"
+        );
+        let hdr = PUMP_HEADROOM - HEADER_CIPHER;
+        let ptr = *probe_ptr.lock().unwrap();
+        assert_eq!(
+            ptr,
+            base + hdr,
+            "the sink reads the record straight out of the caller's buffer"
+        );
+        assert!(ptr >= base && ptr + probe_bytes.len() <= base + pump.len());
     }
 
     #[test]
