@@ -317,12 +317,19 @@ class FerroxVpnService : VpnService() {
     }
 
     private fun applyRoutes(builder: Builder, settings: Settings, ipv6: Boolean): Boolean {
-        val plan = RoutePlan.included(settings.tunExclude, ipv6)
+        // An IPv6 route without an address is a best-effort blackhole, not a fatal route.
+        val plan = RoutePlan.included(settings.tunExclude)
+        var required = 0
         var added = 0
         for (route in plan) {
-            if (runCatching { builder.addRoute(route.address, route.prefix) }.isSuccess) added++
+            val captured = route.address.contains(':')
+            val ok = runCatching { builder.addRoute(route.address, route.prefix) }.isSuccess
+            if (!captured || ipv6) {
+                required++
+                if (ok) added++
+            }
         }
-        return plan.isNotEmpty() && added == plan.size
+        return plan.isNotEmpty() && required > 0 && added == required
     }
 
     private fun applySplitTunnel(builder: Builder, settings: Settings): Boolean {
