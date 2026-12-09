@@ -136,18 +136,9 @@ const WARP_HOP_TAG: &str = "ferrox-warp-hop";
 
 fn lane_dir() -> Result<std::path::PathBuf, String> {
     let dir = crate::storage::data_dir().join("lane-accounts");
-    secure_lane_dir(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    crate::storage::secure_dir(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     Ok(dir)
-}
-
-fn secure_lane_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
 }
 
 fn lane_outbound(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
@@ -1780,7 +1771,7 @@ mod tests {
             line!()
         ));
         let lane = dir.join("lane-accounts");
-        secure_lane_dir(&lane).expect("creates the lane dir");
+        crate::storage::secure_dir(&lane).expect("creates the lane dir");
         let udid = lane.join("veepn.udid");
         crate::storage::write_private(&udid, b"device-id\n").expect("writes the device id");
         let dir_mode = std::fs::metadata(&lane)

@@ -4,7 +4,8 @@ use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{self, Destination};
 use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
-use ring::hmac;
+use hmac::{KeyInit as _, Mac as _};
+use sha1::Sha1;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -117,19 +118,16 @@ struct Authorized {
     read: Option<Hmac>,
 }
 
-type Hmac = hmac::Context;
-
-fn key(password: &str) -> hmac::Key {
-    hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes())
-}
+type Hmac = hmac::Hmac<Sha1>;
 
 fn context(password: &str) -> Hmac {
-    Hmac::with_key(&key(password))
+    Hmac::new_from_slice(password.as_bytes()).expect("HMAC accepts any key length")
 }
 
 fn tag(context: &Hmac) -> [u8; 20] {
+    let sum = context.clone().finalize().into_bytes();
     let mut out = [0u8; 20];
-    out.copy_from_slice(context.clone().sign().as_ref());
+    out.copy_from_slice(&sum);
     out
 }
 
@@ -160,10 +158,12 @@ fn read_frame_into<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> io::Result<(
     reader.read_exact(&mut header)?;
     let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
     frame.clear();
-    frame.reserve(5 + length + TAG);
     frame.extend_from_slice(&header);
-    frame.resize(5 + length, 0);
-    reader.read_exact(&mut frame[5..])?;
+    frame.reserve(length);
+    let read = reader.take(length as u64).read_to_end(frame)?;
+    if read != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(())
 }
 
@@ -336,12 +336,11 @@ impl Tap {
             return Ok(frame);
         };
         let cipher = &frame[9..];
-        let mut check = hash.clone();
-        check.update(cipher);
-        if !crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9]) {
+        hash.update(cipher);
+        let sum = tag(hash);
+        if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
             return Err(io::Error::other("shadowtls v3: handshake HMAC mismatch"));
         }
-        hash.update(cipher);
         let plain_len = frame.len() - 9;
         xor(
             &mut frame[9..],
@@ -449,9 +448,11 @@ struct Reader {
     version: Version,
     read: Option<Hmac>,
     ignore: Option<Hmac>,
-    pending: Vec<u8>,
     frame: Vec<u8>,
     at: usize,
+    pending_end: usize,
+    /// The payload bytes of a v2 record still to read straight into a caller buffer.
+    remaining: usize,
 }
 
 impl Read for Reader {
@@ -459,9 +460,9 @@ impl Read for Reader {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.at < self.pending.len() {
-            let take = buf.len().min(self.pending.len() - self.at);
-            buf[..take].copy_from_slice(&self.pending[self.at..self.at + take]);
+        if self.at < self.pending_end {
+            let take = buf.len().min(self.pending_end - self.at);
+            buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
             self.at += take;
             return Ok(take);
         }
@@ -469,37 +470,37 @@ impl Read for Reader {
             match self.version {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
-                    read_frame_into(&mut self.io, &mut self.frame)?;
-                    let frame = &self.frame;
-                    if frame[0] != 23 {
-                        return Err(io::Error::other(format!(
-                            "shadowtls v2: unexpected record type {}",
-                            frame[0]
-                        )));
+                    if self.remaining == 0 {
+                        let mut header = [0u8; 5];
+                        self.io.read_exact(&mut header)?;
+                        if header[0] != 23 {
+                            return Err(io::Error::other(format!(
+                                "shadowtls v2: unexpected record type {}",
+                                header[0]
+                            )));
+                        }
+                        self.remaining = usize::from(u16::from_be_bytes([header[3], header[4]]));
                     }
-                    let take = buf.len().min(frame.len() - 5);
-                    buf[..take].copy_from_slice(&frame[5..5 + take]);
-                    if take < frame.len() - 5 {
-                        stash(&mut self.pending, &frame[5 + take..]);
-                        self.at = 0;
-                    }
-                    return Ok(take);
+                    let take = buf.len().min(self.remaining);
+                    let read = self.io.read(&mut buf[..take])?;
+                    self.remaining -= read;
+                    return Ok(read);
                 }
                 Version::V3 => {
                     if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
                         send_alert(&mut self.io);
                         return Err(error);
                     }
+                    self.at = 0;
+                    self.pending_end = 0;
                     let frame = &self.frame;
                     match frame[0] {
                         21 => return Err(io::Error::other("shadowtls v3: remote alert")),
                         23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
                             if let Some(ignore) = self.ignore.as_mut() {
-                                let mut check = ignore.clone();
-                                check.update(&frame[9..]);
-                                if crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9])
+                                ignore.update(&frame[9..]);
+                                if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9])
                                 {
-                                    ignore.update(&frame[9..]);
                                     continue;
                                 }
                                 self.ignore = None;
@@ -508,16 +509,14 @@ impl Read for Reader {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other("shadowtls v3: no record key"));
                             };
-                            let mut check = hash.clone();
-                            check.update(&frame[9..]);
-                            let sum = tag(&check);
+                            hash.update(&frame[9..]);
+                            let sum = tag(hash);
                             if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other(
                                     "shadowtls v3: application HMAC mismatch",
                                 ));
                             }
-                            hash.update(&frame[9..]);
                             hash.update(&sum[..TAG]);
                             if frame.len() == 9 {
                                 continue;
@@ -525,8 +524,8 @@ impl Read for Reader {
                             let take = buf.len().min(frame.len() - 9);
                             buf[..take].copy_from_slice(&frame[9..9 + take]);
                             if take < frame.len() - 9 {
-                                stash(&mut self.pending, &frame[9 + take..]);
-                                self.at = 0;
+                                self.at = 9 + take;
+                                self.pending_end = frame.len();
                             }
                             return Ok(take);
                         }
@@ -544,9 +543,65 @@ impl Read for Reader {
     }
 }
 
-fn stash(pending: &mut Vec<u8>, data: &[u8]) {
-    pending.clear();
-    pending.extend_from_slice(data);
+impl Reader {
+    /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
+    /// a second buffer; v1 and v2 keep the generic pump.
+    fn pump_to(&mut self, to: &mut impl Write) {
+        if self.version != Version::V3 {
+            pump(self, to);
+            return;
+        }
+        if self.at < self.pending_end {
+            if to
+                .write_all(&self.frame[self.at..self.pending_end])
+                .is_err()
+            {
+                return;
+            }
+            self.at = self.pending_end;
+        }
+        loop {
+            if read_frame_into(&mut self.io, &mut self.frame).is_err() {
+                send_alert(&mut self.io);
+                break;
+            }
+            let frame = &self.frame;
+            match frame[0] {
+                21 => break,
+                23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
+                    if let Some(ignore) = self.ignore.as_mut() {
+                        ignore.update(&frame[9..]);
+                        if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9]) {
+                            continue;
+                        }
+                        self.ignore = None;
+                    }
+                    let Some(hash) = self.read.as_mut() else {
+                        send_alert(&mut self.io);
+                        break;
+                    };
+                    hash.update(&frame[9..]);
+                    let sum = tag(hash);
+                    if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
+                        send_alert(&mut self.io);
+                        break;
+                    }
+                    hash.update(&sum[..TAG]);
+                    if frame.len() == 9 {
+                        continue;
+                    }
+                    if to.write_all(&frame[9..]).is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    send_alert(&mut self.io);
+                    break;
+                }
+            }
+        }
+        let _ = to.flush();
+    }
 }
 
 struct Writer {
@@ -554,7 +609,6 @@ struct Writer {
     version: Version,
     write: Option<Hmac>,
     v2_sum: Option<[u8; V2_TAG]>,
-    pending: Vec<u8>,
     scratch: Vec<u8>,
 }
 
@@ -611,45 +665,18 @@ impl Writer {
             }
         }
     }
-
-    fn drain(&mut self, finish: bool) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            let mut result = Ok(());
-            for chunk in pending.chunks(MAX_PLAIN) {
-                if let Err(error) = self.write_record(chunk) {
-                    result = Err(error);
-                    break;
-                }
-            }
-            self.pending = pending;
-            self.pending.clear();
-            result?;
-        }
-        if finish {
-            self.io.flush()?;
-        }
-        Ok(())
-    }
 }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.pending.is_empty() && buf.len() >= MAX_PLAIN {
-            for chunk in buf.chunks(MAX_PLAIN) {
-                self.write_record(chunk)?;
-            }
-        } else {
-            self.pending.extend_from_slice(buf);
-            if self.pending.len() >= MAX_PLAIN {
-                self.drain(false)?;
-            }
+        for chunk in buf.chunks(MAX_PLAIN) {
+            self.write_record(chunk)?;
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.drain(true)
+        self.io.flush()
     }
 }
 
@@ -1188,11 +1215,28 @@ fn client_certificate(options: &Json) -> Result<Option<Json>, String> {
     Ok(Some(object(entry)))
 }
 
+fn handoff_v1(client: &Connection, state: &TlsState) -> bool {
+    if state.version != Version::V1 {
+        return false;
+    }
+    if !state.prefix.is_empty()
+        && let Ok(mut front) = client.try_clone()
+        && front.write_all(&state.prefix).is_err()
+    {
+        return true;
+    }
+    let _ = state.io.set_read_timeout(None);
+    let _ = state.io.set_write_timeout(None);
+    crate::proxy::relay_handoff(client, &state.io);
+    true
+}
+
 impl ShadowTlsOut {
     pub(crate) fn edge(&self) -> Option<SocketAddr> {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn dial(self: &Arc<Self>, client: &Connection, _target: &Destination) {
         let Some(edge) = self.edge() else {
             return;
@@ -1216,6 +1260,9 @@ impl ShadowTlsOut {
             let _ = state.io.shutdown(std::net::Shutdown::Both);
             return;
         }
+        if handoff_v1(client, &state) {
+            return;
+        }
         let keys = if state.version == Version::V3 {
             match state.post_keys() {
                 Ok(keys) => keys,
@@ -1232,15 +1279,19 @@ impl ShadowTlsOut {
             }
         };
         let Some(raw_read) = state.io.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the tunnel for the reader");
             return;
         };
         let Some(front_read) = client.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the client for the reader");
             return;
         };
         let Some(front_write) = client.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the client for the writer");
             return;
         };
         let Some(raw_write) = state.io.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the tunnel for the writer");
             return;
         };
         let version = state.version;
@@ -1252,9 +1303,7 @@ impl ShadowTlsOut {
             (None, None)
         };
         let v2_sum = state.v2_sum;
-        let raw_stop = raw_write.try_clone().ok();
-        let front_stop = front_write.try_clone().ok();
-        let _ = std::thread::Builder::new()
+        let read = std::thread::Builder::new()
             .name("ferrox-shadowtls-read".to_owned())
             .spawn(move || {
                 let mut reader = Reader {
@@ -1266,17 +1315,22 @@ impl ShadowTlsOut {
                     version,
                     read: read_hash,
                     ignore: read_ignore,
-                    pending: Vec::new(),
                     frame: Vec::new(),
                     at: 0,
+                    pending_end: 0,
+                    remaining: 0,
                 };
                 let mut out = front_read;
-                pump(&mut reader, &mut out);
-                if let Some(stop) = front_stop {
-                    let _ = stop.shutdown(std::net::Shutdown::Write);
-                }
+                reader.pump_to(&mut out);
+                let _ = out.shutdown(std::net::Shutdown::Write);
             });
-        let _ = std::thread::Builder::new()
+        if read.is_err() {
+            eprintln!("shadowtls outbound: cannot spawn the reader thread");
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let write = std::thread::Builder::new()
             .name("ferrox-shadowtls-write".to_owned())
             .spawn(move || {
                 let mut input = front_write;
@@ -1285,15 +1339,17 @@ impl ShadowTlsOut {
                     version,
                     write: write_hash,
                     v2_sum,
-                    pending: Vec::new(),
                     scratch: Vec::new(),
                 };
                 pump(&mut input, &mut writer);
                 let _ = writer.flush();
-                if let Some(stop) = raw_stop {
-                    let _ = stop.shutdown(std::net::Shutdown::Write);
-                }
+                let _ = writer.io.shutdown(std::net::Shutdown::Write);
             });
+        if write.is_err() {
+            eprintln!("shadowtls outbound: cannot spawn the writer thread");
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     fn open(&self, raw: Connection) -> io::Result<TlsState> {
@@ -1302,6 +1358,9 @@ impl ShadowTlsOut {
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        if self.version == Version::V2 {
+            session.omit_session_tickets();
+        }
         if let Some(timeout) = self.handshake_timeout
             && let Some(deadline) = Instant::now().checked_add(timeout)
         {
@@ -1393,12 +1452,17 @@ pub(crate) fn serve_inbound(
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let active = Arc::clone(&active);
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("ferrox-shadowtls-in".to_owned())
                 .spawn(move || {
                     let _guard = ActiveGuard(active);
-                    let _ = handle_client(&client, &config, &halted, route.as_ref());
+                    if let Err(error) = handle_client(&client, &config, &halted, route.as_ref()) {
+                        eprintln!("shadowtls inbound: {error}");
+                    }
                 });
+            if spawned.is_err() {
+                eprintln!("shadowtls inbound: cannot spawn a flow thread");
+            }
         }
     });
     true
@@ -1752,7 +1816,7 @@ fn relay_v2(
 ) -> io::Result<Option<Vec<u8>>> {
     let stop = Arc::new(AtomicBool::new(false));
     let snapshots = Arc::new(Mutex::new(Snapshots::default()));
-    spawn_upstream(
+    let upstream_thread = spawn_upstream(
         client,
         upstream,
         Arc::clone(&stop),
@@ -1785,7 +1849,7 @@ fn relay_v2(
                         .filter(|sum| crate::proxy::constant_time_eq(sum.as_slice(), head)),
                 };
                 if matched.is_some() {
-                    stop.store(true, Ordering::SeqCst);
+                    finish_upstream(upstream_thread, &stop, upstream);
                     frame.copy_within(5 + V2_TAG.., 0);
                     frame.truncate(frame.len() - 5 - V2_TAG);
                     return Ok(Some(frame));
@@ -1839,7 +1903,7 @@ fn relay_v3(
     let stop = Arc::new(AtomicBool::new(false));
     let mut write = context(password);
     write.update(&random);
-    spawn_upstream(
+    let upstream_thread = spawn_upstream(
         client,
         upstream,
         Arc::clone(&stop),
@@ -1868,7 +1932,7 @@ fn relay_v3(
             verify.update(&frame[9..]);
             if crate::proxy::constant_time_eq(&tag(&verify)[..TAG], &frame[5..9]) {
                 verify.update(&frame[5..9]);
-                stop.store(true, Ordering::SeqCst);
+                finish_upstream(upstream_thread, &stop, upstream);
                 frame.copy_within(9.., 0);
                 frame.truncate(frame.len() - 9);
                 return Ok((
@@ -1914,10 +1978,10 @@ fn spawn_upstream(
     upstream: &Connection,
     stop: Arc<AtomicBool>,
     mode: Mode,
-) -> io::Result<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     let mut reader = upstream.try_clone()?;
     let mut writer = client.try_clone()?;
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ferrox-shadowtls-handshake".to_owned())
         .spawn(move || {
             if run_upstream(&mut reader, &mut writer, &stop, mode).is_err() {
@@ -1926,7 +1990,14 @@ fn spawn_upstream(
             }
             let _ = writer.flush();
         })?;
-    Ok(())
+    Ok(handle)
+}
+
+/// Stop the handshake relay and join it so no cover frame is written after the authenticated chain takes over.
+fn finish_upstream(handle: std::thread::JoinHandle<()>, stop: &AtomicBool, upstream: &Connection) {
+    stop.store(true, Ordering::SeqCst);
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
+    let _ = handle.join();
 }
 
 fn run_upstream(
@@ -1952,6 +2023,7 @@ fn run_upstream(
                 match read_frame_into(reader, &mut frame) {
                     Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
+                    Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
                     Err(error) => return Err(error),
                 }
                 if has_content {
@@ -1969,6 +2041,9 @@ fn run_upstream(
                     snap.last = last;
                     snap.current = current;
                 }
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 writer.write_all(&frame)?;
             }
         }
@@ -1985,6 +2060,7 @@ fn run_upstream(
                 match read_frame_into(reader, &mut frame) {
                     Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
+                    Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
                     Err(error) => return Err(error),
                 }
                 if frame[0] == 23 {
@@ -2000,8 +2076,14 @@ fn run_upstream(
                             .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                             .to_be_bytes(),
                     );
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     writer.write_all(&frame)?;
                 } else {
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     writer.write_all(&frame)?;
                 }
             }
@@ -2090,21 +2172,32 @@ fn serve_inner(
         }
     };
     let version = config.version;
+    if version == Version::V1 {
+        if let Some(first) = leftover.as_deref()
+            && !first.is_empty()
+        {
+            let mut sink = detour.try_clone()?;
+            sink.write_all(first)?;
+        }
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+        crate::proxy::relay_handoff(client, &detour);
+        return Ok(());
+    }
     let password = authorized
         .password
         .clone()
         .unwrap_or_else(|| config.password.clone());
     let random = authorized.server_random;
-    let Some(detour_read) = detour.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(detour_write) = detour.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(client_read) = client.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(client_write) = client.try_clone().ok() else {
+    let duplicated = (
+        detour.try_clone(),
+        detour.try_clone(),
+        client.try_clone(),
+        client.try_clone(),
+    );
+    let (Ok(detour_read), Ok(detour_write), Ok(client_read), Ok(client_write)) = duplicated else {
+        eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
     let (read_hash, write_hash, ignore) = if version == Version::V3 {
@@ -2129,7 +2222,7 @@ fn serve_inner(
     };
     let first = leftover.unwrap_or_default();
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
             let mut detour = detour_write;
@@ -2145,14 +2238,15 @@ fn serve_inner(
                 version,
                 read: read_hash,
                 ignore,
-                pending: Vec::new(),
                 frame: Vec::new(),
                 at: 0,
+                pending_end: 0,
+                remaining: 0,
             };
-            pump(&mut reader, &mut detour);
+            reader.pump_to(&mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
         });
-    let _ = std::thread::Builder::new()
+    let spawned_read = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-read".to_owned())
         .spawn(move || {
             let mut source = detour_read;
@@ -2161,13 +2255,17 @@ fn serve_inner(
                 version,
                 write: write_hash,
                 v2_sum: None,
-                pending: Vec::new(),
                 scratch: Vec::new(),
             };
             pump(&mut source, &mut writer);
             let _ = writer.flush();
             let _ = writer.io.shutdown(std::net::Shutdown::Write);
         });
+    if spawned.is_err() || spawned_read.is_err() {
+        eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = detour.shutdown(std::net::Shutdown::Both);
+    }
     Ok(())
 }
 
@@ -2246,7 +2344,6 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: Some(sum),
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"hello").unwrap();
@@ -2302,7 +2399,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"world").unwrap();
@@ -2319,9 +2415,10 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2341,7 +2438,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"first").unwrap();
@@ -2360,9 +2456,10 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2370,6 +2467,41 @@ mod tests {
         let mut got = [0u8; 6];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"second");
+    }
+
+    #[test]
+    fn v2_reads_the_payload_straight_into_the_caller() {
+        let (mut source, server) = tcp_pair();
+        source
+            .write_all(&record(23, [3, 3], b"hello world"))
+            .unwrap();
+        source.flush().unwrap();
+        drop(source);
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let mut first = [0u8; 5];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"hello");
+        assert_eq!(
+            reader.frame.capacity(),
+            0,
+            "a v2 payload never enters the frame buffer"
+        );
+        let mut rest = [0u8; 6];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b" world");
     }
 
     #[test]
@@ -2385,7 +2517,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer
@@ -2405,14 +2536,132 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"a payloa");
         let mut rest = vec![0u8; b"d split across two reads".len()];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(rest, b"d split across two reads");
+    }
+
+    #[derive(Default)]
+    struct CapturingSink {
+        pointer: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CapturingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !buf.is_empty() {
+                self.pointer = buf.as_ptr() as usize;
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn v3_pump_writes_the_payload_from_the_frame_without_copying_it() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let payload = b"straight from the frame";
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let mut sink = CapturingSink::default();
+        reader.pump_to(&mut sink);
+        assert_eq!(sink.bytes, payload);
+        assert_eq!(
+            sink.pointer,
+            reader.frame.as_ptr() as usize + 9,
+            "the payload is written from the frame buffer, not a second copy"
+        );
+        assert_eq!(reader.frame.len(), 9 + payload.len());
+    }
+
+    #[test]
+    fn a_partial_read_keeps_the_frame_instead_of_copying_it() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let payload = b"a payload split across two reads";
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::with_capacity(9 + payload.len() + TAG),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let capacity = reader.frame.capacity();
+        let pointer = reader.frame.as_ptr();
+        let mut first = [0u8; 8];
+        let (read, counts) = ferrox_core::alloc_count::measure(|| reader.read(&mut first).unwrap());
+        assert_eq!(read, first.len());
+        assert_eq!(counts.allocs, 0, "a partial record copies its remainder");
+        assert_eq!(&first, b"a payloa");
+        assert_eq!(reader.frame.capacity(), capacity);
+        assert_eq!(reader.frame.as_ptr(), pointer);
+        assert_eq!(reader.pending_end, reader.frame.len());
+        let mut rest = vec![0u8; payload.len() - first.len()];
         reader.read_exact(&mut rest).unwrap();
         assert_eq!(rest, b"d split across two reads");
     }
@@ -2496,6 +2745,32 @@ mod tests {
     }
 
     #[test]
+    fn v3_handshake_chain_carries_payloads_without_their_tags() {
+        let (tap_side, _peer) = tcp_pair();
+        let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
+        let random = [3u8; 32];
+        let mask = kdf("secret", &random);
+        tap.authorized = true;
+        tap.random = Some(random);
+        tap.mask = Some(mask);
+        let mut chain = context("secret");
+        tap.read_hmac = Some(chain.clone());
+        for payload in [&b"one"[..], &b"two"[..]] {
+            let mut cipher = payload.to_vec();
+            xor(&mut cipher, &mask);
+            chain.update(&cipher);
+            let sum = tag(&chain);
+            let mut body = sum[..TAG].to_vec();
+            body.extend_from_slice(&cipher);
+            let mut frame = vec![23, 3, 3];
+            frame.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(&body);
+            tap.process(frame).unwrap();
+        }
+        assert!(tap.authorized);
+    }
+
+    #[test]
     fn v3_application_data_without_a_record_key_revokes_authorization() {
         let (tap_side, _peer) = tcp_pair();
         let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
@@ -2530,9 +2805,10 @@ mod tests {
             version: Version::V3,
             read: Some(context("secret")),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 1];
         reader.read_exact(&mut got).unwrap();
@@ -2616,14 +2892,12 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         let ((), counts) =
             ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
         assert_eq!(counts.allocs, 0, "a full record copies the payload");
         assert_eq!(writer.scratch.capacity(), 0);
-        assert_eq!(writer.pending.capacity(), 0);
     }
 
     #[test]
@@ -2634,7 +2908,6 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(&vec![0x5a; MAX_PLAIN + 1]).unwrap();
@@ -2860,47 +3133,5 @@ mod math_order3_cost {
         let mut old = fast.clone();
         assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
         assert_eq!(fast, old);
-    }
-}
-
-#[cfg(test)]
-mod math_order6_cost {
-    use super::stash;
-
-    fn old_stash(pending: &mut Vec<u8>, data: &[u8]) {
-        *pending = data.to_vec();
-    }
-
-    #[inline(never)]
-    fn stash_old(data: &[u8], rounds: usize) -> usize {
-        let mut pending = Vec::with_capacity(512);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            old_stash(&mut pending, std::hint::black_box(data));
-            total = total.wrapping_add(pending.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn stash_fast(data: &[u8], rounds: usize) -> usize {
-        let mut pending = Vec::with_capacity(512);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            stash(&mut pending, std::hint::black_box(data));
-            total = total.wrapping_add(pending.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_partial_record_reuses_its_staging_vector() {
-        let data = vec![0xa5u8; 777];
-        let mut old = Vec::with_capacity(1024);
-        let mut fast = Vec::with_capacity(1024);
-        old_stash(&mut old, &data);
-        stash(&mut fast, &data);
-        assert_eq!(fast, old);
-        assert_eq!(stash_fast(&data, 64), stash_old(&data, 64));
     }
 }

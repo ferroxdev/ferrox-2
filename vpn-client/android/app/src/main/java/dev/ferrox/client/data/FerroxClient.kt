@@ -2033,13 +2033,28 @@ class FerroxClient(context: Context) {
                     address.isLinkLocalAddress ||
                     address.isAnyLocalAddress ||
                     (address is Inet6Address && (bytes[0].toInt() and 0xfe) == 0xfc) ||
-                    (address is Inet4Address &&
-                        (bytes[0].toInt() and 0xff) == 100 &&
-                        (bytes[1].toInt() and 0xff) in 64..127)
+                    (address is Inet4Address && isRefusedIpv4(bytes))
             }
         ) {
             throw IOException("Refusing a subscription URL on a local address")
         }
+    }
+
+    /// The IPv4 set the Rust guard refuses: 0/8, broadcast, multicast,
+    /// documentation ranges and carrier NAT.
+    private fun isRefusedIpv4(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return true
+        val first = bytes[0].toInt() and 0xff
+        val second = bytes[1].toInt() and 0xff
+        val third = bytes[2].toInt() and 0xff
+        return first == 0 ||
+            (first == 255 && second == 255 && third == 255) ||
+            first in 224..239 ||
+            (first == 192 && second == 0 && third == 2) ||
+            (first == 198 && (second == 18 || second == 19)) ||
+            (first == 198 && second == 51 && third == 100) ||
+            (first == 203 && second == 0 && third == 113) ||
+            (first == 100 && second in 64..127)
     }
 
     private fun readLimited(input: InputStream): String {

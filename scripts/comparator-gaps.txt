@@ -18,6 +18,15 @@ anytls-tls-raw-down-8--srv-sing-box|sing-box|0.91|249
 anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
 http-raw-down-8--srv-ferrox|sing-box|0.89|359
 http-raw-down-8--srv-xray-core|sing-box|0.86|359
+# ShadowTLS v1 runs the same relay splice pump as vless-raw: on the self-pair the ferrox
+# server's threads/CPU dominate (#696), on a sing-box server the ferrox client leg (#387).
+shadowtls-v1-tls-raw-down-1--srv-ferrox|sing-box|0.47|696
+shadowtls-v1-tls-raw-down-1--srv-sing-box|sing-box|0.89|387
+shadowtls-v1-tls-raw-down-8--srv-ferrox|sing-box|0.45|696
+shadowtls-v1-tls-raw-down-8--srv-sing-box|sing-box|0.80|387
+shadowtls-v1-tls-raw-duplex-8--srv-ferrox|sing-box|0.43|696
+shadowtls-v1-tls-raw-duplex-8--srv-sing-box|sing-box|0.81|387
+shadowtls-v1-tls-raw-up-1--srv-ferrox|sing-box|0.48|696
 socks-raw-down-8--srv-ferrox|sing-box|0.89|359
 socks-raw-down-8--srv-xray-core|sing-box|0.86|359
 trojan-httpupgrade-down-8--srv-ferrox|sing-box|0.76|359
