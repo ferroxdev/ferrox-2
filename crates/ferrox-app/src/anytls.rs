@@ -954,7 +954,7 @@ impl AnyTlsStream {
             }
         }
         let mut offset = 0;
-        for chunk in data.chunks(MAX_FRAME) {
+        for chunk in frame_chunks(data) {
             let mut head = [0u8; HEADER];
             head[0] = PSH;
             head[1..5].copy_from_slice(&self.id.to_be_bytes());
@@ -1013,7 +1013,7 @@ impl AnyTlsStream {
 
     fn data_packet(&self, buf: &[u8]) -> Vec<u8> {
         let mut packet = Vec::with_capacity(buf.len() + HEADER);
-        for chunk in buf.chunks(MAX_FRAME) {
+        for chunk in frame_chunks(buf) {
             push_frame(&mut packet, PSH, self.id, chunk);
         }
         packet
@@ -1870,6 +1870,37 @@ fn frame_header(command: u8, stream: u32, length: usize) -> [u8; HEADER] {
     head
 }
 
+/// A window just past the `u16` field balances its two frames; the one-byte tail a plain split
+/// leaves behind costs a whole TLS record.
+fn frame_chunks(data: &[u8]) -> FrameChunks<'_> {
+    FrameChunks { data, at: 0 }
+}
+
+struct FrameChunks<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for FrameChunks<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let data = self.data;
+        let left = data.len() - self.at;
+        if left == 0 {
+            return None;
+        }
+        let take = if left > MAX_FRAME && left <= 2 * MAX_FRAME {
+            left.div_ceil(2)
+        } else {
+            left.min(MAX_FRAME)
+        };
+        let start = self.at;
+        self.at += take;
+        Some(&data[start..self.at])
+    }
+}
+
 fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
     // The length field is u16: clamp the payload to it so the header can never understate the bytes written and desync the stream (callers already chunk to MAX_FRAME; this is the seatbelt).
     let payload = &payload[..payload.len().min(MAX_FRAME)];
@@ -2224,6 +2255,23 @@ mod tests {
             u16::try_from(MAX_FRAME).expect("fits")
         );
         assert!(out[HEADER..].iter().all(|byte| *byte == 0x5a));
+    }
+
+    /// A window just past the length field becomes two balanced frames instead of a full frame and a one-byte tail.
+    #[test]
+    fn frame_chunks_balances_the_window_past_the_length_field() {
+        let data = vec![0x5au8; MAX_FRAME + 1];
+        let sizes: Vec<usize> = frame_chunks(&data).map(<[u8]>::len).collect();
+        assert_eq!(sizes, [32_768, 32_768]);
+        assert!(sizes.iter().all(|&size| size > 1 && size <= MAX_FRAME));
+        let joined: Vec<u8> = frame_chunks(&data)
+            .flat_map(|frame| frame.iter().copied())
+            .collect();
+        assert_eq!(joined, data);
+
+        let long = vec![0x5au8; 2 * MAX_FRAME + 1];
+        let sizes: Vec<usize> = frame_chunks(&long).map(<[u8]>::len).collect();
+        assert_eq!(sizes, [MAX_FRAME, 32_768, 32_768]);
     }
 
     struct Sink(Arc<Mutex<Vec<u8>>>);

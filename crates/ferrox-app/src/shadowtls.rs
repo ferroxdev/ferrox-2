@@ -1379,7 +1379,7 @@ impl ShadowTlsOut {
 }
 
 fn pump(from: &mut impl Read, to: &mut impl Write) {
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buffer) {
             Ok(0) => break,
@@ -1863,7 +1863,7 @@ fn relay_v2(
             return Err(error);
         }
         if app > 2 {
-            let mut buffer = [0u8; 16 * 1024];
+            let mut buffer = vec![0u8; 64 * 1024];
             let mut failure = None;
             loop {
                 if halted.load(Ordering::SeqCst) {
@@ -2103,7 +2103,7 @@ fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) ->
         });
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut failure = None;
     loop {
         if halted.load(Ordering::SeqCst) {
