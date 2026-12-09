@@ -60,6 +60,11 @@ on:
           - any
           - intel
           - amd
+      base_ref:
+        description: "A/B on one host: build and measure this base ref, then head, and diff them (blank = the normal matrix)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: matrix-${{ github.ref }}
@@ -76,6 +81,7 @@ env:
 jobs:
   setup:
     name: plan the tier and its cells
+    if: github.event_name != 'workflow_dispatch' || inputs.base_ref == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -197,6 +203,7 @@ jobs:
 
   fetch:
     name: fetch the comparator trees this plan compares against
+    if: github.event_name != 'workflow_dispatch' || inputs.base_ref == ''
     runs-on: ubuntu-latest
     needs: setup
     timeout-minutes: 20
@@ -217,6 +224,7 @@ jobs:
 
   run-os:
     name: build and measure (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' || inputs.base_ref == ''
     needs: [setup, fetch]
     strategy:
       fail-fast: false
@@ -235,7 +243,7 @@ jobs:
     needs: run-os
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.tier == 'full' &&
-      inputs.gaps != true && inputs.only == ''
+      inputs.gaps != true && inputs.only == '' && inputs.base_ref == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -366,9 +374,150 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  ab:
+    name: base vs head on one runner
+    if: github.event_name == 'workflow_dispatch' && inputs.base_ref != ''
+    runs-on: ${{ inputs.runner == 'macos' && 'macos-15' || inputs.runner == 'ubuntu-arm' && 'ubuntu-24.04-arm' || inputs.runner == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache-dependency-path: upstream/pins.toml
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target/parity-engines
+          key: matrix-engines-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py') }}
+      - name: add the inner hop's loopback address
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2 '; then
+            sudo ifconfig lo0 alias 127.0.0.2 up
+          fi
+      - name: resolve the base ref
+        shell: bash
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          base="$BASE_REF"
+          if [[ "$base" == "origin/main" ]]; then
+            git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
+              echo "::error::origin/main is not fetched; pass a SHA as base_ref" >&2
+              exit 1
+            }
+            base="$(git merge-base HEAD "$base")"
+          fi
+          sha="$(git rev-parse --verify "$base^{commit}")" || {
+            echo "::error::base_ref '$BASE_REF' does not resolve to a commit" >&2
+            exit 1
+          }
+          echo "BASE_SHA=$sha" >> "$GITHUB_ENV"
+          echo "base: $sha"
+      - name: build the head arm
+        shell: bash
+        run: cargo build --locked --release -p ferrox-app -p ferrox-bench
+      - name: build the base arm in a worktree
+        shell: bash
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          (cd "$RUNNER_TEMP/base" && cargo build --locked --release -p ferrox-app)
+      - name: let the kernel WireGuard client open a link
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          command -v setcap >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq libcap2-bin; }
+          sudo setcap cap_net_admin+ep target/release/ferrox-app
+          sudo setcap cap_net_admin+ep "$RUNNER_TEMP/base/target/release/ferrox-app"
+      - name: measure the base arm, then the head arm, on this host
+        shell: bash
+        env:
+          TIER: ${{ inputs.tier }}
+          ONLY: ${{ inputs.only }}
+          REPEATS: ${{ inputs.repeats }}
+          CPU_CLASS: ${{ inputs.cpu_class || 'any' }}
+        run: |
+          common=(--tier "$TIER" --no-build --cpu-class "$CPU_CLASS")
+          IFS=',' read -ra pats <<< "$ONLY"
+          for pat in "${pats[@]}"; do [[ -n "$pat" ]] && common+=(--only "$pat"); done
+          [[ -n "$REPEATS" ]] && common+=(--repeats "$REPEATS")
+          # A cell whose ratio gate fails still writes its numbers; the gate
+          # is a product verdict, not a measurement verdict, and the diff below
+          # is exactly how an arm that already loses to a comparator is read.
+          arm() {
+            local name="$1" bin="$2" rc=0
+            ./scripts/run-benchmark-matrix.sh "${common[@]}" \
+              --out "target/ab/$name" --ferrox-bin "$bin" || rc=$?
+            [[ -s "target/ab/$name/summary.txt" ]] || { echo "::error::$name produced no summary" >&2; exit 1; }
+            grep -q '^cells run: [1-9]' "target/ab/$name/summary.txt" || { echo "::error::$name ran no cells" >&2; exit 1; }
+            (( rc == 0 )) || echo "::warning::$name's in-cell ratio gate failed (rc=$rc); its cells still produced numbers and are diffed below"
+          }
+          # The base arm first, the head arm second: a fixed order, and the
+          # comparator rows in both bundles are the same binaries, so they are
+          # the noise band the diff is read against.
+          arm base "$RUNNER_TEMP/base/target/release/ferrox-app"
+          arm head target/release/ferrox-app
+      - name: the arms ran different ferrox binaries
+        shell: bash
+        run: |
+          base_sha="$(awk -F'sha256=| mib=' '/^engine ferrox:/ {print $2; exit}' target/ab/base/manifest.txt)"
+          head_sha="$(awk -F'sha256=| mib=' '/^engine ferrox:/ {print $2; exit}' target/ab/head/manifest.txt)"
+          echo "base ferrox sha256: ${base_sha:-<missing>}"
+          echo "head ferrox sha256: ${head_sha:-<missing>}"
+          [[ -n "$base_sha" && -n "$head_sha" ]] || {
+            echo "::error::a manifest is missing the ferrox engine hash" >&2
+            exit 1
+          }
+          [[ "$base_sha" != "$head_sha" ]] || {
+            echo "::error::both arms ran the same ferrox binary; --ferrox-bin did not take" >&2
+            exit 1
+          }
+      - name: render each arm's results
+        shell: bash
+        run: |
+          for arm in base head; do
+            python3 scripts/render-benchmark-charts.py \
+              --input "target/ab/$arm" \
+              --charts "target/ab/$arm/charts" \
+              --results "target/ab/$arm/matrix-results.json" \
+              --no-images
+          done
+      - name: diff base -> head
+        shell: bash
+        run: |
+          python3 scripts/benchmark-delta.py \
+            --new target/ab/head/matrix-results.json \
+            --baseline target/ab/base/matrix-results.json \
+            | tee target/ab/delta.md
+          {
+            echo
+            echo "## base vs head on $(uname -s)/$(uname -m)"
+            echo
+            echo "base \`$BASE_SHA\` -> head \`$GITHUB_SHA\`; both arms measured in this job."
+            echo
+            cat target/ab/delta.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: benchmark-ab-${{ inputs.runner }}
+          path: target/ab/
+          retention-days: 30
+          if-no-files-found: error
+
   result:
     name: result
-    needs: [setup, fetch, run-os, refresh]
+    needs: [setup, fetch, run-os, refresh, ab]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
