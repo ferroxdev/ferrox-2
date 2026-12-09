@@ -1571,6 +1571,7 @@ impl RecordReader {
     /// straight into the caller's bytes instead of the cache; returns `None`
     /// when it staged the record in the cache instead. Shaped records stay
     /// on the cache path.
+    #[allow(clippy::too_many_lines)]
     fn read_direct(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         if self.kind == ReaderKind::Shaped {
             return Ok(None);
