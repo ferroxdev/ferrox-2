@@ -57,7 +57,7 @@ fn drop_sudo() {
         std::env::var("PATH").unwrap_or_default(),
         home.display()
     );
-    let mut command = std::process::Command::new("sudo");
+    let mut command = std::process::Command::new(paths::sudo_binary());
     command.args(["-u", &user, "-H"]);
     if std::env::var_os("FOXY_PASS").is_some_and(|value| !value.is_empty()) {
         command.arg("--preserve-env=FOXY_PASS");

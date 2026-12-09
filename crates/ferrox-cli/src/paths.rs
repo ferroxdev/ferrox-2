@@ -147,16 +147,9 @@ fn home() -> PathBuf {
     PathBuf::from(".")
 }
 
-fn absolute_root(dir: PathBuf) -> PathBuf {
-    if dir.is_absolute() || dir.as_os_str().is_empty() {
-        return dir;
-    }
-    std::path::absolute(&dir).unwrap_or(dir)
-}
-
 fn conf_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FERROX_CONF_DIR") {
-        return absolute_root(PathBuf::from(dir));
+    if let Some(dir) = absolute_dir(std::env::var_os("FERROX_CONF_DIR")) {
+        return dir;
     }
     if cfg!(windows)
         && let Some(base) = absolute_dir(std::env::var_os("APPDATA"))
@@ -170,8 +163,8 @@ fn conf_root() -> PathBuf {
 }
 
 fn state_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FERROX_STATE_DIR") {
-        return absolute_root(PathBuf::from(dir));
+    if let Some(dir) = absolute_dir(std::env::var_os("FERROX_STATE_DIR")) {
+        return dir;
     }
     if cfg!(windows)
         && let Some(base) = absolute_dir(std::env::var_os("LOCALAPPDATA"))
@@ -192,8 +185,9 @@ fn state_root() -> PathBuf {
 
 fn credential_path(conf_dir: &Path, named: Option<std::ffi::OsString>) -> PathBuf {
     named
-        .filter(|path| !path.is_empty())
-        .map_or_else(|| conf_dir.join("credentials"), PathBuf::from)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| conf_dir.join("credentials"))
 }
 
 impl Paths {
@@ -261,36 +255,115 @@ fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn secure_dir(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "{} is a symlink; refusing it as a private directory",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(meta) if meta.is_dir() => return Ok(()),
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is not a directory", path.display()),
-            ));
-        }
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        Err(_) => {}
+#[cfg(unix)]
+fn trusted_owner(uid: u32) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        uid == 0
+            || std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|uid| uid.parse::<u32>().ok())
+                == Some(uid)
+    } else {
+        uid == euid
     }
-    std::fs::create_dir_all(path)?;
+}
+
+/// A binary worth executing: canonical, regular, executable, owned by this
+/// account (or root), and not writable by group or others.
+#[cfg(unix)]
+pub(crate) fn checked_binary(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let path = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o111 == 0 || mode & 0o022 != 0 {
+        return None;
+    }
+    if meta.uid() != 0 && !trusted_owner(meta.uid()) {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn checked_binary(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// An absolute sudo, so a planted `sudo` earlier on `PATH` is never run.
+#[cfg(unix)]
+pub(crate) fn sudo_binary() -> PathBuf {
+    ["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/sudo"))
+}
+
+pub fn secure_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        hand_back(path);
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::io::AsRawFd as _;
+        let mut created = false;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} is a symlink; refusing it as a private directory",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(path)?;
+                created = true;
+            }
+            Err(error) => return Err(error),
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = dir.metadata()?;
+        let mode = meta.permissions().mode();
+        let owner = meta.uid();
+        let ours = trusted_owner(owner);
+        if ours {
+            if mode & 0o077 != 0 {
+                if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if created || mode & 0o077 != 0 {
+                hand_back(path);
+            }
+        } else if owner != 0 && mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is world-writable and not sticky", path.display()),
+            ));
+        }
     }
     #[cfg(windows)]
     {
+        std::fs::create_dir_all(path)?;
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
         icacls(path, &format!("{user}:(OI)(CI)F"))?;
     }
@@ -362,7 +435,15 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 /// planted file is larger than the launcher ever writes.
 fn read_text(path: &Path) -> std::io::Result<String> {
     let mut text = Vec::new();
-    std::fs::File::open(path)?
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options
+        .open(path)?
         .take(MAX_PRIVATE_BYTES + 1)
         .read_to_end(&mut text)?;
     if text.len() as u64 > MAX_PRIVATE_BYTES {
@@ -427,20 +508,45 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).expect("link");
         assert!(secure_dir(&link).is_err(), "a symlinked dir is refused");
         assert!(secure_dir(&target).is_ok(), "a real dir is accepted");
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&target)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "the private dir is tightened to 0700");
         let file = base.join("afile");
         std::fs::write(&file, b"x").expect("file");
         assert!(secure_dir(&file).is_err(), "a plain file is refused");
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_relative_root_is_resolved_against_the_working_directory() {
-        let cwd = std::env::current_dir().expect("cwd");
-        let root = absolute_root(PathBuf::from("ferrox-relative"));
-        assert!(root.is_absolute());
-        assert_eq!(root, cwd.join("ferrox-relative"));
-        let absolute = std::env::temp_dir().join("ferrox-absolute");
-        assert_eq!(absolute_root(absolute.clone()), absolute);
+    fn a_binary_is_trusted_only_when_executable_and_owned() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = TEMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ferrox-bin-{}-{serial}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let good = dir.join("good");
+        std::fs::write(&good, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(checked_binary(&good).is_some(), "0755 is trusted");
+        let group = dir.join("group");
+        std::fs::write(&group, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        assert!(
+            checked_binary(&group).is_none(),
+            "group-writable is refused"
+        );
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(
+            checked_binary(&plain).is_none(),
+            "non-executable is refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -449,6 +555,10 @@ mod tests {
         assert_eq!(credential_path(conf, None), conf.join("credentials"));
         assert_eq!(
             credential_path(conf, Some(std::ffi::OsString::from(""))),
+            conf.join("credentials")
+        );
+        assert_eq!(
+            credential_path(conf, Some(std::ffi::OsString::from("relative"))),
             conf.join("credentials")
         );
         assert_eq!(
