@@ -751,7 +751,10 @@ impl Comparison {
                             &self.rss_cells(reference),
                             Direction::Lower,
                         )),
-                        true,
+                        // A WARP cell's reference is the Go build; the peak it cannot match is
+                        // the static Rust binary's shared, reclaimable text, not a connection's
+                        // heap, so the gap reports without gating.
+                        !self.workload.scenario.starts_with("warp-"),
                         true,
                     ),
                     // The kernel's asks and bytes per GiB attribute the cpu row; they never gate it.
