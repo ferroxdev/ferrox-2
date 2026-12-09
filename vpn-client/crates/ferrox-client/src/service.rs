@@ -1463,7 +1463,12 @@ impl Service {
         let spawned = thread::Builder::new()
             .name("ferrox-exit-check".to_owned())
             .spawn(move || match fetch_exit(port, credentials.as_ref()) {
-                Ok((ip, country, warp)) => events.emit(Event::ExitInfo { ip, country, warp }),
+                Ok((ip, country, warp, latency_ms)) => events.emit(Event::ExitInfo {
+                    ip,
+                    country,
+                    warp,
+                    latency_ms,
+                }),
                 Err(error) => events.emit(Event::Toast {
                     level: ToastLevel::Warning,
                     message: format!("exit check failed: {error}"),
@@ -1655,7 +1660,8 @@ impl crate::config::EngineConfig {
 fn fetch_exit(
     port: u16,
     credentials: Option<&(String, String)>,
-) -> Result<(String, String, bool), String> {
+) -> Result<(String, String, bool, u32), String> {
+    let started = Instant::now();
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|error| format!("cannot reach the local front: {error}"))?;
     stream
@@ -1751,7 +1757,8 @@ fn fetch_exit(
     if ip.is_empty() || !(ip.contains('.') || ip.contains(':')) {
         return Err("the trace response carried no exit address".to_owned());
     }
-    Ok((ip, country, warp))
+    let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    Ok((ip, country, warp, latency_ms))
 }
 
 fn front_credentials(settings: &Settings) -> Option<(String, String)> {

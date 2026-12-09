@@ -216,6 +216,9 @@ fn psiphon_lane(lane: &LaneSettings, upstream: Option<&str>, udp: bool) -> Resul
     if lane.kind == LaneKind::PsiphonCdn {
         settings.insert("protocolSelection".to_owned(), json!("cdn_fronting"));
     }
+    if !lane.psiphon_protocol.is_empty() {
+        settings.insert("protocolSelection".to_owned(), json!(lane.psiphon_protocol));
+    }
     if let Some(upstream) = upstream {
         settings.insert("upstreamProxy".to_owned(), json!(upstream));
     }
@@ -2071,6 +2074,21 @@ mod tests {
             "cdn_fronting"
         );
         assert_eq!(value["outbounds"][0]["settings"]["region"], "NL");
+    }
+
+    #[test]
+    fn a_psiphon_protocol_overrides_the_lane_kind() {
+        let lane = LaneSettings {
+            kind: LaneKind::Psiphon,
+            psiphon_protocol: "direct".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["protocolSelection"],
+            "direct"
+        );
     }
 
     #[test]

@@ -230,6 +230,7 @@ impl RoutingRule {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DnsSettings {
     #[serde(default)]
     pub servers: Vec<String>,
@@ -402,6 +403,7 @@ pub struct LaneSettings {
     pub warp_mode: String,
     pub chain_warp: bool,
     pub udp_via: String,
+    pub psiphon_protocol: String,
 }
 
 impl Default for LaneSettings {
@@ -414,6 +416,7 @@ impl Default for LaneSettings {
             warp_mode: "auto".to_owned(),
             chain_warp: false,
             udp_via: String::new(),
+            psiphon_protocol: String::new(),
         }
     }
 }
