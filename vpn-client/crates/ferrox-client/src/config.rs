@@ -1771,7 +1771,7 @@ mod tests {
             line!()
         ));
         let lane = dir.join("lane-accounts");
-        secure_lane_dir(&lane).expect("creates the lane dir");
+        crate::storage::secure_dir(&lane).expect("creates the lane dir");
         let udid = lane.join("veepn.udid");
         crate::storage::write_private(&udid, b"device-id\n").expect("writes the device id");
         let dir_mode = std::fs::metadata(&lane)
