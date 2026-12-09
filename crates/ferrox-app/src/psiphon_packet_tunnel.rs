@@ -71,6 +71,29 @@ fn port(packet: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([packet[at], packet[at + 1]])
 }
 
+/// Walk the IPv6 headers whose addresses stay in the base header (Hop-by-Hop, Destination Options), handing back the transport protocol and its absolute offset. Routing, Fragment, AH and ESP packets are refused: a rewrite must never steer by a header it does not carry.
+fn walk_v6(mut protocol: u8, mut body: &[u8]) -> Option<(u8, usize)> {
+    let mut at = 40;
+    loop {
+        match protocol {
+            0 | 60 => {
+                if body.len() < 8 {
+                    return None;
+                }
+                let size = (usize::from(body[1]) + 1) * 8;
+                if size == 0 || size > body.len() {
+                    return None;
+                }
+                protocol = body[0];
+                body = &body[size..];
+                at += size;
+            }
+            43 | 44 | 50 | 51 | 59 => return None,
+            _ => return Some((protocol, at)),
+        }
+    }
+}
+
 fn parse(packet: &[u8]) -> Option<View> {
     if packet.is_empty() {
         return None;
@@ -119,23 +142,23 @@ fn parse(packet: &[u8]) -> Option<View> {
             if packet.len() < 40 {
                 return None;
             }
-            let protocol = packet[6];
+            let (protocol, transport_at) = walk_v6(packet[6], &packet[40..])?;
             let (transport_checksum, checksum_optional) = match protocol {
                 TCP => {
-                    if packet.len() < 58 {
+                    if packet.len() < transport_at + 20 {
                         return None;
                     }
-                    let offset = 40 + 4 * usize::from(packet[52] >> 4);
+                    let offset = transport_at + 4 * usize::from(packet[transport_at + 12] >> 4);
                     if packet.len() < offset {
                         return None;
                     }
-                    (56..58, false)
+                    (transport_at + 16..transport_at + 18, false)
                 }
                 UDP => {
-                    if packet.len() < 48 {
+                    if packet.len() < transport_at + 8 {
                         return None;
                     }
-                    (46..48, false)
+                    (transport_at + 6..transport_at + 8, false)
                 }
                 _ => return None,
             };
@@ -147,8 +170,8 @@ fn parse(packet: &[u8]) -> Option<View> {
                 transport_checksum,
                 checksum_optional,
                 udp: protocol == UDP,
-                source_port: port(packet, 40),
-                destination_port: port(packet, 42),
+                source_port: port(packet, transport_at),
+                destination_port: port(packet, transport_at + 2),
             })
         }
         _ => None,
@@ -521,6 +544,34 @@ mod tests {
         );
         seal6(&mut packet);
         assert!(upstream(&mut packet, &dns()));
+        assert_eq!(&packet[24..40], &RESOLVER_V6);
+        assert!(udp6_checksum_ok(&packet));
+    }
+
+    #[test]
+    fn an_ipv6_dns_query_behind_a_destination_options_header_is_rewritten() {
+        let base = udp6(
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            53,
+            5555,
+        );
+        let mut packet = base[..40].to_vec();
+        packet.extend_from_slice(&[UDP, 0, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&base[40..]);
+        packet[6] = 60;
+        packet[4..6].copy_from_slice(&16u16.to_be_bytes());
+        packet[54..56].copy_from_slice(&[0, 0]);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&packet[8..40]);
+        pseudo.extend_from_slice(&((packet.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, UDP]);
+        pseudo.extend_from_slice(&packet[40..]);
+        let checksum = fold(sum(&pseudo));
+        packet[54..56].copy_from_slice(&checksum.to_be_bytes());
+        assert!(
+            upstream(&mut packet, &dns()),
+            "the packet parses past the extension header"
+        );
         assert_eq!(&packet[24..40], &RESOLVER_V6);
         assert!(udp6_checksum_ok(&packet));
     }

@@ -10,7 +10,7 @@
 use bytes::BufMut as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -4459,10 +4459,7 @@ pub(crate) struct UdpLane {
 
 impl UdpLane {
     pub(crate) fn open(host: &str, port: u16) -> Result<Self, String> {
-        let target = (host, port)
-            .to_socket_addrs()
-            .map_err(|error| format!("masque: cannot resolve `{host}:{port}`: {error}"))?
-            .next()
+        let target = crate::proxy::resolve_endpoint(host, port)
             .ok_or_else(|| format!("masque: `{host}:{port}` resolves to no address"))?;
         let bind = if target.is_ipv4() {
             "0.0.0.0:0"
@@ -6428,10 +6425,8 @@ mod tests {
             .local_addr()
             .map_err(|error| format!("masque: no client address: {error}"))?;
         let peer: SocketAddr = format!("127.0.0.1:{served}")
-            .to_socket_addrs()
-            .map_err(|error| format!("masque: cannot resolve the edge: {error}"))?
-            .next()
-            .ok_or("masque: the edge resolved to nothing")?;
+            .parse()
+            .map_err(|error| format!("masque: cannot resolve the edge: {error}"))?;
         let mut scid = [0u8; 16];
         getrandom::fill(&mut scid).map_err(|error| format!("masque: no connection id: {error}"))?;
         let cid = quiche::ConnectionId::from_ref(&scid);

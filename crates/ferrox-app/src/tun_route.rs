@@ -351,6 +351,8 @@ pub(crate) struct Plan {
     routes: Vec<(IpAddr, u8)>,
     keep: Vec<(IpAddr, u8)>,
     pins: Vec<(IpAddr, u8)>,
+    /// An explicit route or keep prefix named a family the device does not carry and was dropped.
+    dropped: bool,
 }
 
 impl Plan {
@@ -363,6 +365,7 @@ impl Plan {
             routes: Vec::new(),
             keep: Vec::new(),
             pins: Vec::new(),
+            dropped: false,
         };
         let kept = |address: IpAddr, prefix: u8| {
             keep.iter().any(|(outer, outer_prefix)| {
@@ -393,6 +396,7 @@ impl Plan {
             let address = network(*address, *prefix);
             if (address.is_ipv4() && !v4) || (address.is_ipv6() && !v6) {
                 eprintln!("tun inbound: the device carries no route family for {address}/{prefix}");
+                plan.dropped = true;
                 continue;
             }
             if *prefix == 0 || plan.routes.contains(&(address, *prefix)) || kept(address, *prefix) {
@@ -403,6 +407,7 @@ impl Plan {
         for (address, prefix) in keep {
             let address = network(*address, *prefix);
             if (address.is_ipv4() && !v4) || (address.is_ipv6() && !v6) {
+                // An excluded prefix for a family the device cannot capture needs no exclusion; only a dropped capture leaks.
                 eprintln!("tun inbound: the device carries no route family for {address}/{prefix}");
                 continue;
             }
@@ -434,6 +439,11 @@ impl Plan {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.pins.is_empty()
+    }
+
+    /// Whether an explicit route named a family the device does not carry.
+    pub(crate) fn dropped(&self) -> bool {
+        self.dropped
     }
 
     /// The prefixes the plan captures, in install order.
@@ -537,7 +547,11 @@ impl Guard {
             }
             let Some(base) = best_underlay(&mut manager, *destination, &captures, &[]) else {
                 eprintln!("tun inbound: no route carries the server edge {destination}/{prefix}");
-                continue;
+                retire(&mut manager, &mut added, &mut pinned);
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no route carries the server edge {destination}/{prefix}"),
+                ));
             };
             let pin = edge_route(&base, *destination, *prefix);
             match manager.add(&pin) {
@@ -553,13 +567,30 @@ impl Guard {
                                 && held.prefix() == *prefix
                         })
                     });
-                    if let Some(route) = live.filter(another_guard_holds) {
-                        added.push(route.clone());
-                        pinned.insert((*destination, *prefix), route);
+                    match &live {
+                        Some(route)
+                            if equivalent_pin(route, &pin) || another_guard_holds(route) =>
+                        {
+                            added.push(route.clone());
+                            pinned.insert((*destination, *prefix), route.clone());
+                        }
+                        _ => {
+                            retire(&mut manager, &mut added, &mut pinned);
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "the server edge {destination}/{prefix} is already routed elsewhere"
+                                ),
+                            ));
+                        }
                     }
                 }
-                Err(_) => {
-                    eprintln!("tun inbound: could not pin the server edge {destination}/{prefix}");
+                Err(error) => {
+                    eprintln!(
+                        "tun inbound: could not pin the server edge {destination}/{prefix}: {error}"
+                    );
+                    retire(&mut manager, &mut added, &mut pinned);
+                    return Err(error);
                 }
             }
         }
@@ -1785,6 +1816,26 @@ mod tests {
         );
         let plan = Plan::new(false, true, &[v6], &[v6]);
         assert!(!plan.routes().contains(&v6));
+    }
+
+    #[test]
+    fn an_explicit_route_for_a_missing_family_is_named_dropped() {
+        let v4_route = (IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 15);
+        let plan = Plan::new(false, true, &[v4_route], &[]);
+        assert!(
+            plan.dropped(),
+            "the v4 route has no device family to carry it"
+        );
+        assert!(!plan.routes().contains(&v4_route));
+        let kept = Plan::new(true, false, &[], &[v4_route]);
+        assert!(!kept.dropped(), "a carried family is not dropped");
+        let excluded_elsewhere = Plan::new(false, true, &[], &[v4_route]);
+        assert!(
+            !excluded_elsewhere.dropped(),
+            "an excluded prefix for a missing family needs no exclusion and is not a dropped capture"
+        );
+        let ordinary = Plan::new(true, false, &[], &[]);
+        assert!(!ordinary.dropped());
     }
 
     #[test]

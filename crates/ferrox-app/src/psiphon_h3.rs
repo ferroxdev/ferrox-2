@@ -4,12 +4,11 @@ use crate::psiphon_webrtc::WebRtcStream;
 use crate::quic::QuicheConnection;
 use quiche::h3::NameValue as _;
 use std::io;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 const MAX_DATAGRAM: usize = 1350;
-const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// How long a handshake still waits for a real datagram after an ICMP error.
 /// A refused front is skipped quickly, but a stale ICMP must not kill a
 /// connection whose `ServerHello` is already in flight.
@@ -18,11 +17,10 @@ const DEAD_FRONT_GRACE: Duration = Duration::from_millis(500);
 /// socket that keeps reporting the same error cannot spin the loop.
 const DEAD_FRONT_POLL: Duration = Duration::from_millis(10);
 
-/// One HTTP/3 response.
+/// One HTTP/3 response's head; the body streams to the caller's sink.
 pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
 }
 
 /// What one datagram receive reported when it returned no datagram.
@@ -435,7 +433,6 @@ impl H3 {
             response: Response {
                 status: 0,
                 headers: Vec::new(),
-                body: Vec::new(),
             },
             finished: false,
             read_chunk: 16 * 1024,
@@ -449,9 +446,9 @@ impl H3 {
         self.conn.is_closed()
     }
 
-    /// Send one request and collect its response.
-    #[allow(clippy::too_many_lines)]
-    pub(crate) fn round_trip(
+    /// Send one request, streaming a 200 response's body into `sink` as it arrives (bounded by `max_wire` wire bytes); a non-200 body is counted and discarded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn round_trip_to(
         &mut self,
         host: &str,
         path: &str,
@@ -459,6 +456,27 @@ impl H3 {
         body: &[u8],
         timeout: Duration,
         read_chunk: usize,
+        sink: &mut dyn Write,
+        max_wire: usize,
+    ) -> Result<(u16, Vec<(String, String)>), String> {
+        let response = self.round_trip_inner(
+            host, path, headers, body, timeout, read_chunk, sink, max_wire, true,
+        )?;
+        Ok((response.status, response.headers))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn round_trip_inner(
+        &mut self,
+        host: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Duration,
+        read_chunk: usize,
+        sink: &mut dyn Write,
+        max_wire: usize,
+        streaming: bool,
     ) -> Result<Response, String> {
         self.read_chunk = read_chunk.max(1);
         let mut list = Vec::with_capacity(4 + headers.len());
@@ -471,11 +489,11 @@ impl H3 {
         }
         let mut buffer = std::mem::take(&mut self.read_buf);
         buffer.resize(65_535, 0);
+        let mut wire = 0usize;
         let result = (|| {
             self.response = Response {
                 status: 0,
                 headers: Vec::new(),
-                body: Vec::new(),
             };
             self.finished = false;
             self.stream = None;
@@ -498,7 +516,15 @@ impl H3 {
                         Ok(wrote) => sent += wrote,
                         Err(quiche::h3::Error::Done) => {
                             self.flush(&mut out, &mut dead)?;
-                            self.receive(&mut buffer, deadline, &mut dead)?;
+                            self.receive(
+                                &mut buffer,
+                                deadline,
+                                &mut dead,
+                                sink,
+                                max_wire,
+                                &mut wire,
+                                streaming,
+                            )?;
                         }
                         Err(error) => return Err(format!("psiphon h3 body: {error}")),
                     }
@@ -506,7 +532,15 @@ impl H3 {
             }
             self.flush(&mut out, &mut dead)?;
             while !self.finished {
-                self.receive(&mut buffer, deadline, &mut dead)?;
+                self.receive(
+                    &mut buffer,
+                    deadline,
+                    &mut dead,
+                    sink,
+                    max_wire,
+                    &mut wire,
+                    streaming,
+                )?;
                 self.flush(&mut out, &mut dead)?;
             }
             if self.response.status == 0 {
@@ -517,7 +551,6 @@ impl H3 {
                 Response {
                     status: 0,
                     headers: Vec::new(),
-                    body: Vec::new(),
                 },
             ))
         })();
@@ -525,11 +558,16 @@ impl H3 {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn receive(
         &mut self,
         buffer: &mut [u8],
         deadline: Instant,
         dead: &mut DeadFront,
+        sink: &mut dyn Write,
+        max_wire: usize,
+        wire: &mut usize,
+        streaming: bool,
     ) -> Result<(), String> {
         let now = Instant::now();
         if let Some(why) = dead.expired(now) {
@@ -561,7 +599,7 @@ impl H3 {
                 self.conn.on_timeout();
             }
         }
-        self.poll()
+        self.poll(sink, max_wire, wire, streaming)
     }
 
     /// Write every queued QUIC packet to the peer.
@@ -581,7 +619,13 @@ impl H3 {
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<(), String> {
+    fn poll(
+        &mut self,
+        sink: &mut dyn Write,
+        max_wire: usize,
+        wire: &mut usize,
+        streaming: bool,
+    ) -> Result<(), String> {
         let Some(stream) = self.stream else {
             return Ok(());
         };
@@ -612,10 +656,15 @@ impl H3 {
                         match self.http3.recv_body(&mut self.conn, stream, slice) {
                             Ok(0) | Err(quiche::h3::Error::Done) => break,
                             Ok(read) => {
-                                if self.response.body.len() + read > MAX_RESPONSE {
+                                *wire = wire.saturating_add(read);
+                                if *wire > max_wire {
                                     return Err("psiphon h3 response is too large".to_owned());
                                 }
-                                self.response.body.extend_from_slice(&slice[..read]);
+                                if !streaming || self.response.status == 200 {
+                                    sink.write_all(&slice[..read]).map_err(|error| {
+                                        format!("psiphon h3 response body: {error}")
+                                    })?;
+                                }
                             }
                             Err(error) => {
                                 return Err(format!("psiphon h3 response body: {error}"));
