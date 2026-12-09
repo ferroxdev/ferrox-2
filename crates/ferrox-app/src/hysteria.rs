@@ -6202,8 +6202,6 @@ mod request_cost {
 
 #[cfg(test)]
 mod origin_dial_cost {
-    use super::*;
-
     fn old_origin_dial<'a>(scheme: &str, rest: &'a str) -> Option<(crate::conn::Target, &'a str)> {
         let host = rest.split('/').next().unwrap_or(rest);
         if scheme == "unix" {

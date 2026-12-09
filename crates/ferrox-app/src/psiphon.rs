@@ -1340,7 +1340,7 @@ impl Inner {
         let Some((server, at)) = lock(&self.last_live).clone() else {
             return false;
         };
-        if at.elapsed() >= FLAP_WINDOW || !server_matches(&server, host, port) {
+        if at.elapsed() >= FLAP_WINDOW || !server_matches(&server, host, *port) {
             return false;
         }
         !lock(&self.sessions)
