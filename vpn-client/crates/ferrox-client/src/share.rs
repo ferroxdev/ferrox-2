@@ -399,10 +399,11 @@ mod tests {
         assert_eq!(back.port, fields.port, "{link}");
         assert_eq!(back.userinfo, fields.userinfo, "{link}");
         let outbound = outbound_from_link(&link, fields.protocol).expect("a usable outbound");
-        assert_eq!(
-            outbound["protocol"].as_str(),
-            Some(scheme(fields.protocol).unwrap())
-        );
+        let expected = match fields.protocol {
+            Protocol::Shadowsocks | Protocol::Shadowsocks2022 => "shadowsocks",
+            _ => scheme(fields.protocol).unwrap(),
+        };
+        assert_eq!(outbound["protocol"].as_str(), Some(expected));
         let profile = parse_link(&link).expect("imports");
         assert_eq!(profile.protocol, fields.protocol, "{link}");
         assert_eq!(profile.address, fields.host, "{link}");

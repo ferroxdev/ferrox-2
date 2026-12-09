@@ -2879,7 +2879,7 @@ fn open_add_profile(shared: &Shared, parent: &ApplicationWindow) {
     open_profile_dialog(shared, parent, None);
 }
 
-fn labeled_row<W: gtk4::glib::IsA<gtk4::Widget>>(text: &str, widget: &W) -> GtkBox {
+fn labeled_row<W: IsA<gtk4::Widget>>(text: &str, widget: &W) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 8);
     row.append(&Label::new(Some(text)));
     widget.set_hexpand(true);
