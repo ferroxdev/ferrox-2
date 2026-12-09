@@ -94,14 +94,14 @@ jobs:
       - name: compile and unit-test the Kotlin (debug)
         working-directory: vpn-client/android
         run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
-      - name: build the signed APK
+      - name: build the debug APK
         working-directory: vpn-client/android
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: publish the APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ferrox-android-release
-          path: vpn-client/android/app/build/outputs/apk/release/*.apk
+          name: ferrox-android-debug
+          path: vpn-client/android/app/build/outputs/apk/debug/*.apk
           retention-days: 14
           if-no-files-found: error
       - name: publish the summary
