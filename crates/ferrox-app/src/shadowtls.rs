@@ -443,6 +443,78 @@ struct PostKeys {
     ignore: Option<Hmac>,
 }
 
+/// Temporary latency probe: with `FERROX_HOP_TRACE` set, records the wall time attributed to each
+/// stage of a v3 hop (relay turnaround, codec up, server, codec down) and reports it on close.
+mod hop {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SUM: [AtomicU64; 5] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static CNT: [AtomicU64; 5] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+
+    pub(super) fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("FERROX_HOP_TRACE").is_some())
+    }
+
+    fn now() -> u64 {
+        let base = BASE.get_or_init(Instant::now);
+        u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// 1 = request read from front, 2 = request written to tunnel, 3 = reply read from tunnel,
+    /// 4 = reply written to front.
+    pub(super) fn mark(tag: usize) {
+        if !enabled() {
+            return;
+        }
+        let at = now();
+        let prev = LAST.swap(at, Ordering::Relaxed);
+        if prev != 0 {
+            SUM[tag].fetch_add(at.saturating_sub(prev), Ordering::Relaxed);
+            CNT[tag].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn avg(tag: usize) -> u64 {
+        let count = CNT[tag].load(Ordering::Relaxed);
+        if count == 0 {
+            0
+        } else {
+            SUM[tag].load(Ordering::Relaxed) / count
+        }
+    }
+
+    pub(super) fn summary() -> String {
+        format!(
+            "ferrox-hop relay_ns={} up_codec_ns={} server_ns={} down_codec_ns={} n={}/{}/{}/{}",
+            avg(1),
+            avg(2),
+            avg(3),
+            avg(4),
+            CNT[1].load(Ordering::Relaxed),
+            CNT[2].load(Ordering::Relaxed),
+            CNT[3].load(Ordering::Relaxed),
+            CNT[4].load(Ordering::Relaxed),
+        )
+    }
+}
+
 struct Reader {
     io: Prefixed<Connection>,
     version: Version,
@@ -565,6 +637,7 @@ impl Reader {
                 send_alert(&mut self.io);
                 break;
             }
+            hop::mark(3);
             let frame = &self.frame;
             match frame[0] {
                 21 => break,
@@ -593,6 +666,7 @@ impl Reader {
                     if to.write_all(&frame[9..]).is_err() {
                         break;
                     }
+                    hop::mark(4);
                 }
                 _ => {
                     send_alert(&mut self.io);
@@ -1322,6 +1396,9 @@ impl ShadowTlsOut {
                 };
                 let mut out = front_read;
                 reader.pump_to(&mut out);
+                if hop::enabled() {
+                    eprintln!("{}", hop::summary());
+                }
                 let _ = out.shutdown(std::net::Shutdown::Write);
             });
         if read.is_err() {
@@ -1341,7 +1418,7 @@ impl ShadowTlsOut {
                     v2_sum,
                     scratch: Vec::new(),
                 };
-                pump(&mut input, &mut writer);
+                probe_pump(&mut input, &mut writer);
                 let _ = writer.flush();
                 let _ = writer.io.shutdown(std::net::Shutdown::Write);
             });
@@ -1387,6 +1464,27 @@ fn pump(from: &mut impl Read, to: &mut impl Write) {
                 if to.write_all(&buffer[..read]).is_err() {
                     break;
                 }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = to.flush();
+}
+
+/// The upload pump with the hop probe's two marks around each read/write, so the summary separates
+/// the codec from the wait either side of it.
+fn probe_pump(from: &mut impl Read, to: &mut impl Write) {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hop::mark(1);
+                if to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+                hop::mark(2);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,

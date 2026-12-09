@@ -1008,7 +1008,11 @@ PY
     if (( needs_reference == 0 )); then
       single_engine_args+=(--allow-single-engine)
     fi
-    bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"
+    bench_env=(env RUST_BACKTRACE=full)
+    if [[ -n "$profiling" ]]; then
+      bench_env+=(FERROX_HOP_TRACE=1)
+    fi
+    bench_cmd=("${bench_env[@]}" "$bench_bin" "${engine_args[@]}"
       "${single_engine_args[@]}"
       --traffic "$traffic" --connections "$connections"
       --iterations "$iterations" --payload-size "$payload"

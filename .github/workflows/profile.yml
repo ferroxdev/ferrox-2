@@ -161,4 +161,6 @@ jobs:
               echo "## $(basename "$report" .report.txt)"
               head -40 "$report" || true
             done
+            echo "## hop stage means (relay / codec-up / server / codec-down, ns)"
+            grep -rho 'ferrox-hop .*' profile/out 2>/dev/null | sort | uniq -c | head -40 || true
           } >> "$GITHUB_STEP_SUMMARY"
