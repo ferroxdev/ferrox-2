@@ -420,6 +420,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
                             | "tuic"
                             | "anytls"
                             | "shadowtls"
+                            | "snell"
                     )
                 })
             });
@@ -1009,6 +1010,20 @@ fn serve_inbounds_counted(
                             inbounds += 1;
                         }
                     }
+                    "snell" => {
+                        if crate::snell::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            freedom,
+                            handler_stop.as_ref(),
+                        ) {
+                            if let Some(stop) = &handler_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
+                            inbounds += 1;
+                        }
+                    }
                     "naive" => {
                         let listeners = crate::naive::serve_inbound(
                             address,
@@ -1310,7 +1325,7 @@ fn serve_inbounds_counted(
                     portal_inbound(protocol),
                     matches!(
                         canonical_protocol(protocol),
-                        "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+                        "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
                     ),
                     block_ok_inbound(protocol),
                 );
@@ -1388,9 +1403,8 @@ fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
 /// The sockets an inbound opens, as `(tcp, udp)`, for the dynamic path's all-or-nothing bind.
 fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
     match protocol {
-        "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "hc" | "blackhole" | "redirect" => {
-            (true, false)
-        }
+        "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
+        | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "wireguard" => (false, true),
         "masque" => {
@@ -1613,7 +1627,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 20] = [
+const SERVED_INBOUNDS: [&str; 21] = [
     "vless",
     "trojan",
     "vmess",
@@ -1622,6 +1636,7 @@ const SERVED_INBOUNDS: [&str; 20] = [
     "tuic",
     "anytls",
     "shadowtls",
+    "snell",
     "naive",
     "socks",
     "http",
@@ -2777,6 +2792,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
         | Outbound::Psiphon(_)
+        | Outbound::Snell(_)
         | Outbound::Dns(_)
         | Outbound::ReversePortal(_) => true,
         Outbound::Shadowsocks(ss) => {
@@ -3113,15 +3129,19 @@ fn outbound_metered(stream: Connection) -> Connection {
 }
 
 pub(crate) fn dial_or_report(target: &SocketAddr) -> Option<Connection> {
+    dial_or_report_result(target).ok()
+}
+
+pub(crate) fn dial_or_report_result(target: &SocketAddr) -> Result<Connection, Failure> {
     match dial(target) {
         Ok(stream) => {
             DIAL_REPORT.with(|slot| slot.set(Some(true)));
-            Some(stream)
+            Ok(stream)
         }
         Err(failure) => {
             DIAL_REPORT.with(|slot| slot.set(Some(false)));
             note_dial_failure(target, failure);
-            None
+            Err(failure)
         }
     }
 }
@@ -3823,6 +3843,7 @@ pub(crate) enum Outbound {
     Tuic(Arc<crate::tuic::TuicOut>),
     AnyTls(Arc<crate::anytls::AnyTlsOut>),
     ShadowTls(Arc<crate::shadowtls::ShadowTlsOut>),
+    Snell(Arc<crate::snell::SnellOut>),
     Naive(Arc<crate::naive::NaiveOut>),
     Socks(SocksOut),
     Foxy(Box<FoxyOut>),
@@ -3878,6 +3899,7 @@ impl Outbound {
             Self::Tuic(tuic) => tuic.edge(),
             Self::AnyTls(anytls) => anytls.edge(),
             Self::ShadowTls(shadowtls) => shadowtls.edge(),
+            Self::Snell(snell) => snell.edge(),
             Self::Naive(naive) => naive.edge(),
             Self::Socks(socks) => resolve_outbound(&socks.address, socks.port),
             Self::Http(http) => resolve_outbound(&http.address, http.port),
@@ -5888,7 +5910,8 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Freedom(_)
         | Outbound::Masque(_)
         | Outbound::AnyTls(_)
-        | Outbound::ShadowTls(_) => true,
+        | Outbound::ShadowTls(_)
+        | Outbound::Snell(_) => true,
         Outbound::WireGuard(_)
         | Outbound::Warp(_)
         | Outbound::Hysteria(_)
@@ -6040,7 +6063,7 @@ fn route_shared_with_api(
                 portal: portal_inbound(protocol),
                 redirects: matches!(
                     canonical_protocol(protocol),
-                    "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+                    "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
                 ),
                 block_ok: block_ok_inbound(protocol),
             })
@@ -6451,7 +6474,7 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             }
             (!networks.is_empty()).then_some(networks)
         }
-        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "naive" => Some(vec![
+        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "naive" | "snell" => Some(vec![
             crate::router::Network::Tcp,
             crate::router::Network::Udp,
         ]),
@@ -6471,7 +6494,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
     let portal = portal_inbound(protocol);
     let redirects = matches!(
         canonical_protocol(protocol),
-        "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+        "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
     );
     let routing = shared
         .routing
@@ -34317,6 +34340,7 @@ fn dial_socks_outbound(
         Outbound::Tuic(tuic) => tuic.dial(client, target),
         Outbound::AnyTls(anytls) => anytls.dial(client, target),
         Outbound::ShadowTls(shadowtls) => shadowtls.dial(client, target),
+        Outbound::Snell(snell) => snell.dial(client, target),
         Outbound::Naive(naive) => naive.dial(client, target),
         Outbound::Http(http) => {
             dial_http_outbound(client, server, http, target, ladder);
@@ -36371,6 +36395,7 @@ fn serve_udp_lane_with(
             }
         }
         Outbound::Tuic(tuic) => tuic.serve_udp(relay, associate, peer),
+        Outbound::Snell(snell) => snell.serve_udp(relay, associate, peer),
         Outbound::Foxy(foxy) => match foxy.carrier {
             // One tunnel for all destinations: later ones ride the first one opened.
             crate::foxy::Carrier::H3 => serve_socks_udp_foxy_ip(relay, foxy, associate, peer),
@@ -48296,7 +48321,8 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
             None
         }
         // The chain's refusals carry their one line already; groups resolve before this.
-        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "selector" | "urltest" => None,
+        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "selector"
+        | "urltest" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
@@ -48444,6 +48470,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(shadowtls) = crate::shadowtls::outbound(root)? {
         return Ok(Some(Outbound::ShadowTls(Arc::new(shadowtls))));
+    }
+    if let Some(snell) = crate::snell::outbound(root)? {
+        return Ok(Some(Outbound::Snell(Arc::new(snell))));
     }
     if let Some(naive) = crate::naive::outbound(root)? {
         return Ok(Some(Outbound::Naive(Arc::new(naive))));
