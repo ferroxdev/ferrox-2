@@ -3468,6 +3468,9 @@ impl Controller {
                     .lane_udp
                     .selectItemAtIndex(lane_udp_index(&settings.lane.udp_via));
                 self.ivars()
+                    .lane_psiphon
+                    .setStringValue(&NSString::from_str(&settings.lane.psiphon_protocol));
+                self.ivars()
                     .language_popup
                     .selectItemAtIndex(language_index(settings.language));
                 self.ivars()

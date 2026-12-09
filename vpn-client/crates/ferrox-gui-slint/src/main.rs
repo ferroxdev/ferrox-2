@@ -1081,7 +1081,9 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
             if warp {
                 label.push_str(" · WARP");
             }
-            label.push_str(&format!(" · {latency_ms} ms"));
+            label.push_str(" · ");
+            label.push_str(&latency_ms.to_string());
+            label.push_str(" ms");
             ui.set_exit_info(label.into());
         }
         Event::Error(message) => {
