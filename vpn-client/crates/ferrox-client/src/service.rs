@@ -1992,9 +1992,8 @@ mod tests {
             "http://127.1/sub",
             "ftp://example.com/sub",
         ] {
-            let error = match fetch_subscription(&sub(url)) {
-                Ok(_) => panic!("{url} was fetched"),
-                Err(error) => error,
+            let Err(error) = fetch_subscription(&sub(url)) else {
+                panic!("{url} was fetched");
             };
             assert!(
                 error.contains("local address") || error.contains("unsupported scheme"),
