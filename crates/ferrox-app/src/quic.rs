@@ -1073,6 +1073,31 @@ pub(crate) fn stats_line(conn: &QuicheConnection) -> Option<String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn rss_kb() -> (u64, u64) {
+    let (mut rss, mut hwm) = (0u64, 0u64);
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            let slot = if line.starts_with("VmRSS:") {
+                &mut rss
+            } else if line.starts_with("VmHWM:") {
+                &mut hwm
+            } else {
+                continue;
+            };
+            if let Some(kb) = line.split_whitespace().nth(1).and_then(|v| v.parse().ok()) {
+                *slot = kb;
+            }
+        }
+    }
+    (rss, hwm)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn rss_kb() -> (u64, u64) {
+    (0, 0)
+}
+
 pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
     sock.retry_held();
     if sock.held.holding.load(Ordering::Relaxed) {

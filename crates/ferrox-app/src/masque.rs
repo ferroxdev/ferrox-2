@@ -2959,8 +2959,9 @@ fn io(
         if stats_probe && stats_at.elapsed() >= Duration::from_millis(500) {
             stats_at = Instant::now();
             if let Some(line) = quic::stats_line(&conn) {
+                let (rss_kb, hwm_kb) = quic::rss_kb();
                 eprintln!(
-                    "quicstats cli {line} iter_ms={} recv_ms={} recv_max_us={} deliver_ms={} send_ms={}",
+                    "quicstats cli {line} rss_kb={rss_kb} hwm_kb={hwm_kb} iter_ms={} recv_ms={} recv_max_us={} deliver_ms={} send_ms={}",
                     iter_ns / 1_000_000,
                     recv_ns / 1_000_000,
                     recv_max_ns / 1_000,
