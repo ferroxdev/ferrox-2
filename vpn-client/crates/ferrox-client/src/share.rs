@@ -401,6 +401,7 @@ mod tests {
         let outbound = outbound_from_link(&link, fields.protocol).expect("a usable outbound");
         let expected = match fields.protocol {
             Protocol::Shadowsocks | Protocol::Shadowsocks2022 => "shadowsocks",
+            Protocol::Hysteria | Protocol::Hysteria2 => "hysteria",
             _ => scheme(fields.protocol).unwrap(),
         };
         assert_eq!(outbound["protocol"].as_str(), Some(expected));

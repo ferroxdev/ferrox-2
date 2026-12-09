@@ -3106,8 +3106,9 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                 }
             };
             let is_new = existing.is_none();
-            let mut updated =
-                existing.unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
+            let mut updated = existing
+                .clone()
+                .unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
             updated.name = fields.name;
             updated.protocol = protocol;
             updated.address = fields.host;
