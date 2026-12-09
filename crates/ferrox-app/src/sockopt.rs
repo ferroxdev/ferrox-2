@@ -868,7 +868,13 @@ impl SocketOptions {
                 })
                 .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?
             }
-            // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here.
+            // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here. A literal short-circuits before the resolver, so the resolver's own transport dialing a literal server never trips its reentrancy guard.
+            None if host.parse::<std::net::IpAddr>().is_ok() => {
+                vec![SocketAddr::new(
+                    host.parse::<std::net::IpAddr>().expect("just parsed"),
+                    port,
+                )]
+            }
             None => match crate::dnsapp::installed() {
                 Some(resolver) => resolver
                     .lookup_local(host)
@@ -1174,7 +1180,10 @@ pub(crate) fn resolve_datagram(
     if let Some(options) = options {
         return options.resolve(host, port);
     }
-    // No options: the installed resolver is authoritative when configured, and the system answer is budget-bounded either way (never a bare unbounded getaddrinfo on a session thread).
+    // No options: the installed resolver is authoritative when configured, and the system answer is budget-bounded either way (never a bare unbounded getaddrinfo on a session thread). A literal never enters the resolver at all, so a nested call from the resolver's own transport cannot fail on the reentrancy guard.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
     if let Some(resolver) = crate::dnsapp::installed() {
         return resolver
             .lookup_local(host)
