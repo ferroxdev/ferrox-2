@@ -198,7 +198,8 @@ fn stream_from_share(share: &Share) -> Value {
             if let Some(ed) = get(share, "ed").and_then(|ed| ed.parse::<u64>().ok()) {
                 let separator = if path.contains('?') { '&' } else { '?' };
                 path.push(separator);
-                path.push_str(&format!("ed={ed}"));
+                path.push_str("ed=");
+                path.push_str(&ed.to_string());
                 ws["path"] = json!(path);
                 ws["maxEarlyData"] = json!(ed);
             }

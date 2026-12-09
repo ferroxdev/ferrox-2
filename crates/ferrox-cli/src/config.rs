@@ -878,7 +878,8 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
             if let Ok(early) = get("ed").parse::<u64>() {
                 let separator = if ws_path.contains('?') { '&' } else { '?' };
                 ws_path.push(separator);
-                ws_path.push_str(&format!("ed={early}"));
+                ws_path.push_str("ed=");
+                ws_path.push_str(&early.to_string());
                 ws.insert("maxEarlyData".to_owned(), json!(early));
             }
             if !get("eh").is_empty() {
@@ -1042,7 +1043,7 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
         },
         other => {
             return Err(format!(
-                "`{other}` needs --config: this converter writes tcp, ws, grpc, httpupgrade and xhttp"
+                "`{other}` needs --config: this converter writes tcp, ws, grpc, httpupgrade, xhttp, kcp and quic"
             ));
         }
     }
@@ -1745,7 +1746,7 @@ mod tests {
     #[test]
     fn vless_unknown_carrier_needs_a_config() {
         let error =
-            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host:443?type=kcp")
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host:443?type=faketcp")
                 .unwrap_err();
         assert!(error.contains("--config"));
     }
