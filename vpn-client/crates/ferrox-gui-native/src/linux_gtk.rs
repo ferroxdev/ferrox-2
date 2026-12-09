@@ -5,10 +5,11 @@
 use ferrox_client::bus::{Command, Event};
 use ferrox_client::model::{
     ConnectionState, FoxyAccount, LaneKind, LaneRegion, Language, LogEntry, LogLevel, Profile,
-    ProxyMode, RouteAction, RouteKind, RoutingRule, Settings, Stats, Subscription,
+    Protocol, ProxyMode, RouteAction, RouteKind, RoutingRule, Settings, Stats, Subscription,
     SubscriptionFormat, Theme, ToastLevel,
 };
 use ferrox_client::service::Client;
+use ferrox_client::share::{LinkFields, compose, decompose, default_port};
 use ferrox_client::{format_bytes, format_latency, format_speed};
 use gtk4::prelude::*;
 use gtk4::{
@@ -681,6 +682,38 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
+const PROTOCOLS: [Protocol; 15] = [
+    Protocol::Vless,
+    Protocol::Vmess,
+    Protocol::Trojan,
+    Protocol::Shadowsocks,
+    Protocol::Shadowsocks2022,
+    Protocol::Hysteria,
+    Protocol::Hysteria2,
+    Protocol::Tuic,
+    Protocol::AnyTls,
+    Protocol::ShadowTls,
+    Protocol::Snell,
+    Protocol::Naive,
+    Protocol::Wireguard,
+    Protocol::Socks,
+    Protocol::Http,
+];
+
+fn protocol_index(protocol: Protocol) -> u32 {
+    PROTOCOLS
+        .iter()
+        .position(|candidate| *candidate == protocol)
+        .map_or(0, |index| u32::try_from(index).unwrap_or(0))
+}
+
+fn protocol_at(index: u32) -> Protocol {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| PROTOCOLS.get(index).copied())
+        .unwrap_or(Protocol::Vless)
+}
+
 #[allow(clippy::too_many_lines)]
 fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidgets) {
     let page = page_box();
@@ -810,17 +843,24 @@ struct ProfilesWidgets {
 }
 
 #[allow(clippy::too_many_lines)]
-fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, ProfilesWidgets) {
+fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, ProfilesWidgets) {
     let page = page_box();
     let search = SearchEntry::new();
     search.set_placeholder_text(Some("Search profiles"));
     let sort = combo(&["Name", "Latency", "Protocol", "Recent"], 0);
+    let add = Button::with_label("Add");
     let test_all = Button::with_label("Test all");
     let head = GtkBox::new(Orientation::Horizontal, 8);
     head.append(&search);
     head.append(&sort);
+    head.append(&add);
     head.append(&test_all);
     page.append(&head);
+    {
+        let state = Rc::clone(state);
+        let window = window.clone();
+        add.connect_clicked(move |_| open_add_profile(&state, &window));
+    }
     {
         let state = Rc::clone(state);
         search.connect_search_changed(move |entry| {
@@ -2832,47 +2872,165 @@ where
 }
 
 fn open_edit_profile(shared: &Shared, parent: &ApplicationWindow, profile: &Profile) {
+    open_profile_dialog(shared, parent, Some(profile));
+}
+
+fn open_add_profile(shared: &Shared, parent: &ApplicationWindow) {
+    open_profile_dialog(shared, parent, None);
+}
+
+fn labeled_row<W: gtk4::glib::IsA<gtk4::Widget>>(text: &str, widget: &W) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.append(&Label::new(Some(text)));
+    widget.set_hexpand(true);
+    row.append(widget);
+    row
+}
+
+fn error_dialog(parent: &Window, message: &str) {
     let window = Window::builder()
-        .title("Edit profile")
+        .title("Profile")
         .modal(true)
         .transient_for(parent)
-        .default_width(420)
+        .default_width(380)
         .build();
     let content = GtkBox::new(Orientation::Vertical, 10);
     content.set_margin_top(14);
     content.set_margin_bottom(14);
     content.set_margin_start(14);
     content.set_margin_end(14);
+    content.append(&Label::new(Some(message)));
+    let ok = Button::with_label("OK");
+    let close = window.clone();
+    ok.connect_clicked(move |_| close.close());
+    content.append(&ok);
+    window.set_child(Some(&content));
+    window.present();
+}
+
+#[allow(clippy::too_many_lines)]
+fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Option<&Profile>) {
+    let existing = existing.cloned();
+    let fields = existing
+        .as_ref()
+        .and_then(|profile| profile.link.as_deref())
+        .and_then(|link| decompose(link).ok());
+    let default_protocol = existing
+        .as_ref()
+        .map_or(Protocol::Vless, |profile| profile.protocol);
+    let protocol = fields
+        .as_ref()
+        .map_or(default_protocol, |fields| fields.protocol);
+    let window = Window::builder()
+        .title(if existing.is_some() {
+            "Edit profile"
+        } else {
+            "Add profile"
+        })
+        .modal(true)
+        .transient_for(parent)
+        .default_width(460)
+        .build();
+    let content = GtkBox::new(Orientation::Vertical, 8);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
     let name_entry = Entry::new();
-    name_entry.set_text(&profile.name);
+    name_entry.set_text(
+        existing
+            .as_ref()
+            .map_or("", |profile| profile.name.as_str()),
+    );
+    let labels: Vec<&str> = PROTOCOLS.iter().map(|protocol| protocol.label()).collect();
+    let protocol_combo = combo(
+        &labels,
+        usize::try_from(protocol_index(protocol)).unwrap_or(0),
+    );
     let address_entry = Entry::new();
-    address_entry.set_text(&profile.address);
-    let port_spin = spin(0, 65535, profile.port);
+    address_entry.set_text(&existing.as_ref().map_or_else(String::new, |profile| {
+        if profile.address.is_empty() {
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.host.clone())
+        } else {
+            profile.address.clone()
+        }
+    }));
+    address_entry.set_placeholder_text(Some("example.com"));
+    let port_default = default_port(protocol);
+    let port_value = existing.as_ref().map_or(port_default, |profile| {
+        if profile.port == 0 {
+            fields.as_ref().map_or(port_default, |fields| fields.port)
+        } else {
+            profile.port
+        }
+    });
+    let port_spin = spin(0, 65535, port_value);
+    let userinfo_entry = Entry::new();
+    userinfo_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.userinfo.clone()),
+    );
+    userinfo_entry.set_placeholder_text(Some("uuid, password, method:password or PSK"));
+    let sni_entry = Entry::new();
+    sni_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("sni").to_owned()),
+    );
+    let transport_entry = Entry::new();
+    transport_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("type").to_owned()),
+    );
+    transport_entry.set_placeholder_text(Some("ws, grpc, h2, kcp, quic"));
+    let path_entry = Entry::new();
+    path_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("path").to_owned()),
+    );
+    path_entry.set_placeholder_text(Some("/ws"));
+    let security_entry = Entry::new();
+    security_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("security").to_owned()),
+    );
+    security_entry.set_placeholder_text(Some("tls, reality, none"));
     let enabled_sw = Switch::new();
-    enabled_sw.set_active(profile.enabled);
-    let name_row = GtkBox::new(Orientation::Horizontal, 8);
-    name_row.append(&Label::new(Some("Name")));
-    name_row.append(&name_entry);
-    content.append(&name_row);
-    let address_row = GtkBox::new(Orientation::Horizontal, 8);
-    address_row.append(&Label::new(Some("Server")));
-    address_row.append(&address_entry);
-    content.append(&address_row);
+    enabled_sw.set_active(existing.as_ref().is_none_or(|profile| profile.enabled));
+    content.append(&labeled_row("Name", &name_entry));
+    content.append(&labeled_row("Protocol", &protocol_combo));
+    content.append(&labeled_row("Server", &address_entry));
     let port_row = GtkBox::new(Orientation::Horizontal, 8);
     port_row.append(&Label::new(Some("Port")));
     port_row.append(&port_spin);
     content.append(&port_row);
+    content.append(&labeled_row("Credential", &userinfo_entry));
+    content.append(&labeled_row("SNI", &sni_entry));
+    content.append(&labeled_row("Transport", &transport_entry));
+    content.append(&labeled_row("Path", &path_entry));
+    content.append(&labeled_row("Security", &security_entry));
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
     content.append(&enabled_row);
+    let hint = Label::new(Some("Leave transport and security blank for a plain link."));
+    hint.set_halign(gtk4::Align::Start);
+    content.append(&hint);
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     let save = Button::with_label("Save");
     save.add_css_class("suggested-action");
     let delete = Button::with_label("Delete");
     let cancel = Button::with_label("Cancel");
     buttons.append(&save);
-    buttons.append(&delete);
+    if existing.is_some() {
+        buttons.append(&delete);
+    }
     buttons.append(&cancel);
     content.append(&buttons);
     window.set_child(Some(&content));
@@ -2880,25 +3038,84 @@ fn open_edit_profile(shared: &Shared, parent: &ApplicationWindow, profile: &Prof
         let shared = Rc::clone(shared);
         let window = window.clone();
         let name_entry = name_entry.clone();
+        let protocol_combo = protocol_combo.clone();
         let address_entry = address_entry.clone();
-        let base = profile.clone();
+        let port_spin = port_spin.clone();
+        let userinfo_entry = userinfo_entry.clone();
+        let sni_entry = sni_entry.clone();
+        let transport_entry = transport_entry.clone();
+        let path_entry = path_entry.clone();
+        let security_entry = security_entry.clone();
+        let enabled_sw = enabled_sw.clone();
+        let existing = existing.clone();
         save.connect_clicked(move |_| {
-            let mut updated = base.clone();
-            updated.name = name_entry.text().to_string();
-            updated.address = address_entry.text().to_string();
-            updated.port = spin_value(&port_spin);
-            updated.enabled = enabled_sw.is_active();
-            shared
-                .borrow()
-                .send(Command::UpdateProfile(Box::new(updated)));
+            let protocol = protocol_at(protocol_combo.active().unwrap_or(0));
+            let new_name = name_entry.text().to_string();
+            let new_enabled = enabled_sw.is_active();
+            if let Some(profile) = &existing
+                && profile.link.is_none()
+                && profile.raw.is_some()
+            {
+                let mut updated = profile.clone();
+                updated.name = new_name;
+                updated.enabled = new_enabled;
+                shared
+                    .borrow()
+                    .send(Command::UpdateProfile(Box::new(updated)));
+                window.close();
+                return;
+            }
+            if protocol == Protocol::Wireguard {
+                error_dialog(
+                    &window,
+                    "WireGuard needs a full link or raw config; paste it with Import.",
+                );
+                return;
+            }
+            let mut fields = existing
+                .as_ref()
+                .and_then(|profile| profile.link.as_deref())
+                .and_then(|link| decompose(link).ok())
+                .filter(|fields| fields.protocol == protocol)
+                .unwrap_or_else(|| LinkFields::new(protocol));
+            fields.name = new_name;
+            fields.host = address_entry.text().to_string();
+            fields.port = spin_value(&port_spin);
+            fields.userinfo = userinfo_entry.text().to_string();
+            fields.set_param("sni", &sni_entry.text().to_string());
+            fields.set_param("type", &transport_entry.text().to_string());
+            fields.set_param("path", &path_entry.text().to_string());
+            fields.set_param("security", &security_entry.text().to_string());
+            let link = match compose(&fields) {
+                Ok(link) => link,
+                Err(error) => {
+                    error_dialog(&window, &error);
+                    return;
+                }
+            };
+            let is_new = existing.is_none();
+            let mut updated =
+                existing.unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
+            updated.name = fields.name;
+            updated.protocol = protocol;
+            updated.address = fields.host;
+            updated.port = fields.port;
+            updated.link = Some(link);
+            updated.raw = None;
+            updated.enabled = new_enabled;
+            let command = if is_new {
+                Command::AddProfile(Box::new(updated))
+            } else {
+                Command::UpdateProfile(Box::new(updated))
+            };
+            shared.borrow().send(command);
             window.close();
         });
     }
-    {
+    if let Some(id) = existing.as_ref().map(|profile| profile.id) {
         let shared = Rc::clone(shared);
         let window = window.clone();
         let delete_button = delete.clone();
-        let id = profile.id;
         let confirm = Rc::new(std::cell::Cell::new(false));
         delete.connect_clicked(move |_| {
             if confirm.get() {

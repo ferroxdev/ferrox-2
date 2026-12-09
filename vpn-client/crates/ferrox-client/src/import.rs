@@ -102,7 +102,7 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         params.insert(percent_decode(key), percent_decode(value));
     }
     Ok(Share {
-        userinfo: userinfo.to_owned(),
+        userinfo: percent_decode(userinfo),
         host: host.to_owned(),
         port,
         params,

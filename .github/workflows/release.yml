@@ -543,6 +543,14 @@ jobs:
 
             Unpack the package for your platform. The engine and launcher are side by side; no cargo, repository, or config is needed.
 
+            ### What is new in this 0.0.1 rerelease
+
+            - **Every lane is named here, including Psiphon CDN.** Foxy, VeePN, Psiphon, **Psiphon CDN** (`--psiphon-cdn`), WARP, and every protocol the engine carries: VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP, or any raw config.
+            - **All of them are one `--link`** in both launchers (`ferrox-cli.sh` and `ferrox-cli.exe`); the per-protocol shortcuts still exist but are no longer the only way.
+            - **The same protocols are now typed into every app, not only pasted.** The Slint, macOS, Linux GTK and Android editors build the share link from protocol, address, port, credential, SNI, transport, path and security. Editing a profile rewrites its link, so changing the address or port actually moves the connection.
+            - **Android adds Snell** and the same manual editor; it dials the shared `ferrox-app` engine.
+            - **The CLI matches the reference:** `--vmess` accepts a `vmess://` link as well as `HOST:PORT --uuid`; `--vless` now also builds h2/h3, KCP and QUIC transports and carries the TLS extras (`cs`, `cp`, `esr`, `vcn`, `pcs`, `ech`, `pqv`).
+
             ### What this build carries
 
             - **`--vpn` is a TUN device on every platform.** The launcher opens a TUN device, installs the default routes, and captures the whole host — TCP, UDP and ICMP, including apps that ignore proxies. It needs root on macOS/Linux (only the app process runs under `sudo`; the CLI and its files stay user-owned) or Administrator on Windows (the zip ships `wintun.dll` beside the binary). `down` restores every route, and so do SIGTERM and Ctrl-C. Pick the engine with `--vpn-engine`: `native` (default, the `hev` translator), `userspace` (smoltcp/gvisor), `system` (Linux kernel stack) or `hybrid` (Linux kernel TCP plus userspace UDP); `--vpn-ipv6`, `--vpn-mtu`, `--vpn-name` and `--vpn-dns` tune it. The old system-proxy behaviour moved to `--vpn-proxy`.

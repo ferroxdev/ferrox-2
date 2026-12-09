@@ -70,6 +70,10 @@ import com.journeyapps.barcodescanner.ScanOptions
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.data.ImportHint
+import dev.ferrox.client.data.ShareFields
+import dev.ferrox.client.data.composeShare
+import dev.ferrox.client.data.defaultSharePort
+import dev.ferrox.client.data.decomposeShare
 import dev.ferrox.client.data.qrBitmap
 import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.ConfigValid
@@ -465,6 +469,18 @@ private fun ProfileRow(
     }
 }
 
+private fun credentialLabel(protocol: Protocol): String = when (protocol) {
+    Protocol.VLESS, Protocol.VMESS -> "Credential (UUID)"
+    Protocol.SHADOWSOCKS -> "Credential (method:password)"
+    Protocol.SHADOWSOCKS2022 -> "Credential (method:key)"
+    Protocol.TUIC -> "Credential (uuid:password)"
+    Protocol.ANYTLS, Protocol.NAIVE -> "Credential (user:password)"
+    Protocol.SOCKS, Protocol.HTTP -> "Credential (user:password, optional)"
+    Protocol.SNELL -> "Credential (PSK)"
+    Protocol.HYSTERIA, Protocol.HYSTERIA2 -> "Credential (auth)"
+    else -> "Credential"
+}
+
 @Composable
 private fun ProfileEditorDialog(
     profile: Profile?,
@@ -473,11 +489,34 @@ private fun ProfileEditorDialog(
     onSave: (Profile) -> Unit,
 ) {
     val t: (String) -> String = { I18n.t(language, it) }
+    val existing = remember(profile) {
+        profile?.link?.takeIf { it.isNotBlank() }?.let { decomposeShare(it) }
+    }
     var name by remember(profile) { mutableStateOf(profile?.name.orEmpty()) }
-    var protocol by remember(profile) { mutableStateOf(profile?.protocol ?: Protocol.VLESS) }
-    var address by remember(profile) { mutableStateOf(profile?.address.orEmpty()) }
+    var protocol by remember(profile) {
+        mutableStateOf(existing?.protocol ?: profile?.protocol ?: Protocol.VLESS)
+    }
+    var address by remember(profile) {
+        mutableStateOf(
+            existing?.host?.takeIf { it.isNotBlank() } ?: profile?.address.orEmpty(),
+        )
+    }
     var port by remember(profile) {
-        mutableStateOf(profile?.port?.takeIf { it > 0 }?.toString().orEmpty())
+        val saved = when {
+            existing != null && existing.port in 1..65535 -> existing.port
+            (profile?.port ?: 0) > 0 -> profile?.port ?: 0
+            else -> 0
+        }
+        mutableStateOf(saved.takeIf { it > 0 }?.toString().orEmpty())
+    }
+    var userinfo by remember(profile) { mutableStateOf(existing?.userinfo.orEmpty()) }
+    var sni by remember(profile) { mutableStateOf(existing?.params?.get("sni").orEmpty()) }
+    var transport by remember(profile) {
+        mutableStateOf(existing?.params?.get("type").orEmpty())
+    }
+    var path by remember(profile) { mutableStateOf(existing?.params?.get("path").orEmpty()) }
+    var security by remember(profile) {
+        mutableStateOf(existing?.params?.get("security").orEmpty())
     }
     var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
     var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
@@ -485,9 +524,25 @@ private fun ProfileEditorDialog(
     var enabled by remember(profile) { mutableStateOf(profile?.enabled ?: true) }
     val portValue = port.toIntOrNull()
     val portValid = port.isBlank() || (portValue != null && portValue in 1..65535)
-    val manualEndpoint = protocol == Protocol.SOCKS || protocol == Protocol.HTTP
-    val sourceValid = link.isNotBlank() || raw.isNotBlank() ||
-        (manualEndpoint && address.isNotBlank() && portValue != null && portValue in 1..65535)
+    val credentialNeeded = protocol in setOf(
+        Protocol.VLESS,
+        Protocol.VMESS,
+        Protocol.TROJAN,
+        Protocol.SHADOWSOCKS,
+        Protocol.SHADOWSOCKS2022,
+        Protocol.HYSTERIA,
+        Protocol.HYSTERIA2,
+        Protocol.TUIC,
+        Protocol.ANYTLS,
+        Protocol.SHADOWTLS,
+        Protocol.SNELL,
+        Protocol.NAIVE,
+    )
+    val manual = protocol != Protocol.WIREGUARD && protocol != Protocol.UNKNOWN
+    val manualValid = manual && address.isNotBlank() &&
+        portValue != null && portValue in 1..65535 &&
+        (!credentialNeeded || userinfo.isNotBlank())
+    val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -536,6 +591,43 @@ private fun ProfileEditorDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (manual) {
+                    OutlinedTextField(
+                        value = userinfo,
+                        onValueChange = { userinfo = it },
+                        label = { Text(credentialLabel(protocol)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = sni,
+                        onValueChange = { sni = it },
+                        label = { Text("SNI") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = transport,
+                        onValueChange = { transport = it },
+                        label = { Text("Transport (ws, grpc, h2, kcp, quic)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = path,
+                        onValueChange = { path = it },
+                        label = { Text("Path") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = security,
+                        onValueChange = { security = it },
+                        label = { Text("Security (tls, reality, none)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 OutlinedTextField(
                     value = link,
                     onValueChange = { link = it },
@@ -562,7 +654,7 @@ private fun ProfileEditorDialog(
                 )
                 if (!sourceValid) {
                     Text(
-                        "Add a share link, raw config, or SOCKS/HTTP address and port",
+                        "Enter a share link or raw config, or fill the address, port and credential to build one",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -572,13 +664,45 @@ private fun ProfileEditorDialog(
         confirmButton = {
             TextButton(onClick = {
                 val base = profile ?: Profile()
+                val params = (existing?.params ?: emptyMap()).toMutableMap()
+                fun put(key: String, value: String) {
+                    if (value.isBlank()) params.remove(key) else params[key] = value.trim()
+                }
+                put("sni", sni)
+                put("type", transport)
+                put("path", path)
+                put("security", security)
+                val originalLink = profile?.link.orEmpty()
+                val linkChanged = link.trim() != originalLink.trim()
+                val rawOnly = !profile?.raw.isNullOrBlank() && profile?.link.isNullOrBlank()
+                val composed = if (manual && !(rawOnly && !linkChanged)) {
+                    composeShare(
+                        ShareFields(
+                            protocol = protocol,
+                            name = name.trim(),
+                            host = address.trim(),
+                            port = portValue ?: defaultSharePort(protocol),
+                            userinfo = userinfo.trim(),
+                            params = params,
+                        ),
+                    )
+                } else {
+                    null
+                }
                 onSave(
                     base.copy(
                         name = name.trim().ifBlank { address.trim().ifBlank { "Profile" } },
                         protocol = protocol,
                         address = address.trim(),
                         port = portValue ?: 0,
-                        link = link.trim().takeIf { it.isNotEmpty() },
+                        link = when {
+                            linkChanged && link.isNotBlank() -> link.trim()
+                            rawOnly && !linkChanged -> null
+                            composed != null -> composed
+                            raw.isNotBlank() -> null
+                            link.isNotBlank() -> link.trim()
+                            else -> null
+                        },
                         raw = raw.trim().takeIf { it.isNotEmpty() },
                         favorite = favorite,
                         enabled = enabled,

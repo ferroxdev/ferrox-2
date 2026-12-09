@@ -21,8 +21,14 @@ export struct ProfileRow {
 export struct ProfileForm {
     id: string,
     name: string,
+    protocol: int,
     address: string,
     port: int,
+    userinfo: string,
+    sni: string,
+    transport: string,
+    path: string,
+    security: string,
     enabled: bool,
 }
 
@@ -589,8 +595,14 @@ export component AppWindow inherits Window {
     in-out property <bool> show-profile: false;
     in-out property <string> edit-id: "";
     in-out property <string> edit-name: "";
+    in-out property <int> edit-protocol: 0;
     in-out property <string> edit-address: "";
     in-out property <int> edit-port: 443;
+    in-out property <string> edit-userinfo: "";
+    in-out property <string> edit-sni: "";
+    in-out property <string> edit-transport: "";
+    in-out property <string> edit-path: "";
+    in-out property <string> edit-security: "";
     in-out property <bool> edit-enabled: true;
     in-out property <bool> connected: false;
     in-out property <bool> connecting: false;
@@ -717,6 +729,7 @@ export component AppWindow inherits Window {
     callback select-profile(string);
     callback remove-profile(string);
     callback save-profile(ProfileForm);
+    callback edit-profile(string);
     callback toggle-favorite(string);
     callback copy-profile(string);
     callback open-qr(string);
@@ -1235,6 +1248,24 @@ export component AppWindow inherits Window {
                 }
                 GhostButton { text: "QR"; icon: Icons.qr; height: 34px; tooltip: "Show this profile as a QR code"; clicked => { root.open-qr(root.selected-id); } }
                 GhostButton { text: "Test all"; icon: Icons.play; height: 34px; tooltip: "Test latency for every profile"; clicked => { root.test-all(); } }
+                GhostButton {
+                    text: "Add"; icon: Icons.plus; height: 34px;
+                    tooltip: "Type a profile without pasting a link";
+                    clicked => {
+                        root.edit-id = "";
+                        root.edit-name = "";
+                        root.edit-protocol = 0;
+                        root.edit-address = "";
+                        root.edit-port = 443;
+                        root.edit-userinfo = "";
+                        root.edit-sni = "";
+                        root.edit-transport = "";
+                        root.edit-path = "";
+                        root.edit-security = "";
+                        root.edit-enabled = true;
+                        root.show-profile = true;
+                    }
+                }
                 PrimaryButton { text: "Import"; icon: Icons.plus; height: 34px; clicked => { root.show-import = true; } }
             }
 
@@ -1300,7 +1331,7 @@ export component AppWindow inherits Window {
                             IconButton { icon: Icons.play; label: "Test latency"; clicked => { root.test-latency(profile.id); } }
                             IconButton {
                                 icon: Icons.edit; label: "Edit profile";
-                                clicked => { root.edit-id = profile.id; root.edit-name = profile.name; root.edit-address = profile.address; root.edit-port = profile.port; root.edit-enabled = profile.enabled; root.show-profile = true; }
+                                clicked => { root.edit-profile(profile.id); }
                             }
                             IconButton { icon: Icons.trash; label: "Delete profile"; danger: true; clicked => { root.remove-profile(profile.id); } }
                         }
@@ -2168,24 +2199,61 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 520px; height: 400px;
+                width: 580px; height: 600px;
                 VerticalLayout {
-                    padding: 20px; spacing: 10px;
-                    Text { text: "Edit profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
+                    padding: 20px; spacing: 8px;
+                    Text { text: root.edit-id == "" ? "Add profile" : "Edit profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
+                    FieldLabel { text: "PROTOCOL"; }
+                    ComboBox {
+                        vertical-stretch: 0;
+                        width: 100%;
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SOCKS", "HTTP"];
+                        current-index <=> root.edit-protocol;
+                    }
                     FieldLabel { text: "NAME"; }
-                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.edit-name; placeholder-text: "Profile name"; }
-                    FieldLabel { text: "SERVER"; }
-                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.edit-address; placeholder-text: "example.com"; }
+                    LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-name; placeholder-text: "Profile name"; }
                     HorizontalLayout {
                         spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            FieldLabel { text: "SERVER"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-address; placeholder-text: "example.com"; }
+                        }
                         VerticalLayout {
                             FieldLabel { text: "PORT"; }
                             SpinBox { value <=> root.edit-port; minimum: 1; maximum: 65535; }
                         }
                         VerticalLayout {
-                            horizontal-stretch: 1;
-                            Rectangle { vertical-stretch: 1; background: transparent; }
+                            FieldLabel { text: "STATE"; }
                             Toggle { text: "Enabled"; checked <=> root.edit-enabled; }
+                        }
+                    }
+                    FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
+                    LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            FieldLabel { text: "SNI"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-sni; placeholder-text: "front.example.com"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            FieldLabel { text: "TRANSPORT"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "ws, grpc, h2, kcp, quic"; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            FieldLabel { text: "PATH"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-path; placeholder-text: "/ws"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            FieldLabel { text: "SECURITY"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-security; placeholder-text: "tls, reality, none"; }
                         }
                     }
                     Rectangle { vertical-stretch: 1; background: transparent; }
@@ -2197,7 +2265,19 @@ export component AppWindow inherits Window {
                         PrimaryButton {
                             text: "Save";
                             clicked => {
-                                root.save-profile({ id: root.edit-id, name: root.edit-name, address: root.edit-address, port: root.edit-port, enabled: root.edit-enabled });
+                                root.save-profile({
+                                    id: root.edit-id,
+                                    name: root.edit-name,
+                                    protocol: root.edit-protocol,
+                                    address: root.edit-address,
+                                    port: root.edit-port,
+                                    userinfo: root.edit-userinfo,
+                                    sni: root.edit-sni,
+                                    transport: root.edit-transport,
+                                    path: root.edit-path,
+                                    security: root.edit-security,
+                                    enabled: root.edit-enabled,
+                                });
                                 root.show-profile = false;
                             }
                         }

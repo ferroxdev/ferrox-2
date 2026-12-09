@@ -870,17 +870,44 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
     match kind.as_str() {
         "ws" | "websocket" => {
             let mut ws = Map::new();
-            ws.insert(
-                "path".to_owned(),
-                json!(if path.is_empty() { "/" } else { path.as_str() }),
-            );
+            let mut ws_path = if path.is_empty() {
+                "/".to_owned()
+            } else {
+                path.clone()
+            };
+            if let Ok(early) = get("ed").parse::<u64>() {
+                let separator = if ws_path.contains('?') { '&' } else { '?' };
+                ws_path.push(separator);
+                ws_path.push_str(&format!("ed={early}"));
+                ws.insert("maxEarlyData".to_owned(), json!(early));
+            }
+            if !get("eh").is_empty() {
+                ws.insert("earlyDataHeaderName".to_owned(), json!(get("eh")));
+            }
+            ws.insert("path".to_owned(), json!(ws_path));
             if !host_header.is_empty() {
                 ws.insert("headers".to_owned(), json!({"Host": host_header}));
             }
             stream.insert("wsSettings".to_owned(), Value::Object(ws));
         }
         "grpc" => {
-            stream.insert("grpcSettings".to_owned(), json!({"serviceName": service}));
+            let mut settings = Map::new();
+            settings.insert("serviceName".to_owned(), json!(service));
+            if mode.to_lowercase() == "multi" || header_type == "multi" {
+                settings.insert("multiMode".to_owned(), json!(true));
+            }
+            let authority = {
+                let value = get("authority");
+                if value.is_empty() {
+                    host_header.clone()
+                } else {
+                    value
+                }
+            };
+            if !authority.is_empty() {
+                settings.insert("authority".to_owned(), json!(authority));
+            }
+            stream.insert("grpcSettings".to_owned(), Value::Object(settings));
         }
         "httpupgrade" => {
             let mut settings = Map::new();
@@ -893,7 +920,7 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
             }
             stream.insert("httpupgradeSettings".to_owned(), Value::Object(settings));
         }
-        "xhttp" => {
+        "xhttp" | "splithttp" => {
             let mut settings = Map::new();
             settings.insert(
                 "path".to_owned(),
@@ -906,6 +933,76 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
                 settings.insert("mode".to_owned(), json!(mode));
             }
             stream.insert("xhttpSettings".to_owned(), Value::Object(settings));
+        }
+        "http" | "h2" | "h3" => {
+            let mut settings = Map::new();
+            settings.insert(
+                "path".to_owned(),
+                json!(if path.is_empty() { "/" } else { path.as_str() }),
+            );
+            if !host_header.is_empty() {
+                settings.insert("host".to_owned(), json!([host_header]));
+            }
+            stream.insert("httpSettings".to_owned(), Value::Object(settings));
+        }
+        "kcp" | "mkcp" => {
+            let mut settings = Map::new();
+            let seed = if get("seed").is_empty() {
+                path.clone()
+            } else {
+                get("seed")
+            };
+            if !seed.is_empty() {
+                settings.insert("seed".to_owned(), json!(seed));
+            }
+            if !header_type.is_empty() && header_type != "none" {
+                settings.insert("header".to_owned(), json!({"type": header_type}));
+            }
+            for (source, target) in [
+                ("mtu", "mtu"),
+                ("tti", "tti"),
+                ("uplinkcapacity", "uplinkCapacity"),
+                ("downlinkcapacity", "downlinkCapacity"),
+                ("congestion", "congestion"),
+                ("readbuffersize", "readBufferSize"),
+                ("writebuffersize", "writeBufferSize"),
+            ] {
+                if let Ok(value) = get(source).parse::<u64>() {
+                    settings.insert(target.to_owned(), json!(value));
+                }
+            }
+            stream.insert("kcpSettings".to_owned(), Value::Object(settings));
+        }
+        "quic" => {
+            let security = {
+                let value = get("quicsecurity");
+                if value.is_empty() {
+                    if host_header.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        host_header.clone()
+                    }
+                } else {
+                    value
+                }
+            };
+            let key = {
+                let value = get("key");
+                if value.is_empty() {
+                    path.clone()
+                } else {
+                    value
+                }
+            };
+            let header = if header_type.is_empty() {
+                "none".to_owned()
+            } else {
+                header_type.clone()
+            };
+            stream.insert(
+                "quicSettings".to_owned(),
+                json!({"security": security, "key": key, "header": {"type": header}}),
+            );
         }
         "tcp" | "raw" => match header_type.as_str() {
             "" | "none" => {}
@@ -989,6 +1086,27 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
                     json!(get("alpn").split(',').collect::<Vec<_>>()),
                 );
             }
+            if !get("cs").is_empty() {
+                tls.insert("cipherSuites".to_owned(), json!(get("cs")));
+            }
+            if !get("cp").is_empty() {
+                tls.insert("curvePreferences".to_owned(), json!(get("cp")));
+            }
+            if matches!(
+                get("esr").to_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                tls.insert("enableSessionResumption".to_owned(), json!(true));
+            }
+            if !get("vcn").is_empty() {
+                tls.insert("verifyPeerCertByName".to_owned(), json!(get("vcn")));
+            }
+            if !get("pcs").is_empty() {
+                tls.insert("pinnedPeerCertSha256".to_owned(), json!(get("pcs")));
+            }
+            if !get("ech").is_empty() {
+                tls.insert("echConfigList".to_owned(), json!(get("ech")));
+            }
             stream.insert("security".to_owned(), json!("tls"));
             stream.insert("tlsSettings".to_owned(), Value::Object(tls));
         }
@@ -1014,6 +1132,9 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
             }
             if !get("spx").is_empty() {
                 reality.insert("spiderX".to_owned(), json!(get("spx")));
+            }
+            if !get("pqv").is_empty() {
+                reality.insert("mldsa65Verify".to_owned(), json!(get("pqv")));
             }
             stream.insert("security".to_owned(), json!("reality"));
             stream.insert("realitySettings".to_owned(), Value::Object(reality));
@@ -1044,6 +1165,9 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
 }
 
 fn vmess_outbound(options: &Options) -> Result<Value, String> {
+    if options.vmess.starts_with("vmess://") {
+        return crate::links::outbound(&options.vmess);
+    }
     let (host, port) = split_host_port(&options.vmess, "vmess")?;
     if options.vmess_id.is_empty() {
         return Err(
