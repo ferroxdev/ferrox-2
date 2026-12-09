@@ -1347,7 +1347,7 @@ private fun prepareDocument(
     var tunSeen = false
     for (entry in (document["inbounds"] as? JsonArray).orEmpty()) {
         val inbound = entry as? JsonObject
-        if (inbound?.string("protocol") == "tun") {
+        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
             if (tunFd == null || tunSeen) continue
             kept += tunInboundWithFd(inbound, tunFd)
             tunSeen = true
