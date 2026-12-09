@@ -35189,14 +35189,50 @@ fn origin_head(head: &mut Vec<u8>, line_end: Option<usize>, line: &RequestLine) 
     head.truncate(want + tail);
 }
 
+#[inline(always)]
+fn wire_byte_ok(byte: u8) -> bool {
+    byte > b' '
+        && byte != 0x7f
+        && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']' | b':')
+}
+
 /// Whether a name can be spelled in an authority, a CONNECT line or a URL path without changing its shape: no control byte or space, and none of the delimiters those forms read.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn wire_name_ok(host: &str) -> bool {
-    !host.is_empty()
-        && host.bytes().all(|byte| {
-            byte > b' '
-                && byte != 0x7f
-                && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']' | b':')
-        })
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_subs_epu8,
+    };
+    let bytes = host.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut at = 0usize;
+    // SSE2 is baseline on x86_64, and the load is unaligned because the host borrows its caller's bytes.
+    unsafe {
+        let space = _mm_set1_epi8(b' ' as i8);
+        let delimiters =
+            [b'/', b'\\', b'?', b'#', b'@', b'[', b']', b':'].map(|byte| _mm_set1_epi8(byte as i8));
+        let zero = _mm_setzero_si128();
+        while at + 16 <= bytes.len() {
+            let word = _mm_loadu_si128(bytes.as_ptr().add(at).cast::<__m128i>());
+            let mut bad = _mm_cmpeq_epi8(_mm_subs_epu8(word, space), zero);
+            bad = _mm_or_si128(bad, _mm_cmpeq_epi8(word, _mm_set1_epi8(0x7f)));
+            for delimiter in delimiters {
+                bad = _mm_or_si128(bad, _mm_cmpeq_epi8(word, delimiter));
+            }
+            if _mm_movemask_epi8(bad) != 0 {
+                return false;
+            }
+            at += 16;
+        }
+    }
+    bytes[at..].iter().all(|&byte| wire_byte_ok(byte))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn wire_name_ok(host: &str) -> bool {
+    !host.is_empty() && host.bytes().all(wire_byte_ok)
 }
 
 /// Whether two secrets are equal without an early exit on the first differing byte, so a credential check does not reveal the matching prefix.
@@ -35204,10 +35240,18 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
-        == 0
+    let mut diff = 0u64;
+    let mut left_words = left.chunks_exact(8);
+    let mut right_words = right.chunks_exact(8);
+    for (left, right) in left_words.by_ref().zip(right_words.by_ref()) {
+        diff |= u64::from_ne_bytes(left.try_into().expect("eight bytes"))
+            ^ u64::from_ne_bytes(right.try_into().expect("eight bytes"));
+    }
+    let mut tail = 0u8;
+    for (left, right) in left_words.remainder().iter().zip(right_words.remainder()) {
+        tail |= left ^ right;
+    }
+    (diff | u64::from(tail)) == 0
 }
 
 /// An authority as a target: a literal address stays one, a name rides the tunnel untouched, no port means 80.
@@ -101168,5 +101212,103 @@ mod request_path_cost {
     fn the_get_path_costs_the_line_walk() {
         let text = "GET /a/long/path?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
         assert_eq!(fast(text, 4), old(text, 4));
+    }
+}
+
+#[cfg(test)]
+mod wire_cost {
+    use super::*;
+
+    fn old_wire(host: &str) -> bool {
+        !host.is_empty()
+            && host.bytes().all(|byte| {
+                byte > b' '
+                    && byte != 0x7f
+                    && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']' | b':')
+            })
+    }
+
+    #[inline(never)]
+    fn wire_fast(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(wire_name_ok(std::hint::black_box(host))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn wire_old(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_wire(std::hint::black_box(host))));
+        }
+        total
+    }
+
+    fn old_eq(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        left.iter()
+            .zip(right)
+            .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+            == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_eq(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_wire_name_scan_costs_the_words() {
+        let long = "a".repeat(257);
+        for host in [
+            "a-very-long-safe-host-name.example.test",
+            "example.test",
+            "a.b",
+            "host with space",
+            "host/path",
+            "host?query",
+            "host:443",
+            "é.example",
+            "",
+            long.as_str(),
+        ] {
+            assert_eq!(wire_name_ok(host), old_wire(host), "{host:?}");
+            assert_eq!(wire_fast(host, 8), wire_old(host, 8), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn the_constant_time_compare_costs_the_words() {
+        let left = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let same = left;
+        let mut diff = *left;
+        diff[63] ^= 1;
+        for right in [&same[..], &diff[..], &same[..31], &[]] {
+            assert_eq!(constant_time_eq(left, right), old_eq(left, right));
+            assert_eq!(eq_fast(left, right, 8), eq_old(left, right, 8));
+        }
     }
 }

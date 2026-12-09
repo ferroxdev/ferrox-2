@@ -105,6 +105,7 @@ pub(crate) struct Client {
     scheme: String,
     host: String,
     port: u16,
+    authority: String,
     token: String,
 }
 
@@ -117,6 +118,7 @@ impl Client {
             scheme: config.scheme.clone(),
             host: config.host.clone(),
             port: config.port,
+            authority: format!("{}:{}", config.host, config.port),
             token: config.token.clone(),
         }
     }
@@ -185,8 +187,9 @@ impl Client {
         read_timeout: Option<Duration>,
         on_connect: impl FnOnce(TcpStream) -> bool,
     ) -> Option<(DynStream, TcpStream)> {
-        let address: SocketAddr = format!("{}:{}", self.host, self.port)
+        let address: SocketAddr = (self.host.as_str(), self.port)
             .to_socket_addrs()
+            .or_else(|_| format!("{}:{}", self.host, self.port).to_socket_addrs())
             .ok()?
             .next()?;
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).ok()?;
@@ -210,8 +213,8 @@ impl Client {
         Some((Box::new(tls), interrupt))
     }
 
-    fn host_header(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+    fn host_header(&self) -> &str {
+        &self.authority
     }
 
     fn is_https(&self) -> bool {
@@ -319,7 +322,7 @@ impl Client {
         let body = encode_addresses(locals);
         self.exchange_watching(
             "POST",
-            &format!("/v1/{}/connects/{nonce}", sanitize_id(id)),
+            &connect_path(id, nonce),
             session,
             Some(&body),
             state.map(|state| &state.requests),
@@ -568,6 +571,13 @@ fn join_path(id: &str, sub: &str) -> String {
         out.push_str(sub);
     }
     out
+}
+
+fn connect_path(id: &str, nonce: &str) -> String {
+    let mut path = join_path(id, "connects");
+    path.push('/');
+    path.push_str(nonce);
+    path
 }
 
 fn sanitize_id(id: &str) -> String {
@@ -2039,6 +2049,7 @@ mod tests {
             scheme: "http".to_owned(),
             host: "127.0.0.1".to_owned(),
             port,
+            authority: format!("127.0.0.1:{port}"),
             token: String::new(),
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2082,6 +2093,7 @@ mod tests {
             scheme: "http".to_owned(),
             host: "127.0.0.1".to_owned(),
             port,
+            authority: format!("127.0.0.1:{port}"),
             token: String::new(),
         };
         let reply = client.exchange("POST", "/v1/id/connect", "", None);
@@ -2101,6 +2113,7 @@ mod tests {
             scheme: "http".to_owned(),
             host: "127.0.0.1".to_owned(),
             port,
+            authority: format!("127.0.0.1:{port}"),
             token: "realm-token".to_owned(),
         };
         assert!(
@@ -2644,5 +2657,90 @@ mod math_order5_cost {
             sanitize_fast("plain-realm-id", 64),
             sanitize_old("plain-realm-id", 64)
         );
+    }
+}
+
+#[cfg(test)]
+mod host_cost {
+    use super::*;
+
+    #[inline(never)]
+    fn fast(client: &Client, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(client.host_header().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                format!(
+                    "{}:{}",
+                    std::hint::black_box(host),
+                    std::hint::black_box(port)
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_origin_header_costs_no_host_string() {
+        let client = Client {
+            scheme: "https".to_owned(),
+            host: "origin.test".to_owned(),
+            port: 443,
+            authority: "origin.test:443".to_owned(),
+            token: String::new(),
+        };
+        assert_eq!(client.host_header(), "origin.test:443");
+        assert_eq!(fast(&client, 8), old("origin.test", 443, 8));
+    }
+}
+
+#[cfg(test)]
+mod connect_path_cost {
+    use super::*;
+
+    fn old(id: &str, nonce: &str) -> String {
+        format!("/v1/{}/connects/{nonce}", sanitize_id(id))
+    }
+
+    #[inline(never)]
+    fn fast(id: &str, nonce: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                connect_path(std::hint::black_box(id), std::hint::black_box(nonce)).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn slow(id: &str, nonce: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(old(std::hint::black_box(id), std::hint::black_box(nonce)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_connect_path_costs_one_build() {
+        for (id, nonce) in [
+            ("realm-a", "0123456789abcdef"),
+            ("a%20b", "nonce"),
+            ("x?y", "nonce"),
+        ] {
+            assert_eq!(connect_path(id, nonce), old(id, nonce));
+            assert_eq!(fast(id, nonce, 8), slow(id, nonce, 8));
+        }
     }
 }

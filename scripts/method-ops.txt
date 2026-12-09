@@ -799,3 +799,21 @@ carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  fe
 # math-order6: the xdns response keeps only the question.
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_old
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_fast
+carrier-hysteria  hysteria_v1::initial_route_cost::the_reverse_lookup_costs_no_copy  ferrox_app::hysteria_v1::initial_route_cost::fast
+carrier-hysteria  hysteria_v1::initial_route_cost::the_reverse_lookup_costs_no_copy  ferrox_app::hysteria_v1::initial_route_cost::old
+carrier-hysteria  hysteria::origin_dial_cost::the_origin_dial_costs_no_host_string  ferrox_app::hysteria::origin_dial_cost::fast
+carrier-hysteria  hysteria::origin_dial_cost::the_origin_dial_costs_no_host_string  ferrox_app::hysteria::origin_dial_cost::old
+carrier-hysteria  hysteria_realm::host_cost::the_origin_header_costs_no_host_string  ferrox_app::hysteria_realm::host_cost::fast
+carrier-hysteria  hysteria_realm::host_cost::the_origin_header_costs_no_host_string  ferrox_app::hysteria_realm::host_cost::old
+carrier-hysteria  hysteria_realm::connect_path_cost::the_connect_path_costs_one_build  ferrox_app::hysteria_realm::connect_path_cost::fast
+carrier-hysteria  hysteria_realm::connect_path_cost::the_connect_path_costs_one_build  ferrox_app::hysteria_realm::connect_path_cost::slow
+mux-variants  singmux::tests::the_h2_head_blocks_cost_no_per_open_build  ferrox_app::singmux::tests::headers_fast
+mux-variants  singmux::tests::the_h2_head_blocks_cost_no_per_open_build  ferrox_app::singmux::tests::headers_old_rounds
+http-proxy  proxy::wire_cost::the_wire_name_scan_costs_the_words  ferrox_app::proxy::wire_cost::wire_fast
+http-proxy  proxy::wire_cost::the_wire_name_scan_costs_the_words  ferrox_app::proxy::wire_cost::wire_old
+http-proxy  proxy::wire_cost::the_constant_time_compare_costs_the_words  ferrox_app::proxy::wire_cost::eq_fast
+http-proxy  proxy::wire_cost::the_constant_time_compare_costs_the_words  ferrox_app::proxy::wire_cost::eq_old
+anytls  anytls::password_cost::the_password_compare_costs_the_words  ferrox_app::anytls::password_cost::fast
+anytls  anytls::password_cost::the_password_compare_costs_the_words  ferrox_app::anytls::password_cost::old
+carrier-psiphon  psiphon::affinity_cost::the_affinity_server_costs_no_host_string  ferrox_app::psiphon::affinity_cost::fast
+carrier-psiphon  psiphon::affinity_cost::the_affinity_server_costs_no_host_string  ferrox_app::psiphon::affinity_cost::slow

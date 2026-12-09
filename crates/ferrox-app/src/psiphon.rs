@@ -1340,7 +1340,7 @@ impl Inner {
         let Some((server, at)) = lock(&self.last_live).clone() else {
             return false;
         };
-        if at.elapsed() >= FLAP_WINDOW || server != format!("{host}:{port}") {
+        if at.elapsed() >= FLAP_WINDOW || !server_matches(&server, host, port) {
             return false;
         }
         !lock(&self.sessions)
@@ -12456,6 +12456,13 @@ pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether a remembered `host:port` names the affinity's host and port without joining them into a string.
+fn server_matches(server: &str, host: &str, port: u16) -> bool {
+    server
+        .rsplit_once(':')
+        .is_some_and(|(name, server_port)| name == host && server_port.parse() == Ok(port))
+}
+
 /// The entry an affinity names, compared by host and port.
 fn affinity_index(entries: &[Server], affinity: Option<&(String, u16)>) -> Option<usize> {
     affinity.and_then(|affinity| {
@@ -20163,5 +20170,55 @@ mod math_more_cost {
     fn the_static_fronting_regex_costs_one_build() {
         assert_eq!(fast(4), old(4));
         assert!(static_regex(PATTERN)[0].is_match("Fastly"));
+    }
+}
+
+#[cfg(test)]
+mod affinity_cost {
+    use super::*;
+
+    fn old(server: &str, host: &str, port: u16) -> bool {
+        server == format!("{host}:{port}")
+    }
+
+    #[inline(never)]
+    fn fast(server: &str, host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(server_matches(
+                std::hint::black_box(server),
+                std::hint::black_box(host),
+                port,
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn slow(server: &str, host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old(
+                std::hint::black_box(server),
+                std::hint::black_box(host),
+                port,
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_affinity_server_costs_no_host_string() {
+        for (server, host, port) in [
+            ("192.0.2.1:10042", "192.0.2.1", 10042),
+            ("[2001:db8::1]:443", "[2001:db8::1]", 443),
+            ("example.test:443", "example.test", 443),
+            ("192.0.2.1:10042", "192.0.2.1", 10043),
+            ("192.0.2.1:10042", "192.0.2.2", 10042),
+            ("192.0.2.1", "192.0.2.1", 10042),
+        ] {
+            assert_eq!(server_matches(server, host, port), old(server, host, port));
+            assert_eq!(fast(server, host, port, 8), slow(server, host, port, 8));
+        }
     }
 }
