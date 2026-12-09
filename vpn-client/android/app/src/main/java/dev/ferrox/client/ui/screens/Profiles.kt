@@ -505,9 +505,9 @@ private fun ProfileEditorDialog(
         val saved = when {
             existing != null && existing.port in 1..65535 -> existing.port
             (profile?.port ?: 0) > 0 -> profile?.port ?: 0
-            else -> 0
+            else -> defaultSharePort(protocol)
         }
-        mutableStateOf(saved.takeIf { it > 0 }?.toString().orEmpty())
+        mutableStateOf(saved.toString())
     }
     var userinfo by remember(profile) { mutableStateOf(existing?.userinfo.orEmpty()) }
     var sni by remember(profile) { mutableStateOf(existing?.params?.get("sni").orEmpty()) }

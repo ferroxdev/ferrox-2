@@ -175,12 +175,7 @@ pub fn compose(fields: &LinkFields) -> Result<String, String> {
     }
     let mut link = format!("{scheme}://");
     if !userinfo.is_empty() {
-        link.push_str(&encode(
-            userinfo,
-            &[
-                b':', b'+', b'=', b'!', b'$', b'*', b'\'', b'(', b')', b',', b';',
-            ],
-        ));
+        link.push_str(&encode(userinfo, b":+=!$*'(),;"));
         link.push('@');
     }
     link.push_str(&host);
@@ -320,8 +315,7 @@ pub fn decompose(link: &str) -> Result<LinkFields, String> {
 fn decompose_vmess(link: &str, name: String) -> Result<LinkFields, String> {
     let body = link
         .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(link)
+        .map_or(link, |(_, rest)| rest)
         .split('#')
         .next()
         .unwrap_or_default();
@@ -333,8 +327,7 @@ fn decompose_vmess(link: &str, name: String) -> Result<LinkFields, String> {
         value
             .get(key)
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_default()
+            .map_or_else(String::new, str::to_owned)
     };
     let port = value
         .get("port")
