@@ -3094,10 +3094,10 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             fields.host = address_entry.text().to_string();
             fields.port = spin_value(&port_spin);
             fields.userinfo = userinfo_entry.text().to_string();
-            fields.set_param("sni", &sni_entry.text().to_string());
-            fields.set_param("type", &transport_entry.text().to_string());
-            fields.set_param("path", &path_entry.text().to_string());
-            fields.set_param("security", &security_entry.text().to_string());
+            fields.set_param("sni", &sni_entry.text());
+            fields.set_param("type", &transport_entry.text());
+            fields.set_param("path", &path_entry.text());
+            fields.set_param("security", &security_entry.text());
             let link = match compose(&fields) {
                 Ok(link) => link,
                 Err(error) => {
