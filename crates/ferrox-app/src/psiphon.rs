@@ -15044,7 +15044,14 @@ mod tests {
         let meek = servers
             .iter()
             .filter_map(|server| server.meek.as_ref())
-            .find(|meek| meek.dial == "23.215.0.206")
+            .find(|meek| {
+                meek.dial == "23.215.0.206"
+                    && meek.sni == "front.example"
+                    && meek
+                        .verify_server_names
+                        .first()
+                        .is_some_and(|name| name == "23.215.0.206")
+            })
             .expect("edge candidate");
         assert_eq!(meek.sni, "front.example");
         assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);
