@@ -4336,33 +4336,29 @@ impl SuccinctSet {
         if domain.len() > 255 {
             return false;
         }
-        let mut reversed = [0u8; 256];
-        let owned: Vec<u8>;
-        let full: &[u8];
+        let mut working = [0u8; 256];
         if domain.is_ascii() {
-            for (slot, byte) in reversed.iter_mut().zip(domain.as_bytes().iter().rev()) {
+            for (slot, byte) in working[1..].iter_mut().zip(domain.as_bytes().iter().rev()) {
                 *slot = *byte;
             }
-            full = &reversed[..domain.len()];
         } else {
-            owned = reverse_domain(domain).into_bytes();
-            full = &owned[..];
+            let reversed = reverse_domain(domain).into_bytes();
+            working[1..1 + reversed.len()].copy_from_slice(&reversed);
         }
-        if self.has_adguard(full, 0, 0, 0) {
+        working[0] = SUFFIX_LABEL;
+        if self.has_adguard(&working[1..1 + domain.len()], 0, 0, 0) {
             return true;
         }
-        let mut anchored = [0u8; 256];
-        let mut key = full;
+        let mut start = 1usize;
         loop {
-            anchored[0] = SUFFIX_LABEL;
-            anchored[1..1 + key.len()].copy_from_slice(key);
-            if self.has_adguard(&anchored[..1 + key.len()], 0, 0, 0) {
+            working[start - 1] = SUFFIX_LABEL;
+            if self.has_adguard(&working[start - 1..], 0, 0, 0) {
                 return true;
             }
-            let Some(dot) = ferrox_core::foxy::octet_in(key, 0, b'.') else {
+            let Some(dot) = ferrox_core::foxy::octet_in(&working[start..], 0, b'.') else {
                 return false;
             };
-            key = &key[dot + 1..];
+            start += dot + 1;
         }
     }
 

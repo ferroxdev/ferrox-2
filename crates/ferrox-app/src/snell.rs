@@ -1157,8 +1157,8 @@ fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
         let (b_bytes, b_rest) = right.split_at_mut(8);
         let a = u64::from_ne_bytes(<[u8; 8]>::try_from(&a_bytes[..]).expect("eight bytes"));
         let b = u64::from_ne_bytes(<[u8; 8]>::try_from(&b_bytes[..]).expect("eight bytes"));
-        let even = (a & EVEN) | (b & !EVEN);
-        let odd = (b & EVEN) | (a & !EVEN);
+        let even = (b & EVEN) | (a & !EVEN);
+        let odd = (a & EVEN) | (b & !EVEN);
         a_bytes.copy_from_slice(&even.to_ne_bytes());
         b_bytes.copy_from_slice(&odd.to_ne_bytes());
         left = a_rest;
