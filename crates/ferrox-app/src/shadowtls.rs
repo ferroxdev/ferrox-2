@@ -140,9 +140,8 @@ fn xor(data: &mut [u8], mask: &[u8; 32]) {
     ];
     let mut chunks = data.chunks_exact_mut(mask.len());
     for chunk in &mut chunks {
-        for (word, key) in chunk.chunks_exact_mut(8).zip(mask_words) {
-            let value = u64::from_ne_bytes(word.try_into().expect("data word")) ^ key;
-            word.copy_from_slice(&value.to_ne_bytes());
+        for (word, key) in chunk.as_chunks_mut::<8>().0.iter_mut().zip(mask_words) {
+            *word = (u64::from_ne_bytes(*word) ^ key).to_ne_bytes();
         }
     }
     for (byte, key) in chunks.into_remainder().iter_mut().zip(mask) {

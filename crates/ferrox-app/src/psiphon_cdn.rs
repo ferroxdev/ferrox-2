@@ -1300,6 +1300,7 @@ impl ScanSpec {
 
     /// Select a candidate and return the next unprobed candidate number, so a
     /// caller that walked past a skipped candidate never selects it again.
+    #[cfg(test)]
     pub(crate) fn select_probe(
         &self,
         candidate_number: u64,
