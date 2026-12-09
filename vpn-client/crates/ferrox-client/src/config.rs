@@ -1367,6 +1367,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn stream_from_share(share: &Share) -> Value {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
@@ -2177,6 +2178,64 @@ mod tests {
         let value: Value = serde_json::from_str(&config.json).expect("json");
         assert_eq!(
             value["outbounds"][0]["settings"]["servers"][0]["password"],
+            "secret"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["security"], "tls",
+            "a trojan link without `security` is TLS, never plaintext"
+        );
+    }
+
+    /// Decoded trojan passwords keep encoded colons: the whole userinfo is the password.
+    #[test]
+    fn a_trojan_password_keeps_its_encoded_colon() {
+        let profile = Profile {
+            link: Some("trojan://p%40ss%3Aword@example.com:443#T".to_owned()),
+            protocol: Protocol::Trojan,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["servers"][0]["password"],
+            "p@ss:word"
+        );
+    }
+
+    /// The certificate pin reaches tlsSettings instead of being silently dropped.
+    #[test]
+    fn a_tls_pin_survives_the_gui_share_conversion() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&pinnedPeerCertSha256=AB12CD#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "AB12CD"
+        );
+    }
+
+    /// A hysteria2 salamander password reaches tlsSettings.
+    #[test]
+    fn a_hysteria2_obfs_password_survives_the_gui_share_conversion() {
+        let profile = Profile {
+            link: Some(
+                "hysteria2://pw@example.com:443?obfs=salamander&obfs-password=secret&insecure=1#H"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Hysteria2,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["obfs-password"],
             "secret"
         );
     }

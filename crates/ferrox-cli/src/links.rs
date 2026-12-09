@@ -750,6 +750,89 @@ mod tests {
         assert_eq!(value["streamSettings"]["wsSettings"]["path"], "/ws");
     }
 
+    /// A trojan link without `security` is TLS with the whole decoded userinfo as its password (the reference default): never plaintext, never truncated at an encoded colon.
+    #[test]
+    fn a_trojan_link_without_security_is_tls_with_the_full_password() {
+        let value = outbound("trojan://p%40ss%3Aword@example.com:443#x").expect("parses");
+        assert_eq!(protocol(&value), "trojan");
+        assert_eq!(value["settings"]["servers"][0]["password"], "p@ss:word");
+        assert_eq!(value["streamSettings"]["security"], "tls");
+    }
+
+    /// The pinned-certificate hash survives conversion into tlsSettings instead of silently widening trust to any CA-valid cert.
+    #[test]
+    fn a_tls_pin_survives_share_conversion() {
+        let value = outbound(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&pinnedPeerCertSha256=AB12CD",
+        )
+        .expect("parses");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "AB12CD"
+        );
+    }
+
+    /// Canonical camelCase share parameters (serviceName, allowInsecure) and uppercase values convert the same as their lowercase spellings.
+    #[test]
+    fn camel_case_share_parameters_are_honored() {
+        let value = outbound(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=TLS&type=GRPC&serviceName=svc&allowInsecure=1",
+        )
+        .expect("parses");
+        assert_eq!(value["streamSettings"]["network"], "grpc");
+        assert_eq!(
+            value["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
+        );
+    }
+
+    /// A hysteria2 salamander password reaches tlsSettings, without which the carrier is refused at dial time.
+    #[test]
+    fn a_hysteria2_obfs_password_survives_share_conversion() {
+        let value = outbound(
+            "hysteria2://pw@example.com:443?obfs=salamander&obfs-password=secret&insecure=1",
+        )
+        .expect("parses");
+        assert_eq!(value["streamSettings"]["tlsSettings"]["obfs"], "salamander");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["obfs-password"],
+            "secret"
+        );
+    }
+
+    /// WireGuard share fields (preshared key, reserved bytes, allowed IPs) survive, and an IPv6 endpoint is bracketed.
+    #[test]
+    fn a_wireguard_link_keeps_psk_reserved_allowed_and_brackets_ipv6() {
+        let value = outbound(
+            "wg://privkey@[::1]:51820?publickey=PK&presharedkey=PSK&reserved=1,2,3&allowedIPs=10.0.0.0/24",
+        )
+        .expect("parses");
+        let peer = &value["settings"]["peers"][0];
+        assert_eq!(peer["endpoint"], "[::1]:51820");
+        assert_eq!(peer["preSharedKey"], "PSK");
+        assert_eq!(peer["reserved"], json!([1, 2, 3]));
+        assert_eq!(peer["allowedIPs"], json!(["10.0.0.0/24"]));
+    }
+
+    /// An uppercase VMESS scheme strips like the lowercase one.
+    #[test]
+    fn an_uppercase_vmess_scheme_parses() {
+        let json = r#"{"v":"2","add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"tcp","tls":""}"#;
+        let link = format!("VMESS://{}", encode_base64(json.as_bytes()));
+        let value = outbound(&link).expect("parses");
+        assert_eq!(protocol(&value), "vmess");
+    }
+
+    /// An unknown scheme is refused by the builder itself, so `up --link` can reject it before stopping a running lane.
+    #[test]
+    fn an_unknown_scheme_is_refused_by_the_builder() {
+        assert!(outbound("nosuch://u@example.com:443").is_err());
+    }
+
     #[test]
     fn a_vmess_link_decodes_its_base64_body() {
         let json = r#"{"v":"2","ps":"N","add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"ws","path":"/ws","host":"example.com","tls":"tls"}"#;

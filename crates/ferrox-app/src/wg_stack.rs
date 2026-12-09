@@ -4589,9 +4589,9 @@ mod tests {
         );
     }
 
-    /// A hijack resolver applies only to its own family: a v4-only config never rewrites IPv6 port-53 flows into the v4 resolver, and vice versa.
+    /// A single-family hijack config still hijacks the other family's port-53 flows (the pre-per-family behaviour): leaving them unhijacked would send them to the device's real resolver past `dns_mode: hijack`. With both families configured each query takes its own family's resolver.
     #[test]
-    fn a_hijack_resolver_applies_only_to_its_own_family() {
+    fn a_single_family_hijack_resolver_applies_to_both_families() {
         let config = DeviceConfig {
             secret: [0u8; 32],
             addresses: vec!["10.0.0.1".parse().unwrap()],
@@ -4613,19 +4613,32 @@ mod tests {
         );
         assert_eq!(
             v4_stack.hijack("[2001:db8::53]:53".parse().expect("asked")),
-            "[2001:db8::53]:53".parse().expect("asked"),
-            "a v6 query is not rewritten into the v4 resolver"
+            "203.0.113.53:53".parse().expect("resolver"),
+            "a v6 query is hijacked to the only configured resolver, never leaked past hijack mode"
         );
         let v6_stack = ServerStack::new(&config, to_tunnel, out, 0)
             .with_dns_hijacks(None, Some("2001:db8::54".parse().unwrap()));
         assert_eq!(
             v6_stack.hijack("192.0.2.8:53".parse().expect("asked")),
-            "192.0.2.8:53".parse().expect("asked"),
-            "a v4 query is not rewritten into the v6 resolver"
+            "[2001:db8::54]:53".parse().expect("resolver"),
+            "a v4 query is hijacked to the only configured resolver"
         );
         assert_eq!(
             v6_stack.hijack("[2001:db8::53]:53".parse().expect("asked")),
             "[2001:db8::54]:53".parse().expect("resolver")
+        );
+        let both = ServerStack::new(&config, to_tunnel, out, 0).with_dns_hijacks(
+            Some("203.0.113.53".parse().unwrap()),
+            Some("2001:db8::54".parse().unwrap()),
+        );
+        assert_eq!(
+            both.hijack("[2001:db8::53]:53".parse().expect("asked")),
+            "[2001:db8::54]:53".parse().expect("resolver"),
+            "with both configured, each family takes its own resolver"
+        );
+        assert_eq!(
+            both.hijack("192.0.2.8:53".parse().expect("asked")),
+            "203.0.113.53:53".parse().expect("resolver")
         );
     }
 
