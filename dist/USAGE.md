@@ -170,6 +170,7 @@ ferrox-cli up --veepn --region us-va      # anonymous: no account, no server
 ferrox-cli up --vmess host:443 --uuid ID --network tcp
 ferrox-cli up --trojan host:443 --password PW
 ferrox-cli up --ss host:8388 --method aes-256-gcm --password PW
+ferrox-cli up --link 'snell://psk@host:8388?version=5'   # any supported scheme
 ferrox-cli up --psiphon                   # native OSSH/SSH, no client binary
 ferrox-cli up --config mine.json          # served verbatim, any inbound/outbound
 ```
@@ -177,6 +178,8 @@ ferrox-cli up --config mine.json          # served verbatim, any inbound/outboun
 The Psiphon lane needs no account and no client binary: it fetches the signed server list and speaks OSSH/SSH itself. `--psiphon` is the normal path; `--psiphon-cdn` asks for CDN fronting and beast mode in one flag, while `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the two settings directly. Fronted-meek entries are dialled through their CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH, and conduits still need volunteer relays. The public private-compartment id is the default, and `--psiphon-compartment ID` overrides it.
 
 The vless converter writes `tcp`, `ws`, `grpc`, `httpupgrade` and `xhttp`, with `security=none|tls|reality`. Anything else (kcp, quic, hysteria, httpheader, masque, xdrive) goes through `--config`: those are config shapes this binary already serves, and the converter does not guess at them. A share-link lane with no link, a missing `--uuid`, or a missing password is refused before the lane starts, with the example to run.
+
+`--link` is the one flag for the rest: it reads `vless`, `vmess`, `trojan`, `ss`/`ss2022`, `hysteria`/`hysteria2`, `tuic`, `anytls`, `shadowtls`, `snell`, `naive`, `wireguard`, `socks` and `http` links and writes the same outbound the app itself parses, so a link pasted into any of the apps starts the same lane here. `ferrox-cli.exe` on Windows accepts the identical flag through the same converter.
 
 `--veepn` is the one lane that needs nothing typed in. The plane launches this device anonymously, names the fastest region (or the one `--region` pins, with `--country` as its alias), and lists the upstreams that answer `Basic` for the pair it printed. The region ids are the plane's own, lowercase and from its free pool (`nl`, `us-va`, `us-or`, `gb-lnd`, `fr-prs`, `sg`, `ru-spb` at the time of writing); a typed id is lowered for the ask, and a name the plane does not list is answered `422` and diagnosed as such. The device id the plane sees is kept in `~/.config/ferrox/veepn.udid` (mode 0600), so a restart is the same device; `--domains` replaces the seven API origins this build ships with, and `--udid` names the identity outright.
 

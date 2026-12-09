@@ -21,8 +21,8 @@ pub fn new_id() -> u64 {
     (stamp << 16) | seq
 }
 
-/// The wire protocol a profile dials. The first nine are carried natively by
-/// `ferrox-app`; `SingBox` marks a profile whose protocol the sidecar must carry.
+/// The wire protocol a profile dials. Every variant except `Unknown` is carried
+/// natively by `ferrox-app`; `Unknown` names a raw outbound it is handed verbatim.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -36,6 +36,7 @@ pub enum Protocol {
     Tuic,
     AnyTls,
     ShadowTls,
+    Snell,
     Naive,
     Wireguard,
     Socks,
@@ -57,6 +58,7 @@ impl Protocol {
             Self::Tuic => "TUIC",
             Self::AnyTls => "AnyTLS",
             Self::ShadowTls => "ShadowTLS",
+            Self::Snell => "Snell",
             Self::Naive => "Naive",
             Self::Wireguard => "WireGuard",
             Self::Socks => "SOCKS",
@@ -80,6 +82,7 @@ impl Protocol {
                 | Self::Tuic
                 | Self::AnyTls
                 | Self::ShadowTls
+                | Self::Snell
                 | Self::Naive
                 | Self::Wireguard
                 | Self::Socks

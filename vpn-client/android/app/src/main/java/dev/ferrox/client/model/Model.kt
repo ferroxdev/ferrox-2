@@ -27,6 +27,7 @@ enum class Protocol {
     @SerialName("anytls") ANYTLS,
     @SerialName("shadowtls") SHADOWTLS,
     @SerialName("naive") NAIVE,
+    @SerialName("snell") SNELL,
     @SerialName("wireguard") WIREGUARD,
     @SerialName("socks") SOCKS,
     @SerialName("http") HTTP,
@@ -45,6 +46,7 @@ enum class Protocol {
             ANYTLS -> "AnyTLS"
             SHADOWTLS -> "ShadowTLS"
             NAIVE -> "Naive"
+            SNELL -> "Snell"
             WIREGUARD -> "WireGuard"
             SOCKS -> "SOCKS"
             HTTP -> "HTTP"

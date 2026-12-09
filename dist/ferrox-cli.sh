@@ -156,6 +156,7 @@ OUTBOUND=""
 INSTANCE=""
 ALL=0
 VLESS=""
+LINK=""
 VMESS=""
 VMESS_ID=""
 VMESS_NETWORK="tcp"
@@ -378,6 +379,8 @@ outbound (choose one)
   --vmess LINK|HOST:PORT any vmess:// share link, or HOST:PORT with --uuid ID
   --trojan HOST:PORT --password PW
   --ss HOST:PORT --method METHOD --password PW
+  --link URL             any share link: vless, vmess, trojan, ss/ss2022, hysteria/2,
+                         tuic, anytls, shadowtls, snell, naive, wireguard, socks or http
   --config FILE          any JSON config this binary serves, used verbatim
 
 foxy options (email + password is the whole setup; there is no server to name)
@@ -1879,6 +1882,357 @@ print(json.dumps({
 PY
 }
 
+# One share link of any scheme -> xray json, the same set the engine carries.
+link_outbound() {
+  FERROX_LINK="$LINK" python3 - <<'PY'
+import base64, json, os, sys
+from urllib.parse import unquote
+
+link = os.environ.get("FERROX_LINK", "").strip()
+
+def fail(message):
+    sys.exit(message)
+
+def truthy(value):
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+if "://" not in link:
+    fail("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, anytls://, shadowtls://, snell://, hysteria2://, naive+https://, wireguard:// or socks://")
+
+scheme = link.split("://", 1)[0].lower()
+
+def decode_b64(text):
+    compact = "".join(text.split())
+    for decode in (base64.urlsafe_b64decode, base64.b64decode):
+        for candidate in (compact, compact + "=" * (-len(compact) % 4)):
+            try:
+                return decode(candidate)
+            except Exception:
+                continue
+    return None
+
+def split_share():
+    rest = link.split("://", 1)[1]
+    body = rest.split("#", 1)[0]
+    body, _, query = body.partition("?")
+    user, sep, hostport = body.rpartition("@")
+    if not sep:
+        user, hostport = "", body
+    if hostport.startswith("[") and "]" in hostport:
+        end = hostport.find("]")
+        host = hostport[1:end]
+        tail = hostport[end + 1:]
+        port = tail[1:] if tail.startswith(":") else "0"
+    else:
+        host, _, port = hostport.rpartition(":")
+        if not host or not port.isdigit():
+            host, port = hostport, "0"
+    params = {}
+    for pair in query.split("&"):
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        params[unquote(key).lower()] = unquote(value)
+    return {"user": unquote(user), "host": host,
+            "port": int(port) if port.isdigit() else 0, "params": params}
+
+def get(share, *names):
+    for name in names:
+        value = share["params"].get(name)
+        if value:
+            return value
+    return ""
+
+def userinfo(share):
+    user = share["user"]
+    if ":" in user:
+        first, _, rest = user.partition(":")
+        return first, rest
+    return user, ""
+
+def stream(share):
+    network = get(share, "type", "network") or "tcp"
+    security = get(share, "security") or (
+        "reality" if get(share, "pbk") else ("tls" if truthy(get(share, "tls")) else "none"))
+    sni = get(share, "sni", "host") or share["host"]
+    result = {"network": network, "security": security}
+    if security == "tls":
+        tls = {"serverName": sni}
+        if truthy(get(share, "allowinsecure", "insecure")):
+            tls["allowInsecure"] = True
+        if get(share, "alpn"):
+            tls["alpn"] = get(share, "alpn").split(",")
+        if get(share, "fp", "fingerprint"):
+            tls["fingerprint"] = get(share, "fp", "fingerprint")
+        result["tlsSettings"] = tls
+    elif security == "reality":
+        reality = {"serverName": sni}
+        if get(share, "pbk", "publickey"):
+            reality["publicKey"] = get(share, "pbk", "publickey")
+        if get(share, "sid", "shortid"):
+            reality["shortId"] = get(share, "sid", "shortid")
+        if get(share, "spx", "spiderx"):
+            reality["spiderX"] = get(share, "spx", "spiderx")
+        if get(share, "fp", "fingerprint"):
+            reality["fingerprint"] = get(share, "fp", "fingerprint")
+        result["realitySettings"] = reality
+    if network in ("ws", "websocket"):
+        ws = {"path": get(share, "path") or "/"}
+        if get(share, "host"):
+            ws["headers"] = {"Host": get(share, "host")}
+        result["wsSettings"] = ws
+    elif network == "grpc":
+        result["grpcSettings"] = {"serviceName": get(share, "servicename", "path")}
+    elif network == "httpupgrade":
+        result["httpupgradeSettings"] = {"path": get(share, "path") or "/",
+                                         "host": get(share, "host")}
+    elif network in ("xhttp", "splithttp"):
+        result["xhttpSettings"] = {"path": get(share, "path") or "/",
+                                   "host": get(share, "host"),
+                                   "mode": get(share, "mode") or "auto"}
+    elif network in ("kcp", "mkcp"):
+        result["kcpSettings"] = {"header": {"type": get(share, "headertype") or "none"},
+                                 "seed": get(share, "seed")}
+    elif network == "quic":
+        result["quicSettings"] = {"security": get(share, "quicsecurity") or "none",
+                                  "key": get(share, "key"),
+                                  "header": {"type": get(share, "headertype") or "none"}}
+    elif network == "tcp" and get(share, "headertype") == "http":
+        result["tcpSettings"] = {"header": {"type": "http", "request": {
+            "path": [get(share, "path") or "/"],
+            "headers": {"Host": [get(share, "host") or share["host"]]}}}}
+    return result
+
+def vmess():
+    body = link.split("://", 1)[1].split("#", 1)[0]
+    decoded = decode_b64(body)
+    if decoded is None:
+        fail("a vmess link body is not base64; nothing was started.")
+    try:
+        data = json.loads(decoded.decode("utf-8"))
+    except Exception as error:
+        fail("a vmess link body is not JSON: %s" % error)
+
+    def text(key):
+        return str(data.get(key) or "")
+
+    try:
+        port = int(data.get("port"))
+    except (TypeError, ValueError):
+        port = 0
+    net = text("net")
+    result = {"network": net or "tcp",
+              "security": "tls" if text("tls") == "tls" else "none"}
+    if text("tls") == "tls":
+        tls = {"serverName": text("sni") or text("host")}
+        if text("alpn"):
+            tls["alpn"] = text("alpn").split(",")
+        if text("fp"):
+            tls["fingerprint"] = text("fp")
+        result["tlsSettings"] = tls
+    if net == "ws":
+        result["wsSettings"] = {"path": text("path") or "/",
+                                "headers": {"Host": text("host")}}
+    elif net == "grpc":
+        result["grpcSettings"] = {"serviceName": text("path")}
+    elif net == "httpupgrade":
+        result["httpupgradeSettings"] = {"path": text("path"), "host": text("host")}
+    elif net == "kcp":
+        result["kcpSettings"] = {"header": {"type": text("type")}}
+    elif net == "quic":
+        result["quicSettings"] = {"security": text("host"), "key": text("path"),
+                                  "header": {"type": text("type")}}
+    try:
+        aid = int(data.get("aid"))
+    except (TypeError, ValueError):
+        aid = 0
+    return {"protocol": "vmess", "settings": {"vnext": [{
+        "address": text("add"), "port": port,
+        "users": [{"id": text("id"), "alterId": aid,
+                   "security": text("scy") or "auto"}]}]},
+        "streamSettings": result}
+
+def shadowsocks(share):
+    if not share["host"] or share["port"] == 0:
+        decoded = (decode_b64(share["user"]) or b"").decode("utf-8", "replace")
+        credentials, _, hostport = decoded.rpartition("@")
+        host, _, port = hostport.rpartition(":")
+        try:
+            port = int(port)
+        except ValueError:
+            port = 0
+    else:
+        raw = decode_b64(share["user"])
+        credentials = raw.decode("utf-8", "replace") if raw else share["user"]
+        host, port = share["host"], share["port"]
+    if ":" not in credentials:
+        fail("an ss link is ss://method:password@host:port; nothing was started.")
+    method, _, password = credentials.partition(":")
+    return {"protocol": "shadowsocks", "settings": {"servers": [{
+        "address": host, "port": port, "method": method, "password": password}]},
+        "streamSettings": stream(share)}
+
+def server(protocol, share):
+    result = {"address": share["host"], "port": share["port"]}
+    user, sep, password = share["user"].partition(":")
+    if user:
+        result["users"] = [{"user": user, "pass": password if sep else ""}]
+    return {"protocol": protocol, "settings": {"servers": [result]}}
+
+def hysteria(share, version):
+    auth = userinfo(share)[0]
+    settings = {"version": version, "address": share["host"],
+                "port": share["port"], "auth": auth}
+    if get(share, "up"):
+        settings["up"] = get(share, "up")
+    if get(share, "down"):
+        settings["down"] = get(share, "down")
+    tls = {"serverName": get(share, "sni", "peer") or share["host"], "alpn": ["h3"]}
+    if truthy(get(share, "insecure", "allowinsecure")):
+        tls["allowInsecure"] = True
+    if get(share, "obfs"):
+        tls["obfs"] = get(share, "obfs")
+    return {"protocol": "hysteria", "settings": settings, "streamSettings": {
+        "network": "hysteria", "security": "tls", "tlsSettings": tls,
+        "hysteriaSettings": {"version": version}}}
+
+def tuic(share):
+    uuid, password = userinfo(share)
+    settings = {"address": share["host"], "port": share["port"],
+                "uuid": uuid, "password": password}
+    if get(share, "udp_relay_mode", "udp-relay-mode"):
+        settings["udp_relay_mode"] = get(share, "udp_relay_mode", "udp-relay-mode")
+    if get(share, "congestion_control", "congestion"):
+        settings["congestion_control"] = get(share, "congestion_control", "congestion")
+    if truthy(get(share, "zero_rtt_handshake", "zero-rtt")):
+        settings["zero_rtt_handshake"] = True
+    tls = {"serverName": get(share, "sni") or share["host"], "alpn": ["h3"]}
+    if truthy(get(share, "allow_insecure", "insecure")):
+        tls["allowInsecure"] = True
+    return {"protocol": "tuic", "settings": settings,
+            "streamSettings": {"security": "tls", "tlsSettings": tls}}
+
+def tls_settings(share):
+    tls = {"serverName": get(share, "sni") or share["host"]}
+    if truthy(get(share, "insecure", "allow_insecure")):
+        tls["allowInsecure"] = True
+    return tls
+
+def anytls(share):
+    user, rest = userinfo(share)
+    settings = {"servers": [{"address": share["host"], "port": share["port"],
+                             "password": rest or user}]}
+    if get(share, "client", "client_metadata"):
+        settings["client"] = get(share, "client", "client_metadata")
+    if get(share, "padding_scheme", "padding-scheme"):
+        settings["padding_scheme"] = get(share, "padding_scheme", "padding-scheme")
+    return {"protocol": "anytls", "settings": settings,
+            "streamSettings": {"security": "tls", "tlsSettings": tls_settings(share)}}
+
+def shadowtls(share):
+    user, rest = userinfo(share)
+    server_entry = {"server": share["host"], "server_port": share["port"],
+                    "password": rest or user}
+    version = get(share, "version")
+    if version.isdigit():
+        server_entry["version"] = int(version)
+    return {"protocol": "shadowtls", "settings": {"servers": [server_entry]},
+            "streamSettings": {"security": "tls", "tlsSettings": tls_settings(share)}}
+
+def snell(share):
+    psk = share["user"] or get(share, "psk")
+    version = get(share, "version")
+    settings = {"version": int(version) if version.isdigit() else 4, "psk": psk,
+                "server": share["host"], "server_port": share["port"]}
+    if get(share, "userkey", "user_key"):
+        settings["userkey"] = get(share, "userkey", "user_key")
+    if truthy(get(share, "reuse")):
+        settings["reuse"] = True
+    if get(share, "obfs", "obfs_mode"):
+        settings["obfs_mode"] = get(share, "obfs", "obfs_mode")
+    if get(share, "obfs-host", "obfs_host"):
+        settings["obfs_host"] = get(share, "obfs-host", "obfs_host")
+    if get(share, "obfs-uri", "obfs_uri"):
+        settings["obfs_uri"] = get(share, "obfs-uri", "obfs_uri")
+    if get(share, "mode"):
+        settings["mode"] = get(share, "mode")
+    return {"protocol": "snell", "settings": settings}
+
+def naive(share):
+    username, password = userinfo(share)
+    return {"protocol": "naive", "settings": {"servers": [{
+        "address": share["host"], "port": share["port"],
+        "username": username, "password": password}]},
+        "streamSettings": {"security": "tls", "tlsSettings": tls_settings(share)}}
+
+def wireguard(share):
+    secret = share["user"]
+    if not secret:
+        fail("a wireguard link needs a private key; nothing was started.")
+    public = get(share, "publickey", "public-key", "peer")
+    if not public:
+        fail("a wireguard link needs `publickey`; nothing was started.")
+    if share["host"].count(":") > 1:
+        endpoint = "[%s]:%d" % (share["host"], share["port"])
+    else:
+        endpoint = "%s:%d" % (share["host"], share["port"])
+    endpoint = get(share, "endpoint") or endpoint
+    address = [item for item in get(share, "address").split(",") if item] or ["10.0.0.2/32"]
+    peer = {"publicKey": public, "endpoint": endpoint}
+    keepalive = get(share, "persistentkeepalive", "keepalive")
+    if keepalive.isdigit():
+        peer["keepAlive"] = int(keepalive)
+    settings = {"secretKey": secret, "address": address, "peers": [peer]}
+    if get(share, "mtu").isdigit():
+        settings["mtu"] = int(get(share, "mtu"))
+    return {"protocol": "wireguard", "settings": settings}
+
+if scheme == "vmess":
+    document = vmess()
+else:
+    share = split_share()
+    if scheme == "vless":
+        uuid = share["user"]
+        user = {"id": uuid, "encryption": get(share, "encryption") or "none"}
+        if get(share, "flow"):
+            user["flow"] = get(share, "flow")
+        document = {"protocol": "vless", "settings": {"vnext": [{
+            "address": share["host"], "port": share["port"], "users": [user]}]},
+            "streamSettings": stream(share)}
+    elif scheme == "trojan":
+        document = {"protocol": "trojan", "settings": {"servers": [{
+            "address": share["host"], "port": share["port"],
+            "password": share["user"].split(":", 1)[0]}]},
+            "streamSettings": stream(share)}
+    elif scheme in ("ss", "shadowsocks", "ss2022"):
+        document = shadowsocks(share)
+    elif scheme in ("hysteria", "hy"):
+        document = hysteria(share, 1)
+    elif scheme in ("hysteria2", "hy2"):
+        document = hysteria(share, 2)
+    elif scheme == "tuic":
+        document = tuic(share)
+    elif scheme == "anytls":
+        document = anytls(share)
+    elif scheme == "shadowtls":
+        document = shadowtls(share)
+    elif scheme == "snell":
+        document = snell(share)
+    elif scheme in ("naive", "naive+https", "naive+http"):
+        document = naive(share)
+    elif scheme in ("wireguard", "wg"):
+        document = wireguard(share)
+    elif scheme in ("socks", "socks5", "socks5h"):
+        document = server("socks", share)
+    elif scheme in ("http", "https"):
+        document = server("http", share)
+    else:
+        fail("`%s://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, anytls, shadowtls, snell, naive, wireguard, socks, http); nothing was started." % scheme)
+
+print(json.dumps(document))
+PY
+}
+
 # ------------------------------------------------------------------- system proxy
 
 proxy_pac_line() { networksetup -getautoproxyurl "$1" 2>/dev/null; }
@@ -3005,6 +3359,7 @@ build_config() {
       ;;
     trojan) BUILT_OUTBOUND="$(build_outbound trojan)" || exit 1 ;;
     ss) BUILT_OUTBOUND="$(build_outbound ss)" || exit 1 ;;
+    link) BUILT_OUTBOUND="$(build_outbound link)" || exit 1 ;;
     config)
       [ -f "$CONFIG_FILE" ] || die "no such config: $CONFIG_FILE"
       CFG="$CONFIG_FILE"
@@ -3020,6 +3375,7 @@ ferrox-cli: no outbound chosen; nothing was started.
   --vmess 'vmess://...'  a share link, or HOST:PORT with --uuid ID
   --trojan HOST:PORT --password PW
   --ss HOST:PORT --method METHOD --password PW
+  --link 'SCHEME://...'  any supported share link
   --config FILE          any JSON config this binary serves
 Run 'ferrox-cli up --foxy --vpn' for the shortest path, or --help for the menu.
 EOF
@@ -4009,6 +4365,7 @@ while [ $# -gt 0 ]; do
     --network) need_value --network "tcp or ws" "$#" "${2:-}"; VMESS_NETWORK="$2"; shift 2 ;;
     --trojan) need_value --trojan "HOST:PORT" "$#" "${2:-}"; OUTBOUND=trojan; TROJAN="$2"; shift 2 ;;
     --ss) need_value --ss "HOST:PORT" "$#" "${2:-}"; OUTBOUND=ss; SS="$2"; shift 2 ;;
+    --link) need_value --link "a share link with a scheme" "$#" "${2:-}"; OUTBOUND=link; LINK="$2"; shift 2 ;;
     --method) need_value --method "a shadowsocks method" "$#" "${2:-}"; SS_METHOD="$2"; shift 2 ;;
     --config) need_value --config "a JSON config path" "$#" "${2:-}"; OUTBOUND=config; CONFIG_FILE="$2"; shift 2 ;;
     --email) need_value --email "an email address" "$#" "${2:-}"; EMAIL="$2"; shift 2 ;;
