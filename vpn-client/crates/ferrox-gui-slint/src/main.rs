@@ -587,6 +587,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             format: match form.format {
                 1 => SubscriptionFormat::Clash,
                 2 => SubscriptionFormat::SingBox,
+                3 => SubscriptionFormat::Xray,
                 _ => SubscriptionFormat::V2ray,
             },
             auto_update_minutes: u32::try_from(form.minutes).unwrap_or(0),
@@ -613,6 +614,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             format: match form.format {
                 1 => SubscriptionFormat::Clash,
                 2 => SubscriptionFormat::SingBox,
+                3 => SubscriptionFormat::Xray,
                 _ => SubscriptionFormat::V2ray,
             },
             auto_update_minutes: u32::try_from(form.minutes).unwrap_or(0),
@@ -1512,6 +1514,7 @@ fn subscription_row(subscription: &Subscription) -> SubscriptionRow {
             SubscriptionFormat::V2ray => "v2rayN".into(),
             SubscriptionFormat::Clash => "Clash".into(),
             SubscriptionFormat::SingBox => "sing-box".into(),
+            SubscriptionFormat::Xray => "xray".into(),
         },
         minutes: i32::try_from(subscription.auto_update_minutes).unwrap_or(0),
         last: subscription

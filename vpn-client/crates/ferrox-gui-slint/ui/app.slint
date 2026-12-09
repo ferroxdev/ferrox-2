@@ -1403,7 +1403,7 @@ export component AppWindow inherits Window {
                             }
                             IconButton {
                                 icon: Icons.edit; label: "Edit subscription";
-                                clicked => { root.edit-subscription-id = subscription.id; root.subscription-name = subscription.name; root.subscription-url = subscription.url; root.subscription-format = subscription.format == "Clash" ? 1 : subscription.format == "sing-box" ? 2 : 0; root.subscription-minutes = subscription.minutes; root.show-subscription = true; }
+                                clicked => { root.edit-subscription-id = subscription.id; root.subscription-name = subscription.name; root.subscription-url = subscription.url; root.subscription-format = subscription.format == "Clash" ? 1 : subscription.format == "sing-box" ? 2 : subscription.format == "xray" ? 3 : 0; root.subscription-minutes = subscription.minutes; root.show-subscription = true; }
                             }
                             IconButton { icon: Icons.refresh; label: "Update subscription"; clicked => { root.update-subscription(subscription.id); } }
                             IconButton { icon: Icons.trash; label: "Delete subscription"; danger: true; clicked => { root.remove-subscription(subscription.id); } }
@@ -1418,7 +1418,7 @@ export component AppWindow inherits Window {
                         spacing: 14px;
                         EmptyState {
                             title: "No subscriptions";
-                            detail: "Add a v2rayN, Clash, or sing-box URL to sync profiles automatically.";
+                            detail: "Add a v2rayN, Clash, sing-box, or xray URL to sync profiles automatically.";
                         }
                         PrimaryButton { text: "Add subscription"; icon: Icons.plus; clicked => {
                             root.edit-subscription-id = "";
@@ -2043,7 +2043,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding: 20px; spacing: 10px;
                     Text { text: "Import"; color: Theme.text; font-size: 18px; font-weight: 800; }
-                    Text { text: "Paste one share link, a v2rayN base64 list, Clash YAML, or a sing-box JSON document."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    Text { text: "Paste one share link, a v2rayN base64 list, Clash YAML, or a sing-box/xray JSON document."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                     TextEdit {
                         vertical-stretch: 1;
                         text <=> root.import-text-value;
@@ -2082,7 +2082,7 @@ export component AppWindow inherits Window {
                     FieldLabel { text: "URL"; }
                     LineEdit { height: 38px; vertical-stretch: 0; text <=> root.subscription-url; placeholder-text: "https://…"; }
                     FieldLabel { text: "FORMAT"; }
-                    ComboBox { vertical-stretch: 0; model: ["Auto (v2rayN)", "Clash", "sing-box"]; current-index: root.subscription-format; selected(value) => { root.subscription-format = self.current-index; } }
+                    ComboBox { vertical-stretch: 0; model: ["Auto (v2rayN)", "Clash", "sing-box", "Xray"]; current-index: root.subscription-format; selected(value) => { root.subscription-format = self.current-index; } }
                     FieldLabel { text: "AUTO-UPDATE MINUTES (0 = off)"; }
                     SpinBox { value <=> root.subscription-minutes; minimum: 0; maximum: 10080; }
                     HorizontalLayout {

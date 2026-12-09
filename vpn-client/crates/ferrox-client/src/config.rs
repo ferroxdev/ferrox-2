@@ -949,8 +949,8 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
     document
 }
 
-/// A full document from the user keeps its own outbounds and routing; only the
-/// loopback inbound is made explicit so the front has a socket to dial.
+/// A full document from the user keeps its own inbounds, outbounds and routing; the app only adds
+/// its loopback socket for the metering front, and in TUN mode keeps one capturing device.
 fn prepare_document(
     document: &mut Value,
     settings: &Settings,
@@ -968,17 +968,80 @@ fn prepare_document(
     if !object.contains_key("outbounds") {
         return Err("raw config has no `outbounds`".to_owned());
     }
-    object.insert(
-        "inbounds".to_owned(),
-        json!([{
-            "tag": "ferrox-client-in",
-            "listen": "127.0.0.1",
-            "port": socks_port,
-            "protocol": "socks",
-            "settings": {"auth": "noauth", "udp": true}
-        }]),
-    );
+    let mut inbounds = object
+        .remove("inbounds")
+        .and_then(|value| match value {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut kept_tun = false;
+    inbounds.retain(|inbound| {
+        if !is_tun_inbound(inbound) {
+            return true;
+        }
+        if !settings.tun || kept_tun {
+            return false;
+        }
+        kept_tun = true;
+        true
+    });
+    if settings.tun {
+        if kept_tun {
+            for inbound in &mut inbounds {
+                if !is_tun_inbound(inbound) {
+                    continue;
+                }
+                let Some(fields) = inbound.as_object_mut() else {
+                    continue;
+                };
+                let stated = [
+                    "auto_route",
+                    "auto_system_routing_table",
+                    "route_address",
+                    "inet4_route_address",
+                    "inet6_route_address",
+                ]
+                .iter()
+                .any(|key| {
+                    fields.contains_key(*key)
+                        || fields
+                            .get("settings")
+                            .and_then(Value::as_object)
+                            .is_some_and(|inner| inner.contains_key(*key))
+                });
+                if !stated {
+                    match fields.get_mut("settings").and_then(Value::as_object_mut) {
+                        Some(inner) => {
+                            inner.insert("auto_route".to_owned(), Value::Bool(true));
+                        }
+                        None => {
+                            fields.insert("auto_route".to_owned(), Value::Bool(true));
+                        }
+                    }
+                }
+            }
+        } else {
+            inbounds.push(tun_inbound(
+                &settings.tun_exclude,
+                tun_mtu(settings),
+                &settings.dns,
+            ));
+        }
+    }
+    inbounds.push(json!({
+        "tag": "ferrox-client-in",
+        "listen": "127.0.0.1",
+        "port": socks_port,
+        "protocol": "socks",
+        "settings": {"auth": "noauth", "udp": true}
+    }));
+    object.insert("inbounds".to_owned(), Value::Array(inbounds));
     Ok(())
+}
+
+fn is_tun_inbound(inbound: &Value) -> bool {
+    inbound.get("protocol").and_then(Value::as_str) == Some("tun")
 }
 
 fn tagged(mut value: Value, tag: &str) -> Value {
@@ -1917,6 +1980,65 @@ mod tests {
                 .insecure,
             "a raw allowInsecure must reach the caller"
         );
+    }
+
+    #[test]
+    fn a_raw_document_keeps_its_own_inbounds_and_routing() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","listen":"127.0.0.1","port":10808,"protocol":"mixed"}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"rules":[{"type":"field","inboundTag":["mixed-in"],"outboundTag":"proxy"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbounds = value["inbounds"].as_array().expect("inbounds");
+        assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
+        assert!(inbounds.iter().any(|i| i["port"] == 9999));
+        assert_eq!(value["routing"]["rules"][0]["inboundTag"][0], "mixed-in");
+    }
+
+    #[test]
+    fn a_raw_document_in_tun_mode_keeps_its_tun_and_captures() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"name":"xray0","MTU":1500}},{"tag":"mixed-in","protocol":"mixed","port":10808}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbounds = value["inbounds"].as_array().expect("inbounds");
+        let tun = inbounds
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["settings"]["auto_route"], true);
+        assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
+        assert!(inbounds.iter().any(|i| i["port"] == 9999));
+    }
+
+    #[test]
+    fn a_raw_document_drops_the_device_in_proxy_mode() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}},{"tag":"mixed-in","protocol":"mixed","port":10808}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbounds = value["inbounds"].as_array().expect("inbounds");
+        assert!(!inbounds.iter().any(|i| i["protocol"] == "tun"));
+        assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
     }
 
     #[test]

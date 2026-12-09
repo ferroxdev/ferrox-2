@@ -330,9 +330,25 @@ pub fn detect_format(text: &str) -> SubscriptionFormat {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{')
         && let Ok(value) = serde_json::from_str::<Value>(trimmed)
-        && value.get("outbounds").is_some()
     {
-        return SubscriptionFormat::SingBox;
+        if value.get("protocol").is_some() && value.get("type").is_none() {
+            return SubscriptionFormat::Xray;
+        }
+        if value.get("outbounds").is_some() {
+            let xray = value
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .is_some_and(|outbounds| {
+                    outbounds.iter().any(|outbound| {
+                        outbound.get("protocol").is_some() && outbound.get("type").is_none()
+                    })
+                });
+            return if xray {
+                SubscriptionFormat::Xray
+            } else {
+                SubscriptionFormat::SingBox
+            };
+        }
     }
     if !yaml_unsafe_shape(trimmed)
         && let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed)
@@ -356,6 +372,7 @@ pub fn parse_subscription(
         SubscriptionFormat::V2ray => parse_v2ray_list(text),
         SubscriptionFormat::Clash => parse_clash(text),
         SubscriptionFormat::SingBox => parse_singbox(text),
+        SubscriptionFormat::Xray => parse_xray(text),
     }
 }
 
@@ -452,6 +469,170 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
         profiles.push(profile);
     }
     Ok(profiles)
+}
+
+const XRAY_WHOLE_KEYS: [&str; 8] = [
+    "inbounds",
+    "routing",
+    "dns",
+    "balancers",
+    "burstObservatory",
+    "observatory",
+    "policy",
+    "stats",
+];
+
+/// An xray document: one that carries entry points, routing, DNS or a balancer runs as one profile
+/// so none of it is dropped; a bare `outbounds` list splits into per-outbound profiles.
+fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| ImportError(format!("xray: {error}")))?;
+    let outbounds: Vec<&Value> = match value.get("outbounds").and_then(Value::as_array) {
+        Some(outbounds) => outbounds.iter().collect(),
+        None if value.get("protocol").is_some() => vec![&value],
+        None => return Err(ImportError("xray: no `outbounds` array".to_owned())),
+    };
+    if XRAY_WHOLE_KEYS.iter().any(|key| value.get(*key).is_some())
+        && let Some(profile) = whole_xray_profile(&value, &outbounds)
+    {
+        return Ok(vec![profile]);
+    }
+    let mut profiles = Vec::new();
+    for outbound in outbounds {
+        let name = outbound
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let Some(protocol) = xray_protocol(&name) else {
+            continue;
+        };
+        let Some((address, port)) = xray_endpoint(protocol, outbound.get("settings")) else {
+            continue;
+        };
+        let mut profile = Profile::new(
+            outbound
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|tag| !tag.is_empty())
+                .unwrap_or(protocol.label())
+                .to_owned(),
+            protocol,
+        );
+        profile.address = address;
+        profile.port = port;
+        profile.raw = Some(outbound.to_string()).filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
+        if profiles.len() >= MAX_PROFILES {
+            return Err(ImportError("xray: too many outbounds".to_owned()));
+        }
+        profiles.push(profile);
+    }
+    if profiles.is_empty() {
+        return Err(ImportError("No usable xray outbounds".to_owned()));
+    }
+    Ok(profiles)
+}
+
+fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
+    let serialized = value.to_string();
+    if serialized.len() > MAX_RAW_PROFILE_BYTES {
+        return None;
+    }
+    for outbound in outbounds {
+        let name = outbound
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let Some(protocol) = xray_protocol(&name) else {
+            continue;
+        };
+        let Some((address, port)) = xray_endpoint(protocol, outbound.get("settings")) else {
+            continue;
+        };
+        let mut profile = Profile::new(
+            outbound
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|tag| !tag.is_empty())
+                .unwrap_or("Imported config")
+                .to_owned(),
+            protocol,
+        );
+        profile.address = address;
+        profile.port = port;
+        profile.raw = Some(serialized);
+        return Some(profile);
+    }
+    None
+}
+
+fn xray_protocol(name: &str) -> Option<Protocol> {
+    match name {
+        "vless" => Some(Protocol::Vless),
+        "vmess" => Some(Protocol::Vmess),
+        "trojan" => Some(Protocol::Trojan),
+        "shadowsocks" => Some(Protocol::Shadowsocks),
+        "wireguard" => Some(Protocol::Wireguard),
+        "socks" => Some(Protocol::Socks),
+        "http" => Some(Protocol::Http),
+        _ => None,
+    }
+}
+
+/// The dial pair: `peers[0]` for WireGuard, xray's simplified `settings.address` for VLESS and VMess
+/// (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
+fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String, u16)> {
+    let settings = settings?;
+    if matches!(protocol, Protocol::Wireguard) {
+        let endpoint = settings
+            .get("peers")
+            .and_then(Value::as_array)?
+            .first()?
+            .get("endpoint")
+            .and_then(Value::as_str)?;
+        return parse_host_port(endpoint);
+    }
+    let vnext = matches!(protocol, Protocol::Vless | Protocol::Vmess);
+    if vnext && let Some(pair) = endpoint_of(settings) {
+        return Some(pair);
+    }
+    let key = if vnext { "vnext" } else { "servers" };
+    endpoint_of(settings.get(key).and_then(Value::as_array)?.first()?)
+}
+
+fn endpoint_of(entry: &Value) -> Option<(String, u16)> {
+    let address = entry
+        .get("address")
+        .and_then(Value::as_str)
+        .filter(|address| !address.is_empty())?;
+    let port = entry
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .or_else(|| {
+            entry
+                .get("port")
+                .and_then(Value::as_str)
+                .and_then(|port| port.parse::<u16>().ok())
+        })
+        .filter(|port| *port != 0)?;
+    Some((address.to_owned(), port))
+}
+
+fn parse_host_port(text: &str) -> Option<(String, u16)> {
+    let text = text.trim();
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        (host, port)
+    } else {
+        text.rsplit_once(':')?
+    };
+    let port = port.parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_owned(), port))
 }
 
 fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
@@ -587,6 +768,58 @@ mod tests {
         let profiles = parse_subscription(json, SubscriptionFormat::SingBox).expect("sing-box");
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].protocol, Protocol::Vless);
+    }
+
+    #[test]
+    fn xray_flat_vless_settings_import() {
+        let json = r#"{"protocol":"vless","tag":"flat","settings":{"address":"edge.example","port":443,"id":"11111111-1111-1111-1111-111111111111"}}"#;
+        assert_eq!(detect_format(json), SubscriptionFormat::Xray);
+        let profiles = parse_subscription(json, SubscriptionFormat::Xray).expect("xray");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].protocol, Protocol::Vless);
+        assert_eq!(profiles[0].address, "edge.example");
+        assert_eq!(profiles[0].port, 443);
+    }
+
+    #[test]
+    fn xray_flat_settings_win_beside_vnext() {
+        let json = r#"{"protocol":"vless","settings":{"address":"edge.example","port":8443,"vnext":[{"address":"other.example","port":443}]}}"#;
+        let profiles = parse_subscription(json, SubscriptionFormat::Xray).expect("xray");
+        assert_eq!(profiles[0].address, "edge.example");
+        assert_eq!(profiles[0].port, 8443);
+    }
+
+    #[test]
+    fn an_xray_document_with_routing_imports_as_one_profile() {
+        let json = r#"{"inbounds":[{"protocol":"mixed","port":10808}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}},{"protocol":"freedom"}],"routing":{"rules":[]},"balancers":[{"tag":"all"}]}"#;
+        assert_eq!(detect_format(json), SubscriptionFormat::Xray);
+        let profiles = parse_subscription(json, SubscriptionFormat::Xray).expect("xray");
+        assert_eq!(profiles.len(), 1);
+        let raw = profiles[0].raw.as_deref().expect("whole config kept");
+        assert!(raw.contains("\"routing\""));
+        assert!(raw.contains("\"balancers\""));
+    }
+
+    #[test]
+    fn a_bare_xray_outbound_list_splits() {
+        let json = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"vnext":[{"address":"a.example","port":443}]}},{"tag":"two","protocol":"vless","settings":{"address":"b.example","port":443}}]}"#;
+        let profiles = parse_subscription(json, SubscriptionFormat::Xray).expect("xray");
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[1].address, "b.example");
+    }
+
+    #[test]
+    fn format_detection_recognises_xray() {
+        assert_eq!(
+            detect_format(r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[]}}]}"#),
+            SubscriptionFormat::Xray
+        );
+        assert_eq!(
+            detect_format(
+                r#"{"outbounds":[{"type":"vless","server":"s.example","server_port":443}]}"#
+            ),
+            SubscriptionFormat::SingBox
+        );
     }
 
     #[test]
