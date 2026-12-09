@@ -1011,14 +1011,7 @@ fn prepare_document(
                             .is_some_and(|inner| inner.contains_key(*key))
                 });
                 if !stated {
-                    match fields.get_mut("settings").and_then(Value::as_object_mut) {
-                        Some(inner) => {
-                            inner.insert("auto_route".to_owned(), Value::Bool(true));
-                        }
-                        None => {
-                            fields.insert("auto_route".to_owned(), Value::Bool(true));
-                        }
-                    }
+                    fields.insert("auto_route".to_owned(), Value::Bool(true));
                 }
             }
         } else {
@@ -2019,7 +2012,7 @@ mod tests {
             .iter()
             .find(|i| i["protocol"] == "tun")
             .expect("tun kept");
-        assert_eq!(tun["settings"]["auto_route"], true);
+        assert_eq!(tun["auto_route"], true);
         assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
         assert!(inbounds.iter().any(|i| i["port"] == 9999));
     }
