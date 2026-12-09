@@ -1837,6 +1837,35 @@ fn v4_refuses_local(v4: std::net::Ipv4Addr) -> bool {
         || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
 }
 
+/// Whether any resolved answer is local; the resolver checks the addresses ureq will dial.
+fn addrs_refuse_local(addrs: &[std::net::SocketAddr]) -> bool {
+    addrs.iter().any(|addr| ip_refuses_local(addr.ip()))
+}
+
+/// Resolves once, refuses a local answer, and hands ureq the checked addresses so it
+/// dials those and cannot re-resolve a rebinding name to the loopback or the LAN.
+#[derive(Debug)]
+struct CheckedResolver;
+
+impl ureq::unversioned::resolver::Resolver for CheckedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let default = ureq::unversioned::resolver::DefaultResolver::default();
+        let addrs = ureq::unversioned::resolver::Resolver::resolve(&default, uri, config, timeout)?;
+        if addrs_refuse_local(&addrs) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the subscription host resolves to a local address",
+            )));
+        }
+        Ok(addrs)
+    }
+}
+
 /// Whether a host names this machine or a private/link-local network: a subscription
 /// fetch must never reach the loopback, the LAN, or a cloud metadata endpoint by URL.
 fn subscription_refuses_local(host: &str) -> bool {
@@ -1907,12 +1936,16 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
             error.replace(url, &url_label(url))
         }
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
-        .build()
-        .into();
+        .build();
+    let agent: ureq::Agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        CheckedResolver,
+    );
     let mut current = subscription.url.clone();
     let mut secure = scheme_of(&current).eq_ignore_ascii_case("https");
     // ureq would follow a public URL onto the loopback or LAN, so each hop is rechecked.
@@ -2062,6 +2095,15 @@ mod tests {
             let host = address(host.0, host.1, host.2, host.3);
             assert!(!subscription_refuses_local(&host), "{host} was refused");
         }
+    }
+
+    #[test]
+    fn a_resolved_local_address_is_refused() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let addr = |a, b, c, d| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), 443);
+        assert!(super::addrs_refuse_local(&[addr(127, 0, 0, 1)]));
+        assert!(super::addrs_refuse_local(&[addr(169, 254, 169, 254)]));
+        assert!(!super::addrs_refuse_local(&[addr(1, 1, 1, 1)]));
     }
 
     #[test]
