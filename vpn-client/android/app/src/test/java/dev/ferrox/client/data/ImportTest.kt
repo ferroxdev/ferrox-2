@@ -231,7 +231,7 @@ class ImportTest {
         val body = """
             {"outbounds":[
               {"tag":"proxy-1","protocol":"vless","settings":{"address":"15nh2leumh6wx2qmbw.og7smln5hx.workers.dev","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}},
-              {"tag":"proxy-2","protocol":"vless","settings":{"address":"104.17.148.22","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}},
+              {"tag":"proxy-2","protocol":"vless","settings":{"address":"192.0.2.22","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}},
               {"tag":"direct","protocol":"freedom","settings":{}}
             ]}
         """.trimIndent()
