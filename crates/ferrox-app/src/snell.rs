@@ -1035,12 +1035,7 @@ impl Profile {
     }
 
     fn mix_fixed_stride(&self, round: u32, padding: &mut [u8], cipher: &mut [u8], n: usize) {
-        let stride = (self.mix_stride + (round % 3) as i64).max(1);
-        if stride == 1 {
-            padding[..n].swap_with_slice(&mut cipher[..n]);
-            return;
-        }
-        let stride = stride as usize;
+        let stride = (self.mix_stride + (round % 3) as i64).max(1) as usize;
         let mut off = (self.mix_offset_base as usize) % stride;
         while off < n {
             std::mem::swap(&mut padding[off], &mut cipher[off]);
@@ -1069,10 +1064,6 @@ impl Profile {
         let mut off = ((self.ns.prf32(L_MIX_OFFSET, seq, round) as u64
             + self.mix_offset_base as u64)
             % stride as u64) as usize;
-        if stride == 1 {
-            padding[..n].swap_with_slice(&mut cipher[..n]);
-            return;
-        }
         while off < n {
             std::mem::swap(&mut padding[off], &mut cipher[off]);
             off += stride as usize;
@@ -5978,42 +5969,6 @@ mod math_order9_cost {
     }
 
     #[inline(never)]
-    fn fixed_new_probe(rounds: usize) -> usize {
-        let profile = profile();
-        let mut padding = vec![0x5au8; 4096];
-        let mut cipher = vec![0xa5u8; 4096];
-        let n = padding.len();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            profile.mix_fixed_stride(
-                0,
-                std::hint::black_box(&mut padding),
-                std::hint::black_box(&mut cipher),
-                n,
-            );
-            total = total.wrapping_add(padding[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn fixed_old_probe(rounds: usize) -> usize {
-        let mut padding = vec![0x5au8; 4096];
-        let mut cipher = vec![0xa5u8; 4096];
-        let n = padding.len();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            old_fixed_stride(
-                std::hint::black_box(&mut padding),
-                std::hint::black_box(&mut cipher),
-                n,
-            );
-            total = total.wrapping_add(padding[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
     fn alternating_new_probe(rounds: usize) -> usize {
         let profile = profile();
         let mut padding = vec![0x5au8; 4096];
@@ -6042,47 +5997,6 @@ mod math_order9_cost {
         for round in 0..rounds {
             old_alternating_block(
                 &profile,
-                round as u32,
-                std::hint::black_box(&mut padding),
-                std::hint::black_box(&mut cipher),
-                n,
-            );
-            total = total.wrapping_add(padding[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn prf_new_probe(rounds: usize) -> usize {
-        let profile = profile();
-        let mut padding = vec![0x5au8; 4096];
-        let mut cipher = vec![0xa5u8; 4096];
-        let n = padding.len();
-        let mut total = 0usize;
-        for round in 0..rounds {
-            profile.mix_prf_stride(
-                round as u32,
-                round as u32,
-                std::hint::black_box(&mut padding),
-                std::hint::black_box(&mut cipher),
-                n,
-            );
-            total = total.wrapping_add(padding[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn prf_old_probe(rounds: usize) -> usize {
-        let profile = profile();
-        let mut padding = vec![0x5au8; 4096];
-        let mut cipher = vec![0xa5u8; 4096];
-        let n = padding.len();
-        let mut total = 0usize;
-        for round in 0..rounds {
-            old_prf_stride(
-                &profile,
-                round as u32,
                 round as u32,
                 std::hint::black_box(&mut padding),
                 std::hint::black_box(&mut cipher),
@@ -6146,9 +6060,7 @@ mod math_order9_cost {
                 assert_eq!(new_cipher, old_cipher);
             }
         }
-        assert_eq!(fixed_new_probe(8), fixed_old_probe(8));
         assert_eq!(alternating_new_probe(8), alternating_old_probe(8));
-        assert_eq!(prf_new_probe(8), prf_old_probe(8));
     }
 }
 

@@ -47388,11 +47388,46 @@ pub(crate) enum Destination {
     Address(SocketAddr),
 }
 
+fn push_decimal(out: &mut String, mut value: u32) {
+    let mut digits = [0u8; 5];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for digit in &digits[index..] {
+        out.push(*digit as char);
+    }
+}
+
 impl Destination {
     pub(crate) fn authority(&self) -> String {
         match self {
             Self::Name(host, port) => ferrox_core::foxy::authority(host, *port),
-            Self::Address(address) => address.to_string(),
+            Self::Address(address) => {
+                let mut out = String::with_capacity(self.authority_len());
+                match address.ip() {
+                    std::net::IpAddr::V4(ip) => {
+                        for (index, octet) in ip.octets().iter().enumerate() {
+                            if index != 0 {
+                                out.push('.');
+                            }
+                            push_decimal(&mut out, u32::from(*octet));
+                        }
+                        out.push(':');
+                        push_decimal(&mut out, u32::from(address.port()));
+                    }
+                    std::net::IpAddr::V6(_) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "[{}]:{}", address.ip(), address.port());
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -101494,5 +101529,61 @@ mod math_order9_global_first_cost {
         let addrs = sample();
         assert_eq!(super::global_first(addrs.clone()), old_global_first(addrs));
         assert_eq!(global_new_probe(32), global_old_probe(32));
+    }
+}
+
+#[cfg(test)]
+mod math_order9_authority_cost {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn old_authority(dest: &Destination) -> String {
+        match dest {
+            Destination::Name(host, port) => ferrox_core::foxy::authority(host, *port),
+            Destination::Address(address) => address.to_string(),
+        }
+    }
+
+    fn sample() -> Destination {
+        Destination::Address(SocketAddr::from(([203, 0, 113, 7], 8443)))
+    }
+
+    #[inline(never)]
+    fn authority_new_probe(rounds: usize) -> usize {
+        let dest = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(&dest).authority().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old_probe(rounds: usize) -> usize {
+        let dest = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_authority(std::hint::black_box(&dest)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_authority_spells_the_address() {
+        for dest in [
+            sample(),
+            Destination::Address(SocketAddr::from(([0, 0, 0, 0], 0))),
+            Destination::Address(SocketAddr::from(([255, 255, 255, 255], 65535))),
+            Destination::Address(
+                "::1"
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| SocketAddr::new(ip, 443))
+                    .unwrap(),
+            ),
+            Destination::Name("example.test".to_owned(), 443),
+        ] {
+            assert_eq!(dest.authority(), old_authority(&dest));
+        }
+        assert_eq!(authority_new_probe(256), authority_old_probe(256));
     }
 }

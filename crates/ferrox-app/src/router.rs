@@ -4228,7 +4228,18 @@ impl SuccinctSet {
 
     fn has_adguard(&self, key: &[u8], node: usize, bit: usize, depth: usize) -> bool {
         let mut failed = std::collections::HashSet::new();
-        self.has_adguard_at(key, 0, node, bit, depth, &mut failed)
+        self.has_adguard_with(key, node, bit, depth, &mut failed)
+    }
+
+    fn has_adguard_with(
+        &self,
+        key: &[u8],
+        node: usize,
+        bit: usize,
+        depth: usize,
+        failed: &mut std::collections::HashSet<(usize, usize, usize, usize)>,
+    ) -> bool {
+        self.has_adguard_at(key, 0, node, bit, depth, failed)
     }
 
     fn has_adguard_at(
@@ -4346,13 +4357,15 @@ impl SuccinctSet {
             working[1..1 + reversed.len()].copy_from_slice(&reversed);
         }
         working[0] = SUFFIX_LABEL;
-        if self.has_adguard(&working[1..1 + domain.len()], 0, 0, 0) {
+        let mut failed = std::collections::HashSet::new();
+        if self.has_adguard_with(&working[1..1 + domain.len()], 0, 0, 0, &mut failed) {
             return true;
         }
         let mut start = 1usize;
         loop {
+            failed.clear();
             working[start - 1] = SUFFIX_LABEL;
-            if self.has_adguard(&working[start - 1..], 0, 0, 0) {
+            if self.has_adguard_with(&working[start - 1..], 0, 0, 0, &mut failed) {
                 return true;
             }
             let Some(dot) = ferrox_core::foxy::octet_in(&working[start..], 0, b'.') else {
