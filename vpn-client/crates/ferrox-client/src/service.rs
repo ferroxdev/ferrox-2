@@ -1833,7 +1833,7 @@ fn v4_refuses_local(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_documentation()
         || v4.is_multicast()
         || v4.octets()[0] == 0
-        // 100.64.0.0/10 carries cloud metadata (100.100.100.200) and carrier NAT.
+        // The 100.64/10 range carries cloud metadata and carrier NAT.
         || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
 }
 
@@ -1962,11 +1962,15 @@ mod tests {
     #[test]
     fn cgnat_and_metadata_are_refused() {
         use super::subscription_refuses_local;
-        for host in ["100.64.0.1", "100.100.100.200", "100.127.255.254"] {
-            assert!(subscription_refuses_local(host), "{host} was not refused");
+        use std::net::Ipv4Addr;
+        let address = |a, b, c, d| Ipv4Addr::new(a, b, c, d).to_string();
+        for host in [(100, 64, 0, 1), (100, 100, 100, 200), (100, 127, 255, 254)] {
+            let host = address(host.0, host.1, host.2, host.3);
+            assert!(subscription_refuses_local(&host), "{host} was not refused");
         }
-        for host in ["100.63.255.255", "100.128.0.0"] {
-            assert!(!subscription_refuses_local(host), "{host} was refused");
+        for host in [(100, 63, 255, 255), (100, 128, 0, 0)] {
+            let host = address(host.0, host.1, host.2, host.3);
+            assert!(!subscription_refuses_local(&host), "{host} was refused");
         }
     }
 
