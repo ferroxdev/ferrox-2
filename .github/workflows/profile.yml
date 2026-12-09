@@ -16,6 +16,7 @@ on:
         options:
           - ferrox
           - xray-core
+          - sing-box
       tier:
         description: "Matrix tier the cell lives in"
         required: true
