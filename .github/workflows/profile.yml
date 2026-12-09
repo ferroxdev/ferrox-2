@@ -139,6 +139,8 @@ jobs:
             base="${data%.sched.data}"
             perf sched latency -i "$data" > "$base.sched-latency.txt" 2>&1 || true
             perf sched timehist -i "$data" > "$base.sched-timehist.txt" 2>&1 || true
+            perf report --stdio --no-children -g none -i "$data" \
+              --sort comm,symbol --percent-limit 0 > "$base.sched-comm.txt" 2>&1 || true
           done
           du -sh profile || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -152,6 +154,10 @@ jobs:
         shell: bash
         run: |
           {
+            for report in profile/*.sched-comm.txt; do
+              echo "## $(basename "$report" .sched-comm.txt) sched events per comm"
+              grep -E 'ferrox-app|ferrox-relay|ferrox-dialer|ferrox-bench|sing-box|xray|aether|sched:' "$report" | head -80 || true
+            done
             for report in profile/*.sched-latency.txt; do
               echo "## $(basename "$report" .sched-latency.txt) perf-sched (client engine comms)"
               grep -E 'Task|ferrox-app|sing-box|xray|aether|ferrox-bench' "$report" | head -60 || true
