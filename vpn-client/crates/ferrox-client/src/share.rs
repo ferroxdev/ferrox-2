@@ -169,7 +169,7 @@ pub fn compose(fields: &LinkFields) -> Result<String, String> {
         if !query.is_empty() {
             query.push('&');
         }
-        query.push_str(&encode(key, &[]));
+        query.push_str(&encode(&key, &[]));
         query.push('=');
         query.push_str(&encode(&value, &[]));
     }
