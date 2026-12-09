@@ -521,6 +521,7 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<Widgets> {
     let (home, home_w) = home_page(state, window);
     stack.add_titled(&home, Some("home"), "Home");
@@ -1189,6 +1190,7 @@ struct DnsWidgets {
     tun_hijack_address: Entry,
 }
 
+#[allow(clippy::too_many_lines)]
 fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets) {
     let page = page_box();
     page.append(&section_title("Resolver"));
