@@ -130,6 +130,7 @@ const TUN_FLOW_CAP: usize = 4096;
 /// The head of a framed datagram: the RSV/FRAG prefix and the widest address (IPv6 plus its port). The payload stays the device's buffer and is handed to the socket by pointer.
 const FRAME_CAP: usize = 3 + 1 + 16 + 2;
 const TCP_PROTO: u8 = 6;
+const UDP_PROTO: u8 = 17;
 const ICMP_PROTO: u8 = 1;
 const ICMPV6_PROTO: u8 = 58;
 /// An ICMP echo request is type 8 (128 over IPv6); its answer flips that to 0 (129) and carries the message back.
@@ -212,7 +213,8 @@ pub(crate) struct Spec {
     auto_route: bool,
     route_address: Vec<(IpAddr, u8)>,
     route_exclude: Vec<(IpAddr, u8)>,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack_v4: Option<Ipv4Addr>,
+    dns_hijack_v6: Option<Ipv6Addr>,
     fd: Option<i32>,
     tap: bool,
     peer: Option<String>,
@@ -256,7 +258,8 @@ impl Spec {
             auto_route: false,
             route_address: Vec::new(),
             route_exclude: Vec::new(),
-            dns_hijack: None,
+            dns_hijack_v4: None,
+            dns_hijack_v6: None,
             fd: None,
             tap: false,
             peer: None,
@@ -316,9 +319,10 @@ impl Spec {
         self.peer.as_deref()
     }
 
-    /// `dns_mode: hijack`: every port-53 query rides this server while its answer keeps the address the device asked.
-    pub(crate) fn with_dns_hijack(mut self, dns: Option<IpAddr>) -> Self {
-        self.dns_hijack = dns;
+    /// The per-family hijack resolvers a dual-stack config names.
+    pub(crate) fn with_dns_hijacks(mut self, v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Self {
+        self.dns_hijack_v4 = v4;
+        self.dns_hijack_v6 = v6;
         self
     }
 
@@ -335,7 +339,17 @@ impl Spec {
     }
 
     pub(crate) fn dns_hijack(&self) -> Option<IpAddr> {
-        self.dns_hijack
+        self.dns_hijack_v4
+            .map(IpAddr::V4)
+            .or_else(|| self.dns_hijack_v6.map(IpAddr::V6))
+    }
+
+    pub(crate) fn dns_hijack_v4(&self) -> Option<Ipv4Addr> {
+        self.dns_hijack_v4
+    }
+
+    pub(crate) fn dns_hijack_v6(&self) -> Option<Ipv6Addr> {
+        self.dns_hijack_v6
     }
 
     pub(crate) fn fd(&self) -> Option<i32> {
@@ -699,10 +713,10 @@ fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Op
     }
 }
 
-/// The flow a quoted packet names, read from the header plus the eight transport bytes an ICMP error carries. The quote is the packet this handler wrote to the device — remote to client — so its source is the flow's destination, its destination the flow's source, and its two ports reversed. The quoted total length is usually larger than what arrived, so this does not ask the full-packet walk to accept it.
-fn quoted_flow(quoted: &[u8]) -> Option<(FlowKey, u32)> {
+/// The endpoints a quoted packet names, read from the header plus the eight transport bytes an ICMP error carries. The quote is the packet this handler wrote to the device — remote to client — so its source is the flow's destination, its destination the flow's source, and its two ports reversed. The quoted total length is usually larger than what arrived, so this does not ask the full-packet walk to accept it.
+fn quoted_endpoints(quoted: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8])> {
     let first = *quoted.first()?;
-    let (protocol, remote, client, transport) = if first >> 4 == 4 {
+    Some(if first >> 4 == 4 {
         let header = usize::from(first & 0x0f) * 4;
         if header < IPV4_HEADER || header > quoted.len() {
             return None;
@@ -730,7 +744,11 @@ fn quoted_flow(quoted: &[u8]) -> Option<(FlowKey, u32)> {
         )
     } else {
         return None;
-    };
+    })
+}
+
+fn quoted_flow(quoted: &[u8]) -> Option<(FlowKey, u32)> {
+    let (protocol, remote, client, transport) = quoted_endpoints(quoted)?;
     if protocol != TCP_PROTO || transport.len() < 8 {
         return None;
     }
@@ -746,6 +764,20 @@ fn quoted_flow(quoted: &[u8]) -> Option<(FlowKey, u32)> {
     ))
 }
 
+/// The datagram leg a quoted UDP packet names, ports read the same way a TCP quote reads them.
+fn quoted_udp_key(quoted: &[u8]) -> Option<UdpKey> {
+    let (protocol, remote, client, transport) = quoted_endpoints(quoted)?;
+    if protocol != UDP_PROTO || transport.len() < 8 {
+        return None;
+    }
+    Some(UdpKey {
+        source: client,
+        source_port: u16::from_be_bytes([transport[2], transport[3]]),
+        destination: remote,
+        destination_port: u16::from_be_bytes([transport[0], transport[1]]),
+    })
+}
+
 /// The flow a v4 or v6 ICMP error quotes, when the quoted segment is TCP this handler carried: type 3 over v4, type 1 and packet-too-big type 2 over v6.
 fn icmp_error_flow(protocol: u8, body: &[u8]) -> Option<(FlowKey, u32)> {
     let quoted = match (protocol, body.first().copied()) {
@@ -753,6 +785,15 @@ fn icmp_error_flow(protocol: u8, body: &[u8]) -> Option<(FlowKey, u32)> {
         _ => return None,
     };
     quoted_flow(quoted)
+}
+
+/// The datagram leg a v4 or v6 ICMP error quotes, when the quoted segment is UDP this handler carried.
+fn icmp_error_udp_key(protocol: u8, body: &[u8]) -> Option<UdpKey> {
+    let quoted = match (protocol, body.first().copied()) {
+        (ICMP_PROTO, Some(3)) | (ICMPV6_PROTO, Some(1 | 2)) => body.get(8..)?,
+        _ => return None,
+    };
+    quoted_udp_key(quoted)
 }
 
 /// The path MTU a packet-too-big message reports: v4 fragmentation-needed (type 3 code 4) or v6 type 2, clamped to the smallest link each version allows.
@@ -2625,7 +2666,8 @@ pub(crate) struct Handler {
     direct_dead: Arc<AtomicBool>,
     udp_idle: std::time::Duration,
     endpoint_independent_nat: bool,
-    dns_hijack: Option<IpAddr>,
+    dns_hijack_v4: Option<Ipv4Addr>,
+    dns_hijack_v6: Option<Ipv6Addr>,
 }
 
 impl Handler {
@@ -2695,15 +2737,19 @@ impl Handler {
             direct_dead: Arc::new(AtomicBool::new(false)),
             udp_idle: spec.udp_idle(),
             endpoint_independent_nat: spec.endpoint_independent_nat(),
-            dns_hijack: spec.dns_hijack(),
+            dns_hijack_v4: spec.dns_hijack_v4(),
+            dns_hijack_v6: spec.dns_hijack_v6(),
         }
     }
 
-    /// `dns_mode: hijack`: a port-53 query rides the configured resolver, and the answer keeps the address the device asked for because only the frame's destination moves.
+    /// `dns_mode: hijack`: a port-53 query rides the configured resolver for its own family, and the answer keeps the address the device asked for because only the frame's destination moves. A family with no configured resolver is not rewritten into the other family's.
     fn hijack(&self, destination: IpAddr, port: u16) -> IpAddr {
-        match self.dns_hijack {
-            Some(dns) if port == 53 => dns,
-            _ => destination,
+        if port != 53 {
+            return destination;
+        }
+        match destination {
+            IpAddr::V4(_) => self.dns_hijack_v4.map_or(destination, IpAddr::V4),
+            IpAddr::V6(_) => self.dns_hijack_v6.map_or(destination, IpAddr::V6),
         }
     }
 
@@ -3070,6 +3116,8 @@ impl Handler {
         }
         let flow = self.flows.table().get(&key).cloned();
         if let Some(flow) = flow {
+            // Any segment from the device proves the client is alive: pure ACKs (and keepalives) count as activity, or a download-only flow is reset after one silent budget.
+            flow.busy.store(true, Relaxed);
             if tcp.flags & FLAG_ACK != 0 {
                 let sent = flow.snd_nxt.load(Relaxed);
                 flow.send
@@ -3696,6 +3744,13 @@ impl Handler {
                 self.close_flow(key, id, None);
             }
         }
+        // A datagram leg named by an error ends here instead of hanging until its idle budget: the next datagram opens a fresh leg. A packet-too-big report alone does not kill a leg no segment size is stored for.
+        if reported_mtu(ip.protocol, body).is_none()
+            && let Some(key) = icmp_error_udp_key(ip.protocol, body)
+            && let Some(leg) = self.legs.table().remove(&key)
+        {
+            leg.stop.store(true, Relaxed);
+        }
         Ok(())
     }
 
@@ -3876,20 +3931,7 @@ fn open_leg(
                     if expected.is_some() {
                         continue;
                     }
-                    let budget = idle.min(std::time::Duration::from_secs(2));
-                    crate::proxy::resolve_bounded_stopping(
-                        &name,
-                        port,
-                        budget,
-                        stop.as_ref(),
-                        |name, port| {
-                            use std::net::ToSocketAddrs as _;
-                            (name, port)
-                                .to_socket_addrs()
-                                .map(std::iter::Iterator::collect)
-                        },
-                    )
-                    .and_then(|addrs| addrs.first().copied())
+                    reply_source_for_name(&name, port, client_len == 16)
                 }
             };
             if expected.is_some_and(|expected| source != Some(expected)) {
@@ -3922,6 +3964,14 @@ fn open_leg(
         workers.add(worker);
     }
     Ok(leg)
+}
+
+/// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
+fn reply_source_for_name(name: &str, port: u16, want_v6: bool) -> Option<SocketAddr> {
+    let (ips, _) = crate::dnsapp::installed()?.lookup(name)?;
+    ips.into_iter()
+        .find(|ip| ip.is_ipv6() == want_v6)
+        .map(|ip| SocketAddr::new(ip, port))
 }
 
 pub(crate) fn refusal_reason(spec: &Spec) -> String {
@@ -5933,8 +5983,60 @@ mod tests {
         assert_eq!(got, expected, "the dial set is the reference's own");
     }
 
-    /// `dns_mode: hijack` on TCP: the lane dials the resolver, while the answer leaves the device
-    /// with the address the flow asked for as its source.
+    /// A name-carrying UDP reply source comes from the configured resolver in the leg's family, never the host system resolver.
+    #[test]
+    fn a_name_reply_source_comes_from_the_configured_resolver() {
+        if !crate::conn::in_a_quiet_process(
+            "tun::tests::a_name_reply_source_comes_from_the_configured_resolver",
+        ) {
+            return;
+        }
+        let root = crate::json::parse(
+            r#"{"dns":{"servers":["udp://127.0.0.1:1"],"hosts":{"reply-source.test":["192.0.2.9","2001:db8::9"]}}}"#,
+        )
+        .expect("parses");
+        crate::dnsapp::install(&root).expect("installs");
+        assert_eq!(
+            reply_source_for_name("reply-source.test", 53, false),
+            Some("192.0.2.9:53".parse::<SocketAddr>().expect("addr"))
+        );
+        assert_eq!(
+            reply_source_for_name("reply-source.test", 53, true),
+            Some("[2001:db8::9]:53".parse::<SocketAddr>().expect("addr"))
+        );
+    }
+
+    #[test]
+    fn a_hijack_only_rewrites_the_family_it_configured() {
+        let (a, _peer) = peer_with_deadline().unwrap();
+        let spec =
+            Spec::new(None, None).with_dns_hijacks(Some(Ipv4Addr::new(203, 0, 113, 53)), None);
+        let handler = Handler::on(
+            Device::from_handle(a, DEFAULT_MTU),
+            Arc::new(|_conn, _lane, _dest, _target| Ok(())),
+            no_associate(),
+            None,
+            None,
+            Flows::default(),
+            Legs::default(),
+            &spec,
+        );
+        let v4 = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53));
+        assert_eq!(
+            handler.hijack(v4, 53),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            "a v4 query rides the v4 resolver"
+        );
+        assert_eq!(
+            handler.hijack(v6, 53),
+            v6,
+            "a v6 query is not rewritten into the v4 resolver"
+        );
+        assert_eq!(handler.hijack(v4, 5353), v4, "only port 53 is hijacked");
+    }
+
+    /// `dns_mode: hijack` on TCP: the lane dials the resolver, while the answer leaves the device with the address the flow asked for as its source.
     #[cfg(unix)]
     #[test]
     fn a_hijacked_tcp_flow_dials_the_resolver_and_answers_from_the_asked_address() {
@@ -5949,7 +6051,7 @@ mod tests {
             DialOutcome::Direct(Connection::from(upstream.try_clone().unwrap()))
         });
         let spec =
-            Spec::new(None, None).with_dns_hijack(Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))));
+            Spec::new(None, None).with_dns_hijacks(Some(Ipv4Addr::new(203, 0, 113, 53)), None);
         let mut handler = Handler::on(
             Device::from_handle(a, DEFAULT_MTU),
             Arc::new(|_conn, _lane, _dest, _target| Ok(())),
@@ -6542,7 +6644,7 @@ mod tests {
         let frames: Frames = Arc::new(std::sync::Mutex::new(Vec::new()));
         let relay: Relay = Arc::new(|_conn, _lane, _dest, _target| Ok(()));
         let spec =
-            Spec::new(None, None).with_dns_hijack(Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))));
+            Spec::new(None, None).with_dns_hijacks(Some(Ipv4Addr::new(203, 0, 113, 53)), None);
         let mut handler = Handler::on(
             Device::from_handle(a, DEFAULT_MTU),
             relay,
@@ -6586,7 +6688,7 @@ mod tests {
         let relay: Relay = Arc::new(|_conn, _lane, _dest, _target| Ok(()));
         let spec = Spec::new(None, None)
             .with_endpoint_independent_nat(true)
-            .with_dns_hijack(Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))));
+            .with_dns_hijacks(Some(Ipv4Addr::new(203, 0, 113, 53)), None);
         let mut handler = Handler::on(
             Device::from_handle(a, DEFAULT_MTU),
             relay,
@@ -7393,6 +7495,89 @@ mod tests {
         }
     }
 
+    /// Pure acknowledgements are activity: a flow whose client keeps acknowledging (keepalives, a trickle download) survives past one idle budget in silence from the peer.
+    #[cfg(unix)]
+    #[test]
+    fn ack_only_traffic_keeps_a_tun_flow_alive() {
+        let idle = std::time::Duration::from_secs(2);
+        budgets::apply(&crate::config::Budgets {
+            udp_idle: Some(idle),
+            ..Default::default()
+        });
+        let (a, mut peer) = peer_with_deadline().unwrap();
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel::<()>();
+        let relay: Relay = Arc::new(move |mut conn: Connection, _lane, _dest, _target| {
+            let mut sink = Vec::new();
+            let _ = conn.read_to_end(&mut sink);
+            let _ = gone_tx.send(());
+            Ok(())
+        });
+        let mut handler = Handler::new(Device::from_handle(a, DEFAULT_MTU), relay, no_associate());
+        let mut buf = vec![0u8; DEFAULT_MTU + 64];
+        let client = (SCRIPT_CLIENT, 51600);
+        let endpoint = ([203, 0, 113, 10], 443);
+        peer.write_all(&build_tcp_packet(
+            client,
+            endpoint,
+            9000,
+            0,
+            FLAG_SYN,
+            65535,
+            &[],
+        ))
+        .unwrap();
+        let n = handler.device.read_packet(&mut buf).unwrap();
+        handler.dispatch(&buf[..n]).unwrap();
+        let syn_ack = next_syn_ack(&mut peer);
+        let ack_packet = build_tcp_packet(
+            client,
+            endpoint,
+            9001,
+            syn_ack.seq.wrapping_add(1),
+            FLAG_ACK,
+            65535,
+            &[],
+        );
+        peer.write_all(&ack_packet).unwrap();
+        let n = handler.device.read_packet(&mut buf).unwrap();
+        handler.dispatch(&buf[..n]).unwrap();
+        // Keep ACKing for longer than one budget from a dedicated thread; the flow must not be reaped while ACKs arrive.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acker = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; DEFAULT_MTU + 64];
+                while !stop.load(Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if peer.write_all(&ack_packet).is_err() {
+                        break;
+                    }
+                    let Ok(n) = handler.device.read_packet(&mut buf) else {
+                        break;
+                    };
+                    let _ = handler.dispatch(&buf[..n]);
+                }
+            })
+        };
+        std::thread::sleep(idle + std::time::Duration::from_millis(500));
+        let reaped = gone_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok();
+        stop.store(true, Relaxed);
+        let _ = acker.join();
+        let back = if reaped {
+            Ok(())
+        } else {
+            gone_rx.recv_timeout(idle + std::time::Duration::from_secs(10))
+        };
+        budgets::clear();
+        assert!(
+            !reaped,
+            "ACK-only traffic kept the flow alive past one idle budget"
+        );
+        assert!(back.is_ok(), "silence after the ACKs still reaps the flow");
+    }
+
     /// Silence past the idle budget is death, not a leak: a flow that stops speaking on both sides hands its relay leg back at the budget, and its entry goes at the next dial.
     #[cfg(unix)]
     #[test]
@@ -7650,6 +7835,57 @@ mod tests {
             .expect("the flow")
             .server_isn;
         assert_eq!(syn_ack.seq, expected, "the server sequence is its own");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_icmp_error_quoting_a_udp_leg_ends_it() {
+        let (a, _peer) = unix_socketpair().unwrap();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let mut quoted = vec![0u8; IPV4_HEADER + 8];
+        quoted[0] = 0x45;
+        quoted[9] = UDP_PROTO;
+        quoted[12..16].copy_from_slice(&[203, 0, 113, 7]);
+        quoted[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        quoted[20..22].copy_from_slice(&443u16.to_be_bytes());
+        quoted[22..24].copy_from_slice(&5555u16.to_be_bytes());
+        quoted[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let mut body = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&quoted);
+        let key = icmp_error_udp_key(ICMP_PROTO, &body).expect("the quote names a leg");
+        assert_eq!(key.source_port, 5555);
+        assert_eq!(key.destination_port, 443);
+        let stop = Arc::new(AtomicBool::new(false));
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        handler.legs.table().insert(
+            key,
+            Leg {
+                id: 7,
+                socket,
+                stop: Arc::clone(&stop),
+                heard: Arc::new(Mutex::new(Instant::now())),
+                relay: None,
+                association: None,
+            },
+        );
+        let len = IPV4_HEADER + body.len();
+        let mut packet = vec![0u8; len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = ICMP_PROTO;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        packet[IPV4_HEADER..].copy_from_slice(&body);
+        let sum = ipv4_checksum(&packet[..IPV4_HEADER]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        handler.dispatch(&packet).expect("the report dispatches");
+        assert!(
+            !handler.legs.table().contains_key(&key),
+            "the quoted leg leaves the table at once"
+        );
+        assert!(stop.load(Relaxed), "the quoted leg's reader is stopped");
     }
 
     #[cfg(unix)]

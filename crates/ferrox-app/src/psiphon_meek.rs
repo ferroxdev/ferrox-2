@@ -86,6 +86,8 @@ fn padding_cipher(
 struct PaddingSender {
     cipher: PaddingCipher,
     config: PaddingConfig,
+    /// The largest request body this connection may send; an empty poll's padding never exceeds it.
+    limit: usize,
     padded: Vec<u8>,
 }
 
@@ -95,10 +97,12 @@ impl PaddingSender {
         cookie: &str,
         direction: &[u8],
         config: PaddingConfig,
+        limit: usize,
     ) -> Result<Self, String> {
         Ok(Self {
             cipher: padding_cipher(obfuscated_key, cookie, direction)?,
             config,
+            limit,
             padded: Vec::new(),
         })
     }
@@ -107,12 +111,13 @@ impl PaddingSender {
     fn padded(&mut self, body: &[u8]) -> Result<&[u8], String> {
         self.padded.clear();
         if body.is_empty() {
-            if coin_probability(self.config.omit) {
+            if coin_probability(self.config.omit) || self.limit <= 3 {
                 return Ok(&self.padded);
             }
-            let span = self.config.max - self.config.min + 1;
-            let size = self.config.min
-                + usize::try_from(random_below(u64::try_from(span).unwrap_or(1))).unwrap_or(0);
+            let span = self.config.max.saturating_sub(self.config.min) + 1;
+            let size = (self.config.min
+                + usize::try_from(random_below(u64::try_from(span).unwrap_or(1))).unwrap_or(0))
+            .min(self.limit - 3);
             let mut header = [1u8, (size >> 8) as u8, size as u8];
             self.cipher.apply_keystream(&mut header);
             self.padded.extend_from_slice(&header);
@@ -134,18 +139,116 @@ impl PaddingSender {
     }
 }
 
+/// Where a streaming strip sits between padding frames.
+#[derive(Clone, Copy)]
+enum PadState {
+    Prefix,
+    Size { filled: u8 },
+    Skip { remaining: usize },
+    Payload,
+}
+
 /// Strip padding from the start of a response body, advancing the response cipher.
 struct PaddingReceiver {
     cipher: PaddingCipher,
+    state: PadState,
+    size_buf: [u8; 2],
+    failed: Option<String>,
 }
 
 impl PaddingReceiver {
     fn new(obfuscated_key: &str, cookie: &str, direction: &[u8]) -> Result<Self, String> {
         Ok(Self {
             cipher: padding_cipher(obfuscated_key, cookie, direction)?,
+            state: PadState::Prefix,
+            size_buf: [0; 2],
+            failed: None,
         })
     }
 
+    fn poison(&mut self, error: String) -> String {
+        self.failed = Some(error.clone());
+        error
+    }
+
+    /// Feed one wire chunk, writing payload bytes to `sink` as they arrive: padding frames are consumed incrementally, so a response is never buffered whole to be stripped. Cipher advancement matches `strip` byte for byte, whatever the chunk boundaries.
+    fn feed<W: Write + ?Sized>(&mut self, mut chunk: &[u8], sink: &mut W) -> Result<(), String> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        while !chunk.is_empty() {
+            match self.state {
+                PadState::Prefix => {
+                    let mut prefix = [chunk[0]];
+                    self.cipher.apply_keystream(&mut prefix);
+                    chunk = &chunk[1..];
+                    match prefix[0] {
+                        0 => self.state = PadState::Payload,
+                        1 => self.state = PadState::Size { filled: 0 },
+                        _ => {
+                            return Err(
+                                self.poison("psiphon meek padding: unknown prefix".to_owned())
+                            );
+                        }
+                    }
+                }
+                PadState::Size { filled } => {
+                    let take = (2 - usize::from(filled)).min(chunk.len());
+                    self.size_buf[usize::from(filled)..usize::from(filled) + take]
+                        .copy_from_slice(&chunk[..take]);
+                    chunk = &chunk[take..];
+                    let filled = filled + take as u8;
+                    if filled < 2 {
+                        self.state = PadState::Size { filled };
+                    } else {
+                        let mut size = self.size_buf;
+                        self.cipher.apply_keystream(&mut size);
+                        let size = usize::from(u16::from_be_bytes(size));
+                        self.state = if size == 0 {
+                            PadState::Prefix
+                        } else {
+                            PadState::Skip { remaining: size }
+                        };
+                    }
+                }
+                PadState::Skip { remaining } => {
+                    let take = remaining.min(chunk.len());
+                    chunk = &chunk[take..];
+                    self.state = if take == remaining {
+                        PadState::Prefix
+                    } else {
+                        PadState::Skip {
+                            remaining: remaining - take,
+                        }
+                    };
+                }
+                PadState::Payload => {
+                    sink.write_all(chunk)
+                        .map_err(|error| format!("psiphon meek write: {error}"))?;
+                    chunk = &[];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// End-of-body check: a body may end at a frame boundary (or never start: an omitted poll), never mid-frame.
+    fn finish(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        match self.state {
+            PadState::Prefix | PadState::Payload => Ok(()),
+            PadState::Size { .. } => {
+                Err(self.poison("psiphon meek padding: truncated size".to_owned()))
+            }
+            PadState::Skip { .. } => {
+                Err(self.poison("psiphon meek padding: truncated padding".to_owned()))
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn strip<'a>(&mut self, body: &'a [u8]) -> Result<&'a [u8], String> {
         let mut at = 0;
         loop {
@@ -172,6 +275,54 @@ impl PaddingReceiver {
                 }
                 _ => return Err("psiphon meek padding: unknown prefix".to_owned()),
             }
+        }
+    }
+}
+
+/// A `Write` that strips padding frames from wire chunks into the real sink, keeping the protocol error for the caller (the body readers collapse sink errors to a generic stream failure).
+struct StripWriter<'a, W: Write + ?Sized> {
+    receiver: &'a mut PaddingReceiver,
+    sink: &'a mut W,
+    error: Option<String>,
+}
+
+impl<W: Write + ?Sized> Write for StripWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.receiver.feed(buf, self.sink) {
+            Ok(()) => Ok(buf.len()),
+            Err(error) => {
+                self.error = Some(error);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "psiphon meek padding",
+                ))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+/// The response sink for one round trip: raw, or stripping padding frames into the raw sink.
+enum BodySink<'a, W: Write + ?Sized> {
+    Raw(&'a mut W),
+    Strip(StripWriter<'a, W>),
+}
+
+impl<W: Write + ?Sized> Write for BodySink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(sink) => sink.write(buf),
+            Self::Strip(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Raw(sink) => sink.flush(),
+            Self::Strip(writer) => writer.flush(),
         }
     }
 }
@@ -1073,6 +1224,7 @@ impl MeekHttp {
                     value,
                     b"meek-payload-padding-requests",
                     config,
+                    chosen.request_limit,
                 )?),
                 Some(PaddingReceiver::new(
                     &meek.obfuscated_key,
@@ -1195,6 +1347,7 @@ impl MeekHttp {
                     value,
                     b"meek-payload-padding-requests",
                     config,
+                    chosen.request_limit,
                 )?),
                 Some(PaddingReceiver::new(
                     &meek.obfuscated_key,
@@ -1688,26 +1841,41 @@ impl MeekHttp {
                 .iter()
                 .map(|(name, value)| (name.as_str(), *value))
                 .collect();
-            let reply = h3.round_trip(
+            let mut body_sink = match self.response_padding.as_mut() {
+                Some(receiver) => BodySink::Strip(StripWriter {
+                    receiver,
+                    sink: &mut *sink,
+                    error: None,
+                }),
+                None => BodySink::Raw(sink),
+            };
+            let reply = h3.round_trip_to(
                 host,
                 self.path,
                 &lowered_refs,
                 body,
                 timeout,
                 h3_read_chunk(self.limit_buffer_sizes),
-            )?;
-            if reply.status != 200 {
-                self.absorb_cookie(&reply.headers);
-                return Err(MeekFailure::rejected_with(reply.status, &reply.headers));
+                &mut body_sink,
+                max_body.min(16 * 1024 * 1024),
+            );
+            if let BodySink::Strip(writer) = &mut body_sink
+                && let Some(error) = writer.error.take()
+            {
+                return Err(error.into());
             }
-            self.absorb_cookie(&reply.headers);
-            let body = reply.body;
-            let body = match self.response_padding.as_mut() {
-                Some(receiver) => receiver.strip(&body)?,
-                None => body.as_slice(),
-            };
-            sink.write_all(body)
-                .map_err(|error| format!("psiphon meek write: {error}"))?;
+            let (status, reply_headers) = reply?;
+            if status != 200 {
+                drop(body_sink);
+                self.absorb_cookie(&reply_headers);
+                return Err(MeekFailure::rejected_with(status, &reply_headers));
+            }
+            if let BodySink::Strip(writer) = &mut body_sink {
+                writer.receiver.finish()?;
+            }
+            drop(body_sink);
+            // Absorb after the strip: this response was padded under the cookie the request presented.
+            self.absorb_cookie(&reply_headers);
             return Ok(());
         }
         let mut head: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Owned(
@@ -1742,16 +1910,24 @@ impl MeekHttp {
             }
             connection_close = crate::foxy_account::connection_closes(&reply.headers);
             if let Some(receiver) = self.response_padding.as_mut() {
-                let body = crate::foxy_account::read_body(
+                // Streamed, never buffered whole: the wire cap counts chunked wire bytes inside `read_body_to` exactly as the buffered read counted them, and the strip consumes padding frames as chunks arrive.
+                let mut strip = StripWriter {
+                    receiver,
+                    sink,
+                    error: None,
+                };
+                let streamed = crate::foxy_account::read_body_to(
                     &mut reader,
                     &reply.headers,
                     chunk,
                     max_body.min(8 * 1024 * 1024),
-                )
-                .map_err(|_| "psiphon meek response".to_owned())?;
-                let body = receiver.strip(&body)?;
-                sink.write_all(body)
-                    .map_err(|error| format!("psiphon meek write: {error}"))?;
+                    &mut strip,
+                );
+                if let Some(error) = strip.error.take() {
+                    return Err(error.into());
+                }
+                streamed.map_err(|_| "psiphon meek response".to_owned())?;
+                strip.receiver.finish()?;
             } else {
                 crate::foxy_account::read_body_to(
                     &mut reader,
@@ -1775,6 +1951,7 @@ impl MeekHttp {
         let Some((cookie_name, cookie_value)) = self.cookie.as_mut() else {
             return;
         };
+        let before = cookie_value.clone();
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("set-cookie") {
                 continue;
@@ -1791,6 +1968,33 @@ impl MeekHttp {
             header.push_str(cookie_name);
             header.push('=');
             header.push_str(cookie_value);
+        }
+        // A renewed cookie re-keys both padding streams: the server derives them from the cookie it issued, so the old ciphers would desync every later frame.
+        if *cookie_value != before
+            && let Some(config) = self.profile.payload_padding
+        {
+            let renewed = cookie_value.clone();
+            let limit = self.profile.request_limit;
+            if self.request_padding.is_some()
+                && let Ok(sender) = PaddingSender::new(
+                    &self.meek.obfuscated_key,
+                    &renewed,
+                    b"meek-payload-padding-requests",
+                    config,
+                    limit,
+                )
+            {
+                self.request_padding = Some(sender);
+            }
+            if self.response_padding.is_some()
+                && let Ok(receiver) = PaddingReceiver::new(
+                    &self.meek.obfuscated_key,
+                    &renewed,
+                    b"meek-payload-padding-responses",
+                )
+            {
+                self.response_padding = Some(receiver);
+            }
         }
     }
 }
@@ -2346,6 +2550,82 @@ mod tests {
         assert_eq!(http.cookie_header, Some(format!("{name}=renewed")));
     }
 
+    /// A renewed cookie re-keys the padding streams, so the next request pads under the cookie it presents.
+    #[test]
+    fn a_renewed_cookie_rekeys_the_padding_streams() {
+        let mut meek = entry();
+        {
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.meek_payload_padding = 1.0;
+            shape.meek_payload_padding_min = 8;
+            shape.meek_payload_padding_max = 16;
+            shape.meek_payload_padding_omit = 0.0;
+        }
+        let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
+        assert!(http.request_padding.is_some(), "padding selected");
+        let (name, _) = http.cookie.clone().expect("cookie");
+        http.absorb_cookie(&[("Set-Cookie".to_owned(), format!("{name}=renewed"))]);
+        let config = http.profile.payload_padding.expect("config");
+        let limit = http.profile.request_limit;
+        let mut expected_sender = PaddingSender::new(
+            &http.meek.obfuscated_key,
+            "renewed",
+            b"meek-payload-padding-requests",
+            config,
+            limit,
+        )
+        .expect("sender");
+        let got = http
+            .request_padding
+            .as_mut()
+            .expect("sender survives")
+            .padded(b"payload")
+            .expect("pads")
+            .to_vec();
+        assert_eq!(got, expected_sender.padded(b"payload").expect("pads"));
+        let mut fresh_sender = PaddingSender::new(
+            &http.meek.obfuscated_key,
+            "renewed",
+            b"meek-payload-padding-responses",
+            config,
+            limit,
+        )
+        .expect("sender");
+        let wire = fresh_sender.padded(b"answer").expect("pads").to_vec();
+        let stripped = http
+            .response_padding
+            .as_mut()
+            .expect("receiver survives")
+            .strip(&wire)
+            .expect("strips")
+            .to_vec();
+        assert_eq!(stripped, b"answer");
+    }
+
+    /// An empty poll's padding never exceeds the connection's request limit, whatever the shaping range drew.
+    #[test]
+    fn an_empty_poll_pad_never_exceeds_the_request_limit() {
+        let config = PaddingConfig {
+            omit: 0.0,
+            min: 8,
+            max: 60_000,
+        };
+        let mut sender =
+            PaddingSender::new("key", "cookie", b"requests", config, 1024).expect("sender");
+        for _ in 0..16 {
+            let padded = sender.padded(&[]).expect("pads");
+            assert!(
+                padded.len() <= 1024,
+                "the poll pad fits the request limit: {}",
+                padded.len()
+            );
+            assert!(
+                padded.is_empty() || padded.len() >= 3 + 8,
+                "a sent poll carries a whole padding frame"
+            );
+        }
+    }
+
     /// A cookie carries the seed and the encrypted endpoint payload.
     #[test]
     fn a_cookie_carries_a_seed_then_an_encrypted_payload() {
@@ -2568,7 +2848,7 @@ mod tests {
             max: 16,
         };
         (
-            PaddingSender::new("key", "cookie", b"requests", config).expect("sender"),
+            PaddingSender::new("key", "cookie", b"requests", config, usize::MAX).expect("sender"),
             PaddingReceiver::new("key", "cookie", b"requests").expect("receiver"),
         )
     }
@@ -2614,6 +2894,92 @@ mod tests {
         let body = receiver.strip(&frames).expect("strips");
         assert_eq!(body, [0x42, 0x43]);
         assert_eq!(body.as_ptr(), frames[frames.len() - body.len()..].as_ptr());
+    }
+
+    /// The streaming strip agrees with the whole-buffer strip at every chunk boundary, including frames split mid-header.
+    #[test]
+    fn a_streaming_strip_matches_the_whole_buffer_strip_at_every_split() {
+        let (mut sender, _) = padding_pair(0.0);
+        let mut wire = sender.pad(&[]).expect("pads");
+        wire.extend(sender.pad(&[]).expect("pads"));
+        wire.extend(sender.pad(&[0x42, 0x43]).expect("pads"));
+        for split in 0..=wire.len() {
+            let (_, mut receiver) = padding_pair(0.0);
+            let mut sink = Vec::new();
+            receiver
+                .feed(&wire[..split], &mut sink)
+                .expect("first chunk");
+            receiver
+                .feed(&wire[split..], &mut sink)
+                .expect("second chunk");
+            receiver.finish().expect("whole frames");
+            assert_eq!(sink, [0x42, 0x43], "split at {split}");
+        }
+        let (_, mut receiver) = padding_pair(0.0);
+        let mut sink = Vec::new();
+        for byte in &wire {
+            receiver
+                .feed(std::slice::from_ref(byte), &mut sink)
+                .expect("one byte");
+        }
+        receiver.finish().expect("whole frames");
+        assert_eq!(sink, [0x42, 0x43], "byte at a time");
+    }
+
+    /// A body cut mid-frame is an error at the end, with nothing written for the incomplete frame.
+    #[test]
+    fn a_streaming_strip_refuses_truncated_frames() {
+        let (mut sender, _) = padding_pair(0.0);
+        let frame = sender.pad(&[]).expect("pads");
+        let (_, mut receiver) = padding_pair(0.0);
+        let mut sink = Vec::new();
+        receiver
+            .feed(&frame[..2], &mut sink)
+            .expect("prefix and one size byte");
+        assert_eq!(
+            receiver.finish(),
+            Err("psiphon meek padding: truncated size".to_owned())
+        );
+        assert_eq!(sink.len(), 0);
+
+        let (_, mut receiver) = padding_pair(0.0);
+        let mut sink = Vec::new();
+        receiver
+            .feed(&frame[..frame.len() - 1], &mut sink)
+            .expect("all but one pad byte");
+        assert_eq!(
+            receiver.finish(),
+            Err("psiphon meek padding: truncated padding".to_owned())
+        );
+        assert_eq!(sink.len(), 0);
+    }
+
+    /// An unknown prefix poisons the receiver: later feeds fail the same way instead of emitting garbage from a desynced stream.
+    #[test]
+    fn a_streaming_strip_poisons_on_an_unknown_prefix() {
+        let (_, mut receiver) = padding_pair(0.0);
+        let mut bogus = [2u8];
+        receiver.cipher.apply_keystream(&mut bogus);
+        let mut sink = Vec::new();
+        assert_eq!(
+            receiver.feed(&bogus, &mut sink),
+            Err("psiphon meek padding: unknown prefix".to_owned())
+        );
+        assert_eq!(
+            receiver.feed(&[0], &mut sink),
+            Err("psiphon meek padding: unknown prefix".to_owned())
+        );
+        assert_eq!(sink.len(), 0);
+    }
+
+    /// An omitted poll (no wire bytes at all) finishes clean with no payload, exactly as the whole-buffer strip reads an empty body.
+    #[test]
+    fn a_streaming_strip_accepts_an_omitted_body() {
+        let (_, mut receiver) = padding_pair(0.0);
+        let mut sink = Vec::new();
+        receiver.feed(&[], &mut sink).expect("no chunks");
+        receiver.finish().expect("clean finish");
+        assert_eq!(sink.len(), 0);
     }
 
     /// The cookie signals payload padding only when the profile selected it.
@@ -2769,6 +3135,7 @@ mod pad_cost {
                 min: 8,
                 max: 32,
             },
+            usize::MAX,
         )
         .expect("sender")
     }

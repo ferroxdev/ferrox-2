@@ -88,11 +88,13 @@ impl CallHooks {
                         (Vec::new(), 0, Some("empty response".to_owned()))
                     }
                     crate::dnsapp::Lookup::Skipped | crate::dnsapp::Lookup::Failed => {
-                        let (mut addrs, ttl) = crate::router::resolve_ips_system(host, 0, v4, v6);
-                        addrs.retain(|address| {
-                            (v4 && address.is_ipv4()) || (v6 && address.is_ipv6())
-                        });
-                        (addrs, ttl, None)
+                        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+                            && ((v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                        {
+                            (vec![ip], 0, None)
+                        } else {
+                            (Vec::new(), 0, None)
+                        }
                     }
                 };
             }

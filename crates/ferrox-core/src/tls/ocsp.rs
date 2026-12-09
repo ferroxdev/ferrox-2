@@ -7,7 +7,6 @@
 //! off, which is what xray's ticker does when its fetch errors.
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
 use std::time::Duration;
 
 /// How long one read or write may take before the listener serves without a staple.
@@ -221,8 +220,9 @@ fn http(url: &str, method: &str, body: Option<&[u8]>) -> Option<Vec<u8>> {
         Some((name, port)) => (name, port.parse::<u16>().ok()?),
         None => (host, 80),
     };
-    // The dial resolves the way `reality`'s splice does: one path, whatever the host names.
-    let mut stream = TcpStream::connect((host, port)).ok()?;
+    // The dial resolves the way `reality`'s splice does: one bounded path, whatever the host names. Timeouts are set after a timed connect, never as a substitute for one.
+    let dest = format!("{host}:{port}");
+    let mut stream = super::reality::connect_bounded(&dest, FETCH_TIMEOUT)?;
     stream.set_read_timeout(Some(FETCH_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(FETCH_TIMEOUT)).ok()?;
     let mut request = Vec::new();

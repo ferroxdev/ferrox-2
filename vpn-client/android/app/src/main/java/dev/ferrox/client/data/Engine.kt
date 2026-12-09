@@ -64,7 +64,7 @@ class Engine(
 
     private external fun nativeIsRunning(pid: Int): Boolean
 
-    private external fun nativeRunCommand(argv: Array<String>, envPairs: Array<String>): String?
+    private external fun nativeRunCommand(argv: Array<String>, envPairs: Array<String>, timeoutMs: Int): String?
 
     private fun processPid(process: Process): Int =
         runCatching {
@@ -388,6 +388,7 @@ class Engine(
                     val out = nativeRunCommand(
                         arrayOf(binary.absolutePath) + args.toTypedArray(),
                         envPairs,
+                        timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt(),
                     )
                     if (out != null) return out
                     onLog("engine command via spawn returned nothing; falling back")

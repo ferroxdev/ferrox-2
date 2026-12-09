@@ -685,6 +685,7 @@ impl Config {
 
     /// Cache a handshake steering IP for a fronting provider, keeping an entry
     /// already in use active across a replacement.
+    #[allow(clippy::duration_suboptimal_units)]
     pub(crate) fn remember_steering(&self, provider: &str, address: IpAddr) {
         if provider.is_empty() {
             return;
@@ -708,7 +709,10 @@ impl Config {
         let active = cache
             .get(provider)
             .is_some_and(|entry| entry.active && entry.expires.is_none_or(|expires| expires > now));
-        let ttl = self.steering_ttl.max(Duration::from_secs(1));
+        let ttl = self
+            .steering_ttl
+            .max(Duration::from_secs(1))
+            .min(Duration::from_secs(30 * 24 * 60 * 60));
         cache.insert(
             provider.to_owned(),
             SteeringEntry {
@@ -2498,11 +2502,21 @@ mod tests {
     }
 
     #[test]
-    /// A TTL `Instant` cannot represent leaves the entry live instead of panicking.
-    fn an_unrepresentable_steering_ttl_never_expires() {
+    #[allow(clippy::duration_suboptimal_units)]
+    /// A TTL `Instant` cannot represent is clamped, so the entry still expires instead of living forever.
+    fn an_unrepresentable_steering_ttl_still_expires() {
         let mut config = Config::from_servers(&[]);
         config.steering_ttl = std::time::Duration::from_secs(u64::MAX);
         config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        {
+            let cache = config.steering.lock().expect("steering");
+            let entry = cache.get("provider").expect("entry");
+            let expires = entry.expires.expect("a clamped expiry, not permanent");
+            assert!(
+                expires <= Instant::now() + std::time::Duration::from_secs(31 * 24 * 60 * 60),
+                "the expiry is capped"
+            );
+        }
         assert_eq!(
             config.steering_get("provider"),
             Some("192.0.2.10".parse().expect("address"))

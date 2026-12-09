@@ -753,13 +753,16 @@ impl Resolver {
         resolved
     }
 
+    #[allow(clippy::too_many_lines)]
     fn bootstrap_resolve_uncached(name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut ttl = u32::MAX;
         for (host, dns_name) in BOOTSTRAP_RESOLVERS {
             for family in [Family::A, Family::Aaaa] {
                 let qname = fqdn(name);
-                let Some(query) = build_query(0, qname.as_bytes(), family.qtype(), None) else {
+                let query_id = random_u16().filter(|id| *id != 0).unwrap_or(1);
+                let Some(query) = build_query(query_id, qname.as_bytes(), family.qtype(), None)
+                else {
                     continue;
                 };
                 let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
@@ -815,7 +818,7 @@ impl Resolver {
                         continue;
                     };
                     let Some((found, found_ttl)) =
-                        Self::bootstrap_records(&response, qname.as_bytes(), family)
+                        Self::bootstrap_records(&response, qname.as_bytes(), family, query_id)
                     else {
                         continue;
                     };
@@ -867,6 +870,7 @@ impl Resolver {
         response: &[u8],
         qname: &[u8],
         family: Family,
+        query_id: u16,
     ) -> Option<(Vec<IpAddr>, u32)> {
         if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
             return None;
@@ -875,7 +879,7 @@ impl Resolver {
             return None;
         }
         let answer = parse_answer(response)?;
-        if answer.id != 0 || answer.rcode != 0 {
+        if answer.id != query_id || answer.rcode != 0 {
             return None;
         }
         let reachable = ferrox_core::dns::reachable_owners(response, qname)?;
@@ -2842,16 +2846,21 @@ mod resolver_tests {
 
     #[test]
     fn bootstrap_records_accept_a_matching_answer() {
-        let query = build_query(0, b"example.com.", 1, None).expect("query");
+        let query = build_query(0xBEEF, b"example.com.", 1, None).expect("query");
         let question = parse_query(&query).expect("question");
         let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 34]]).expect("answer");
-        let (ips, ttl) =
-            Resolver::bootstrap_records(&answer, b"example.com.", Family::A).expect("records");
+        let (ips, ttl) = Resolver::bootstrap_records(&answer, b"example.com.", Family::A, 0xBEEF)
+            .expect("records");
         assert_eq!(ips, vec!["192.0.2.34".parse::<IpAddr>().unwrap()]);
         assert_eq!(ttl, 60);
+        assert!(
+            Resolver::bootstrap_records(&answer, b"example.com.", Family::A, 0x1234).is_none(),
+            "an answer with another transaction id is not this lookup"
+        );
         let mismatched = ip_answer(&question, 0, 60, &[vec![10, 10, 34, 36]]).expect("answer");
-        let (ips, _) = Resolver::bootstrap_records(&mismatched, b"other.example.", Family::A)
-            .unwrap_or_default();
+        let (ips, _) =
+            Resolver::bootstrap_records(&mismatched, b"other.example.", Family::A, 0xBEEF)
+                .unwrap_or_default();
         assert!(
             ips.is_empty(),
             "an answer for another name is not this lookup"
