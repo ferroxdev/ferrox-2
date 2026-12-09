@@ -1632,11 +1632,7 @@ impl H3Client {
             quic::lane_controller(quic_params.and_then(|params| params.cc), default_bbr)
         });
         quic::apply_lane_congestion(&mut config, cc, quic_params)?;
-        let sock = if peer.is_ipv6() {
-            quic::bind_datagram("[::]:0").ok()?
-        } else {
-            quic::bind_datagram("0.0.0.0:0").ok()?
-        };
+        let sock = crate::proxy::flow_datagram(peer)?;
         let local = sock.local_addr().ok()?;
         let net = quic::network_generation();
         let sock = Arc::new(Datagram::plain(sock));

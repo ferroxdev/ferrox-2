@@ -2577,11 +2577,48 @@ pub(crate) fn parse_target(address: &str) -> io::Result<Target> {
     if let Ok(address) = address.parse::<SocketAddr>() {
         return Ok(Target::Ip(address));
     }
-    let mut addrs = address.to_socket_addrs()?;
-    addrs
-        .next()
-        .map(Target::Ip)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing"))
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "address resolved to nothing",
+        ));
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing"))?;
+    resolve_host_port_bounded(host, port).map(Target::Ip)
+}
+
+/// Resolve a name for a dial or bind: the installed resolver when one is configured (never the bare system resolver just because a name arrived per-request), otherwise the system answer inside the dial budget — never an unbounded `getaddrinfo` on a caller thread.
+fn resolve_host_port_bounded(host: &str, port: u16) -> io::Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    if let Some(resolver) = crate::dnsapp::installed() {
+        return resolver
+            .lookup_local(host)
+            .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing")
+            });
+    }
+    crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+    .and_then(|mut addrs| {
+        if addrs.is_empty() {
+            None
+        } else {
+            Some(addrs.remove(0))
+        }
+    })
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing"))
 }
 
 /// A host and port without the `host:port` string a caller would otherwise build: a literal is one parse, a name resolves from the pair, and only a bracketed or scoped form that the pair cannot spell falls back to the joined text.
@@ -2596,10 +2633,8 @@ pub(crate) fn target_from_host_port(host: &str, port: u16) -> io::Result<Target>
     {
         return Ok(Target::Ip(SocketAddr::new(ip, port)));
     }
-    match (host, port).to_socket_addrs() {
-        Ok(mut addrs) => addrs.next().map(Target::Ip).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing")
-        }),
+    match resolve_host_port_bounded(host, port) {
+        Ok(address) => Ok(Target::Ip(address)),
         Err(error) => parse_target(&format!("{host}:{port}")).or(Err(error)),
     }
 }

@@ -75,7 +75,8 @@ impl UdpMessage<'_> {
             && self.host.len() <= MAX_ADDRESS
             && self.payload.len() <= MAX_UDP_PAYLOAD
             && self.frags != 0
-            && (self.frags == 1 || (self.packet != 0 && self.frag < self.frags))
+            && self.frag < self.frags
+            && (self.frags == 1 || self.packet != 0)
     }
 }
 
@@ -686,6 +687,23 @@ mod tests {
         );
         assert_eq!(udp, [1, 0, 0, 0, 0]);
         assert!(decode_client_request(&udp).expect("decodes").0.udp);
+    }
+
+    /// A lone fragment must name index zero on this parser too.
+    #[test]
+    fn a_lone_fragment_with_a_nonzero_index_is_invalid_v1() {
+        let bad = UdpMessage {
+            session: 3,
+            host: "example.org",
+            port: 53,
+            packet: 0,
+            frag: 1,
+            frags: 1,
+            payload: b"x",
+        };
+        assert!(!bad.validate());
+        let good = UdpMessage { frag: 0, ..bad };
+        assert!(good.validate());
     }
 
     #[test]

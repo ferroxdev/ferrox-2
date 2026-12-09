@@ -713,6 +713,41 @@ fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Op
     }
 }
 
+/// Split a GSO superpacket at `gso_size` payload bytes per segment, synthesizing each segment's header from the first: sequence numbers advance per segment and control flags (FIN/PSH/RST/URG/SYN) ride only the last, as the stack that merged them would have emitted. A non-TCP packet or one no larger than a segment stays whole (`None`).
+fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
+    let seg = usize::from(gso_size);
+    if seg == 0 {
+        return None;
+    }
+    let (ip, body) = ip_head(packet)?;
+    if ip.protocol != TCP_PROTO {
+        return None;
+    }
+    let (tcp, payload) = tcp_head(body)?;
+    if payload.len() <= seg {
+        return None;
+    }
+    let tcp_at = packet.len() - body.len();
+    let header_len = packet.len() - payload.len();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < payload.len() {
+        let end = (at + seg).min(payload.len());
+        let last = end == payload.len();
+        let mut segment = Vec::with_capacity(header_len + (end - at));
+        segment.extend_from_slice(&packet[..header_len]);
+        let seq = tcp.seq.wrapping_add(at as u32);
+        segment[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
+        if !last {
+            segment[tcp_at + 13] &= !(0x01 | 0x02 | 0x04 | 0x08 | 0x20);
+        }
+        segment.extend_from_slice(&payload[at..end]);
+        out.push(segment);
+        at = end;
+    }
+    Some(out)
+}
+
 /// The endpoints a quoted packet names, read from the header plus the eight transport bytes an ICMP error carries. The quote is the packet this handler wrote to the device — remote to client — so its source is the flow's destination, its destination the flow's source, and its two ports reversed. The quoted total length is usually larger than what arrived, so this does not ask the full-packet walk to accept it.
 fn quoted_endpoints(quoted: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8])> {
     let first = *quoted.first()?;
@@ -1106,6 +1141,8 @@ pub(crate) struct Device {
     framing: Framing,
     /// The builder enabled `TUN_F_TSO4|TUN_F_TSO6`; an inherited descriptor's `IFF_VNET_HDR` says nothing about that.
     gso: bool,
+    /// The segment payload size of the superpacket the last read delivered (0 = unsplit), taken by the dispatch that consumes it.
+    gso_size: u16,
     /// A macOS TAP carries Ethernet frames, so the link header is stripped and written around the IP packet.
     bridge: Option<std::sync::Arc<crate::tun_tap::Bridge>>,
     #[cfg(unix)]
@@ -1151,6 +1188,7 @@ impl Device {
                 mtu: spec.mtu,
                 framing,
                 gso: false,
+                gso_size: 0,
                 bridge: None,
                 #[cfg(unix)]
                 _owner: Some(owner),
@@ -1178,6 +1216,7 @@ impl Device {
                     mtu: spec.mtu,
                     framing,
                     gso: offload,
+                    gso_size: 0,
                     bridge: None,
                     #[cfg(unix)]
                     _owner: None,
@@ -1205,6 +1244,7 @@ impl Device {
                     mtu: spec.mtu,
                     framing: Framing::Raw,
                     gso: false,
+                    gso_size: 0,
                     bridge: Some(std::sync::Arc::new(crate::tun_tap::Bridge::new(
                         &name,
                         addresses,
@@ -1225,6 +1265,7 @@ impl Device {
                 mtu: spec.mtu,
                 framing: Framing::Utun,
                 gso: false,
+                gso_size: 0,
                 bridge: None,
                 #[cfg(unix)]
                 _owner: None,
@@ -1251,6 +1292,7 @@ impl Device {
                 mtu: spec.mtu,
                 framing: Framing::Raw,
                 gso: false,
+                gso_size: 0,
                 bridge: None,
                 #[cfg(unix)]
                 _owner: None,
@@ -1344,7 +1386,10 @@ impl Device {
                 match framed_payload(n as usize, head) {
                     None => return Ok(0),
                     Some(0) => {}
-                    Some(len) => return Ok(len),
+                    Some(len) => {
+                        self.gso_size = u16::from_be_bytes([header[4], header[5]]);
+                        return Ok(len);
+                    }
                 }
             }
         }
@@ -1430,6 +1475,7 @@ impl Device {
                 name: String::new(),
                 mtu,
                 gso: false,
+                gso_size: 0,
                 bridge: None,
                 #[cfg(unix)]
                 _owner: None,
@@ -1480,6 +1526,7 @@ impl Device {
             mtu,
             framing: Framing::Raw,
             gso: false,
+            gso_size: 0,
             bridge: None,
             #[cfg(unix)]
             _owner: None,
@@ -2556,8 +2603,8 @@ struct Leg {
     stop: Arc<AtomicBool>,
     /// The last outbound datagram on this leg: a one-way flow's leg lives while it keeps sending.
     heard: Arc<Mutex<Instant>>,
-    /// Every destination this leg has sent to: an endpoint-independent leg renders a reply only from one of these, never from an invented source.
-    sent: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+    /// Every destination this endpoint-independent leg has sent to (pinned legs record nothing): a reply renders only from one of these, never from an invented source.
+    sent: Option<Arc<Mutex<std::collections::HashSet<SocketAddr>>>>,
     relay: Option<SocketAddr>,
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     association: Option<SocketAddr>,
@@ -2856,6 +2903,20 @@ impl Handler {
     fn dispatch(&mut self, packet: &[u8]) -> io::Result<()> {
         // Threads that left their flow report here, so neither table keeps a dead entry or the socket inside it.
         self.flows.reap(&self.legs);
+        let gso_size = self.device.gso_size;
+        self.device.gso_size = 0;
+        if gso_size > 0
+            && let Some(segments) = split_gso(packet, gso_size)
+        {
+            for segment in &segments {
+                self.dispatch_one(segment)?;
+            }
+            return Ok(());
+        }
+        self.dispatch_one(packet)
+    }
+
+    fn dispatch_one(&mut self, packet: &[u8]) -> io::Result<()> {
         let Some((ip, body)) = ip_head(packet) else {
             return Ok(());
         };
@@ -2976,10 +3037,26 @@ impl Handler {
                     };
                     let stop = Arc::new(AtomicBool::new(false));
                     let heard = Arc::new(Mutex::new(Instant::now()));
-                    let sent = Arc::new(Mutex::new(std::collections::HashSet::new()));
-                    let socket = Arc::new(open_leg(
+                    let sent = expected
+                        .is_none()
+                        .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+                    let socket = Arc::new(leg_socket(relay, self.udp_idle)?);
+                    self.legs.watch(&stop);
+                    let sent_for_reader = sent.clone();
+                    let heard_for_reader = Arc::clone(&heard);
+                    vacant.insert(Leg {
+                        id,
+                        socket: Arc::clone(&socket),
+                        stop: Arc::clone(&stop),
+                        heard: Arc::clone(&heard),
+                        sent,
+                        relay: direct,
+                        association,
+                    });
+                    // Spawn only after the leg is in the table: a reader that exits at once sends its Ended into a table that already holds the leg, so the reap cannot discard it and strand a dead entry.
+                    if let Err(error) = spawn_leg_reader(
                         &self.device,
-                        relay,
+                        socket.clone(),
                         render.or(pinned),
                         expected,
                         (ip.source, udp.source_port),
@@ -2990,19 +3067,17 @@ impl Handler {
                         &self.flows.ended_tx,
                         control,
                         &stop,
-                        Arc::clone(&heard),
-                        Arc::clone(&sent),
-                    )?);
-                    self.legs.watch(&stop);
-                    vacant.insert(Leg {
-                        id,
-                        socket: Arc::clone(&socket),
-                        stop: Arc::clone(&stop),
-                        heard,
-                        sent,
-                        relay: direct,
-                        association,
-                    });
+                        heard_for_reader,
+                        sent_for_reader,
+                    ) {
+                        stop.store(true, Relaxed);
+                        let mut table = self.legs.table();
+                        if table.get(&key).is_some_and(|leg| leg.id == id) {
+                            table.remove(&key);
+                        }
+                        drop(table);
+                        return Err(error);
+                    }
                     break (id, socket);
                 }
             }
@@ -3022,9 +3097,10 @@ impl Handler {
         if sent.is_ok() {
             let table = self.legs.table();
             if let Some(entry) = table.get(&key)
-                && let Ok(mut sent_set) = entry.sent.lock()
+                && let Some(sent_arc) = &entry.sent
+                && let Ok(mut sent_set) = sent_arc.lock()
             {
-                sent_set.insert(target);
+                record_sent(&mut sent_set, target);
             }
         } else {
             let mut table = self.legs.table();
@@ -3868,12 +3944,17 @@ fn refuse_flow(
     }
 }
 
-/// Raise one flow's leg: a socket on the association's own address that the handler sends framed datagrams through, answered by a reader that re-wraps each reply as a packet back to the flow's source. Silence past the idle budget ends the flow, so neither its thread nor its leg outlives a target that stopped answering.
+/// Raise one flow's leg socket: a socket on the association's own address that the handler sends framed datagrams through.
+fn leg_socket(relay: SocketAddr, idle: std::time::Duration) -> io::Result<UdpSocket> {
+    crate::proxy::relay_leg_armed(relay, idle)
+}
+
+/// Spawn one leg's reader: replies are re-wrapped as packets back to the flow's source, and silence past the idle budget ends the flow, so neither its thread nor its leg outlives a target that stopped answering. Called only after the leg is in the table, so a reader that exits at once cannot have its `Ended` reaped into the void.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
-fn open_leg(
+fn spawn_leg_reader(
     device: &Device,
-    relay: SocketAddr,
+    leg: Arc<UdpSocket>,
     shown: Option<(IpAddr, u16)>,
     expected: Option<(IpAddr, u16)>,
     client: (IpAddr, u16),
@@ -3885,9 +3966,8 @@ fn open_leg(
     control: Option<Connection>,
     stop: &Arc<AtomicBool>,
     heard: Arc<Mutex<Instant>>,
-    sent: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
-) -> io::Result<UdpSocket> {
-    let leg = crate::proxy::relay_leg_armed(relay, idle)?;
+    sent: Option<Arc<Mutex<std::collections::HashSet<SocketAddr>>>>,
+) -> io::Result<()> {
     let reader = leg.try_clone()?;
     let mut dev_writer = device.clone_writer_stopping(Some(Arc::clone(stop)))?;
     let mtu = device.mtu;
@@ -3949,12 +4029,14 @@ fn open_leg(
             }
             // Endpoint-independent legs render only replies from a destination this leg sent to; anything else is invented by the relay path.
             if expected.is_none()
-                && !eim_accepts(
-                    &sent
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    source,
-                )
+                && !sent.as_ref().is_some_and(|sent| {
+                    eim_accepts(
+                        &sent
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        source,
+                    )
+                })
             {
                 continue;
             }
@@ -3985,12 +4067,22 @@ fn open_leg(
     if let Some(workers) = workers {
         workers.add(worker);
     }
-    Ok(leg)
+    Ok(())
 }
 
 /// Whether an endpoint-independent leg renders a reply claiming `source`: only destinations the leg itself sent to, never an invented address.
 fn eim_accepts(sent: &std::collections::HashSet<SocketAddr>, source: Option<SocketAddr>) -> bool {
     source.is_some_and(|source| sent.contains(&source))
+}
+
+/// The most destinations one leg remembers: past the cap the set clears and refills, so a leg spraying destinations cannot grow it for its whole idle life (replies from evicted destinations drop).
+const SENT_CAP: usize = 256;
+
+fn record_sent(sent: &mut std::collections::HashSet<SocketAddr>, dest: SocketAddr) {
+    if sent.len() >= SENT_CAP && !sent.contains(&dest) {
+        sent.clear();
+    }
+    sent.insert(dest);
 }
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
@@ -4237,6 +4329,37 @@ mod tests {
         assert!(tcp_head(&[0u8; 10]).is_none());
     }
 
+    /// A GSO superpacket splits at the segment size: sequence numbers advance per segment and FIN rides only the last.
+    #[test]
+    fn a_gso_superpacket_splits_with_fin_on_the_last_segment() {
+        let pkt = build_tcp_packet(
+            ([10, 0, 0, 2], 12345),
+            ([10, 0, 0, 1], 80),
+            1000,
+            7,
+            FLAG_ACK | FLAG_FIN,
+            4096,
+            b"0123456789",
+        );
+        let segments = split_gso(&pkt, 4).expect("splits");
+        assert_eq!(segments.len(), 3);
+        for (index, segment) in segments.iter().enumerate() {
+            let (_ip, body) = ipv4_head(segment).unwrap();
+            let (tcp, payload) = tcp_head(body).unwrap();
+            assert_eq!(tcp.seq, 1000 + 4 * index as u32, "segment {index}");
+            assert_eq!(payload.len(), [4, 4, 2][index], "segment {index}");
+            if index < 2 {
+                assert_eq!(tcp.flags & FLAG_FIN, 0, "segment {index} carries no FIN");
+            } else {
+                assert_ne!(tcp.flags & FLAG_FIN, 0, "the last segment carries FIN");
+            }
+        }
+        assert!(
+            split_gso(&pkt, 64).is_none(),
+            "a packet within one segment stays whole"
+        );
+    }
+
     #[test]
     fn an_ipv4_fragment_is_not_a_flow_packet() {
         let mut pkt = build_tcp_packet(
@@ -4317,6 +4440,7 @@ mod tests {
             mtu: 100,
             framing: Framing::Virtio,
             gso: true,
+            gso_size: 0,
             bridge: None,
             #[cfg(unix)]
             _owner: None,
@@ -4646,6 +4770,7 @@ mod tests {
             mtu: 1500,
             framing: Framing::Virtio,
             gso: false,
+            gso_size: 0,
             bridge: None,
             #[cfg(unix)]
             _owner: None,
@@ -6011,6 +6136,20 @@ mod tests {
     }
 
     /// An endpoint-independent leg renders a reply only from a destination it sent to.
+    /// The sent-to set is bounded: past the cap it clears instead of growing for the leg's life.
+    #[test]
+    fn record_sent_bounds_the_set() {
+        let mut sent = std::collections::HashSet::new();
+        for port in 0..300u16 {
+            record_sent(
+                &mut sent,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000 + port),
+            );
+        }
+        assert!(sent.len() <= 256, "bounded: {}", sent.len());
+        assert!(sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299))));
+    }
+
     #[test]
     fn an_endpoint_independent_leg_accepts_only_sent_to_sources() {
         let sent: std::collections::HashSet<SocketAddr> = ["192.0.2.8:53".parse().expect("addr")]
@@ -7914,7 +8053,7 @@ mod tests {
                 socket,
                 stop: Arc::clone(&stop),
                 heard: Arc::new(Mutex::new(Instant::now())),
-                sent: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                sent: None,
                 relay: None,
                 association: None,
             },

@@ -46,6 +46,8 @@ class Engine(
 
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
+    private val tunnelStartLock = Any()
+
     private var spawnLoaded: Boolean = false
 
     init {
@@ -304,12 +306,23 @@ class Engine(
 
     private fun stopProcess(process: Process, stopFile: File) {
         bestEffort { stopFile.writeText("stop") }
-        if (!process.waitFor(4, TimeUnit.SECONDS)) {
-            process.destroy()
-            if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+        var interrupted = false
+        fun awaitExit(seconds: Long): Boolean = try {
+            process.waitFor(seconds, TimeUnit.SECONDS)
+        } catch (error: InterruptedException) {
+            interrupted = true
+            false
         }
-        bestEffort { process.waitFor(1, TimeUnit.SECONDS) }
+        if (!awaitExit(4)) {
+            process.destroy()
+            if (!awaitExit(1)) process.destroyForcibly()
+        }
+        awaitExit(1)
+        if (process.isAlive) {
+            onLog("engine process did not exit after forcible destroy")
+        }
         stopFile.delete()
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     fun isRunning(): Boolean {
@@ -457,19 +470,22 @@ class Engine(
         tun: ParcelFileDescriptor?,
     ): Process {
         if (tun == null) return builder.start()
-        val fd = tun.fileDescriptor
-        val flags = try {
-            Os.fcntlInt(fd, OsConstants.F_GETFD, 0)
-        } catch (error: Exception) {
-            throw EngineException("cannot read the tunnel descriptor flags: ${error.message}")
-        }
-        try {
-            Os.fcntlInt(fd, OsConstants.F_SETFD, flags and OsConstants.FD_CLOEXEC.inv())
-            return builder.start()
-        } catch (error: Exception) {
-            throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
-        } finally {
-            bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+        // The shared descriptor's CLOEXEC bit is restored right after start; serialize launches so no other child can inherit the tunnel inside that window.
+        return synchronized(tunnelStartLock) {
+            val fd = tun.fileDescriptor
+            val flags = try {
+                Os.fcntlInt(fd, OsConstants.F_GETFD, 0)
+            } catch (error: Exception) {
+                throw EngineException("cannot read the tunnel descriptor flags: ${error.message}")
+            }
+            try {
+                Os.fcntlInt(fd, OsConstants.F_SETFD, flags and OsConstants.FD_CLOEXEC.inv())
+                builder.start()
+            } catch (error: Exception) {
+                throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
+            } finally {
+                bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+            }
         }
     }
 

@@ -157,9 +157,15 @@ struct State {
     linger: Vec<(Arc<UdpSocket>, Arc<AtomicBool>, Instant)>,
 }
 
+/// Re-apply an outbound's egress options (mark, interface, underlay) to each fresh socket a move binds, before it connects. An `Err` refuses the move and keeps the current socket: rotation never falls back to a plain bind.
+pub type BindHook = Arc<dyn Fn(&UdpSocket, SocketAddr) -> io::Result<()> + Send + Sync>;
+
 struct Inner {
     spec: HopSpec,
     bind: String,
+    bind_hook: Mutex<Option<BindHook>>,
+    /// The first socket, kept as the poisoned-lock fallback current: a clone, never a fresh bind that could panic under FD exhaustion.
+    last_resort: Arc<UdpSocket>,
     /// Whether the first socket arrived connected, as a `dialerProxy` lane's
     /// does: sends then use `send`, and a move reconnects rather than naming a
     /// destination per datagram.
@@ -252,7 +258,7 @@ impl Inner {
 
     fn current(self: &Arc<Self>) -> Arc<UdpSocket> {
         let Ok(mut state) = self.state.lock() else {
-            return Arc::new(UdpSocket::bind("0.0.0.0:0").expect("bind"));
+            return Arc::clone(&self.last_resort);
         };
         let now = Instant::now();
         if now >= state.until {
@@ -266,6 +272,14 @@ impl Inner {
             keep
         });
         Arc::clone(&state.current)
+    }
+
+    fn apply_bind_hook(&self, sock: &UdpSocket, remote: SocketAddr) -> io::Result<()> {
+        let hook = self.bind_hook.lock().ok().and_then(|hook| hook.clone());
+        match hook {
+            Some(hook) => hook(sock, remote),
+            None => Ok(()),
+        }
     }
 
     fn hop(self: &Arc<Self>, state: &mut State, now: Instant) {
@@ -290,7 +304,11 @@ impl Inner {
                 .local_addr()
                 .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6());
         if rebind {
-            if let Ok(sock) = bind_socket(&bind_for(&self.bind, remote.ip())) {
+            let bound = bind_socket(&bind_for(&self.bind, remote.ip())).and_then(|sock| {
+                self.apply_bind_hook(&sock, remote)?;
+                Ok(sock)
+            });
+            if let Ok(sock) = bound {
                 if self.connected.load(Ordering::Relaxed) {
                     let _ = sock.connect(remote);
                 }
@@ -362,6 +380,16 @@ impl Hop {
     /// `sockopt` and source stay on the first flow. A later move binds a fresh
     /// socket at the same local address.
     pub fn adopt(spec: HopSpec, sock: UdpSocket, remote: SocketAddr) -> io::Result<Self> {
+        Self::adopt_with(spec, sock, remote, None)
+    }
+
+    /// `adopt` with a bind hook applied to every fresh socket a move binds (and to the family-mismatch rebind here), so the outbound's egress options survive rotation.
+    pub fn adopt_with(
+        spec: HopSpec,
+        sock: UdpSocket,
+        remote: SocketAddr,
+        bind_hook: Option<BindHook>,
+    ) -> io::Result<Self> {
         sock.set_read_timeout(Some(READ_WAIT))?;
         sock.set_write_timeout(Some(READ_WAIT))?;
         let bind = sock.local_addr().map_or_else(
@@ -386,6 +414,9 @@ impl Hop {
             .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6())
         {
             sock = bind_socket(&bind_for(&bind, remote.ip()))?;
+            if let Some(hook) = &bind_hook {
+                hook(&sock, remote)?;
+            }
         }
         let sock = Arc::new(sock);
         if connected {
@@ -397,6 +428,8 @@ impl Hop {
         let inner = Arc::new(Inner {
             spec,
             bind: bind.clone(),
+            bind_hook: Mutex::new(bind_hook),
+            last_resort: Arc::clone(&sock),
             connected: AtomicBool::new(connected),
             stop: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -604,6 +637,75 @@ mod tests {
         let (n, from) = server.recv_from(&mut buf).expect("second");
         assert_eq!(&buf[..n], b"two");
         assert_ne!(from.port(), first.port(), "the source port moved");
+    }
+
+    /// The bind hook shapes every rotated socket, and its failure keeps the current socket instead of falling back to a plain bind.
+    #[test]
+    fn a_bind_hook_shapes_rotated_sockets_and_its_failure_keeps_the_old_one() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("server");
+        server
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let remote = server.local_addr().expect("addr");
+        let spec = HopSpec {
+            local: true,
+            remote: false,
+            remote_once: false,
+            interval: (20, 20),
+            remote_ips: Vec::new(),
+            remote_ports: Vec::new(),
+        };
+        let seen: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let hook: BindHook = Arc::new(move |sock, _dest| {
+            recorded.lock().expect("seen").push(sock.local_addr()?);
+            Ok(())
+        });
+        let hop = Hop::adopt_with(
+            spec.clone(),
+            UdpSocket::bind("127.0.0.1:0").expect("binds"),
+            remote,
+            Some(hook),
+        )
+        .expect("hop");
+        let first = hop.local_addr().expect("local");
+        hop.send(b"one").expect("send one");
+        let mut buf = [0u8; 16];
+        let (n, from) = server.recv_from(&mut buf).expect("first");
+        assert_eq!(&buf[..n], b"one");
+        assert_eq!(from.port(), first.port());
+        thread::sleep(Duration::from_millis(40));
+        hop.send(b"two").expect("send two");
+        let (n, from) = server.recv_from(&mut buf).expect("second");
+        assert_eq!(&buf[..n], b"two");
+        assert_ne!(from.port(), first.port(), "the source port moved");
+        assert!(
+            seen.lock()
+                .expect("seen")
+                .iter()
+                .any(|addr| addr.port() == from.port()),
+            "the hook shaped the rotated socket"
+        );
+
+        let fail_hook: BindHook =
+            Arc::new(|_sock, _dest| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let stuck = Hop::adopt_with(
+            spec,
+            UdpSocket::bind("127.0.0.1:0").expect("binds"),
+            remote,
+            Some(fail_hook),
+        )
+        .expect("hop");
+        let stuck_first = stuck.local_addr().expect("local");
+        thread::sleep(Duration::from_millis(40));
+        stuck.send(b"three").expect("send three");
+        let (n, from) = server.recv_from(&mut buf).expect("third");
+        assert_eq!(&buf[..n], b"three");
+        assert_eq!(
+            from.port(),
+            stuck_first.port(),
+            "a refused rotation keeps the current socket"
+        );
     }
 
     #[test]
