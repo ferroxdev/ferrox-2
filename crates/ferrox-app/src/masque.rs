@@ -2852,6 +2852,7 @@ fn io(
     let mut stats_at = Instant::now();
     let mut iter_ns = 0u128;
     let mut recv_ns = 0u128;
+    let mut recv_max_ns = 0u128;
     let mut deliver_ns = 0u128;
     let mut send_ns = 0u128;
     loop {
@@ -2899,7 +2900,9 @@ fn io(
         send_ns += t_send.elapsed().as_nanos();
         let t_recv = Instant::now();
         let pumped = quic::pump_once(&mut conn, sock, local, LANE_WAKE);
-        recv_ns += t_recv.elapsed().as_nanos();
+        let recv_el = t_recv.elapsed().as_nanos();
+        recv_ns += recv_el;
+        recv_max_ns = recv_max_ns.max(recv_el);
         if !pumped || conn.is_closed() {
             break;
         }
@@ -2957,15 +2960,17 @@ fn io(
             stats_at = Instant::now();
             if let Some(line) = quic::stats_line(&conn) {
                 eprintln!(
-                    "quicstats cli {line} iter_ms={} recv_ms={} deliver_ms={} send_ms={}",
+                    "quicstats cli {line} iter_ms={} recv_ms={} recv_max_us={} deliver_ms={} send_ms={}",
                     iter_ns / 1_000_000,
                     recv_ns / 1_000_000,
+                    recv_max_ns / 1_000,
                     deliver_ns / 1_000_000,
                     send_ns / 1_000_000,
                 );
             }
             iter_ns = 0;
             recv_ns = 0;
+            recv_max_ns = 0;
             deliver_ns = 0;
             send_ns = 0;
         }
@@ -4178,6 +4183,7 @@ fn worker(
     let mut stats_at = Instant::now();
     let mut iter_ns = 0u128;
     let mut wait_ns = 0u128;
+    let mut wait_max_ns = 0u128;
     let mut service_ns = 0u128;
     let mut send_ns = 0u128;
     loop {
@@ -4198,7 +4204,9 @@ fn worker(
             Ok(Arrival::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        wait_ns += t_wait.elapsed().as_nanos();
+        let wait_el = t_wait.elapsed().as_nanos();
+        wait_ns += wait_el;
+        wait_max_ns = wait_max_ns.max(wait_el);
         sweep_due_timer(&mut conn);
         if conn.is_closed() {
             return;
@@ -4259,15 +4267,17 @@ fn worker(
             stats_at = Instant::now();
             if let Some(line) = quic::stats_line(&conn) {
                 eprintln!(
-                    "quicstats srv w={worker_id} {line} iter_ms={} wait_ms={} service_ms={} send_ms={}",
+                    "quicstats srv w={worker_id} {line} iter_ms={} wait_ms={} wait_max_us={} service_ms={} send_ms={}",
                     iter_ns / 1_000_000,
                     wait_ns / 1_000_000,
+                    wait_max_ns / 1_000,
                     service_ns / 1_000_000,
                     send_ns / 1_000_000,
                 );
             }
             iter_ns = 0;
             wait_ns = 0;
+            wait_max_ns = 0;
             service_ns = 0;
             send_ns = 0;
         }
