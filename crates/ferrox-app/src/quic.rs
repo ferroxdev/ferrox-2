@@ -443,8 +443,8 @@ pub(crate) const SILENT_HANDSHAKE: Duration = Duration::from_secs(5);
 pub(crate) const IDLE_TIMEOUT_MS: u64 = 300_000;
 
 /// The receive credit an edge may hold against this process at the first byte: quiche parks every delivered byte here until the app reads it, so the advertised window is the memory the edge gets to spend before the first `MAX_STREAM_DATA` update.
-pub(crate) const MAX_DATA: u64 = 16_777_216;
-pub(crate) const MAX_STREAM_DATA: u64 = 4_194_304;
+pub(crate) const MAX_DATA: u64 = 1_048_576;
+pub(crate) const MAX_STREAM_DATA: u64 = 262_144;
 pub(crate) const MAX_STREAMS: u64 = 100;
 
 /// The rate every window in this file is sized for, in bytes per second: 1 Gbit/s, the fastest link a lane's own socket is expected to feed.
@@ -456,8 +456,8 @@ const fn in_flight(rate: u64, rtt_ms: u64) -> u64 {
 }
 
 /// The ceilings quiche's own receiver autotuner may double up to, one round trip at a time. They are strictly wider than the initial credit above, which is the point: quiche doubles a window when it is drained twice inside two round trips, and a ceiling equal to the initial window turns every one of those doublings into a no-op, leaving the flow paced by `window / rtt` on every path where the product is larger than a megabyte.
-pub(crate) const MAX_CONNECTION_WINDOW: u64 = in_flight(WINDOW_RATE, 256);
-pub(crate) const MAX_STREAM_WINDOW: u64 = in_flight(WINDOW_RATE, 64);
+pub(crate) const MAX_CONNECTION_WINDOW: u64 = in_flight(WINDOW_RATE, 16);
+pub(crate) const MAX_STREAM_WINDOW: u64 = in_flight(WINDOW_RATE, 4);
 
 const PUMP_POLL: Duration = Duration::from_millis(500);
 
