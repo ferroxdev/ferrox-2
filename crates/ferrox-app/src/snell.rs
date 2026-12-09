@@ -1037,9 +1037,7 @@ impl Profile {
     fn mix_fixed_stride(&self, round: u32, padding: &mut [u8], cipher: &mut [u8], n: usize) {
         let stride = (self.mix_stride + (round % 3) as i64).max(1);
         if stride == 1 {
-            for i in 0..n {
-                std::mem::swap(&mut padding[i], &mut cipher[i]);
-            }
+            padding[..n].swap_with_slice(&mut cipher[..n]);
             return;
         }
         let stride = stride as usize;
@@ -1054,9 +1052,7 @@ impl Profile {
         let block = self.mix_block as usize;
         let mut off = (round as usize & 1) * block;
         while off + block <= n {
-            for i in off..off + block {
-                std::mem::swap(&mut padding[i], &mut cipher[i]);
-            }
+            padding[off..off + block].swap_with_slice(&mut cipher[off..off + block]);
             off += block * 2;
         }
     }
@@ -1074,9 +1070,7 @@ impl Profile {
             + self.mix_offset_base as u64)
             % stride as u64) as usize;
         if stride == 1 {
-            for i in 0..n {
-                std::mem::swap(&mut padding[i], &mut cipher[i]);
-            }
+            padding[..n].swap_with_slice(&mut cipher[..n]);
             return;
         }
         while off < n {
@@ -1154,10 +1148,25 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
 }
 
 fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
+    const EVEN: u64 = u64::from_ne_bytes([0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0]);
     let limit = padding.len().min(cipher.len());
+    let mut left = &mut padding[..limit];
+    let mut right = &mut cipher[..limit];
+    while left.len() >= 8 {
+        let (a_bytes, a_rest) = left.split_at_mut(8);
+        let (b_bytes, b_rest) = right.split_at_mut(8);
+        let a = u64::from_ne_bytes(<[u8; 8]>::try_from(&a_bytes[..]).expect("eight bytes"));
+        let b = u64::from_ne_bytes(<[u8; 8]>::try_from(&b_bytes[..]).expect("eight bytes"));
+        let even = (a & EVEN) | (b & !EVEN);
+        let odd = (b & EVEN) | (a & !EVEN);
+        a_bytes.copy_from_slice(&even.to_ne_bytes());
+        b_bytes.copy_from_slice(&odd.to_ne_bytes());
+        left = a_rest;
+        right = b_rest;
+    }
     let mut index = 0;
-    while index < limit {
-        std::mem::swap(&mut padding[index], &mut cipher[index]);
+    while index < left.len() {
+        std::mem::swap(&mut left[index], &mut right[index]);
         index += 2;
     }
 }
@@ -2978,21 +2987,58 @@ fn first_writer_v6(
 
 // Request, reply, and packet addressing codecs.
 
-fn destination_host_port(dest: &Destination) -> (String, u16) {
-    match dest {
-        Destination::Name(host, port) => (host.clone(), *port),
-        Destination::Address(addr) => (addr.ip().to_string(), addr.port()),
+fn format_ipv4(ip: std::net::Ipv4Addr, out: &mut [u8; 15]) -> usize {
+    let mut at = 0usize;
+    for (index, octet) in ip.octets().iter().enumerate() {
+        if index > 0 {
+            out[at] = b'.';
+            at += 1;
+        }
+        let value = *octet;
+        if value >= 100 {
+            out[at] = b'0' + value / 100;
+            at += 1;
+        }
+        if value >= 10 {
+            out[at] = b'0' + (value / 10) % 10;
+            at += 1;
+        }
+        out[at] = b'0' + value % 10;
+        at += 1;
     }
+    at
 }
 
 fn write_connect_address(out: &mut Vec<u8>, dest: &Destination) -> Result<(), String> {
-    let (host, port) = destination_host_port(dest);
-    if host.len() > 255 {
-        return Err(format!("snell: host too long: {host}"));
+    match dest {
+        Destination::Name(host, port) => {
+            if host.len() > 255 {
+                return Err(format!("snell: host too long: {host}"));
+            }
+            out.push(host.len() as u8);
+            out.extend_from_slice(host.as_bytes());
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+        Destination::Address(address) => {
+            match address.ip() {
+                IpAddr::V4(ip) => {
+                    let mut host = [0u8; 15];
+                    let len = format_ipv4(ip, &mut host);
+                    out.push(len as u8);
+                    out.extend_from_slice(&host[..len]);
+                }
+                IpAddr::V6(ip) => {
+                    let host = ip.to_string();
+                    if host.len() > 255 {
+                        return Err(format!("snell: host too long: {host}"));
+                    }
+                    out.push(host.len() as u8);
+                    out.extend_from_slice(host.as_bytes());
+                }
+            }
+            out.extend_from_slice(&address.port().to_be_bytes());
+        }
     }
-    out.push(host.len() as u8);
-    out.extend_from_slice(host.as_bytes());
-    out.extend_from_slice(&port.to_be_bytes());
     Ok(())
 }
 
@@ -5837,5 +5883,378 @@ mod tests {
         ));
         let got = drive_flow(&out, echo_port, b"must not arrive");
         assert!(got.is_empty(), "wrong psk echoed {got:?}");
+    }
+}
+
+#[cfg(test)]
+mod math_order9_cost {
+    use super::*;
+
+    fn profile() -> Profile {
+        let mut profile = Profile::new(b"math-order9-snell");
+        profile.mix_stride = 1;
+        profile.mix_offset_base = 0;
+        profile.mix_block = 8;
+        profile
+    }
+
+    fn old_swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
+        let limit = padding.len().min(cipher.len());
+        let mut index = 0;
+        while index < limit {
+            std::mem::swap(&mut padding[index], &mut cipher[index]);
+            index += 2;
+        }
+    }
+
+    fn old_fixed_stride(padding: &mut [u8], cipher: &mut [u8], n: usize) {
+        for i in 0..n {
+            std::mem::swap(&mut padding[i], &mut cipher[i]);
+        }
+    }
+
+    fn old_alternating_block(
+        profile: &Profile,
+        round: u32,
+        padding: &mut [u8],
+        cipher: &mut [u8],
+        n: usize,
+    ) {
+        let block = profile.mix_block as usize;
+        let mut off = (round as usize & 1) * block;
+        while off + block <= n {
+            for i in off..off + block {
+                std::mem::swap(&mut padding[i], &mut cipher[i]);
+            }
+            off += block * 2;
+        }
+    }
+
+    fn old_prf_stride(
+        profile: &Profile,
+        seq: u32,
+        round: u32,
+        padding: &mut [u8],
+        cipher: &mut [u8],
+        n: usize,
+    ) {
+        let stride = (profile.mix_stride + (round % 3) as i64).max(1);
+        let _ = ((profile.ns.prf32(L_MIX_OFFSET, seq, round) as u64
+            + profile.mix_offset_base as u64)
+            % stride as u64) as usize;
+        for i in 0..n {
+            std::mem::swap(&mut padding[i], &mut cipher[i]);
+        }
+    }
+
+    #[inline(never)]
+    fn interleave_new_probe(rounds: usize) -> usize {
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            super::swap_interleave(
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn interleave_old_probe(rounds: usize) -> usize {
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            old_swap_interleave(
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fixed_new_probe(rounds: usize) -> usize {
+        let profile = profile();
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            profile.mix_fixed_stride(
+                0,
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fixed_old_probe(rounds: usize) -> usize {
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            old_fixed_stride(
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn alternating_new_probe(rounds: usize) -> usize {
+        let profile = profile();
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            profile.mix_alternating_block(
+                round as u32,
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn alternating_old_probe(rounds: usize) -> usize {
+        let profile = profile();
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            old_alternating_block(
+                &profile,
+                round as u32,
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn prf_new_probe(rounds: usize) -> usize {
+        let profile = profile();
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            profile.mix_prf_stride(
+                round as u32,
+                round as u32,
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn prf_old_probe(rounds: usize) -> usize {
+        let profile = profile();
+        let mut padding = vec![0x5au8; 4096];
+        let mut cipher = vec![0xa5u8; 4096];
+        let n = padding.len();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            old_prf_stride(
+                &profile,
+                round as u32,
+                round as u32,
+                std::hint::black_box(&mut padding),
+                std::hint::black_box(&mut cipher),
+                n,
+            );
+            total = total.wrapping_add(padding[0] as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_swapped_runs_match_the_byte_walk() {
+        for len in 0..=65 {
+            let mut new_padding = vec![0x5au8; len];
+            let mut new_cipher = vec![0xa5u8; len];
+            let mut old_padding = new_padding.clone();
+            let mut old_cipher = new_cipher.clone();
+            super::swap_interleave(&mut new_padding, &mut new_cipher);
+            old_swap_interleave(&mut old_padding, &mut old_cipher);
+            assert_eq!(new_padding, old_padding);
+            assert_eq!(new_cipher, old_cipher);
+        }
+        let mut new_padding = vec![0x5au8; 1500];
+        let mut new_cipher = vec![0xa5u8; 1500];
+        let mut old_padding = new_padding.clone();
+        let mut old_cipher = new_cipher.clone();
+        super::swap_interleave(&mut new_padding, &mut new_cipher);
+        old_swap_interleave(&mut old_padding, &mut old_cipher);
+        assert_eq!(new_padding, old_padding);
+        assert_eq!(new_cipher, old_cipher);
+        assert_eq!(interleave_new_probe(8), interleave_old_probe(8));
+
+        let profile = profile();
+        for n in [0, 1, 2, 7, 8, 9, 63, 64, 65, 1400] {
+            let mut new_padding = vec![0x5au8; n];
+            let mut new_cipher = vec![0xa5u8; n];
+            let mut old_padding = new_padding.clone();
+            let mut old_cipher = new_cipher.clone();
+            profile.mix_fixed_stride(0, &mut new_padding, &mut new_cipher, n);
+            old_fixed_stride(&mut old_padding, &mut old_cipher, n);
+            assert_eq!(new_padding, old_padding);
+            assert_eq!(new_cipher, old_cipher);
+
+            let mut new_padding = vec![0x5au8; n];
+            let mut new_cipher = vec![0xa5u8; n];
+            let mut old_padding = new_padding.clone();
+            let mut old_cipher = new_cipher.clone();
+            profile.mix_prf_stride(0, 0, &mut new_padding, &mut new_cipher, n);
+            old_prf_stride(&profile, 0, 0, &mut old_padding, &mut old_cipher, n);
+            assert_eq!(new_padding, old_padding);
+            assert_eq!(new_cipher, old_cipher);
+
+            for round in 0..4 {
+                let mut new_padding = vec![0x5au8; n];
+                let mut new_cipher = vec![0xa5u8; n];
+                let mut old_padding = new_padding.clone();
+                let mut old_cipher = new_cipher.clone();
+                profile.mix_alternating_block(round, &mut new_padding, &mut new_cipher, n);
+                old_alternating_block(&profile, round, &mut old_padding, &mut old_cipher, n);
+                assert_eq!(new_padding, old_padding);
+                assert_eq!(new_cipher, old_cipher);
+            }
+        }
+        assert_eq!(fixed_new_probe(8), fixed_old_probe(8));
+        assert_eq!(alternating_new_probe(8), alternating_old_probe(8));
+        assert_eq!(prf_new_probe(8), prf_old_probe(8));
+    }
+}
+
+#[cfg(test)]
+mod math_order9_request_cost {
+    use super::*;
+
+    fn old_destination_host_port(dest: &Destination) -> (String, u16) {
+        match dest {
+            Destination::Name(host, port) => (host.clone(), *port),
+            Destination::Address(addr) => (addr.ip().to_string(), addr.port()),
+        }
+    }
+
+    fn old_request_bytes(
+        command: u8,
+        client_id: &[u8],
+        dest: Option<&Destination>,
+    ) -> Result<Vec<u8>, String> {
+        if client_id.len() > 255 {
+            return Err("snell: client id too long".to_owned());
+        }
+        let mut out = Vec::with_capacity(3 + client_id.len() + 32);
+        out.extend_from_slice(&[0x01, command, client_id.len() as u8]);
+        out.extend_from_slice(client_id);
+        if let Some(dest) = dest {
+            let (host, port) = old_destination_host_port(dest);
+            if host.len() > 255 {
+                return Err(format!("snell: host too long: {host}"));
+            }
+            out.push(host.len() as u8);
+            out.extend_from_slice(host.as_bytes());
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+        Ok(out)
+    }
+
+    fn targets() -> Vec<Destination> {
+        vec![
+            Destination::Name("edge.example.invalid".to_owned(), 443),
+            Destination::Name("a".to_owned(), 1),
+            Destination::Address(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+                8388,
+            )),
+            Destination::Address(std::net::SocketAddr::new(
+                std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
+                65535,
+            )),
+            Destination::Address(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(255, 255, 255, 255)),
+                10000,
+            )),
+        ]
+    }
+
+    #[inline(never)]
+    fn request_new_probe(rounds: usize) -> usize {
+        let targets = targets();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let target = &targets[round % targets.len()];
+            total = total.wrapping_add(
+                super::request_bytes(
+                    CMD_CONNECT_V2,
+                    b"userkey",
+                    Some(std::hint::black_box(target)),
+                )
+                .unwrap()
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn request_old_probe(rounds: usize) -> usize {
+        let targets = targets();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let target = &targets[round % targets.len()];
+            total = total.wrapping_add(
+                old_request_bytes(
+                    CMD_CONNECT_V2,
+                    b"userkey",
+                    Some(std::hint::black_box(target)),
+                )
+                .unwrap()
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_connect_bytes_match_without_the_host_string() {
+        for target in targets() {
+            assert_eq!(
+                super::request_bytes(CMD_CONNECT_V2, b"userkey", Some(&target)).unwrap(),
+                old_request_bytes(CMD_CONNECT_V2, b"userkey", Some(&target)).unwrap()
+            );
+        }
+        assert_eq!(
+            super::request_bytes(CMD_UDP, b"userkey", None).unwrap(),
+            old_request_bytes(CMD_UDP, b"userkey", None).unwrap()
+        );
+        assert_eq!(request_new_probe(64), request_old_probe(64));
     }
 }

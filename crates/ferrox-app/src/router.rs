@@ -4336,22 +4336,33 @@ impl SuccinctSet {
         if domain.len() > 255 {
             return false;
         }
-        let key: Vec<u8> = reverse_domain(domain).into_bytes();
-        if self.has_adguard(&key, 0, 0, 0) {
+        let mut reversed = [0u8; 256];
+        let owned: Vec<u8>;
+        let full: &[u8];
+        if domain.is_ascii() {
+            for (slot, byte) in reversed.iter_mut().zip(domain.as_bytes().iter().rev()) {
+                *slot = *byte;
+            }
+            full = &reversed[..domain.len()];
+        } else {
+            owned = reverse_domain(domain).into_bytes();
+            full = &owned[..];
+        }
+        if self.has_adguard(full, 0, 0, 0) {
             return true;
         }
-        let mut key = key;
+        let mut anchored = [0u8; 256];
+        let mut key = full;
         loop {
-            let mut anchored = Vec::with_capacity(key.len() + 1);
-            anchored.push(SUFFIX_LABEL);
-            anchored.extend_from_slice(&key);
-            if self.has_adguard(&anchored, 0, 0, 0) {
+            anchored[0] = SUFFIX_LABEL;
+            anchored[1..1 + key.len()].copy_from_slice(key);
+            if self.has_adguard(&anchored[..1 + key.len()], 0, 0, 0) {
                 return true;
             }
-            let Some(dot) = ferrox_core::foxy::octet_in(key.as_slice(), 0, b'.') else {
+            let Some(dot) = ferrox_core::foxy::octet_in(key, 0, b'.') else {
                 return false;
             };
-            key.drain(..=dot);
+            key = &key[dot + 1..];
         }
     }
 
@@ -11204,5 +11215,90 @@ mod math_order8_cost {
         }
         let value = "consumer-masque.cloudflareclient.com";
         assert_eq!(reverse_fast(value, 3), reverse_old_probe(value, 3));
+    }
+}
+
+#[cfg(test)]
+mod math_order9_adguard_cost {
+    use super::*;
+
+    const DOMAIN: &str = "one.two.three.four.five.six.seven.eight.nine.test";
+
+    fn empty_set() -> SuccinctSet {
+        SuccinctSet {
+            leaves: Vec::new(),
+            label_bitmap: Vec::new(),
+            labels: Vec::new(),
+            ranks: vec![0],
+            selects: Vec::new(),
+        }
+    }
+
+    fn old_matches_adguard(set: &SuccinctSet, domain: &str) -> bool {
+        if domain.len() > 255 {
+            return false;
+        }
+        let key: Vec<u8> = reverse_domain(domain).into_bytes();
+        if set.has_adguard(&key, 0, 0, 0) {
+            return true;
+        }
+        let mut key = key;
+        loop {
+            let mut anchored = Vec::with_capacity(key.len() + 1);
+            anchored.push(SUFFIX_LABEL);
+            anchored.extend_from_slice(&key);
+            if set.has_adguard(&anchored, 0, 0, 0) {
+                return true;
+            }
+            let Some(dot) = ferrox_core::foxy::octet_in(key.as_slice(), 0, b'.') else {
+                return false;
+            };
+            key.drain(..=dot);
+        }
+    }
+
+    #[inline(never)]
+    fn adguard_new_probe(rounds: usize) -> usize {
+        let set = empty_set();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(
+                set.matches_adguard(std::hint::black_box(DOMAIN)),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn adguard_old_probe(rounds: usize) -> usize {
+        let set = empty_set();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_matches_adguard(
+                &set,
+                std::hint::black_box(DOMAIN),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_suffix_walk_matches_the_allocating_one() {
+        let set = empty_set();
+        for domain in [
+            DOMAIN,
+            "ads.test",
+            "test",
+            "",
+            "a",
+            "one.two.three.four.five.six.seven.eight.nine.ten.eleven.twelve.thirteen.test",
+            "例子.测试.test",
+        ] {
+            assert_eq!(
+                set.matches_adguard(domain),
+                old_matches_adguard(&set, domain)
+            );
+        }
+        assert_eq!(adguard_new_probe(256), adguard_old_probe(256));
     }
 }

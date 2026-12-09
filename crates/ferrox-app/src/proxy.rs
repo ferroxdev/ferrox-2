@@ -18086,9 +18086,10 @@ pub(crate) fn is_public_hostname(host: &str) -> bool {
 }
 
 pub(crate) fn global_first(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let (global, private): (Vec<_>, Vec<_>) =
-        addrs.into_iter().partition(|addr| is_global_ip(addr.ip()));
-    [global, private].concat()
+    let mut out = Vec::with_capacity(addrs.len());
+    out.extend(addrs.iter().copied().filter(|addr| is_global_ip(addr.ip())));
+    out.extend(addrs.into_iter().filter(|addr| !is_global_ip(addr.ip())));
+    out
 }
 
 pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
@@ -101442,5 +101443,56 @@ mod wire_cost {
             assert_eq!(wire_name_ok(host), old_wire(host), "{host:?}");
             assert_eq!(wire_fast(host, 8), wire_old(host, 8), "{host:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order9_global_first_cost {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn sample() -> Vec<SocketAddr> {
+        (0..64u32)
+            .map(|index| {
+                let last = index as u8;
+                let ip = if index % 3 == 0 {
+                    std::net::Ipv4Addr::new(8, 8, 8, last)
+                } else {
+                    std::net::Ipv4Addr::new(10, 0, 0, last)
+                };
+                SocketAddr::new(std::net::IpAddr::V4(ip), 1000 + index as u16)
+            })
+            .collect()
+    }
+
+    fn old_global_first(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let (global, private): (Vec<_>, Vec<_>) =
+            addrs.into_iter().partition(|addr| is_global_ip(addr.ip()));
+        [global, private].concat()
+    }
+
+    #[inline(never)]
+    fn global_new_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::global_first(std::hint::black_box(sample())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn global_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_global_first(std::hint::black_box(sample())).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_one_buffer_keeps_the_partition_order() {
+        let addrs = sample();
+        assert_eq!(super::global_first(addrs.clone()), old_global_first(addrs));
+        assert_eq!(global_new_probe(32), global_old_probe(32));
     }
 }
