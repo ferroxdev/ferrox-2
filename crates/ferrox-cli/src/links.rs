@@ -804,7 +804,7 @@ mod tests {
         );
     }
 
-    /// WireGuard share fields (preshared key, reserved bytes, allowed IPs) survive, and an IPv6 endpoint is bracketed.
+    /// `WireGuard` share fields (preshared key, reserved bytes, allowed IPs) survive, and an IPv6 endpoint is bracketed.
     #[test]
     fn a_wireguard_link_keeps_psk_reserved_allowed_and_brackets_ipv6() {
         let value = outbound(

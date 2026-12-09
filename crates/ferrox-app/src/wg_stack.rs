@@ -4616,7 +4616,7 @@ mod tests {
             "203.0.113.53:53".parse().expect("resolver"),
             "a v6 query is hijacked to the only configured resolver, never leaked past hijack mode"
         );
-        let v6_stack = ServerStack::new(&config, to_tunnel, out, 0)
+        let v6_stack = ServerStack::new(&config, to_tunnel.clone(), out.clone(), 0)
             .with_dns_hijacks(None, Some("2001:db8::54".parse().unwrap()));
         assert_eq!(
             v6_stack.hijack("192.0.2.8:53".parse().expect("asked")),
