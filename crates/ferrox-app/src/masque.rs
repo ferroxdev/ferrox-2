@@ -26,7 +26,9 @@ use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{Destination, Outbound};
 use crate::quic::{self, Datagram, QuicheConnection};
-use crate::wg_stack::{self, ClientFlow, Packet, ToTunnel, UdpForwarder, UdpRoutes};
+use crate::wg_stack::{
+    self, ClientFlow, Packet, TUNNEL_FRAGMENT, ToTunnel, UdpForwarder, UdpRoutes,
+};
 use crate::wireguard::DeviceConfig;
 
 const TICK: Duration = Duration::from_millis(10);
@@ -3035,10 +3037,60 @@ fn send_datagram(conn: &mut QuicheConnection, stream: u64, packet: &[u8]) -> Emi
     connectip::datagram_prefix(stream, &mut datagram);
     datagram.extend_from_slice(packet);
     // Only a full queue asks for the packet back; any other failure is the connection ending, which the loop's own close check ends. The prefixed datagram is handed to quiche's queue, not copied into it.
-    match conn.dgram_send_buf(datagram) {
+    match conn.dgram_send_buf(bytes::Bytes::from(datagram)) {
         Err(quiche::Error::Done) => Emission::Full,
         _ => Emission::Queued,
     }
+}
+
+/// The outcome of handing the server's own fragment buffer to quiche. The packet comes back on a full queue so the loop can flush and retry it.
+enum Owned {
+    Queued,
+    Full(Vec<u8>),
+    TooLarge(Vec<u8>),
+}
+
+/// One server fragment already carrying its reserved headroom: write the CONNECT-IP prefix into it and hand quiche the same allocation, so the download datagram costs no staging copy. The buffer holds `headroom` bytes before the inner packet; the caller reserves at least [`connectip::DATAGRAM_PREFIX_MAX`].
+fn send_owned_datagram(
+    conn: &mut QuicheConnection,
+    stream: u64,
+    packet: Vec<u8>,
+    headroom: usize,
+) -> Owned {
+    let Some(max) = conn.dgram_max_writable_len() else {
+        return Owned::Full(packet);
+    };
+    let overhead = frames::quic_varint_len(stream / 4) + 1;
+    let payload = packet.len().saturating_sub(headroom);
+    if overhead.saturating_add(payload) > max {
+        let Some(icmp) = max
+            .checked_sub(overhead)
+            .and_then(|mtu| connectip::icmp_too_large(&packet[headroom..], mtu))
+        else {
+            return Owned::Queued;
+        };
+        return Owned::TooLarge(icmp);
+    }
+    // `headroom` is at least DATAGRAM_PREFIX_MAX, which no varint-and-context prefix exceeds, so the prefix lands in the reserved bytes before the packet.
+    let (full, datagram) = frame_owned_datagram(stream, packet, headroom, overhead);
+    match conn.dgram_send_buf(datagram) {
+        Err(quiche::Error::Done) => Owned::Full(full.to_vec()),
+        _ => Owned::Queued,
+    }
+}
+
+/// Frame one server fragment: write the CONNECT-IP prefix into the headroom reserved before its inner packet, then return the datagram as a `Bytes` slice of the caller's own allocation, with the un-sliced buffer the full-queue path hands back. No copy: the packet was already in the buffer, and the slice only moves the base.
+fn frame_owned_datagram(
+    stream: u64,
+    mut packet: Vec<u8>,
+    headroom: usize,
+    overhead: usize,
+) -> (bytes::Bytes, bytes::Bytes) {
+    let start = headroom.saturating_sub(overhead);
+    connectip::datagram_prefix_into(stream, &mut packet[start..headroom]);
+    let full = bytes::Bytes::from(packet);
+    let datagram = full.clone().slice(start..);
+    (full, datagram)
 }
 
 /// Bind the h2 listener first on an ephemeral port, then join the QUIC socket to it,
@@ -3246,7 +3298,14 @@ pub(crate) fn serve_inbound(
     let stack_stop = stop.map(|stop| stop.shared());
     std::thread::spawn(move || {
         wg_stack::server(
-            device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
+            device,
+            to_tunnel,
+            packets_rx,
+            stack_out,
+            connectip::DATAGRAM_PREFIX_MAX,
+            TUNNEL_FRAGMENT,
+            None,
+            stack_stop,
         );
     });
     let demux_config = Arc::new(Mutex::new(config));
@@ -3328,7 +3387,14 @@ fn serve_cleartext_inbound(
     let stack_stop = stop.map(|stop| stop.shared());
     std::thread::spawn(move || {
         wg_stack::server(
-            device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
+            device,
+            to_tunnel,
+            packets_rx,
+            stack_out,
+            connectip::DATAGRAM_PREFIX_MAX,
+            TUNNEL_FRAGMENT,
+            None,
+            stack_stop,
         );
     });
     Ok(local.port())
@@ -3922,7 +3988,8 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        let Some(destination) = packet_destination(&packet) else {
+        let Some(destination) = packet_destination(&packet[connectip::DATAGRAM_PREFIX_MAX..])
+        else {
             continue;
         };
         let tunnel = shared
@@ -4201,7 +4268,7 @@ fn worker(
                 flush_flow(&mut conn, &mut tunnel, stream);
             }
         }
-        'packets: while let Some(packet) = tunnel
+        'packets: while let Some(mut packet) = tunnel
             .unsent
             .take()
             .or_else(|| tunnel.outgoing.try_recv().ok())
@@ -4211,9 +4278,10 @@ fn worker(
             };
             let mut flushed = false;
             loop {
-                match send_datagram(&mut conn, stream, &packet) {
-                    Emission::Queued => break,
-                    Emission::TooLarge(icmp) => {
+                match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
+                {
+                    Owned::Queued => break,
+                    Owned::TooLarge(icmp) => {
                         let _ = shared.packets.send(Packet {
                             peer: [0u8; 32],
                             bytes: icmp,
@@ -4221,12 +4289,13 @@ fn worker(
                         });
                         break;
                     }
-                    Emission::Full if !flushed => {
+                    Owned::Full(again) if !flushed => {
                         quic::flush_egress(&mut conn, &sock);
                         flushed = true;
+                        packet = again;
                     }
-                    Emission::Full => {
-                        tunnel.unsent = Some(packet);
+                    Owned::Full(again) => {
+                        tunnel.unsent = Some(again);
                         break 'packets;
                     }
                 }
@@ -5001,7 +5070,7 @@ fn forward_to(
 pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr], packet: &[u8]) {
     match forward_to(shared, spec, addrs, packet) {
         Some(Forward::Tunnel(other)) => {
-            let _ = other.try_send(packet.to_vec());
+            let _ = other.try_send(stack_packet(packet));
         }
         Some(Forward::Stack) => {
             let _ = shared.packets.send(Packet {
@@ -5014,12 +5083,19 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
     }
 }
 
+/// A raw inner packet laid out the way a tunnel worker's send expects: `DATAGRAM_PREFIX_MAX` bytes of headroom before the packet, so the worker writes the CONNECT-IP prefix there instead of staging a copy. The stack's own output already carries this headroom.
+fn stack_packet(packet: &[u8]) -> Vec<u8> {
+    let mut owned = vec![0u8; connectip::DATAGRAM_PREFIX_MAX];
+    owned.extend_from_slice(packet);
+    owned
+}
+
 /// Forward a datagram's inner packet to a peer or the stack, retaining the prefix the stack records as its offset.
 fn forward_owned(
     shared: &Arc<Shared>,
     spec: &ServerSpec,
     addrs: &[IpAddr],
-    mut datagram: Vec<u8>,
+    datagram: Vec<u8>,
     offset: usize,
 ) {
     let Some(to) = forward_to(shared, spec, addrs, &datagram[offset..]) else {
@@ -5027,8 +5103,7 @@ fn forward_owned(
     };
     match to {
         Forward::Tunnel(other) => {
-            datagram.drain(..offset);
-            let _ = other.try_send(datagram);
+            let _ = other.try_send(stack_packet(&datagram[offset..]));
         }
         Forward::Stack => {
             let _ = shared.packets.send(Packet {
@@ -5882,10 +5957,10 @@ mod tests {
         let (stack, from_stack) = mpsc::channel();
         let dispatcher = std::thread::spawn(move || dispatch(&shared, from_stack, None));
         stack
-            .send(ipv4_packet([10, 14, 0, 2], [10, 14, 0, 3]))
+            .send(stack_packet(&ipv4_packet([10, 14, 0, 2], [10, 14, 0, 3])))
             .expect("a packet for the full tunnel");
         stack
-            .send(ipv4_packet([10, 14, 0, 2], [10, 14, 0, 4]))
+            .send(stack_packet(&ipv4_packet([10, 14, 0, 2], [10, 14, 0, 4])))
             .expect("a packet for the free tunnel");
         let delivered = open_rx.recv_timeout(Duration::from_secs(2));
         drop(blocked_rx);
@@ -6109,7 +6184,9 @@ mod tests {
         let mut warm = Vec::with_capacity(3 + packet.len());
         connectip::datagram_prefix(lane.stream, &mut warm);
         warm.extend_from_slice(&packet);
-        lane.conn.dgram_send_buf(warm).expect("warm");
+        lane.conn
+            .dgram_send_buf(bytes::Bytes::from(warm))
+            .expect("warm");
         quic::flush_egress(&mut lane.conn, &sock);
         assert_eq!(lane.conn.dgram_send_queue_len(), 0, "the warm packet left");
 
@@ -6117,7 +6194,9 @@ mod tests {
         connectip::datagram_prefix(lane.stream, &mut datagram);
         datagram.extend_from_slice(&packet);
         let ((), new) = ferrox_core::alloc_count::measure(|| {
-            lane.conn.dgram_send_buf(datagram).expect("queued");
+            lane.conn
+                .dgram_send_buf(bytes::Bytes::from(datagram))
+                .expect("queued");
         });
         assert_eq!(
             new.allocs, 0,
@@ -6133,6 +6212,40 @@ mod tests {
         assert_eq!(
             old.allocs, 1,
             "the old handoff copied the datagram into a second buffer: {old:?}"
+        );
+    }
+
+    #[test]
+    fn a_fragment_datagram_is_the_fragment_buffer_rebased() {
+        let headroom = connectip::DATAGRAM_PREFIX_MAX;
+        let inner = ipv4_packet([10, 14, 0, 2], [192, 0, 2, 1]);
+        let mut packet = vec![0u8; headroom + inner.len()];
+        packet[headroom..].copy_from_slice(&inner);
+        let base = packet.as_ptr();
+        let capacity = packet.capacity();
+        let length = packet.len();
+        let stream = 12;
+        let overhead = frames::quic_varint_len(stream / 4) + 1;
+
+        let (full, datagram) = frame_owned_datagram(stream, packet, headroom, overhead);
+
+        // The buffer is the caller's own allocation throughout: `Bytes::from` moves the Vec, the slice only moves the base. A copied or reallocated buffer would fail every one of these.
+        assert_eq!(full.as_ptr(), base, "the buffer did not move");
+        assert_eq!(full.len(), length, "the buffer did not grow");
+        assert_eq!(
+            datagram.as_ptr() as usize,
+            base as usize + (headroom - overhead),
+            "the datagram starts inside the caller's buffer at the prefix"
+        );
+        assert!(
+            datagram.as_ptr() as usize + datagram.len() <= base as usize + capacity,
+            "the datagram stays within the caller's allocation"
+        );
+        assert_eq!(datagram.len(), length - (headroom - overhead));
+        assert_eq!(
+            &datagram[overhead..],
+            &inner[..],
+            "the inner packet rides behind the prefix untouched"
         );
     }
 
@@ -8069,7 +8182,9 @@ mod tests {
             let mut datagram = Vec::with_capacity(3 + 32);
             connectip::datagram_prefix(stream.id, &mut datagram);
             datagram.extend_from_slice(&[0u8; 32]);
-            server.dgram_send_buf(datagram).expect("queues a datagram");
+            server
+                .dgram_send_buf(bytes::Bytes::from(datagram))
+                .expect("queues a datagram");
             quic::flush_egress(&mut server, &server_lane);
         }
         let deadline = Instant::now() + Duration::from_secs(5);

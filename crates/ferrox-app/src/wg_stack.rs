@@ -114,7 +114,7 @@ const UDP_FLOWS: usize = 4096;
 /// segment the peer reassembles instead of dozens it must acknowledge.
 const INNER_MTU: usize = 65_535;
 /// The largest inner packet one tunnel datagram carries.
-const TUNNEL_FRAGMENT: usize = 1_344;
+pub(crate) const TUNNEL_FRAGMENT: usize = 1_344;
 /// The most bytes one stack holds while it reassembles inner fragments.
 const REASSEMBLY_BYTES: usize = 8 * 1024 * 1024;
 /// The most incomplete sets one stack holds, so a flood of first fragments is
@@ -1533,7 +1533,7 @@ fn retire(
     });
 }
 
-/// Run the server stack until its inbound is dropped.
+/// Run the server stack until its inbound is dropped. `fragment` is the widest inner packet a single tunnel record carries: a masque carrier keeps `TUNNEL_FRAGMENT` regardless of the headroom it reserves, a WireGuard carrier uses `config.mtu`.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn server(
     config: DeviceConfig,
@@ -1541,10 +1541,11 @@ pub(crate) fn server(
     packets: Packets,
     out: Outbound,
     headroom: usize,
+    fragment: usize,
     recycle: Option<Sender<Vec<u8>>>,
     stop: Option<Arc<AtomicBool>>,
 ) {
-    let mut stack = ServerStack::new(&config, to_tunnel, out, headroom);
+    let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment);
     stack.device.recycle = recycle;
     loop {
         if stop
@@ -2084,6 +2085,7 @@ struct ServerStack {
 
 impl ServerStack {
     /// Build the server's interface, sockets and routes over a device that reserves its headroom.
+    #[cfg(test)]
     fn new(
         config: &DeviceConfig,
         to_tunnel: impl Into<ToTunnel>,

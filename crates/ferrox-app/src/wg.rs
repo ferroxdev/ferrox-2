@@ -1345,6 +1345,7 @@ pub(crate) fn serve_inbound(
     let stack_stop = stop.map(|stop| stop.shared());
     let io_closed = stop.cloned();
     let stack_config = config;
+    let stack_fragment = stack_config.mtu;
     let stack_tunnel = to_tunnel;
     let stack_out = out.clone();
     let stack = std::thread::spawn(move || {
@@ -1354,6 +1355,7 @@ pub(crate) fn serve_inbound(
             packets_rx,
             stack_out,
             WG_HEADER_SIZE,
+            stack_fragment,
             Some(recycle),
             stack_stop,
         );

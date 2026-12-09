@@ -2038,10 +2038,10 @@ impl Session {
             if wire.closed || self.end || self.queued.len() + 1 >= QUEUED_CAP {
                 break;
             }
-            let packet = if let Some(udp) = &self.udp {
+            let (packet, from_stack) = if let Some(udp) = &self.udp {
                 match udp.try_recv() {
-                    Ok(packet) => Some(packet),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Ok(packet) => (Some(packet), false),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (None, false),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = wire.send(h2::T_DATA, h2::F_END, id, &[]);
                         self.end = true;
@@ -2051,23 +2051,31 @@ impl Session {
                 }
             } else if let Some(rx) = self.outgoing.as_ref() {
                 match rx.try_recv() {
-                    Ok(packet) => Some(packet),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Ok(packet) => (Some(packet), true),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (None, false),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         origin_closed = true;
-                        None
+                        (None, false)
                     }
                 }
             } else {
-                None
+                (None, false)
             };
             let Some(packet) = packet else {
                 break;
             };
-            if self.warp {
-                bare_datagram(&packet, frame);
+            // The stack left `DATAGRAM_PREFIX_MAX` bytes of headroom before the inner packet so the h3 worker can write the stream prefix without copying; here it is not needed, so the packet is framed from its start in the same buffer.
+            let packet = if from_stack {
+                packet
+                    .get(connectip::DATAGRAM_PREFIX_MAX..)
+                    .unwrap_or_default()
             } else {
-                datagram(&packet, frame);
+                &packet[..]
+            };
+            if self.warp {
+                bare_datagram(packet, frame);
+            } else {
+                datagram(packet, frame);
             }
             pulled += 1;
             if frame.len() - FRAME_HEAD >= BATCH_BODY {
