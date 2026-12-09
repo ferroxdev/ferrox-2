@@ -64,6 +64,7 @@ class Engine(
 
     private external fun nativeIsRunning(pid: Int): Boolean
 
+    // The native side enforces timeoutMs as a deadline and caps collected output at 1 MiB, killing the child on either breach.
     private external fun nativeRunCommand(argv: Array<String>, envPairs: Array<String>, timeoutMs: Int): String?
 
     private fun processPid(process: Process): Int =
