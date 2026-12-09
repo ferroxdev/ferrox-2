@@ -1949,7 +1949,7 @@ impl Connection {
         }
     }
 
-    /// Whether the stream carries the fused ShadowTLS codec: its reads block on a record, so the
+    /// Whether the stream carries the fused `ShadowTLS` codec: its reads block on a record, so the
     /// relay drives it with a blocking copy instead of the nonblocking lane pump.
     pub(crate) fn is_codec(&self) -> bool {
         match self {

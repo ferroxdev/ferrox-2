@@ -39876,7 +39876,7 @@ fn relay_handoff_with(
     };
     // A fused codec's reads block on a whole record, so a poll clock would cut one in half: drive it with a blocking copy.
     if target_write.is_codec() || client_write.is_codec() {
-        relay_codec(client_read, target_write, target_read, client_write);
+        relay_codec(client_read, target_write, &target_read, &client_write);
         return;
     }
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
@@ -40223,10 +40223,10 @@ fn poll_handoff(
 fn relay_codec(
     client_read: Connection,
     target_write: Connection,
-    target_read: Connection,
-    client_write: Connection,
+    target_read: &Connection,
+    client_write: &Connection,
 ) {
-    for connection in [&client_read, &target_read, &target_write, &client_write] {
+    for connection in [&client_read, target_read, &target_write, client_write] {
         let _ = connection.set_read_timeout(None);
         let _ = connection.set_write_timeout(None);
     }
@@ -40238,14 +40238,14 @@ fn relay_codec(
         first.mark_ended();
         first.lane_done();
     });
-    codec_copy(&target_read, &client_write);
+    codec_copy(target_read, client_write);
     flow.mark_ended();
     flow.lane_done();
     join(&done);
 }
 
 fn codec_copy(mut src: &Connection, mut dst: &Connection) {
-    let mut buffer = [0u8; 32 * 1024];
+    let mut buffer = [0u8; 16 * 1024];
     loop {
         match src.read(&mut buffer) {
             Ok(0) => break,

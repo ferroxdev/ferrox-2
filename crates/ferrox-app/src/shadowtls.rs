@@ -443,7 +443,7 @@ struct PostKeys {
     ignore: Option<Hmac>,
 }
 
-/// A plaintext stream over a ShadowTLS tunnel: reads decode a record and writes frame one, so a
+/// A plaintext stream over a `ShadowTLS` tunnel: reads decode a record and writes frame one, so a
 /// dialerProxy hop hands this straight to the relay instead of splitting the codec behind a pipe.
 /// Each direction owns its own lock, because the blocking relay drives the two from two threads.
 pub(crate) struct CodecStream {
