@@ -524,11 +524,8 @@ def _shadowtls_handshake(handshake):
     port = handshake.get("server_port") or handshake.get("port")
     if not server or not port:
         raise ValueError("the ShadowTLS handshake needs a server and a port")
-    converted = {"server": server, "server_port": int(port)}
-    detour = handshake.get("detour")
-    if detour:
-        converted["detour"] = detour
-    return converted
+    # The server's only outbound is a bare direct, which sing-box refuses as a detour target.
+    return {"server": server, "server_port": int(port)}
 
 
 def _server_inbound(inbound):

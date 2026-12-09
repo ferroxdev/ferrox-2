@@ -1094,6 +1094,14 @@ impl<S: Stream> ClientSession<S> {
         }
     }
 
+    /// Drop a shaped hello's ticket-resumption offer before the handshake, so a TLS 1.3 server
+    /// sends no ticket late. A stock or legacy hello already carries no resumption.
+    pub fn omit_session_tickets(&mut self) {
+        if let Self::Shaped(session) = self {
+            session.omit_session_tickets();
+        }
+    }
+
     /// Whether this session shapes its handshake and retries polling timeouts until its deadline.
     pub fn is_shaped(&self) -> bool {
         matches!(self, Self::Shaped(_))

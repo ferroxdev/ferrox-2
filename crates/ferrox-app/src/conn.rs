@@ -3356,7 +3356,9 @@ pub(crate) fn dial_tcp(addr: &SocketAddr, timeout: Duration) -> io::Result<Conne
         });
     }
     connect_bounded(&socket, &SockAddr::from(*addr), timeout)?;
-    Ok(Connection::Tcp(TcpStream::from(socket)))
+    let stream = TcpStream::from(socket);
+    let _ = stream.set_nodelay(true);
+    Ok(Connection::Tcp(stream))
 }
 
 #[cfg(test)]
