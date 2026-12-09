@@ -3055,6 +3055,11 @@ impl<'a> SrsReader<'a> {
 }
 
 fn reverse_domain(value: &str) -> String {
+    if value.is_ascii() {
+        let mut out = value.as_bytes().to_vec();
+        out.reverse();
+        return String::from_utf8(out).expect("ascii reverses as utf8");
+    }
     value.chars().rev().collect()
 }
 
@@ -11164,5 +11169,40 @@ mod network_parse_cost {
             );
         }
         assert_eq!(parse_fast("TCP", 512), parse_lower("TCP", 512));
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    fn reverse_old(value: &str) -> String {
+        value.chars().rev().collect()
+    }
+
+    #[inline(never)]
+    fn reverse_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::reverse_domain(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn reverse_old_probe(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(std::hint::black_box(reverse_old(std::hint::black_box(value))).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_reverse_domain_costs_no_char_walk() {
+        for value in ["example.org", "", "Σίσυφος.example"] {
+            assert_eq!(super::reverse_domain(value), reverse_old(value));
+        }
+        let value = "consumer-masque.cloudflareclient.com";
+        assert_eq!(reverse_fast(value, 3), reverse_old_probe(value, 3));
     }
 }

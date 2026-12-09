@@ -8770,10 +8770,11 @@ fn push_scan_candidates(
         return;
     }
     let mut number = u64::try_from(start).unwrap_or(u64::MAX) % count;
+    let (offset, step) = spec.probe_plan(shuffle_key);
     let mut emitted = 0;
     let mut seen = HashSet::new();
     while emitted < count && *variants < cap {
-        let Some((candidate, next)) = spec.select_probe(number, skipped, shuffle_key) else {
+        let Some((candidate, next)) = spec.select_probe_with(number, skipped, offset, step) else {
             return;
         };
         emitted += 1;
@@ -8814,10 +8815,12 @@ fn push_scan_builtin_candidates(
         }
         let want = total.min(slots);
         let mut number = u64::try_from(start).unwrap_or(u64::MAX) % total;
+        let (offset, step) = spec.probe_plan(shuffle_key);
         let mut emitted = 0;
         let mut seen = HashSet::new();
         while emitted < want && *variants < cap {
-            let Some((candidate, next)) = spec.select_probe(number, skipped, shuffle_key) else {
+            let Some((candidate, next)) = spec.select_probe_with(number, skipped, offset, step)
+            else {
                 break;
             };
             emitted += 1;

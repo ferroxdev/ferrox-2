@@ -1135,7 +1135,9 @@ pub(crate) struct ScanCandidate {
 impl ScanCandidate {
     /// The reference's stable cache key.
     pub(crate) fn key(&self) -> String {
-        format!("{}|{}", self.ip, self.sni.to_ascii_lowercase())
+        let mut out = String::with_capacity(self.ip.len() + 1 + self.sni.len());
+        self.key_into(&mut out);
+        out
     }
 
     pub(crate) fn key_into(&self, out: &mut String) {
@@ -1293,13 +1295,30 @@ impl ScanSpec {
             .map(|(candidate, _)| candidate)
     }
 
+    /// The affine plan a scan loop hoists once: one hash per spec and key.
+    pub(crate) fn probe_plan(&self, shuffle_key: &str) -> (u64, u64) {
+        self.permutation(shuffle_key)
+    }
+
     /// Select a candidate and return the next unprobed candidate number, so a
     /// caller that walked past a skipped candidate never selects it again.
+    #[cfg(test)]
     pub(crate) fn select_probe(
         &self,
         candidate_number: u64,
         skipped: &HashSet<String>,
         shuffle_key: &str,
+    ) -> Option<(ScanCandidate, u64)> {
+        let (offset, step) = self.permutation(shuffle_key);
+        self.select_probe_with(candidate_number, skipped, offset, step)
+    }
+
+    pub(crate) fn select_probe_with(
+        &self,
+        candidate_number: u64,
+        skipped: &HashSet<String>,
+        offset: u64,
+        step: u64,
     ) -> Option<(ScanCandidate, u64)> {
         if self.count == 0 {
             return None;
@@ -1309,7 +1328,6 @@ impl ScanSpec {
             .saturating_add(1)
             .min(self.count)
             .max(1);
-        let (offset, step) = self.permutation(shuffle_key);
         let mut key = String::new();
         let mut fallback = None;
         for probe in 0..probe_limit {
@@ -2258,5 +2276,131 @@ mod tests {
             assert_eq!(out.capacity(), capacity);
             assert_eq!(out.as_ptr(), pointer);
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    use std::collections::HashSet;
+
+    fn sequence_old(
+        spec: &super::ScanSpec,
+        skipped: &HashSet<String>,
+        shuffle_key: &str,
+        rounds: usize,
+    ) -> usize {
+        let count = spec.candidate_count();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut number = 0u64;
+            for _ in 0..count {
+                let Some((candidate, next)) = spec.select_probe(number, skipped, shuffle_key)
+                else {
+                    break;
+                };
+                total = total.wrapping_add(candidate.ip.len());
+                total = total.wrapping_add(candidate.sni.len());
+                total = total.wrapping_add(usize::try_from(next).unwrap_or(usize::MAX));
+                number = next.max(number.saturating_add(1)) % count;
+            }
+        }
+        total
+    }
+
+    fn sequence_fast(
+        spec: &super::ScanSpec,
+        skipped: &HashSet<String>,
+        shuffle_key: &str,
+        rounds: usize,
+    ) -> usize {
+        let count = spec.candidate_count();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (offset, step) = spec.probe_plan(shuffle_key);
+            let mut number = 0u64;
+            for _ in 0..count {
+                let Some((candidate, next)) = spec.select_probe_with(number, skipped, offset, step)
+                else {
+                    break;
+                };
+                total = total.wrapping_add(candidate.ip.len());
+                total = total.wrapping_add(candidate.sni.len());
+                total = total.wrapping_add(usize::try_from(next).unwrap_or(usize::MAX));
+                number = next.max(number.saturating_add(1)) % count;
+            }
+        }
+        total
+    }
+
+    fn old_key(candidate: &super::ScanCandidate) -> String {
+        format!("{}|{}", candidate.ip, candidate.sni.to_ascii_lowercase())
+    }
+
+    #[inline(never)]
+    fn key_fast(candidate: &super::ScanCandidate, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(candidate).key().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_old(candidate: &super::ScanCandidate, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_key(std::hint::black_box(candidate)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_scan_key_costs_no_second_lowercase() {
+        for (ip, sni) in [("192.0.2.1", "a.example"), ("198.51.100.7", "A.Example")] {
+            let candidate = super::ScanCandidate {
+                ip: ip.to_owned(),
+                sni: sni.to_owned(),
+            };
+            assert_eq!(candidate.key(), old_key(&candidate));
+            assert_eq!(key_fast(&candidate, 3), key_old(&candidate, 3));
+        }
+    }
+
+    #[inline(never)]
+    fn plan_fast(spec: &super::ScanSpec, skipped: &HashSet<String>, shuffle_key: &str) -> usize {
+        sequence_fast(
+            std::hint::black_box(spec),
+            std::hint::black_box(skipped),
+            std::hint::black_box(shuffle_key),
+            3,
+        )
+    }
+
+    #[inline(never)]
+    fn plan_old(spec: &super::ScanSpec, skipped: &HashSet<String>, shuffle_key: &str) -> usize {
+        sequence_old(
+            std::hint::black_box(spec),
+            std::hint::black_box(skipped),
+            std::hint::black_box(shuffle_key),
+            3,
+        )
+    }
+
+    #[test]
+    fn the_scan_plan_costs_one_hash_per_loop() {
+        let spec = super::ScanSpec::from_config(
+            &["192.0.2.0/28".to_owned()],
+            &["a.example".to_owned(), "b.example".to_owned()],
+        )
+        .expect("spec");
+        let skipped = HashSet::from([spec.candidate_at(3).expect("candidate").key()]);
+        assert_eq!(
+            sequence_fast(&spec, &skipped, "seed", 2),
+            sequence_old(&spec, &skipped, "seed", 2)
+        );
+        assert_eq!(
+            plan_fast(&spec, &skipped, "seed"),
+            plan_old(&spec, &skipped, "seed")
+        );
     }
 }
