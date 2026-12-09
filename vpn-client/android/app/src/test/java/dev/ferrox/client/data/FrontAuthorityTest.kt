@@ -31,4 +31,18 @@ class FrontAuthorityTest {
         assertNull(parseAuthority(""))
         assertNull(parseAuthority("user:pass@127.0.0.1:notaport"))
     }
+
+    @Test
+    fun ipv6ZeroRunsCompressCanonically() {
+        assertEquals("[::]:80", requireNotNull(parseAuthority("[::]", 80)).label)
+        assertEquals("[2001:db8::]:80", requireNotNull(parseAuthority("[2001:db8::]", 80)).label)
+        assertEquals(
+            "[2001:0:0:1::1]:80",
+            requireNotNull(parseAuthority("[2001:0:0:1:0:0:0:1]", 80)).label,
+        )
+        assertEquals(
+            "[2001:db8:0:1:1:1:1:1]:80",
+            requireNotNull(parseAuthority("[2001:db8:0:1:1:1:1:1]", 80)).label,
+        )
+    }
 }
