@@ -2256,8 +2256,16 @@ fn origin_tls_config(host: &str, insecure: bool) -> ferrox_core::tls::TlsConfig 
 fn origin_dial<'a>(scheme: &str, rest: &'a str) -> Option<(crate::conn::Target, &'a str)> {
     let host = rest.split('/').next().unwrap_or(rest);
     if scheme == "unix" {
-        let target = crate::conn::parse_target(&format!("unix:{rest}")).ok()?;
-        return Some((target, host));
+        #[cfg(any(unix, windows))]
+        {
+            if rest.is_empty() {
+                return None;
+            }
+            let target = crate::conn::Target::Unix(std::path::PathBuf::from(rest));
+            return Some((target, host));
+        }
+        #[cfg(not(any(unix, windows)))]
+        return None;
     }
     let port = match scheme {
         "http" => 80,
@@ -2268,7 +2276,7 @@ fn origin_dial<'a>(scheme: &str, rest: &'a str) -> Option<(crate::conn::Target, 
         Some((h, p)) => (h, p.parse().ok()?),
         None => (host, port),
     };
-    let target = crate::conn::parse_target(&format!("{host_only}:{port}")).ok()?;
+    let target = crate::conn::target_from_host_port(host_only, port).ok()?;
     Some((target, host_only))
 }
 
@@ -2358,27 +2366,25 @@ fn origin_request(
 
 /// Browser credentials a plaintext origin must not receive, since the cover hop is not encrypted.
 fn is_credential_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+    match name.len() {
+        6 => name.eq_ignore_ascii_case("cookie"),
+        13 => name.eq_ignore_ascii_case("authorization"),
+        _ => false,
+    }
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
 fn is_hop_by_hop(name: &str) -> bool {
-    for hop in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        if name.eq_ignore_ascii_case(hop) {
-            return true;
-        }
+    match name.len() {
+        2 => name.eq_ignore_ascii_case("te"),
+        7 => name.eq_ignore_ascii_case("trailer") || name.eq_ignore_ascii_case("upgrade"),
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        18 => name.eq_ignore_ascii_case("proxy-authenticate"),
+        19 => name.eq_ignore_ascii_case("proxy-authorization"),
+        _ => false,
     }
-    false
 }
 
 /// Reads an origin's whole HTTP/1.1 reply to its close, then reduces it to status, headers, and body; the buffered bytes stop at the cover's cap so a runaway origin never exhausts memory.
@@ -6314,5 +6320,63 @@ mod request_cost {
             )
         );
         assert_eq!(request_fast(&request, 4), request_old(&request, 4));
+    }
+}
+
+#[cfg(test)]
+mod origin_dial_cost {
+    fn old_origin_dial<'a>(scheme: &str, rest: &'a str) -> Option<(crate::conn::Target, &'a str)> {
+        let host = rest.split('/').next().unwrap_or(rest);
+        if scheme == "unix" {
+            let target = crate::conn::parse_target(&format!("unix:{rest}")).ok()?;
+            return Some((target, host));
+        }
+        let port = match scheme {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let (host_only, port) = match host.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (host, port),
+        };
+        let target = crate::conn::parse_target(&format!("{host_only}:{port}")).ok()?;
+        Some((target, host_only))
+    }
+
+    #[inline(never)]
+    fn fast(rest: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::origin_dial("https", std::hint::black_box(rest))
+                    .map_or(0, |(_, host)| host.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(rest: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_origin_dial("https", std::hint::black_box(rest))
+                    .map_or(0, |(_, host)| host.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_origin_dial_costs_no_host_string() {
+        for rest in ["127.0.0.1:8443", "[2001:db8::1]:443", "127.0.0.1"] {
+            assert_eq!(
+                super::origin_dial("https", rest),
+                old_origin_dial("https", rest),
+                "{rest}"
+            );
+            assert_eq!(fast(rest, 4), old(rest, 4), "{rest}");
+        }
     }
 }

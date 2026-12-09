@@ -2584,6 +2584,26 @@ pub(crate) fn parse_target(address: &str) -> io::Result<Target> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing"))
 }
 
+/// A host and port without the `host:port` string a caller would otherwise build: a literal is one parse, a name resolves from the pair, and only a bracketed or scoped form that the pair cannot spell falls back to the joined text.
+pub(crate) fn target_from_host_port(host: &str, port: u16) -> io::Result<Target> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(Target::Ip(SocketAddr::new(ip, port)));
+    }
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+    {
+        return Ok(Target::Ip(SocketAddr::new(ip, port)));
+    }
+    match (host, port).to_socket_addrs() {
+        Ok(mut addrs) => addrs.next().map(Target::Ip).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing")
+        }),
+        Err(error) => parse_target(&format!("{host}:{port}")).or(Err(error)),
+    }
+}
+
 #[cfg(unix)]
 fn unix_socket_is_live(path: &std::path::Path) -> io::Result<bool> {
     match unix_connect(path, Duration::from_millis(50)) {

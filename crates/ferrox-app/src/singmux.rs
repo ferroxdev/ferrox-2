@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 
 use crate::h2;
 use crate::muxpool::{Deliver, Uplink};
@@ -81,6 +81,11 @@ const H2_SETTINGS_INITIAL: u16 = 4;
 const H2_SETTINGS_MAX_CONCURRENT: u16 = 3;
 const H2_SETTINGS_MAX_FRAME: u16 = 5;
 const H2_MAX_STREAMS: usize = 256;
+
+static CONNECT_HEADERS: LazyLock<Vec<u8>> =
+    LazyLock::new(|| h2::block_encode(&[(":method", "CONNECT"), (":authority", "localhost")]));
+static STATUS_HEADERS: LazyLock<Vec<u8>> =
+    LazyLock::new(|| h2::block_encode(&[(":status", "200")]));
 const FLAG_UDP: u16 = 1;
 const FLAG_ADDR: u16 = 2;
 const MAX_STREAMS: usize = 1024;
@@ -865,19 +870,20 @@ impl Inner {
 
     fn write_headers(&self, id: u32, request: bool) -> bool {
         let block = if request {
-            h2::block_encode(&[(":method", "CONNECT"), (":authority", "localhost")])
+            &*CONNECT_HEADERS
         } else {
-            h2::block_encode(&[(":status", "200")])
+            &*STATUS_HEADERS
         };
-        let mut frame = Vec::with_capacity(9 + block.len());
-        frame.extend_from_slice(&h2::frame_head(
+        let mut frame = [0u8; 9 + 128];
+        let total = 9 + block.len();
+        frame[..9].copy_from_slice(&h2::frame_head(
             block.len(),
             h2::T_HEADERS,
             h2::F_END_HEADERS,
             id,
         ));
-        frame.extend_from_slice(&block);
-        self.write_raw(&frame).is_ok()
+        frame[9..total].copy_from_slice(block);
+        self.write_raw(&frame[..total]).is_ok()
     }
 
     fn send_data(
@@ -4060,5 +4066,68 @@ mod tests {
             "a peer that allows one concurrent stream must block the second open"
         );
         drop(first);
+    }
+
+    fn headers_old(request: bool) -> Vec<u8> {
+        let block = if request {
+            h2::block_encode(&[(":method", "CONNECT"), (":authority", "localhost")])
+        } else {
+            h2::block_encode(&[(":status", "200")])
+        };
+        let mut frame = Vec::with_capacity(9 + block.len());
+        frame.extend_from_slice(&h2::frame_head(
+            block.len(),
+            h2::T_HEADERS,
+            h2::F_END_HEADERS,
+            2,
+        ));
+        frame.extend_from_slice(&block);
+        frame
+    }
+
+    #[inline(never)]
+    fn headers_old_rounds(request: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(headers_old(request).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn headers_fast(
+        session: &Inner,
+        written: &Mutex<Vec<u8>>,
+        request: bool,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            written.lock().expect("tap").clear();
+            assert!(session.write_headers(2, request));
+            total = total.wrapping_add(written.lock().expect("tap").len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_h2_head_blocks_cost_no_per_open_build() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = idle_session(Protocol::H2Mux, None);
+        *session.write.lock().expect("write") = Box::new(TapWrite {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            vectors: Arc::new(AtomicUsize::new(0)),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        });
+        for request in [true, false] {
+            written.lock().expect("tap").clear();
+            assert!(session.write_headers(2, request));
+            assert_eq!(*written.lock().expect("tap"), headers_old(request));
+            assert_eq!(
+                headers_fast(&session, &written, request, 8),
+                headers_old_rounds(request, 8)
+            );
+        }
     }
 }

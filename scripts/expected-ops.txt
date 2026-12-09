@@ -230,7 +230,8 @@ append_pem 562
 # Re-blessed 50557126 by the rebase onto main: #286 added ferrox-core's socket2
 # dependency and the KCP carrier, moving the thin-LTO frame 54 Ir; dns.rs and
 # this decide path are untouched. ops.yml run 47760846975 measured it.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557126 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed by #344: root rejection and bounded name packing changed the decide path.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53440924 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -453,7 +454,8 @@ ferrox_core::vless_encryption::tests::sealed_write_probe 50877312 vless_encrypti
 # requiring DATA, reading 610304 (149 a call). Every status, option and target
 # shape is held by the decoder's own sweep, so the bytes do not move.
 # Re-blessed by that fix in the CI ops run.
-ferrox_core::mux::decode 610304 mux::tests::the_decode_probe_costs_the_frame_walk_and_nothing_else
+# Re-blessed by #344: the bounded frame walk changed the decode path.
+ferrox_core::mux::decode 651264 mux::tests::the_decode_probe_costs_the_frame_walk_and_nothing_else
 # The two encode probes landed with the decode change, so these rows are the
 # code they found, not a before/after pair: the first attempt to fuse the fixed
 # head and skip `clear`/`reserve` measured 884736 and 409600, 2 and 4 Ir a call
