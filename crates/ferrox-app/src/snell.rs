@@ -1591,20 +1591,26 @@ impl RecordReader {
             if self.flag(FLAG_READ_CLOSED) {
                 return Ok(0);
             }
-            let mut record = Vec::new();
-            match self.read_record_into(&mut record)? {
-                RecordEnd::Data => {
+            let mut record = std::mem::take(&mut self.cache);
+            self.at = 0;
+            match self.read_record_into(&mut record) {
+                Ok(RecordEnd::Data) => {
                     self.cache = record;
-                    self.at = 0;
                 }
-                RecordEnd::ZeroChunk => {
+                Ok(RecordEnd::ZeroChunk) => {
+                    self.cache = record;
                     self.set_flag(FLAG_READ_CLOSED);
                     self.set_flag(FLAG_ZERO_CHUNK);
                     return Ok(0);
                 }
-                RecordEnd::TransportEof => {
+                Ok(RecordEnd::TransportEof) => {
+                    self.cache = record;
                     self.set_flag(FLAG_READ_CLOSED);
                     return Ok(0);
+                }
+                Err(error) => {
+                    self.cache = record;
+                    return Err(error);
                 }
             }
         }
@@ -5463,6 +5469,47 @@ mod tests {
             writer.write(&payload).unwrap();
             assert_eq!(writer.out.capacity(), held);
         }
+    }
+
+    #[test]
+    fn v45_reader_reuses_its_record_buffer() {
+        let psk = b"test-psk-secret";
+        let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
+        let (sink_writer, sink) = vec_writer();
+        let mut writer = RecordWriter {
+            inner: sink_writer,
+            kind: WriterKind::V4 {
+                cipher: derive_aead(psk, &salt),
+                nonce: Nonce::zero(),
+                salt,
+                salt_sent: false,
+                initial_padding: 0,
+                payload_limit: 0,
+                last_write: 0,
+            },
+            out: Vec::new(),
+            bitset: Vec::new(),
+        };
+        let payload = vec![0x5a_u8; 1024];
+        writer.write(&payload).unwrap();
+        writer.write(&payload).unwrap();
+        let bytes = sink.lock().unwrap().clone();
+        let mut reader = RecordReader::v45(Box::new(Cursor::new(bytes)), psk.to_vec(), false);
+        let mut buf = vec![0u8; payload.len()];
+        assert_eq!(reader.read(&mut buf).unwrap(), payload.len());
+        assert_eq!(buf, payload);
+        let held = reader.cache.capacity();
+        let held_ptr = reader.cache.as_ptr();
+        assert!(held > 0);
+        let (read, counts) = ferrox_core::alloc_count::measure(|| reader.read(&mut buf));
+        assert_eq!(read.unwrap(), payload.len());
+        assert_eq!(buf, payload);
+        assert_eq!(
+            counts.allocs, 0,
+            "the second record reuses the cache buffer"
+        );
+        assert_eq!(reader.cache.capacity(), held);
+        assert_eq!(reader.cache.as_ptr(), held_ptr);
     }
 
     fn tcp_pair() -> (Connection, Connection) {
