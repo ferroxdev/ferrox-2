@@ -2,6 +2,7 @@
 //! separate from doing: a bad invocation must refuse before a running lane is
 //! touched, and it must say what is missing.
 
+use std::io::Read;
 use std::process::exit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +283,49 @@ fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str
         .unwrap_or_else(|| die(&format!("--{flag} wants {hint}; nothing was started.")))
 }
 
+/// A file-backed secret is at most 64 KiB, may be `-` for standard input, and
+/// loses only a trailing newline so an editor- or `echo`-written file works.
+fn read_secret(flag: &str, path: &str) -> String {
+    let file: Box<dyn Read> = if path == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        match std::fs::File::open(path) {
+            Ok(file) => Box::new(file),
+            Err(error) => die(&format!(
+                "--{flag} could not read {path}: {error}; nothing was started."
+            )),
+        }
+    };
+    let mut text = String::new();
+    let mut limited = file.take(65_537);
+    if let Err(error) = limited.read_to_string(&mut text) {
+        die(&format!(
+            "--{flag} could not read {path}: {error}; nothing was started."
+        ));
+    }
+    if text.len() > 65_536 {
+        die(&format!(
+            "--{flag} wants at most 64 KiB; nothing was started."
+        ));
+    }
+    text.trim_end_matches(['\r', '\n']).to_owned()
+}
+
+/// A secret is named once, either inline or in a file; naming it twice is refused.
+fn secret_value(flag: &str, from_argv: bool, file: Option<String>) -> Option<String> {
+    match file {
+        Some(path) => {
+            if from_argv {
+                die(&format!(
+                    "--{flag} and --{flag}-file both name the secret; pick one; nothing was started."
+                ));
+            }
+            Some(read_secret(&format!("{flag}-file"), &path))
+        }
+        None => None,
+    }
+}
+
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
     let value = need(args, index, flag, hint);
     match value.parse::<u64>() {
@@ -404,6 +448,14 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
     let mut options = Options::default();
     let mut command_seen = false;
     let mut index = 0;
+    let mut vless_arg = false;
+    let mut uuid_arg = false;
+    let mut password_arg = false;
+    let mut psiphon_pass_arg = false;
+    let mut vless_file: Option<String> = None;
+    let mut uuid_file: Option<String> = None;
+    let mut password_file: Option<String> = None;
+    let mut psiphon_pass_file: Option<String> = None;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
@@ -563,6 +615,13 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--psiphon-pass" => {
                 options.psiphon.pass = need(&args, index, "psiphon-pass", "a password").to_owned();
+                psiphon_pass_arg = true;
+                index += 2;
+            }
+            "--psiphon-pass-file" => {
+                psiphon_pass_file = Some(
+                    need(&args, index, "psiphon-pass-file", "a password file, or -").to_owned(),
+                );
                 index += 2;
             }
             "--psiphon-pool" => {
@@ -792,6 +851,20 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "--vless" => {
                 options.outbound = Some(Outbound::Vless);
                 options.vless = need(&args, index, "vless", "a vless:// share link").to_owned();
+                vless_arg = true;
+                index += 2;
+            }
+            "--vless-file" => {
+                options.outbound = Some(Outbound::Vless);
+                vless_file = Some(
+                    need(
+                        &args,
+                        index,
+                        "vless-file",
+                        "a vless:// share link file, or -",
+                    )
+                    .to_owned(),
+                );
                 index += 2;
             }
             "--vmess" => {
@@ -801,6 +874,13 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--uuid" => {
                 options.vmess_id = need(&args, index, "uuid", "the VMess user id").to_owned();
+                uuid_arg = true;
+                index += 2;
+            }
+            "--uuid-file" => {
+                uuid_file = Some(
+                    need(&args, index, "uuid-file", "the VMess user id file, or -").to_owned(),
+                );
                 index += 2;
             }
             "--network" => {
@@ -836,6 +916,12 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--password" => {
                 options.password = need(&args, index, "password", "a password").to_owned();
+                password_arg = true;
+                index += 2;
+            }
+            "--password-file" => {
+                password_file =
+                    Some(need(&args, index, "password-file", "a password file, or -").to_owned());
                 index += 2;
             }
             "--code" => {
@@ -1186,6 +1272,23 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "the TUN device is machine-wide and the system proxy covers the current user: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
         );
     }
+    if let Some(value) = secret_value("vless", vless_arg, vless_file) {
+        options.vless = value;
+    }
+    if let Some(value) = secret_value("uuid", uuid_arg, uuid_file) {
+        options.vmess_id = value;
+    }
+    if let Some(value) = secret_value("password", password_arg, password_file) {
+        options.password = value;
+    }
+    if let Some(value) = secret_value("psiphon-pass", psiphon_pass_arg, psiphon_pass_file) {
+        options.psiphon.pass = value;
+    }
+    if vless_arg || uuid_arg || password_arg || psiphon_pass_arg {
+        eprintln!(
+            "ferrox-cli: warning: a secret on the command line is visible in the process list; pass --vless-file, --uuid-file, --password-file or --psiphon-pass-file instead (use - for standard input)."
+        );
+    }
     apply_env_ports(&mut options);
     options
 }
@@ -1244,8 +1347,11 @@ outbound (choose one)
   --warp                 the WARP (Aether) lane by itself; with --foxy,
                          --psiphon or --veepn it chains that carrier through WARP
   --vless LINK           a vless:// share link (tcp, ws, grpc, httpupgrade, xhttp)
+  --vless-file FILE      the same link from FILE, or - for standard input
   --vmess HOST:PORT --uuid ID
+  --uuid-file FILE       the VMess user id from FILE, or - for standard input
   --trojan HOST:PORT --password PW
+  --password-file FILE   the password from FILE, or - for standard input
   --ss HOST:PORT --method METHOD --password PW
   --config FILE          any JSON config this binary serves, used verbatim
 
@@ -1288,6 +1394,7 @@ psiphon options (nothing is required: the signed list names the servers)
   --psiphon-ready SECS / --psiphon-establish-timeout SECS
   --psiphon-split / --psiphon-split-region CODES  split-tunnel own or listed regions
   --psiphon-user USER / --psiphon-pass PW  local proxy credentials
+  --psiphon-pass-file FILE  the local proxy password from FILE, or - for stdin
   --psiphon-pool N / --psiphon-workers N  tunnel and worker pool sizes
   --psiphon-feature LIST / --psiphon-latency N / --psiphon-disable-timeouts
   --psiphon-cdn-ip LIST / --psiphon-cdn-sni LIST / --psiphon-cdn-set LIST
@@ -1332,7 +1439,7 @@ vpn (whole-device capture; needs root or Administrator)
 
 #[cfg(test)]
 mod tests {
-    use super::value_after;
+    use super::{read_secret, value_after};
 
     #[test]
     fn a_value_may_start_with_one_dash_but_not_with_a_flag() {
@@ -1341,5 +1448,14 @@ mod tests {
         assert_eq!(value_after(&args("-secret"), 0), Some("-secret"));
         assert_eq!(value_after(&args("--vpn"), 0), None);
         assert_eq!(value_after(&args("-h"), 0), None);
+    }
+
+    #[test]
+    fn a_secret_file_loses_only_its_trailing_newlines() {
+        let path = std::env::temp_dir().join(format!("ferrox-cli-secret-{}", std::process::id()));
+        std::fs::write(&path, " hunter2 \r\n").expect("the fixture writes");
+        let value = read_secret("password-file", path.to_str().expect("a utf-8 temp path"));
+        std::fs::remove_file(&path).expect("the fixture clears");
+        assert_eq!(value, " hunter2 ");
     }
 }
