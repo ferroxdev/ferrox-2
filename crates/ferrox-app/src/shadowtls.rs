@@ -492,6 +492,17 @@ impl CodecStream {
             .unwrap_or_else(PoisonError::into_inner)
             .flush()
     }
+
+    /// Relay a v3 record straight from the frame, so the dialerProxy read leg does not copy each
+    /// payload through the relay window; this is the same `pump_to` the inbound already serves.
+    /// v1 and v2 keep the relay's copy, so their every read stays byte-for-byte the old loop.
+    pub(crate) fn pump_to(&self, mut to: &Connection) -> Option<usize> {
+        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.version != Version::V3 {
+            return None;
+        }
+        Some(reader.pump_to(&mut to))
+    }
 }
 
 struct Reader {
@@ -597,17 +608,19 @@ impl Read for Reader {
 impl Reader {
     /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
     /// a second buffer; v1 and v2 keep the generic pump.
-    fn pump_to(&mut self, to: &mut impl Write) {
+    fn pump_to(&mut self, to: &mut impl Write) -> usize {
         if self.version != Version::V3 {
-            pump(self, to);
-            return;
+            return pump(self, to);
         }
+        let mut moved = 0usize;
         if self.at < self.pending_end {
+            let take = self.pending_end - self.at;
+            moved += take;
             if to
                 .write_all(&self.frame[self.at..self.pending_end])
                 .is_err()
             {
-                return;
+                return moved;
             }
             self.at = self.pending_end;
         }
@@ -641,6 +654,7 @@ impl Reader {
                     if frame.len() == 9 {
                         continue;
                     }
+                    moved += frame.len() - 9;
                     if to.write_all(&frame[9..]).is_err() {
                         break;
                     }
@@ -652,6 +666,7 @@ impl Reader {
             }
         }
         let _ = to.flush();
+        moved
     }
 }
 
@@ -1514,12 +1529,14 @@ impl ShadowTlsOut {
     }
 }
 
-fn pump(from: &mut impl Read, to: &mut impl Write) {
+fn pump(from: &mut impl Read, to: &mut impl Write) -> usize {
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut moved = 0usize;
     loop {
         match from.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
+                moved += read;
                 if to.write_all(&buffer[..read]).is_err() {
                     break;
                 }
@@ -1529,6 +1546,7 @@ fn pump(from: &mut impl Read, to: &mut impl Write) {
         }
     }
     let _ = to.flush();
+    moved
 }
 
 struct ActiveGuard(Arc<AtomicUsize>);
@@ -2742,7 +2760,12 @@ mod tests {
             remaining: 0,
         };
         let mut sink = CapturingSink::default();
-        reader.pump_to(&mut sink);
+        let moved = reader.pump_to(&mut sink);
+        assert_eq!(
+            moved,
+            payload.len(),
+            "the meter is charged the payload moved"
+        );
         assert_eq!(sink.bytes, payload);
         assert_eq!(
             sink.pointer,

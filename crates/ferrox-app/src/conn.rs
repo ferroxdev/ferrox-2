@@ -1964,6 +1964,26 @@ impl Connection {
         }
     }
 
+    /// Relay a fused v3 codec's decoded records straight into `to`, returning the payload bytes
+    /// moved, so the read leg skips the relay's byte copy; v1 and v2 keep the copy. A meter is
+    /// charged the same payload it would have counted through `read`.
+    pub(crate) fn codec_pump_to(&self, to: &Connection) -> Option<usize> {
+        match self {
+            Connection::Codec { codec, .. } => codec.pump_to(to),
+            Connection::Metered(metered) => {
+                let moved = metered.inner.codec_pump_to(to)?;
+                metered.meter.read(moved);
+                Some(moved)
+            }
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.codec_pump_to(to)
+            }
+            Connection::Tcp(_) | Connection::Masked(_) => None,
+            #[cfg(any(unix, windows))]
+            Connection::Unix(_) => None,
+        }
+    }
+
     /// A second handle to the same socket, so a relay reads on one leg and writes on the other. A
     /// masked handle shares its chain rather than starting a fresh one, because the reference's
     /// wrapped conn counts writes once per connection, not once per handle.
