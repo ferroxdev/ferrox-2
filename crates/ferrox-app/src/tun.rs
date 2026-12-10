@@ -2418,6 +2418,8 @@ struct Flow {
     /// The upload half, installed once the lane is live: a direct dial or the loopback pair's device end. A retransmitted SYN waits for it instead of replaying a handshake no lane carries yet.
     write_half: Mutex<Option<Connection>>,
     rcv_nxt: Arc<AtomicU32>,
+    /// Furthest device sequence end seen (data + FIN): a legitimate abort RST carries exactly this while bytes sit in the upload pipe ahead of `rcv_nxt`.
+    peer_end: Arc<AtomicU32>,
     snd_nxt: Arc<AtomicU32>,
     /// Payload reached the proxy since the response thread's last idle expiry: a flow is alive when either direction spoke inside the budget.
     busy: Arc<AtomicBool>,
@@ -3286,10 +3288,19 @@ impl Handler {
         }
         if tcp.flags & FLAG_RST != 0 {
             let flow = self.flows.table().get(&key).cloned();
-            if let Some(flow) = flow
-                && tcp.seq == flow.rcv_nxt.load(Relaxed)
-            {
-                self.close_flow(key, flow.id, None);
+            if let Some(flow) = flow {
+                let rcv = flow.rcv_nxt.load(Relaxed);
+                if tcp.seq == rcv || tcp.seq == flow.peer_end.load(Relaxed) {
+                    // The exact-next-segment RST, or the device's own abort at its furthest sent byte while upload data still sits in the pipe ahead of rcv_nxt.
+                    self.close_flow(key, flow.id, None);
+                } else if tcp.seq.wrapping_sub(rcv) < 65535 {
+                    // In-window but not at a plausible end: RFC 5961 challenge ACK instead of closing on a guess.
+                    self.emit_ack(
+                        &flow,
+                        (ip.destination, tcp.destination_port),
+                        (ip.source, tcp.source_port),
+                    );
+                }
             }
             return Ok(());
         }
@@ -3339,6 +3350,12 @@ impl Handler {
                     flow.rcv_nxt.store(end.wrapping_add(1), Relaxed);
                     let _ = half.shutdown(Shutdown::Write);
                     flow.upload_finished.finish();
+                }
+                // Furthest device sequence end seen (data + FIN), for exact-abort RST matching while bytes sit in the pipe.
+                let seg_end = tcp.seq.wrapping_add(len).wrapping_add(u32::from(fin));
+                let seen_end = flow.peer_end.load(Relaxed);
+                if seg_end.wrapping_sub(seen_end) < 1u32 << 31 && seg_end != seen_end {
+                    flow.peer_end.store(seg_end, Relaxed);
                 }
             }
             if served == Served::Failed {
@@ -3586,6 +3603,7 @@ impl Handler {
             peer_shift: peer_shift.unwrap_or(0),
             write_half: Mutex::new(None),
             rcv_nxt: Arc::clone(&rcv_nxt),
+            peer_end: Arc::new(AtomicU32::new(syn_seq.wrapping_add(1))),
             snd_nxt: Arc::clone(&snd_nxt),
             busy: Arc::clone(&busy),
             last_acked: AtomicU32::new(syn_seq.wrapping_add(1)),
@@ -5204,6 +5222,51 @@ mod tests {
         );
     }
 
+    /// An RST at the furthest seen device byte closes the flow even with upload bytes still in the pipe; an in-window RST elsewhere earns a challenge ACK and the flow survives.
+    #[cfg(unix)]
+    #[test]
+    fn an_rst_at_the_seen_end_closes_but_an_in_window_rst_only_challenges() {
+        let (a, b) = unix_socketpair().unwrap();
+        b.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let flow = test_flow(5_000, 3_000);
+        flow.peer_end.store(5_500, Relaxed);
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            source_port: 44_444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            destination_port: 8080,
+        };
+        handler.flows.table().insert(key, Arc::new(flow));
+        let rst = |seq: u32| {
+            build_tcp_packet(
+                ([10, 0, 0, 1], 44_444),
+                ([10, 0, 0, 2], 8080),
+                seq,
+                3_000,
+                FLAG_RST,
+                4096,
+                b"",
+            )
+        };
+        handler.dispatch(&rst(5_200)).unwrap();
+        assert!(
+            handler.flows.table().contains_key(&key),
+            "an in-window RST does not close the flow"
+        );
+        let mut buf = [0u8; 2048];
+        let (n, _) = b.recv_from(&mut buf).expect("challenge ACK arrives");
+        let (_ip, body) = ip_head(&buf[..n]).expect("ip packet");
+        let (tcp, _) = tcp_head(body).expect("tcp packet");
+        assert_eq!(tcp.flags & FLAG_ACK, FLAG_ACK, "a challenge ACK is emitted");
+        handler.dispatch(&rst(5_500)).unwrap();
+        assert!(
+            !handler.flows.table().contains_key(&key),
+            "an RST at the furthest seen byte closes the flow"
+        );
+    }
+
     #[test]
     fn a_path_mtu_report_names_the_segment_size_left_for_the_path() {
         let v4 = [3, 4, 0, 0, 0, 0, 0x04, 0xb0];
@@ -5621,6 +5684,7 @@ mod tests {
             peer_shift: 0,
             write_half: Mutex::new(None),
             rcv_nxt: Arc::new(AtomicU32::new(rcv)),
+            peer_end: Arc::new(AtomicU32::new(rcv)),
             snd_nxt: Arc::new(AtomicU32::new(snd)),
             busy: Arc::new(AtomicBool::new(false)),
             last_acked: AtomicU32::new(rcv),
