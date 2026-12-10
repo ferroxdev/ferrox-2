@@ -218,6 +218,7 @@ jobs:
           # printed only on failure, so the next scheduler stall names where
           # it stopped (P47) at zero cost to a green run.
           FERROX_ECHO_TRACE: 1
+          FOXY_DEBUG: 1
           # The Windows image runs the relay pool's ceiling against four cores, so the multi-flow loopback tests run in series there.
           RUST_TEST_THREADS: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
@@ -253,6 +254,22 @@ jobs:
           done
           sudo --preserve-env=PATH "$bin" --ignored --nocapture --test-threads=1 "$filter"
 
+      - name: diagnose the h3 loopback handshakes
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        env:
+          FOXY_DEBUG: 1
+          FERROX_ECHO_TRACE: 1
+        run: |
+          mkdir -p target/ci
+          : > target/ci/h3-diag.log
+          for t in \
+            xhttp_h3::tests::a_plain_h3_request_keeps_its_status_and_body \
+            xhttp_h3::tests::a_cancel_push_is_a_frame_error_not_a_reset \
+            proxy::tests::h3_carries_vless_echo_over_loopback ; do
+            echo "===== $t =====" | tee -a target/ci/h3-diag.log
+            cargo test --locked -p ferrox-app --lib -- --exact --nocapture --test-threads=1 "$t" 2>&1 | tee -a target/ci/h3-diag.log || true
+          done
       - name: publish the log the stall was cut from
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

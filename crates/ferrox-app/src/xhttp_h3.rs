@@ -1634,17 +1634,37 @@ impl H3Client {
         quic::apply_lane_congestion(&mut config, cc, quic_params)?;
         // Flow-bound socket; the direct wildcard bind is only for a lane carrying no egress settings at all — when settings exist and binding was refused (dialer-proxy shim down, source family mismatch, underlay failure), failing closed beats widening egress to direct.
         let sock = match crate::proxy::flow_datagram(peer) {
-            Some(sock) => sock,
+            Some(sock) => {
+                eprintln!("diag h3 client: flow_datagram hit for {peer}");
+                sock
+            }
             None if crate::proxy::flow_bind_settings() == (None, None) => {
-                if peer.is_ipv6() {
-                    quic::bind_datagram("[::]:0").ok()?
+                let bound = if peer.is_ipv6() {
+                    quic::bind_datagram("[::]:0")
                 } else {
-                    quic::bind_datagram("0.0.0.0:0").ok()?
+                    quic::bind_datagram("0.0.0.0:0")
+                };
+                match bound {
+                    Ok(sock) => sock,
+                    Err(e) => {
+                        eprintln!("diag h3 client: bind for {peer} failed: {e:?}");
+                        return None;
+                    }
                 }
             }
-            None => return None,
+            None => {
+                eprintln!("diag h3 client: flow_datagram none with settings for {peer}");
+                return None;
+            }
         };
-        let local = sock.local_addr().ok()?;
+        let local = match sock.local_addr() {
+            Ok(local) => local,
+            Err(e) => {
+                eprintln!("diag h3 client: local_addr failed: {e:?}");
+                return None;
+            }
+        };
+        eprintln!("diag h3 client: local={local} peer={peer}");
         let net = quic::network_generation();
         let sock = Arc::new(Datagram::plain(sock));
         sock.remember_source(peer)?;
@@ -1662,7 +1682,11 @@ impl H3Client {
         if let Some(list) = &tls.ech_config_list {
             conn.as_mut().set_ech_config_list(list).ok()?;
         }
-        quic::drive_handshake_by(&mut conn, &sock, local, budget)?;
+        if quic::drive_handshake_by(&mut conn, &sock, local, budget).is_none() {
+            eprintln!("diag h3 client: handshake failed local={local} peer={peer}");
+            return None;
+        }
+        eprintln!("diag h3 client: handshake ok local={local} peer={peer}");
         if !tls.cert_pins.is_empty() {
             let chain: Vec<Vec<u8>> = match conn.peer_cert_chain() {
                 Some(chain) => chain.iter().map(|cert| cert.to_vec()).collect(),

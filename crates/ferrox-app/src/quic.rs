@@ -1813,7 +1813,10 @@ pub(crate) fn pump_once(
                 }
                 return true;
             }
-            Err(_) => return false,
+            Err(e) => {
+                eprintln!("diag pump_once: recv_from error {e:?}");
+                return false;
+            }
         }
     }
     flush_egress(conn, sock);
@@ -4144,11 +4147,12 @@ impl Datagram {
     /// clears. A QUIC DATAGRAM frame is never retransmitted, so a held datagram is
     /// the difference between a pacing blip and a hole the inner TCP must time out.
     fn send_or_hold(&self, buf: &[u8], to: SocketAddr) -> bool {
-        if let Err(error) = self.send_to(buf, to)
-            && refused(&error)
-        {
-            self.hold(buf, to);
-            return false;
+        if let Err(error) = self.send_to(buf, to) {
+            if refused(&error) {
+                self.hold(buf, to);
+                return false;
+            }
+            eprintln!("diag send_or_hold: dropped {} bytes to {to}: {error:?}", buf.len());
         }
         true
     }
@@ -6237,6 +6241,7 @@ pub(crate) fn serve_loop(
             })
             .max(Duration::from_millis(1));
         if !sock.refresh_read_timeout(wait) {
+            eprintln!("diag serve_loop: refresh_read_timeout({wait:?}) failed, exiting");
             break;
         }
         // A serving lane takes the queue in a batch where the platform has one: a burst of a dozen packets is one read, one lock per lane and one reap, not one of each per packet.
@@ -6272,7 +6277,10 @@ pub(crate) fn serve_loop(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(_) => break,
+            Err(e) => {
+                eprintln!("diag serve_loop: recv_from error {e:?}, exiting");
+                break;
+            }
         }
         reap(serve, &sock, &mut routes, &mut scratch, &live);
     }
@@ -6391,7 +6399,9 @@ fn route(
             return;
         };
         let info = quiche::RecvInfo { from, to: local };
-        let _ = conn.recv(buf, info);
+        if let Err(e) = conn.recv(buf, info) {
+            eprintln!("diag route: existing conn recv error {e:?}");
+        }
         flush_egress(&mut conn, sock);
         learn_ids(&mut routes.conns, &state, &conn);
         if conn.is_established() && !state.established.swap(true, Ordering::Relaxed) {
@@ -6435,12 +6445,14 @@ fn route(
     };
     drop(guard);
     let info = quiche::RecvInfo { from, to: local };
-    if conn.recv(buf, info).is_err() {
+    if let Err(e) = conn.recv(buf, info) {
+        eprintln!("diag route: new conn recv error {e:?} from={from}");
         return;
     }
     issue_spare_scids_len(&mut conn, sock, out, quiche::MAX_CONN_ID_LEN);
     flush_egress(&mut conn, sock);
     let established = conn.is_established();
+    eprintln!("diag route: accepted from={from} established={established}");
     let state = Arc::new(ServerConn {
         conn: Arc::new(Mutex::new(conn)),
         seen: Mutex::new(HashSet::new()),
