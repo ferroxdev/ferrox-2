@@ -136,6 +136,17 @@ jobs:
           cache-on-failure: true
       - name: build the engine and both frontends
         run: ./vpn-client/scripts/build.sh release
+      - name: publish the engine for a local smoke test
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-macos-engine
+          path: |
+            vpn-client/target/release/ferrox-app
+            vpn-client/target/release/geosite.dat
+            vpn-client/target/release/geoip.dat
+          retention-days: 7
+          if-no-files-found: warn
       - name: lint the native frontend
         run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-gui-native --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
       - name: lint the slint frontend
