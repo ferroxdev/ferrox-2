@@ -109,6 +109,21 @@ class LaneTest {
     }
 
     @Test
+    fun routesTunDnsOnALaneToTheDnsOutbound() {
+        val lane = LaneSettings(kind = LaneKind.VEEPN)
+        val config = buildLane(lane, Settings(tun = true), 1080, 42, dir, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(
+            root["outbounds"]!!.jsonArray.any {
+                it.jsonObject["protocol"]?.jsonPrimitive?.content == "dns"
+            },
+        )
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("53", rule["port"]!!.jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun rejectsAnOffLane() {
         org.junit.Assert.assertThrows(ConfigException::class.java) {
             buildLane(LaneSettings(), Settings(), 1080, null, dir, null)
