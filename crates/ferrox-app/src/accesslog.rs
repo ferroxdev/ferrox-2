@@ -211,7 +211,7 @@ fn terminate_line(writer: &mut Option<Box<dyn Write + Send>>) {
     }
 }
 
-/// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it. Writes are segmented at line boundaries (≤ `MAX_LINE` each): a SIGKILL mid-flush then tears at most the one line in flight, and a pipe/stdout sink receives each segment as one atomic ≤PIPE_BUF write.
+/// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it. Writes are segmented at line boundaries (≤ `MAX_LINE` each): a SIGKILL mid-flush then tears at most the one line in flight, and a pipe/stdout sink receives each segment as one atomic ≤`PIPE_BUF` write.
 fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -> bool {
     let mut written_any = false;
     if let Some(w) = writer.as_mut() {
@@ -560,7 +560,7 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
                 .open(path)
                 .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
             // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment.
-            if file.metadata().map(|meta| meta.len()).unwrap_or(0) > 0 {
+            if file.metadata().map_or(0, |meta| meta.len()) > 0 {
                 use std::io::{Read as _, Seek as _, SeekFrom};
                 let torn = file.seek(SeekFrom::End(-1)).is_ok() && {
                     let mut last = [0u8; 1];
@@ -2156,9 +2156,9 @@ mod tests {
             batch.push_str(&format!("{}\n", "y".repeat(511)));
         }
         assert!(flush_batch(&mut writer, &mut batch));
-        let writes = segments.lock().expect("segments");
-        assert!(writes.len() > 1, "many lines flush in several segments");
-        for write in writes.iter() {
+        let recorded = segments.lock().expect("segments");
+        assert!(recorded.len() > 1, "many lines flush in several segments");
+        for write in recorded.iter() {
             assert!(write.len() <= MAX_LINE, "segment bounded: {}", write.len());
             assert_eq!(
                 write.last(),

@@ -245,8 +245,8 @@ impl Client {
         let candidates =
             crate::proxy::resolve_name_all_watching(&self.host, self.port, false, None)?;
         let mut stream = None;
-        for address in candidates.iter().copied() {
-            if let Ok(connected) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        for address in candidates.iter() {
+            if let Ok(connected) = TcpStream::connect_timeout(address, Duration::from_secs(5)) {
                 stream = Some(connected);
                 break;
             }

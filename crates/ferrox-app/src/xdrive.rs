@@ -3851,7 +3851,7 @@ fn target_ips(target: &Target) -> Vec<std::net::IpAddr> {
         return vec![ip];
     }
     crate::proxy::resolve_name_all_watching(bare, target.port, false, None)
-        .map_or_default(|addresses| addresses.iter().map(|address| address.ip()).collect())
+        .map_or_default(|addresses| addresses.iter().map(std::net::SocketAddr::ip).collect())
 }
 
 /// The address a followed href connects to: resolved once and checked against the local ranges before the dial, so a name cannot answer a public address to the check and a private one to the socket. A local address is admitted only when it is one the configured endpoint resolved to.

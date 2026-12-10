@@ -2402,6 +2402,7 @@ impl ServerStack {
     }
 
     /// Drive the server interface and hand off every completed flow.
+    #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
         self.reap_workers();
         self.syn_ports.clear();
@@ -5214,7 +5215,7 @@ mod tests {
         let started = StdInstant::now();
         let used_a = Arc::new(AtomicU64::new(0));
         let used_b = Arc::new(AtomicU64::new(0));
-        let (up_a, _) = server_udp(
+        let (up_a, _, _) = server_udp(
             ([0x11; 32], a, lane),
             lane,
             started,
@@ -5224,7 +5225,7 @@ mod tests {
             0,
         )
         .expect("lane a");
-        let (up_b, _) = server_udp(
+        let (up_b, _, _) = server_udp(
             ([0x22; 32], b, lane),
             lane,
             started,

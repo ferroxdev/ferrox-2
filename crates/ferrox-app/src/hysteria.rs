@@ -3118,6 +3118,7 @@ fn asked_of(address: &str) -> Option<crate::proxy::Destination> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn relay_datagrams(
     inbound: &mut Inbound,
     sock: &Arc<crate::quic::Datagram>,
