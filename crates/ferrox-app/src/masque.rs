@@ -1195,7 +1195,7 @@ fn assemble(
     large_segments: bool,
     initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
-    run: impl FnOnce(Receiver<Vec<u8>>, Sender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
+    run: impl FnOnce(Receiver<Vec<u8>>, SyncSender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
     let config = Arc::new(DeviceConfig {
         secret: [0u8; 32],
@@ -2989,7 +2989,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
 
 /// Hand a datagram's inner packet to the stack or a UDP lane, retaining the prefix the stack records as its offset.
 pub(crate) fn deliver_owned(
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     routes: &UdpRoutes,
     datagram: bytes::Bytes,
     offset: usize,

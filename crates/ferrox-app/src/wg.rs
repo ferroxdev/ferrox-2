@@ -374,7 +374,7 @@ impl WireGuardOut {
         dns_port: u16,
     ) -> Self {
         let (flows, _) = mpsc::channel();
-        let (to_tunnel, _) = mpsc::channel();
+        let (to_tunnel, _) = mpsc::sync_channel(1);
         Self {
             config: Arc::new(config),
             flows,
@@ -3372,7 +3372,7 @@ mod tests {
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
-        let (to_stack, packets) = mpsc::channel();
+        let (to_stack, packets) = mpsc::sync_channel(256);
         let mut packet = vec![0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -4222,7 +4222,7 @@ mod tests {
             large_segments: false,
             dns: Vec::new(),
         };
-        let (to_tunnel, packets) = mpsc::channel();
+        let (to_tunnel, packets) = mpsc::sync_channel(256);
         let routes: UdpRoutes = Arc::default();
         let out = WireGuardOut {
             config: Arc::new(config),
