@@ -272,6 +272,7 @@ impl DomainStrategy {
     }
 
     /// Whether a failed lookup is fatal for this strategy.
+    #[cfg(test)]
     fn forces(self) -> bool {
         matches!(
             self,
