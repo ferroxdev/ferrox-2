@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 use ferrox_core::foxy::{connectip, frames};
@@ -292,7 +292,7 @@ pub(crate) struct Client {
     pub(crate) mtu: usize,
     pub(crate) packets: Vec<bytes::Bytes>,
     early_bytes: usize,
-    to_stack: Option<Sender<Packet>>,
+    to_stack: Option<SyncSender<Packet>>,
     routes: Option<UdpRoutes>,
     end: bool,
 }
@@ -409,7 +409,7 @@ impl Client {
     pub(crate) fn run(
         &mut self,
         from_tunnel: &Receiver<Vec<u8>>,
-        to_stack: &Sender<Packet>,
+        to_stack: &SyncSender<Packet>,
         routes: &UdpRoutes,
         alive: &AtomicBool,
     ) {

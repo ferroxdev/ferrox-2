@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -710,7 +710,7 @@ pub(crate) struct Client {
     pub(crate) mtu: usize,
     pub(crate) packets: Vec<bytes::Bytes>,
     early_bytes: usize,
-    to_stack: Option<Sender<Packet>>,
+    to_stack: Option<SyncSender<Packet>>,
     routes: Option<UdpRoutes>,
     warp: bool,
     end: bool,
@@ -1028,7 +1028,7 @@ impl Client {
     pub(crate) fn run(
         &mut self,
         from_tunnel: &Receiver<Vec<u8>>,
-        to_stack: &Sender<Packet>,
+        to_stack: &SyncSender<Packet>,
         routes: &UdpRoutes,
         keepalive: Option<Duration>,
         alive: &AtomicBool,

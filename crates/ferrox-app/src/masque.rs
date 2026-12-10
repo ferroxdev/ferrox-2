@@ -2832,7 +2832,7 @@ fn io(
     keepalive: Option<Duration>,
     mut pacer: Option<Pacer>,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: Sender<Packet>,
+    to_stack: SyncSender<Packet>,
     routes: UdpRoutes,
 ) {
     let mut local = local;
@@ -2967,7 +2967,7 @@ fn delivery(routes: &UdpRoutes, packet: &[u8]) -> Option<Delivery> {
     wg_stack::stack_packet(packet).then_some(Delivery::Stack)
 }
 
-pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u8]) {
+pub(crate) fn deliver(to_stack: &SyncSender<Packet>, routes: &UdpRoutes, packet: &[u8]) {
     match delivery(routes, packet) {
         Some(Delivery::Udp(lane)) => {
             let _ = lane.send(wg_stack::LanePacket {
