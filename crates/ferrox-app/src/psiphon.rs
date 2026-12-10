@@ -13575,8 +13575,8 @@ mod tests {
         ))
         .expect("settings");
         assert!(on.cdn_scan_bare);
-        let off = Settings::from_json(Some(&json::parse(r#"{}"#).expect("settings")))
-            .expect("settings");
+        let off =
+            Settings::from_json(Some(&json::parse(r#"{}"#).expect("settings"))).expect("settings");
         assert!(!off.cdn_scan_bare);
     }
 
