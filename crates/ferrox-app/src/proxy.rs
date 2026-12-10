@@ -17968,13 +17968,13 @@ fn flush_batch(
                 ended.mark_failed();
                 return Some(Next::Done);
             }
-            None => match write_all_parts::<DOWNLOAD_FRAMES>(&mut *guard, &parts[..kept]) {
-                Ok(()) => lane.sent = lane.total,
-                Err(_) => {
+            None => {
+                if write_all_parts::<DOWNLOAD_FRAMES>(&mut *guard, &parts[..kept]).is_err() {
                     ended.mark_failed();
                     return Some(Next::Done);
                 }
-            },
+                lane.sent = lane.total;
+            }
         }
     }
     lane.frames.clear();
