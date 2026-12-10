@@ -13607,7 +13607,7 @@ mod tests {
         assert!(
             servers
                 .iter()
-                .filter_map(|server| server.meek.as_ref())
+                .filter_map(|server| server.meek.as_deref())
                 .any(is_builtin_scan_candidate),
             "the builtin opt-in surfaced no scan candidate for a bare front"
         );
