@@ -2882,7 +2882,7 @@ fn io(
                     break;
                 }
                 Emission::TooLarge(icmp) => {
-                    let _ = to_stack.send(Packet {
+                    let _ = to_stack.try_send(Packet {
                         peer: [0u8; 32],
                         bytes: bytes::Bytes::from(icmp).into(),
                         at: 0,
@@ -2977,7 +2977,7 @@ pub(crate) fn deliver(to_stack: &SyncSender<Packet>, routes: &UdpRoutes, packet:
             });
         }
         Some(Delivery::Stack) => {
-            let _ = to_stack.send(Packet {
+            let _ = to_stack.try_send(Packet {
                 peer: [0u8; 32],
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
@@ -3006,7 +3006,7 @@ pub(crate) fn deliver_owned(
             });
         }
         Delivery::Stack => {
-            let _ = to_stack.send(Packet {
+            let _ = to_stack.try_send(Packet {
                 peer: [0u8; 32],
                 bytes: datagram.into(),
                 at: offset,
@@ -4072,10 +4072,13 @@ fn demux(
             .as_ref()
             .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
         {
-            if let Ok(table) = routes.lock() {
-                for (_, tx) in table.values() {
-                    let _ = tx.send(Arrival::Stop);
-                }
+            // Collect the senders and drop the routes lock before signalling: a blocking send under the lock would hang `register_sources` behind any worker too busy to recv its Stop.
+            let workers: Vec<_> = routes
+                .lock()
+                .map(|table| table.values().cloned().collect())
+                .unwrap_or_default();
+            for tx in workers {
+                let _ = tx.send_timeout(Arrival::Stop, std::time::Duration::from_millis(200));
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             while live.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
@@ -4286,7 +4289,7 @@ fn worker(
                 {
                     OwnedSend::Queued => break,
                     OwnedSend::TooLarge(icmp) => {
-                        let _ = shared.packets.send(Packet {
+                        let _ = shared.packets.try_send(Packet {
                             peer: [0u8; 32],
                             bytes: bytes::Bytes::from(icmp).into(),
                             at: 0,
@@ -5077,7 +5080,7 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
             let _ = other.try_send(stack_packet(packet));
         }
         Some(Forward::Stack) => {
-            let _ = shared.packets.send(Packet {
+            let _ = shared.packets.try_send(Packet {
                 peer: peer_key(addrs),
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
@@ -5110,7 +5113,7 @@ fn forward_owned(
             let _ = other.try_send(stack_packet(&datagram[offset..]));
         }
         Forward::Stack => {
-            let _ = shared.packets.send(Packet {
+            let _ = shared.packets.try_send(Packet {
                 peer: peer_key(addrs),
                 bytes: datagram.into(),
                 at: offset,
@@ -5330,6 +5333,23 @@ mod tests {
             client.recv_from(&mut [0u8; 2048]).is_err(),
             "the answer was left in the socket for the handshake"
         );
+    }
+
+    /// Delivery into the stack never parks on a full bounded queue: the carrier thread must keep draining the tunnel queue the stack sends into, or the pair wedges (AB–BA). A full queue drops the datagram (UDP semantics) instead.
+    #[test]
+    fn deliver_to_a_full_stack_queue_drops_instead_of_parking() {
+        let (tx, _rx) = mpsc::sync_channel::<Packet>(1);
+        tx.try_send(Packet {
+            peer: [0u8; 32],
+            bytes: Vec::new().into(),
+            at: 0,
+        })
+        .expect("prefills the queue");
+        let routes: UdpRoutes = Arc::new(Mutex::new(HashMap::new()));
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[6] = 0x20;
+        deliver(&tx, &routes, &packet);
     }
 
     #[test]

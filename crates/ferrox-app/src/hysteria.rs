@@ -828,11 +828,13 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     session.cc_rx = advertised_cc_rx;
     session.rx_pacer =
         (advertised_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
-    let brutal_up = dial
-        .config
-        .quic
-        .as_ref()
-        .map_or(0, |params| params.brutal_up);
+    let brutal_up = dial.config.quic.as_ref().map_or(0, |params| {
+        if params.cc == Some(ferrox_core::hysteria::Congestion::Brutal) {
+            params.brutal_up
+        } else {
+            0
+        }
+    });
     session.tx_pacer = (brutal_up > 0).then(|| Arc::new(Mutex::new(Pacer::new(brutal_up))));
     Some(session)
 }
@@ -1808,9 +1810,11 @@ struct Inbound {
     udp: HashMap<u32, UdpFlow>,
     /// The listener's `brutalDown`, answered as this client's `hysteria-cc-rx` hint.
     cc_rx: u64,
+    /// This client's uplink cap, the listener's `brutalUp`; zero leaves its uplink bucket unpaced.
+    brutal_up: u64,
     /// The receive-rate bucket for this client's datagram downlink, at the lesser of the listener's hint and the client's advertised receive rate; `None` until auth (or when neither side advertised one).
     peer_pacer: Option<Arc<Mutex<Pacer>>>,
-    /// The uplink bucket for this client's datagrams and TCP reads, at the listener's own receive hint; kept separate from the downlink bucket so directions cannot starve each other.
+    /// The uplink bucket for this client's datagrams and TCP reads, at the listener's `brutalUp`; kept separate from the downlink bucket so directions cannot starve each other.
     rx_pacer: Option<Arc<Mutex<Pacer>>>,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
 }
@@ -3000,15 +3004,35 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             address,
             payload,
         };
-        let Ok(fragments) = hysteria::fragments_udp_allow_empty(&message, max) else {
-            continue;
+        let fragments = match hysteria::fragments_udp_allow_empty(&message, max) {
+            Ok(fragments) => fragments,
+            Err(_) => {
+                if let Some(tx_pacer) = &session.tx_pacer {
+                    tx_pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(payload.len());
+                }
+                continue;
+            }
         };
+        let mut accepted = 0usize;
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
-            let _ = conn.dgram_send(&wire);
+            if conn.dgram_send(&wire).is_ok() {
+                accepted += frag.payload.len();
+            }
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
+        if let Some(tx_pacer) = &session.tx_pacer
+            && accepted < payload.len()
+        {
+            tx_pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(payload.len() - accepted);
+        }
     }
     stop.store(true, Ordering::Relaxed);
     let _ = reader.join();
@@ -3024,27 +3048,52 @@ pub(crate) fn recv_one<T, B>(
 }
 
 /// Take the whole datagram `message` completes for the association it names, under the flow lock, so a rotation cannot move an old reply onto a new source; the caller sends after the lock is released.
+/// Why a reply did not reach the relay: still fragmenting (its charge stands, so a fragment flood paces), or stale/named nowhere (a local routing miss whose charge the caller refunds).
+enum Reply<'a> {
+    Ready(SocketAddr, SocketAddr, &'a [u8]),
+    Incomplete,
+    Stale,
+}
+
 fn take_reply<'a>(
     lane: &Lane,
     message: &UdpMessage<'a>,
     assembled: &'a mut Vec<u8>,
     before_source: impl FnOnce(),
 ) -> Option<(SocketAddr, SocketAddr, &'a [u8])> {
-    let mut state = lane.state.lock().ok()?;
-    let association = state.flow.as_ref()?;
+    match take_reply_classified(lane, message, assembled, before_source) {
+        Reply::Ready(destination, src, payload) => Some((destination, src, payload)),
+        Reply::Incomplete | Reply::Stale => None,
+    }
+}
+
+fn take_reply_classified<'a>(
+    lane: &Lane,
+    message: &UdpMessage<'a>,
+    assembled: &'a mut Vec<u8>,
+    before_source: impl FnOnce(),
+) -> Reply<'a> {
+    let Ok(mut state) = lane.state.lock() else {
+        return Reply::Stale;
+    };
+    let Some(association) = state.flow.as_ref() else {
+        return Reply::Stale;
+    };
     if message.session != association.session_id || message.address != association.address {
-        return None;
+        return Reply::Stale;
     }
     let destination = association.destination;
-    let payload = state
-        .defrag
-        .feed_allow_empty(message, assembled)
-        .ok()
-        .flatten()
-        .map(|(_address, payload)| payload)?;
+    let complete = state.defrag.feed_allow_empty(message, assembled);
+    let payload = match complete {
+        Ok(Some((_address, payload))) => payload,
+        // Still fragmenting, or forged: the charge stands either way.
+        Ok(None) | Err(_) => return Reply::Incomplete,
+    };
     before_source();
-    let src = *lane.source.get()?;
-    Some((destination, src, payload))
+    let Some(src) = *lane.source.get() else {
+        return Reply::Stale;
+    };
+    Reply::Ready(destination, src, payload)
 }
 
 /// Pace one completed datagram at the session's advertised `ccRx`: sleep in slices off every lock, `false` when the association stopped mid-wait (the datagram is dropped with the lane).
@@ -3108,7 +3157,20 @@ fn client_reader(
                 continue;
             }
             let Some((destination, src, payload)) =
-                take_reply(lane, &message, &mut assembled, || {})
+                (match take_reply_classified(lane, &message, &mut assembled, || {}) {
+                    Reply::Ready(destination, src, payload) => Some((destination, src, payload)),
+                    Reply::Incomplete => None,
+                    Reply::Stale => {
+                        // A reply for a retired association never delivered: refund its charge like the server-side drops, or stale-address traffic drains the bucket for replies that never reached the client.
+                        if let Some(pacer) = &session.rx_pacer {
+                            pacer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .refund(message.payload.len());
+                        }
+                        None
+                    }
+                })
             else {
                 continue;
             };
@@ -3258,7 +3320,18 @@ fn relay_datagrams(
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 });
-                if !blocked && let Some(peer) = target_peer(address) {
+                // A completed datagram dropped here (blocked, or no target peer for its address) was never delivered: refund its fragment charge like the vacant-session drops above, or repeat drops drain the bucket for traffic that never flowed.
+                let refund = |inbound: &Inbound| {
+                    if let Some(pacer) = &inbound.rx_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
+                };
+                if blocked {
+                    refund(inbound);
+                } else if let Some(peer) = target_peer(address) {
                     if !flow.mapped && peer.is_ipv6() {
                         // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
                         retire = true;
@@ -3269,7 +3342,11 @@ fn relay_datagrams(
                         .is_ok()
                     {
                         flow.last = now;
+                    } else {
+                        refund(inbound);
                     }
+                } else {
+                    refund(inbound);
                 }
             }
             Ok(None) => {}
@@ -3280,19 +3357,26 @@ fn relay_datagrams(
             if let Some(reader) = old.reader.take() {
                 retired.push(reader);
             }
-            if let Some((peer, payload)) = reopen
-                && let Some(opened) =
+            if let Some((peer, payload)) = reopen {
+                if let Some(opened) =
                     open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
-            {
-                let mut opened = opened;
-                if opened
-                    .target
-                    .send_to(&payload, target_addr(opened.mapped, peer))
-                    .is_ok()
                 {
-                    opened.last = now;
+                    let mut opened = opened;
+                    if opened
+                        .target
+                        .send_to(&payload, target_addr(opened.mapped, peer))
+                        .is_ok()
+                    {
+                        opened.last = now;
+                    }
+                    inbound.udp.insert(session, opened);
+                } else if let Some(pacer) = &inbound.rx_pacer {
+                    // The reopen failed, so the datagram the retire held for it never left: refund its charge.
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(message.payload.len());
                 }
-                inbound.udp.insert(session, opened);
             }
         }
         if forged
@@ -3313,8 +3397,10 @@ struct Router<'a> {
     realm_state: Option<Arc<crate::hysteria_realm::RealmState>>,
     /// The reference's `udpIdleTimeout`: how long a datagram association may stay quiet.
     udp_idle: Duration,
-    /// This server's `brutalDown`, answered as the client's `hysteria-cc-rx` hint.
+    /// The listener's `brutalDown`, answered as this client's `hysteria-cc-rx` hint.
     cc_rx: u64,
+    /// This server's `brutalUp`: the upload cap each client's uplink bucket paces at.
+    brutal_up: u64,
     /// The route plan a block lane is refused through per flow, when this inbound consults one.
     plan: Option<Arc<crate::proxy::RoutePlan>>,
     /// Whether an accepted connection advertises the token a peer resets it with; the reference's default, off only when `disableStatelessReset` names it.
@@ -3477,7 +3563,7 @@ fn auth_exchange(
         };
         inbound.peer_pacer = (effective > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
         inbound.rx_pacer =
-            (inbound.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(inbound.cc_rx))));
+            (inbound.brutal_up > 0).then(|| Arc::new(Mutex::new(Pacer::new(inbound.brutal_up))));
         Some(Auth::Ok)
     } else {
         Some(Auth::Refused)
@@ -3531,6 +3617,7 @@ impl Router<'_> {
             wakes: Driver::with_drain(Arc::clone(&self.drain)),
             udp: HashMap::new(),
             cc_rx: self.cc_rx,
+            brutal_up: self.brutal_up,
             peer_pacer: None,
             rx_pacer: None,
             plan: self.plan.clone(),
@@ -3969,6 +4056,7 @@ pub(crate) fn serve_prepared(
         realm_state,
         udp_idle,
         cc_rx: quic.map_or(0, |params| params.brutal_down),
+        brutal_up: quic.map_or(0, |params| params.brutal_up),
         plan,
         stateless_reset: quic.is_none_or(|params| !params.disable_stateless_reset),
         drain: RelayDrain::new(),
@@ -4922,6 +5010,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            brutal_up: 0,
             peer_pacer: None,
             rx_pacer: None,
             plan: None,
@@ -5340,6 +5429,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            brutal_up: 0,
             peer_pacer: None,
             rx_pacer: None,
             plan: None,
@@ -5363,6 +5453,86 @@ mod tests {
         assert!(
             matches!(inbound.standing, Standing::Pending),
             "the cover exchange grants no flow access and leaves the drive to mark it"
+        );
+    }
+
+    /// The server's uplink bucket paces at its own `brutalUp`, never at the downlink hint it answers (`cc_rx`): with only `brutalUp` set the bucket exists, and with both set the directions keep their own rates.
+    #[test]
+    fn the_uplink_bucket_paces_at_brutal_up_not_the_downlink_hint() {
+        let (mut client, mut server, client_addr, server_addr) = cover_pair();
+        let mut block = Vec::new();
+        hysteria::build_auth_request("secret", 10_000_000, "", &mut block);
+        let mut frame = Vec::new();
+        frames::quic_varint(&mut frame, frames::H3_HEADERS);
+        frames::quic_varint(&mut frame, block.len() as u64);
+        frame.extend_from_slice(&block);
+        client
+            .stream_send(AUTH_STREAM, &frame, true)
+            .expect("sends the auth request");
+        let mut up = Unfilled::<MAX_DATAGRAM>::new();
+        while let Ok((n, _)) = client.send(up.as_mut()) {
+            server
+                .recv(
+                    &mut up.as_mut()[..n],
+                    quiche::RecvInfo {
+                        from: client_addr,
+                        to: server_addr,
+                    },
+                )
+                .expect("drives the server");
+        }
+        let shared = Arc::new(Mutex::new(server));
+        let sock = Arc::new(crate::quic::Datagram::plain(
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"),
+        ));
+        let mut inbound = Inbound {
+            conn: Arc::clone(&shared),
+            client_cid: vec![3u8; 8],
+            initial_dcid: vec![4u8; 8],
+            source_ids: Vec::new(),
+            standing: Standing::Pending,
+            settings_sent: false,
+            settings_done: false,
+            auth_buf: Vec::new(),
+            auth_fin: false,
+            wakes: Driver::new(),
+            udp: HashMap::new(),
+            cc_rx: 10_000_000,
+            brutal_up: 65_536,
+            peer_pacer: None,
+            rx_pacer: None,
+            plan: None,
+        };
+        let auths = vec!["secret".to_owned()];
+        let masq = Masquerade::NotFound;
+        let outcome = {
+            let mut conn = shared.lock().expect("locks");
+            auth_exchange(
+                &sock,
+                &mut conn,
+                None,
+                &auths,
+                &mut inbound,
+                client_addr,
+                &masq,
+                &mut Vec::new(),
+            )
+        };
+        assert!(
+            matches!(outcome, Some(Auth::Ok)),
+            "the auth exchange succeeds"
+        );
+        let uplink = inbound.rx_pacer.as_ref().expect("uplink bucket armed");
+        assert_eq!(
+            uplink.lock().expect("bucket").rate,
+            65_536.0,
+            "the uplink bucket paces at brutalUp"
+        );
+        let downlink = inbound.peer_pacer.as_ref().expect("downlink bucket armed");
+        assert_eq!(
+            downlink.lock().expect("bucket").rate,
+            10_000_000.0,
+            "the downlink bucket keeps the negotiated hint rate"
         );
     }
 
@@ -5490,6 +5660,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp,
                     cc_rx: 0,
+                    brutal_up: 0,
                     peer_pacer: None,
                     rx_pacer: None,
                     plan: None,
@@ -5504,6 +5675,7 @@ mod tests {
                 realm_state: None,
                 udp_idle,
                 cc_rx: 0,
+                brutal_up: 0,
                 plan: None,
                 stateless_reset: false,
                 drain: RelayDrain::new(),
@@ -5546,6 +5718,7 @@ mod tests {
             realm_state: None,
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
+            brutal_up: 0,
             plan: None,
             stateless_reset: false,
             drain: RelayDrain::new(),
@@ -5668,6 +5841,7 @@ mod tests {
             realm_state: None,
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
+            brutal_up: 0,
             plan: None,
             stateless_reset: false,
             drain: RelayDrain::new(),
@@ -5686,6 +5860,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp: HashMap::new(),
                     cc_rx: 0,
+                    brutal_up: 0,
                     peer_pacer: None,
                     rx_pacer: None,
                     plan: None,

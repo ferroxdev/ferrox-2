@@ -756,8 +756,6 @@ fn accept_loop(
                 let nat = std::sync::Arc::clone(&nat);
                 let port = peer.port();
                 flows.push(thread::spawn(move || {
-                    // An accepted stream that then goes silent must end so its mapping frees: the read timeout turns a parked flow into a closed one the sweep can reap.
-                    let _ = stream.set_read_timeout(Some(crate::budgets::udp_idle()));
                     let conn = crate::conn::Connection::Tcp(stream);
                     let destination = crate::proxy::Destination::Address(destination);
                     let dial = match &destination {

@@ -499,6 +499,15 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
                 *reassembly = Defrag::new();
             }
         }
+        let Some(session_id) = session_id else {
+            continue;
+        };
+        // Pace before taking the connection lock: `pace_with` sleeps in slices until tokens refill, and holding `shared` across that wait stalls every other flow and the reply reader on this session (the v2 lane paces before its lock for the same reason).
+        if let Some(tx_pacer) = &session.tx_pacer
+            && !crate::hysteria::pace_with(tx_pacer, payload.len(), &stop)
+        {
+            break;
+        }
         let Ok(mut conn) = session.shared.lock() else {
             break;
         };
@@ -507,9 +516,6 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
         }
         let Some(max) = conn.dgram_max_writable_len() else {
             break;
-        };
-        let Some(session_id) = session_id else {
-            continue;
         };
         packet = packet.wrapping_add(1);
         let message = UdpMessage {
@@ -521,20 +527,37 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             frags: 1,
             payload,
         };
-        if let Some(tx_pacer) = &session.tx_pacer
-            && !crate::hysteria::pace_with(tx_pacer, payload.len(), &stop)
-        {
-            break;
-        }
-        let Ok(fragments) = wire::fragments_udp(&message, max) else {
-            continue;
+        let fragments = match wire::fragments_udp(&message, max) {
+            Ok(fragments) => fragments,
+            Err(_) => {
+                drop(conn);
+                if let Some(tx_pacer) = &session.tx_pacer {
+                    tx_pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(payload.len());
+                }
+                continue;
+            }
         };
+        let mut accepted = 0usize;
         for frag in fragments {
             wire.clear();
             wire::encode_udp_unchecked(&frag, &mut wire);
-            let _ = conn.dgram_send(&wire);
+            if conn.dgram_send(&wire).is_ok() {
+                accepted += frag.payload.len();
+            }
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
+        drop(conn);
+        if let Some(tx_pacer) = &session.tx_pacer
+            && accepted < payload.len()
+        {
+            tx_pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(payload.len() - accepted);
+        }
     }
     stop.store(true, Ordering::Relaxed);
     let _ = reader.join();
@@ -611,13 +634,8 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
             continue;
         }
-        let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
-            if let Some(pacer) = &session.rx_pacer {
-                pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(message.payload.len());
-            }
+        let Some(ip) = message.host.parse::<std::net::IpAddr>() else {
+            // Retained (no refund): a flood of complete datagrams naming no IP still spends the bucket, or the flood pacing above never engages. The incomplete-fragment arm retains for the same reason; only local routing misses below refund.
             continue;
         };
         let destination = SocketAddr::new(ip, message.port);
@@ -1338,8 +1356,8 @@ fn relay_datagrams(
         let Ok(message) = wire::decode_udp(&data) else {
             continue;
         };
-        // Per-fragment peer-rate charge without sleeping under the lane lock: an unaffordable fragment is shed whole (refunding any partial take).
-        if let Some(pacer) = &lane.peer_pacer {
+        // Per-fragment uplink charge without sleeping under the lane lock: an unaffordable fragment is shed whole (refunding any partial take). The uplink bucket, never the downlink `peer_pacer`: directions must not starve or bypass each other.
+        if let Some(pacer) = &lane.uplink_pacer {
             let taken = {
                 let mut bucket = pacer
                     .lock()
@@ -1366,7 +1384,7 @@ fn relay_datagrams(
             known = true;
             flow.last.store(now, Ordering::Relaxed);
             let Some(at) = flow.slot(host, port, now) else {
-                if let Some(pacer) = &lane.peer_pacer {
+                if let Some(pacer) = &lane.uplink_pacer {
                     pacer
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1404,8 +1422,17 @@ fn relay_datagrams(
                         let _ = flow
                             .target
                             .send_to(message.payload, target_addr(&flow.target, peer));
-                    } else if peer.is_none() && flow.assocs.waiting < MAX_PENDING_DATAGRAMS {
+                    } else if peer.is_none()
+                        && !blocked
+                        && flow.assocs.waiting < MAX_PENDING_DATAGRAMS
+                    {
                         queued = flow.assocs.enqueue(at, message.payload);
+                    } else if let Some(pacer) = &lane.uplink_pacer {
+                        // Blocked (or pending-full) on an established flow: never delivered, so the charge is refunded like the vacant-session drops below.
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
                     }
                 }
                 Ok(None) => {}
@@ -1429,7 +1456,7 @@ fn relay_datagrams(
             continue;
         }
         if !lane.sessions.contains(&session) {
-            if let Some(pacer) = &lane.peer_pacer {
+            if let Some(pacer) = &lane.uplink_pacer {
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1451,7 +1478,7 @@ fn relay_datagrams(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 if at_cap || !can_spawn {
-                    if let Some(pacer) = &lane.peer_pacer {
+                    if let Some(pacer) = &lane.uplink_pacer {
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1483,6 +1510,12 @@ fn relay_datagrams(
             .find(host, port)
             .or_else(|| pending.assocs.insert(host, port, 0))
         else {
+            if let Some(pacer) = &lane.uplink_pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(message.payload.len());
+            }
             continue;
         };
         // Stamp refreshes only on a completed enqueue below; fragment trickle alone must not pin the pending entry forever.
@@ -1493,6 +1526,14 @@ fn relay_datagrams(
             Ok(Some(message)) if pending.assocs.waiting < MAX_PENDING_DATAGRAMS => {
                 pending.assocs.enqueue(at, message.payload);
                 pending.stamp = now_nanos();
+            }
+            Ok(Some(_)) => {
+                if let Some(pacer) = &lane.uplink_pacer {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(message.payload.len());
+                }
             }
             Ok(_) => {}
             Err(_) => {

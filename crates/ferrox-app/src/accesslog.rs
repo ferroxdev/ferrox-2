@@ -235,7 +235,12 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
             }
         }
         if written > 0 {
-            batch.drain(..written);
+            // A partial write can stop inside a multi-byte char: drain only to the last char boundary at or before `written` (the partial char stays for the next flush) instead of panicking and killing the writer thread.
+            let mut cut = written;
+            while cut > 0 && !batch.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            batch.drain(..cut);
         }
         // A sink that never accepts again must not grow the batch without bound.
         if batch.len() > 1024 * 1024 {
@@ -2137,6 +2142,77 @@ mod tests {
         let whole = batch.clone();
         assert!(flush_batch(&mut writer, &mut batch), "drains fully");
         assert_eq!(received.lock().expect("bytes").clone(), whole.as_bytes());
+    }
+
+    /// A partial write that stops inside a multi-byte char and then errors must not panic the writer thread: the suffix from the last char boundary is retained for the next flush.
+    #[test]
+    fn flush_batch_partial_write_then_error_mid_char_retains_the_suffix() {
+        struct Halting(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Halting {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let mut held = self.0.lock().expect("bytes");
+                if held.len() >= 4096 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "sink stops mid-batch",
+                    ));
+                }
+                let n = buf.len().min(4096 - held.len());
+                held.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> =
+            Some(Box::new(Halting(std::sync::Arc::clone(&received))));
+        let mut batch = "a".repeat(4095);
+        batch.push('é');
+        batch.push('\n');
+        batch.push_str(&"b".repeat(5000));
+        batch.push('\n');
+        let whole = batch.clone();
+        assert!(
+            !flush_batch(&mut writer, &mut batch),
+            "the error leaves a suffix retained"
+        );
+        assert!(
+            batch.starts_with('é'),
+            "the retained suffix begins at the last char boundary, not mid-char: {:?}…",
+            &batch[..batch.len().min(8)]
+        );
+        assert_eq!(batch.len(), whole.len() - 4095);
+        assert_eq!(received.lock().expect("bytes").len(), 4096);
+    }
+
+    /// A write-only (`0o200`) access log still opens: the torn-tail check reads through its own handle instead of requiring read access on the writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_only_access_log_still_opens() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-writeonly-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, b"abc").expect("seed a torn tail");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
+            .expect("write-only");
+        let opened = open_access(Some(path.to_str().expect("utf8 path")));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("readable again");
+        let text = std::fs::read_to_string(&path).expect("reads back");
+        let _ = std::fs::remove_file(&path);
+        assert!(opened.is_ok(), "a write-only log opens");
+        assert!(
+            text.starts_with("abc\n"),
+            "the torn tail is still terminated: {text:?}"
+        );
     }
 
     /// A torn final line from a killed earlier process is terminated at open, before the first new record.

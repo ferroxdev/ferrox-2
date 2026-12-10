@@ -1031,11 +1031,16 @@ impl WireGuardOut {
             self.remove_dns_route(port);
             return None;
         };
-        if self.to_tunnel.send(packet).is_err() {
+        // The deadline is computed before the first send and every send is bounded by what remains of it: a full tunnel queue must not stretch the exchange past DNS_TIMEOUT (the route reserved above leaks with it).
+        let deadline = Instant::now() + DNS_TIMEOUT;
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            self.remove_dns_route(port);
+            return None;
+        };
+        if self.to_tunnel.send_timeout(packet, left).is_err() {
             self.remove_dns_route(port);
             return None;
         }
-        let deadline = Instant::now() + DNS_TIMEOUT;
         let mut resend_at = Instant::now() + DNS_RETRY;
         let result = loop {
             let now = Instant::now();
@@ -1046,7 +1051,10 @@ impl WireGuardOut {
                 let Some(packet) = build() else {
                     break None;
                 };
-                if self.to_tunnel.send(packet).is_err() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    break None;
+                };
+                if self.to_tunnel.send_timeout(packet, left).is_err() {
                     break None;
                 }
                 resend_at = now + DNS_RETRY;
@@ -2655,7 +2663,8 @@ fn deliver_data(
         recycle_slot(inner, at, recycle);
         return;
     }
-    let _ = to_stack.send(Packet {
+    // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
+    let _ = to_stack.try_send(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,

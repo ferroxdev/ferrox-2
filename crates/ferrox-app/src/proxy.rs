@@ -18397,8 +18397,19 @@ pub(crate) fn resolve_outbound_with_options(
     address: &str,
     port: u16,
 ) -> Option<SocketAddr> {
+    resolve_outbound_with_options_source(options, address, port, None)
+}
+
+/// `resolve_outbound_with_options` with the caller's flow source explicit and no happy-eyeballs race armed: a UDP lane never consumes the armed race (only a TCP dial does), so arming one here would leak stale candidates onto the pooled thread.
+pub(crate) fn resolve_outbound_with_options_source(
+    options: Option<&crate::sockopt::SocketOptions>,
+    address: &str,
+    port: u16,
+    source: Option<std::net::IpAddr>,
+) -> Option<SocketAddr> {
     let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
-    let resolved = resolve_outbound_watching(options, address, port, stop.as_deref());
+    let resolved =
+        resolve_outbound_watching(options, address, port, stop.as_deref(), source, false);
     if let Some(server) = resolved {
         crate::tun_route::pin_dialled(server.ip());
     }
@@ -18411,7 +18422,7 @@ fn resolve_outbound_stopping(
     stop: Option<&AtomicBool>,
 ) -> Option<SocketAddr> {
     let options = dial_options();
-    let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop);
+    let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop, None, true);
     if let Some(server) = resolved {
         crate::tun_route::pin_dialled(server.ip());
     }
@@ -18423,6 +18434,8 @@ fn resolve_outbound_watching(
     address: &str,
     port: u16,
     stop: Option<&AtomicBool>,
+    explicit_source: Option<std::net::IpAddr>,
+    race_armed: bool,
 ) -> Option<SocketAddr> {
     if let Ok(ip) = address.parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, port));
@@ -18435,14 +18448,16 @@ fn resolve_outbound_watching(
         None => (std::borrow::Cow::Borrowed(address), port),
     };
     let addrs = resolve_name_all_watching(address.as_ref(), port, true, stop)?;
-    let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
-        .ok()
-        .flatten();
+    let source = explicit_source.or_else(|| {
+        resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+            .ok()
+            .flatten()
+    });
     if let Some(options) = options {
         // The sockopt's domain strategy filters the candidate set whether or not happy-eyeballs racing is armed; racing only decides whether alternatives are armed, never which address is picked.
         let set = options.race_set(&addrs, source);
         if let Some(primary) = set.first().copied() {
-            if options.happy_eyeballs_races() && set.len() >= 2 {
+            if race_armed && options.happy_eyeballs_races() && set.len() >= 2 {
                 for addr in &set {
                     crate::tun_route::pin_dialled(addr.ip());
                 }
@@ -18450,7 +18465,7 @@ fn resolve_outbound_watching(
             }
             return Some(primary);
         }
-        if options.forces_domain() {
+        if options.has_domain_strategy() {
             return None;
         }
     }

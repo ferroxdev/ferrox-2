@@ -691,6 +691,18 @@ impl ToTunnel {
         }
     }
 
+    /// Send within a caller's own deadline: an unbounded lane ignores it, a bounded lane waits at most `timeout` — a full queue must never stretch a DNS exchange past the deadline it already computed.
+    fn send_timeout(
+        &self,
+        packet: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> Result<(), mpsc::SendError<Vec<u8>>> {
+        match self {
+            Self::Unbounded(sender) => sender.send(packet),
+            Self::Bounded(sender) => sender.send_timeout(packet, timeout),
+        }
+    }
+
     /// A bounded lane's reply reader must leave when its owner stops, even while the queue is full.
     fn send_or_stop(
         &self,
@@ -1362,6 +1374,8 @@ fn send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit: us
 enum Flush {
     Sent,
     Blocked(Vec<u8>),
+    /// A fragmented run whose later fragments the full queue refused: the unsent tail, in order, for the stack to stash and finish before any newer packet.
+    Partial(Vec<Vec<u8>>),
     Closed,
 }
 
@@ -1373,25 +1387,32 @@ fn try_send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit
             Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
         };
     }
-    // A fragmented inner packet keeps the blocking send so a run is never torn in half.
     match fragment_packet_owned(packet, headroom, limit) {
         Ok(fragments) => {
-            if fragments
-                .into_iter()
-                .all(|fragment| to_tunnel.send(fragment).is_ok())
-            {
+            let mut fragments = fragments.into_iter();
+            let mut unsent = Vec::new();
+            for fragment in fragments.by_ref() {
+                match to_tunnel.try_send(fragment) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(fragment)) => {
+                        unsent.push(fragment);
+                        unsent.extend(fragments);
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return Flush::Closed,
+                }
+            }
+            if unsent.is_empty() {
                 Flush::Sent
             } else {
-                Flush::Closed
+                Flush::Partial(unsent)
             }
         }
-        Err(packet) => {
-            if to_tunnel.send(packet).is_ok() {
-                Flush::Sent
-            } else {
-                Flush::Closed
-            }
-        }
+        Err(packet) => match to_tunnel.try_send(packet) {
+            Ok(()) => Flush::Sent,
+            Err(mpsc::TrySendError::Full(packet)) => Flush::Blocked(packet),
+            Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
+        },
     }
 }
 
@@ -2164,6 +2185,8 @@ struct ServerStack {
     syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
     to_tunnel: ToTunnel,
+    /// Fragment tails a full tunnel queue refused mid-run, drained before any newer packet so a run is never interleaved or torn by later traffic.
+    pending_tx: std::collections::VecDeque<Vec<u8>>,
     out: Outbound,
     addresses: Vec<IpAddr>,
     syn_mss_mtu: usize,
@@ -2240,6 +2263,7 @@ impl ServerStack {
             syn_ports: Vec::new(),
             udp: HashMap::new(),
             to_tunnel: to_tunnel.into(),
+            pending_tx: std::collections::VecDeque::new(),
             out,
             addresses: config.addresses.clone(),
             syn_mss_mtu,
@@ -2450,7 +2474,21 @@ impl ServerStack {
             moved |= pump(flow, &mut self.sockets, up_ready);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
+        while let Some(packet) = self.pending_tx.pop_front() {
+            match self.to_tunnel.try_send(packet) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(packet)) => {
+                    self.pending_tx.push_front(packet);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return moved,
+            }
+        }
         for _ in 0..TX_BURST {
+            if !self.pending_tx.is_empty() {
+                break;
+            }
             let Some(mut packet) = self.device.tx.pop_front() else {
                 break;
             };
@@ -2459,6 +2497,10 @@ impl ServerStack {
                 Flush::Sent => {}
                 Flush::Blocked(packet) => {
                     self.device.tx.push_front(packet);
+                    break;
+                }
+                Flush::Partial(fragments) => {
+                    self.pending_tx.extend(fragments);
                     break;
                 }
                 Flush::Closed => return moved,
@@ -2510,7 +2552,7 @@ impl ServerStack {
                 lane.stop.store(true, Ordering::Relaxed);
             }
         }
-        moved || !self.device.tx.is_empty()
+        moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
 
     fn listen(&mut self, port: u16) {
@@ -3132,9 +3174,13 @@ fn query_tunnel(
         destination_port: 53,
         payload: &query,
     };
-    let sent = udp_datagram(&datagram, &mut packet) && to_tunnel.send(packet).is_ok();
+    // Deadline first, send bounded by what remains of it: a full tunnel queue must not outlast the exchange budget.
+    let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
+    let sent = udp_datagram(&datagram, &mut packet)
+        && deadline
+            .checked_duration_since(StdInstant::now())
+            .is_some_and(|left| to_tunnel.send_timeout(packet, left).is_ok());
     let answer = if sent {
-        let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
         loop {
             let Some(left) = deadline.checked_duration_since(StdInstant::now()) else {
                 break None;

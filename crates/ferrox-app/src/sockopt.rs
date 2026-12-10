@@ -802,6 +802,11 @@ impl SocketOptions {
         self.domain.forces()
     }
 
+    /// Whether the strategy names a family selection at all: an empty filtered set under one refuses the name (the `resolve` path's verdict), whatever the force flag says.
+    pub(crate) fn has_domain_strategy(&self) -> bool {
+        self.domain.has_strategy()
+    }
+
     /// The resolver's answer in the family order this config's `domainStrategy` names. A bound
     /// source keeps only its own family, as the reference's `LookupForIP` does with `localAddr`.
     pub(crate) fn race_set(&self, addrs: &[SocketAddr], source: Option<IpAddr>) -> Vec<SocketAddr> {

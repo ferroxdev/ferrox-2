@@ -3465,6 +3465,16 @@ fn gecko_seed() -> u64 {
     getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
 }
 
+/// The next fragment message id from a Gecko's counter: the counter steps by the golden gamma and the id is the murmur-finalized top byte, so two seeds that agree in their low byte (the old sequential ids' lockstep collision: a guaranteed 256-message colliding run behind one NAT) decorrelate immediately and any remaining collision is a transient 1-in-256, not a run.
+fn gecko_msg_id(counter: &std::sync::atomic::AtomicU64) -> u8 {
+    let z = counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = z ^ z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFd7_ED55_8CCD);
+    x ^= x >> 33;
+    (x >> 56) as u8
+}
+
 impl Gecko {
     fn new(
         sock: UdpSocket,
@@ -3549,7 +3559,7 @@ impl Gecko {
                     % (ferrox_core::hysteria::GECKO_MAX_CHUNKS
                         - ferrox_core::hysteria::GECKO_MIN_CHUNKS
                         + 1) as u64) as usize;
-            let msg_id = self.msg.fetch_add(1, Ordering::Relaxed) as u8;
+            let msg_id = gecko_msg_id(&self.msg);
             *fragment = Some(FragmentState {
                 msg_id,
                 total,
@@ -4578,7 +4588,7 @@ pub(crate) fn udp_to_server_with_source(
     options: Option<&crate::sockopt::SocketOptions>,
     source: Option<IpAddr>,
 ) -> Option<(UdpSocket, SocketAddr, SocketAddr)> {
-    let peer = crate::proxy::resolve_outbound_with_options(options, address, port)?;
+    let peer = crate::proxy::resolve_outbound_with_options_source(options, address, port, source)?;
     let (sock, local) = datagram_to_with_source(peer, options, source)?;
     Some((sock, peer, local))
 }
@@ -8596,6 +8606,23 @@ mod tests {
 
     /// A datagram that lands on a table whose earliest expiry is still ahead is not a
     /// reason to walk it: the sweep only runs when some message can actually expire.
+    /// Two Gecko counters whose seeds agree in the low byte produced identical sequential ids (the old `fetch_add(1) as u8`): behind one NAT that is a guaranteed 256-message lockstep collision inside the reassembly TTL. The finalized ids decorrelate immediately.
+    #[test]
+    fn gecko_message_ids_decorrelate_seeds_that_share_a_low_byte() {
+        let a = std::sync::atomic::AtomicU64::new(0x0000_0000_0000_12AB);
+        let b = std::sync::atomic::AtomicU64::new(0x59C8_1355_0000_12AB);
+        let mut same = 0usize;
+        for _ in 0..64 {
+            if gecko_msg_id(&a) == gecko_msg_id(&b) {
+                same += 1;
+            }
+        }
+        assert!(
+            same <= 16,
+            "the id sequences decorrelate across seeds ({same}/64 collide; sequential ids collided 64/64)"
+        );
+    }
+
     #[test]
     fn a_gecko_table_is_walked_only_when_a_message_can_expire() {
         let now = Instant::now();

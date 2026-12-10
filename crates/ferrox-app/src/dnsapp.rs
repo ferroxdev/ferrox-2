@@ -1768,11 +1768,63 @@ impl Resolver {
         }
     }
 
+    /// Whether any server here speaks to the network (a local-only resolver stands for the system path and leaves it to `address_port`).
+    pub(crate) fn has_network_servers(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|server| !matches!(server.transport, Transport::Local | Transport::Fake))
+    }
+
     /// Raw SRV/TXT records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn query_records(&self, name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
+        let _guard = LookupGuard::enter();
+        if IN_LOOKUP.with(|depth| depth.get() >= 2) {
+            // Nested inside an outer lookup on this thread: a network fetch from here is the resolver resolving its own server, as `family` refuses.
+            return None;
+        }
         let name = fqdn(name);
-        for server in &self.servers {
+        let trimmed = name.trim_end_matches('.');
+        let lower = if self.hosts.is_empty() && !self.needs_lower {
+            Cow::Borrowed("")
+        } else {
+            lowercase_cow(trimmed)
+        };
+        // The same server selection `lookup_with` applies: domain-matched servers first (a final server ends the selection), then the fallback set the disable flags leave.
+        let mut order = Vec::new();
+        let mut used = vec![false; self.servers.len()];
+        let mut matched = false;
+        let mut final_hit = false;
+        for (index, server) in self.servers.iter().enumerate() {
+            if server.matches(trimmed, &lower) {
+                used[index] = true;
+                matched = true;
+                order.push(index);
+                if server.final_query {
+                    final_hit = true;
+                    break;
+                }
+            }
+        }
+        if !final_hit && !(self.disable_fallback || (self.disable_fallback_if_match && matched)) {
+            for (index, server) in self.servers.iter().enumerate() {
+                if used[index] || server.skip_fallback {
+                    continue;
+                }
+                used[index] = true;
+                order.push(index);
+                if server.final_query {
+                    break;
+                }
+            }
+        }
+        for &index in &order {
+            let server = &self.servers[index];
+            if crate::proxy::dial_cancelled()
+                || system_deadline().is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return None;
+            }
             if matches!(server.transport, Transport::Local | Transport::Fake) {
                 continue;
             }
@@ -1814,13 +1866,17 @@ impl Resolver {
                     if parse_answer(&answer).is_some_and(|answer| answer.truncated)
                         || truncated_reply(&query, &answer)
                     {
+                        let retry_timeout = system_budget(server.timeout);
+                        if retry_timeout.is_zero() {
+                            continue;
+                        }
                         match crate::dnsnet::tcp(
                             &endpoint.host,
                             endpoint.port,
                             &query,
                             server.tag.as_deref(),
                             None,
-                            timeout,
+                            retry_timeout,
                             server.local_dial,
                         ) {
                             Ok(answer) => answer,
@@ -1911,7 +1967,9 @@ impl Resolver {
             let records: Vec<Vec<u8>> = answer
                 .records
                 .into_iter()
-                .filter(|record| record.kind == qtype && reachable.contains(&record.owner))
+                .filter(|record| {
+                    record.kind == qtype && record.class == 1 && reachable.contains(&record.owner)
+                })
                 .map(|record| record.rdata)
                 .collect();
             if !records.is_empty() {
@@ -3029,6 +3087,58 @@ mod resolver_tests {
 
     fn root(text: &str) -> Json {
         crate::json::parse(text).expect("config")
+    }
+
+    /// The raw-record path refuses a network fetch from inside an outer lookup on the same thread, like `family` does: SRV resolution must not become the resolver resolving its own server.
+    #[test]
+    fn query_records_refuses_a_nested_lookup() {
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = socket.local_addr().expect("address").port();
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+        let responder = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let mut query = vec![0u8; 4096];
+            while let Ok((read, from)) = socket.recv_from(&mut query) {
+                responder.fetch_add(1, Ordering::Relaxed);
+                let mut answer = query[..read].to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+                answer.extend_from_slice(&[0xC0, 0x0C]);
+                answer.extend_from_slice(&33u16.to_be_bytes());
+                answer.extend_from_slice(&1u16.to_be_bytes());
+                answer.extend_from_slice(&60u32.to_be_bytes());
+                let mut rdata = Vec::new();
+                rdata.extend_from_slice(&0u16.to_be_bytes());
+                rdata.extend_from_slice(&0u16.to_be_bytes());
+                rdata.extend_from_slice(&9001u16.to_be_bytes());
+                for label in ["edge", "example", "test"] {
+                    rdata.push(label.len() as u8);
+                    rdata.extend_from_slice(label.as_bytes());
+                }
+                rdata.push(0);
+                answer.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                answer.extend_from_slice(&rdata);
+                let _ = socket.send_to(&answer, from);
+            }
+        });
+        let resolver = Resolver::from_root(&root(&format!(
+            r#"{{"dns":{{"servers":["udp://127.0.0.1:{port}"]}}}}"#
+        )))
+        .expect("config parses")
+        .expect("resolver built");
+        let _outer = LookupGuard::enter();
+        assert_eq!(
+            resolver.query_records("_svc._tcp.example.test.", 33),
+            None,
+            "a nested raw query refuses the network fetch"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "no packet was sent for the nested query"
+        );
     }
 
     #[test]

@@ -150,6 +150,9 @@ fn serve_userspace(
     for _ in 1..queues {
         devices.push(Arc::new(first.try_clone()?));
     }
+    // Cloning re-applies the cached UDP-offload mask device-wide (tun-rs `try_clone` re-sets offloads when the builder enabled them), undoing the narrowing `build` did: narrow again after every clone exists, since the mask is the device's, not one fd's.
+    #[cfg(target_os = "linux")]
+    let _ = tcp_only_offload(&first);
     #[cfg(target_os = "linux")]
     if stopping.is_some() {
         for device in &devices {

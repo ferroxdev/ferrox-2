@@ -114,7 +114,6 @@ impl Bridge {
         for candidate in crate::sockopt::resolve_bind_addrs(addr).ok()? {
             // Narrow an unspecified candidate to loopback BEFORE binding: bind-then-rebind would release the port in between for a squatter to claim and receive the token page.
             let bind_addr = if candidate.ip().is_unspecified() {
-                narrowed_wildcard = true;
                 SocketAddr::new(
                     if candidate.is_ipv4() {
                         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -127,6 +126,8 @@ impl Bridge {
                 candidate
             };
             if let Ok(bound) = TcpListener::bind(bind_addr) {
+                // Only a successful bind of a narrowed candidate earns the wildcard line below; a failed narrowed candidate followed by a literal bind must not claim both messages.
+                narrowed_wildcard = candidate.ip().is_unspecified();
                 listener = Some(bound);
                 break;
             }
