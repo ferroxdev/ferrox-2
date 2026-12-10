@@ -2691,7 +2691,7 @@ mod tests {
     fn a_udp_lane_keeps_its_plain_dns_servers() {
         let settings = settings();
         let lane = LaneSettings {
-            kind: LaneKind::Foxy,
+            kind: LaneKind::Warp,
             ..LaneSettings::default()
         };
         let config = build_lane(&lane, &settings, 1000).expect("lane config");
