@@ -453,7 +453,7 @@ impl H3 {
         host: &str,
         path: &str,
         headers: &[(&str, &str)],
-        body: &[u8],
+        body: &[&[u8]],
         timeout: Duration,
         read_chunk: usize,
         sink: &mut dyn Write,
@@ -471,7 +471,7 @@ impl H3 {
         host: &str,
         path: &str,
         headers: &[(&str, &str)],
-        body: &[u8],
+        body: &[&[u8]],
         timeout: Duration,
         read_chunk: usize,
         sink: &mut dyn Write,
@@ -497,36 +497,61 @@ impl H3 {
             };
             self.finished = false;
             self.stream = None;
+            let all_empty = body.iter().all(|part| part.is_empty());
             let stream = self
                 .http3
-                .send_request(&mut self.conn, &list, body.is_empty())
+                .send_request(&mut self.conn, &list, all_empty)
                 .map_err(|error| format!("psiphon h3 request: {error}"))?;
             self.stream = Some(stream);
             let deadline = Instant::now() + timeout;
             let mut out = vec![0u8; MAX_DATAGRAM];
             let mut dead = DeadFront::default();
-            if !body.is_empty() {
-                let mut sent = 0;
-                while sent < body.len() {
-                    match self
-                        .http3
-                        .send_body(&mut self.conn, stream, &body[sent..], true)
-                    {
-                        Ok(0) => return Err("psiphon h3 body was not sent".to_owned()),
-                        Ok(wrote) => sent += wrote,
-                        Err(quiche::h3::Error::Done) => {
-                            self.flush(&mut out, &mut dead)?;
-                            self.receive(
-                                &mut buffer,
-                                deadline,
-                                &mut dead,
-                                sink,
-                                max_wire,
-                                &mut wire,
-                                streaming,
-                            )?;
+            if !all_empty {
+                for (index, part) in body.iter().enumerate() {
+                    let last = index + 1 == body.len();
+                    if last && part.is_empty() {
+                        loop {
+                            match self.http3.send_body(&mut self.conn, stream, &[], true) {
+                                Ok(_) => break,
+                                Err(quiche::h3::Error::Done) => {
+                                    self.flush(&mut out, &mut dead)?;
+                                    self.receive(
+                                        &mut buffer,
+                                        deadline,
+                                        &mut dead,
+                                        sink,
+                                        max_wire,
+                                        &mut wire,
+                                        streaming,
+                                    )?;
+                                }
+                                Err(error) => return Err(format!("psiphon h3 body: {error}")),
+                            }
                         }
-                        Err(error) => return Err(format!("psiphon h3 body: {error}")),
+                        continue;
+                    }
+                    let mut sent = 0;
+                    while sent < part.len() {
+                        match self
+                            .http3
+                            .send_body(&mut self.conn, stream, &part[sent..], last)
+                        {
+                            Ok(0) => return Err("psiphon h3 body was not sent".to_owned()),
+                            Ok(wrote) => sent += wrote,
+                            Err(quiche::h3::Error::Done) => {
+                                self.flush(&mut out, &mut dead)?;
+                                self.receive(
+                                    &mut buffer,
+                                    deadline,
+                                    &mut dead,
+                                    sink,
+                                    max_wire,
+                                    &mut wire,
+                                    streaming,
+                                )?;
+                            }
+                            Err(error) => return Err(format!("psiphon h3 body: {error}")),
+                        }
                     }
                 }
             }
