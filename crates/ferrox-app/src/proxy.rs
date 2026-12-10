@@ -40317,6 +40317,10 @@ fn relay_codec(
 }
 
 fn codec_copy(mut src: &Connection, mut dst: &Connection) {
+    if src.codec_pump_to(dst).is_some() {
+        let _ = dst.shutdown(Shutdown::Write);
+        return;
+    }
     let mut buffer = [0u8; 16 * 1024];
     loop {
         match src.read(&mut buffer) {
