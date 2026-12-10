@@ -2152,8 +2152,9 @@ mod tests {
         let mut writer: Option<Box<dyn Write + Send>> =
             Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
         let mut batch = String::new();
+        let line = format!("{}\n", "y".repeat(511));
         for _ in 0..20 {
-            batch.push_str(&format!("{}\n", "y".repeat(511)));
+            batch.push_str(&line);
         }
         assert!(flush_batch(&mut writer, &mut batch));
         let recorded = segments.lock().expect("segments");
