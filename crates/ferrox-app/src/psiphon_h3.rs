@@ -508,8 +508,8 @@ impl H3 {
             let mut dead = DeadFront::default();
             if !all_empty {
                 for (index, part) in body.iter().enumerate() {
-                    let last = index + 1 == body.len();
-                    if last && part.is_empty() {
+                    let final_part = index + 1 == body.len();
+                    if final_part && part.is_empty() {
                         loop {
                             match self.http3.send_body(&mut self.conn, stream, &[], true) {
                                 Ok(_) => break,
@@ -532,10 +532,12 @@ impl H3 {
                     }
                     let mut sent = 0;
                     while sent < part.len() {
-                        match self
-                            .http3
-                            .send_body(&mut self.conn, stream, &part[sent..], last)
-                        {
+                        match self.http3.send_body(
+                            &mut self.conn,
+                            stream,
+                            &part[sent..],
+                            final_part,
+                        ) {
                             Ok(0) => return Err("psiphon h3 body was not sent".to_owned()),
                             Ok(wrote) => sent += wrote,
                             Err(quiche::h3::Error::Done) => {

@@ -108,8 +108,9 @@ struct PaddingSender {
     consumed: u64,
     /// Random filler for an empty poll's padding frame, bounded by the limit; a payload plan leaves it empty and the caller's body is sent from its own buffer.
     filler: Vec<u8>,
-    /// The drawn empty-poll size (`None` omits the frame) held across a retry's replan so the resend keeps the same frame length.
-    planned_empty: Option<Option<usize>>,
+    /// Whether this logical request already drew its empty-poll frame (`empty_poll_size` is `None` when the draw omitted it), held across a retry's replan so the resend keeps the same frame length.
+    empty_poll_drawn: bool,
+    empty_poll_size: Option<usize>,
 }
 
 impl PaddingSender {
@@ -129,7 +130,8 @@ impl PaddingSender {
             direction: direction.to_vec(),
             consumed: 0,
             filler: Vec::new(),
-            planned_empty: None,
+            empty_poll_drawn: false,
+            empty_poll_size: None,
         })
     }
 
@@ -143,7 +145,7 @@ impl PaddingSender {
         self.cipher = padding_cipher(&self.key, cookie, &self.direction)?;
         cookie.clone_into(&mut self.cookie);
         self.consumed = 0;
-        self.planned_empty = None;
+        self.finish_plan();
         Ok(())
     }
 
@@ -158,22 +160,22 @@ impl PaddingSender {
     /// A non-empty payload gets the no-padding prefix (the body itself is never refused for size: the shaped limit caps only an empty poll's drawn padding, and a prefix-only frame is valid at any body length); an empty one may be padded or omitted within that limit. The plan carries only the encrypted header: the caller sends the body from its own buffer, so no whole-body copy is made.
     fn plan(&mut self, body: &[u8]) -> Result<PaddingPlan, String> {
         if body.is_empty() {
-            let drawn = match self.planned_empty {
-                Some(cached) => cached,
-                None => {
-                    let drawn = if coin_probability(self.config.omit) || self.limit <= 3 {
-                        None
-                    } else {
-                        let span = self.config.max.saturating_sub(self.config.min) + 1;
-                        let size = (self.config.min
-                            + usize::try_from(random_below(u64::try_from(span).unwrap_or(1)))
-                                .unwrap_or(0))
-                        .min(self.limit - 3);
-                        Some(size)
-                    };
-                    self.planned_empty = Some(drawn);
-                    drawn
-                }
+            let drawn = if self.empty_poll_drawn {
+                self.empty_poll_size
+            } else {
+                let drawn = if coin_probability(self.config.omit) || self.limit <= 3 {
+                    None
+                } else {
+                    let span = self.config.max.saturating_sub(self.config.min) + 1;
+                    let size = (self.config.min
+                        + usize::try_from(random_below(u64::try_from(span).unwrap_or(1)))
+                            .unwrap_or(0))
+                    .min(self.limit - 3);
+                    Some(size)
+                };
+                self.empty_poll_drawn = true;
+                self.empty_poll_size = drawn;
+                drawn
             };
             return match drawn {
                 None => {
@@ -209,7 +211,8 @@ impl PaddingSender {
 
     /// Release the held empty-poll draw once the exchange is done: the next logical request draws afresh. A retry replans before this runs, over a restored cipher, and re-emits the same header.
     fn finish_plan(&mut self) {
-        self.planned_empty = None;
+        self.empty_poll_drawn = false;
+        self.empty_poll_size = None;
     }
 
     #[cfg(test)]
@@ -1524,6 +1527,7 @@ impl MeekHttp {
     }
 
     /// One request, a sink for the reply body and the body bound that sink allows.
+    #[allow(clippy::too_many_lines)]
     fn round_trip_into<W: Write + ?Sized>(
         &mut self,
         body: &[u8],
