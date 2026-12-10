@@ -437,13 +437,17 @@ impl Plan {
         self
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.routes.is_empty() && self.pins.is_empty()
-    }
-
     /// Whether an explicit route named a family the device does not carry.
+    #[cfg(test)]
     pub(crate) fn dropped(&self) -> bool {
         self.dropped
+    }
+
+    /// Whether the device has anything to install. A route dropped for a family the
+    /// device does not carry is not a reason to refuse: a v4-only device has no v6
+    /// path for that prefix to leak through, and the family it does carry still lands.
+    pub(crate) fn is_servable(&self) -> bool {
+        !self.routes.is_empty() || !self.pins.is_empty() || !self.keep.is_empty()
     }
 
     /// The prefixes the plan captures, in install order.
@@ -1836,6 +1840,25 @@ mod tests {
         );
         let ordinary = Plan::new(true, false, &[], &[]);
         assert!(!ordinary.dropped());
+    }
+
+    #[test]
+    fn a_dropped_family_does_not_refuse_the_carried_one() {
+        let v4_route = (IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 15);
+        let plan = Plan::new(false, true, &[v4_route], &[]);
+        assert!(plan.dropped());
+        assert!(
+            plan.is_servable(),
+            "a v4-only device has no v6 path for the route to leak through, so the carried v6 halves still install"
+        );
+        assert!(
+            plan.routes().iter().any(|(address, _)| address.is_ipv6()),
+            "the family the device carries is captured"
+        );
+        assert!(
+            !Plan::new(false, false, &[], &[]).is_servable(),
+            "a device with no family and no kept prefix captures nothing"
+        );
     }
 
     #[test]

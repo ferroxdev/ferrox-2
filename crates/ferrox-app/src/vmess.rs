@@ -2542,10 +2542,6 @@ fn serve_udp_carried<R, W>(
         abandon(close, abort);
         return;
     };
-    if udp.connect(target).is_err() {
-        abandon(close, abort);
-        return;
-    }
     if !write_prefix(&mut writer, prefix) {
         abandon(close, abort);
         return;
@@ -3032,9 +3028,6 @@ pub(crate) fn serve_vmess_udp(
     let Some(udp) = crate::proxy::flow_datagram(*target) else {
         return;
     };
-    if udp.connect(target).is_err() {
-        return;
-    }
     if stream.write_all(prefix).is_err() {
         return;
     }

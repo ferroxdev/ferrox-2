@@ -196,9 +196,16 @@ fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|error| ImportError(format!("vmess: body is not JSON: {error}")))?;
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
-    let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or_default();
     let address = text("add").to_owned();
-    let port = u16::try_from(number("port")).unwrap_or(0);
+    // A vmess link spells the port as a string; a numeric port is the same value.
+    let port = value
+        .get("port")
+        .and_then(|port| {
+            port.as_u64()
+                .or_else(|| port.as_str().and_then(|text| text.parse().ok()))
+        })
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(0);
     let name = {
         let ps = text("ps");
         if ps.is_empty() {
@@ -751,6 +758,7 @@ mod tests {
         let profile = parse_link(&link).expect("vmess");
         assert_eq!(profile.protocol, Protocol::Vmess);
         assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.port, 443);
         assert_eq!(profile.name, "V");
     }
 

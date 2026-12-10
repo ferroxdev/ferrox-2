@@ -414,11 +414,14 @@ class Engine(
                     "LD_LIBRARY_PATH=${context.applicationInfo.nativeLibraryDir}",
                 )
                 try {
-                    val out = nativeRunCommand(
-                        arrayOf(binary.absolutePath) + args.toTypedArray(),
-                        envPairs,
-                        timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt(),
-                    )
+                    // The native child must not inherit the TUN fd while a launch has CLOEXEC cleared.
+                    val out = synchronized(tunnelStartLock) {
+                        nativeRunCommand(
+                            arrayOf(binary.absolutePath) + args.toTypedArray(),
+                            envPairs,
+                            timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt(),
+                        )
+                    }
                     if (out != null) return out
                     onLog("engine command via spawn returned nothing; falling back")
                 } catch (error: Exception) {
@@ -438,7 +441,7 @@ class Engine(
             builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
             builder.environment().remove("FERROX_STOP_FILE")
             val process = try {
-                builder.start()
+                synchronized(tunnelStartLock) { builder.start() }
             } catch (error: Exception) {
                 onLog("engine command via $label failed: ${error.message}")
                 if (lastError == null) {
