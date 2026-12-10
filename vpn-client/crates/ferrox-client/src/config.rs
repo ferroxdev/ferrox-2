@@ -1386,7 +1386,7 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
     }))
 }
 
-/// A DoH endpoint a UDP-less lane cannot resolve locally is dialled at its
+/// A `DoH` endpoint a UDP-less lane cannot resolve locally is dialled at its
 /// bootstrap address; its certificate carries that address too.
 fn doh_bootstrap(address: &str) -> String {
     let Some(rest) = address.strip_prefix("https://") else {

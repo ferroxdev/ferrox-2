@@ -508,7 +508,7 @@ pub(crate) fn in_lookup() -> bool {
 }
 
 /// The address a bootstrap resolver's own name is dialled at. A configured
-/// DoH/DoT endpoint must not be asked of the system resolver a hijacked
+/// `DoH`/`DoT` endpoint must not be asked of the system resolver a hijacked
 /// network poisons, and the bootstrap set already carries the pair.
 pub(crate) fn bootstrap_peer(name: &str) -> Option<IpAddr> {
     let name = name.trim_end_matches('.');
