@@ -678,13 +678,20 @@ struct Writer {
     scratch: Vec<u8>,
 }
 
+/// A record's fixed five-byte header and tag bytes, of which `tag_len` are used.
+struct RecordFraming {
+    header: [u8; 5],
+    tag: [u8; V2_TAG],
+    tag_len: usize,
+}
+
 /// Frame one record's header and tag, advancing its HMAC; `None` for v1, which frames nothing.
 fn encode_record(
     version: Version,
     write: &mut Option<Hmac>,
     v2_sum: &mut Option<[u8; V2_TAG]>,
     body: &[u8],
-) -> io::Result<Option<([u8; 5], [u8; V2_TAG], usize)>> {
+) -> io::Result<Option<RecordFraming>> {
     match version {
         Version::V1 => Ok(None),
         Version::V2 => {
@@ -700,7 +707,11 @@ fn encode_record(
                     .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
                     .to_be_bytes(),
             );
-            Ok(Some((header, tagbuf, tag_len)))
+            Ok(Some(RecordFraming {
+                header,
+                tag: tagbuf,
+                tag_len,
+            }))
         }
         Version::V3 => {
             let mut hash = write
@@ -718,7 +729,11 @@ fn encode_record(
                     .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                     .to_be_bytes(),
             );
-            Ok(Some((header, tagbuf, TAG)))
+            Ok(Some(RecordFraming {
+                header,
+                tag: tagbuf,
+                tag_len: TAG,
+            }))
         }
     }
 }
@@ -743,7 +758,9 @@ impl Writer {
 
     fn write_record(&mut self, chunks: &[u8]) -> io::Result<()> {
         match encode_record(self.version, &mut self.write, &mut self.v2_sum, chunks)? {
-            Some((header, tag, tag_len)) => self.write_parts(header, &tag[..tag_len], chunks),
+            Some(framing) => {
+                self.write_parts(framing.header, &framing.tag[..framing.tag_len], chunks)
+            }
             None => self.io.write_all(chunks),
         }
     }
