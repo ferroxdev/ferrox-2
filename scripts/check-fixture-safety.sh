@@ -46,6 +46,7 @@ CLIENT_DNS = {
     "vpn-client/crates/ferrox-gui-native/src/linux_gtk.rs",
     "vpn-client/crates/ferrox-gui-slint/ui/app.slint",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/model/Model.kt",
+    "vpn-client/android/app/src/main/java/dev/ferrox/client/data/Config.kt",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/ui/screens/Dns.kt",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/vpn/FerroxVpnService.kt",
 }
@@ -93,7 +94,7 @@ def allowed(a, b, c, d, f):
         return True
     if (a, b, c, d) in (
         (1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4),
-        (9, 9, 9, 9), (149, 112, 112, 112),
+        (9, 9, 9, 9), (149, 112, 112, 112), (94, 140, 14, 14),
     ) and f in CLIENT_DNS:
         # The client's DNS presets and the fields that start at them are runtime
         # data, not test material.

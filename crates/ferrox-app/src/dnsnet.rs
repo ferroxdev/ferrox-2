@@ -10,6 +10,7 @@ use crate::h2::{
 };
 use crate::sockopt::SocketOptions;
 use ferrox_core::tls::TlsProvider as _;
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -434,9 +435,10 @@ fn connect(
         }
     }
     let timeout = left(deadline);
+    let dial = dial_host(host);
     crate::tun_route::force_underlay();
     let stream = crate::dnsapp::with_system_deadline(deadline, || {
-        crate::sockopt::connect(options, host, port, timeout)
+        crate::sockopt::connect(options, &dial, port, timeout)
     })?;
     stream
         .set_read_timeout(Some(timeout))
@@ -445,6 +447,21 @@ fn connect(
         .set_write_timeout(Some(timeout))
         .map_err(|error| format!("dns stream write timeout: {error}"))?;
     Ok(Connection::Tcp(stream))
+}
+
+/// Dial a configured resolver's name at a well-known address: its own lookup
+/// must not ride the system resolver a hijacked network answers with a private
+/// address. The name still authenticates the TLS transport above.
+fn dial_host(host: &str) -> Cow<'_, str> {
+    if host.parse::<std::net::IpAddr>().is_ok() || !crate::proxy::is_public_hostname(host) {
+        return Cow::Borrowed(host);
+    }
+    if let Some(ip) = crate::dnsapp::bootstrap_peer(host) {
+        return Cow::Owned(ip.to_string());
+    }
+    crate::dnsapp::Resolver::bootstrap_lookup(host)
+        .and_then(|(ips, _)| ips.into_iter().find(crate::proxy::is_global_ip))
+        .map_or(Cow::Borrowed(host), |ip| Cow::Owned(ip.to_string()))
 }
 
 fn write_frame(stream: &mut impl Write, query: &[u8]) -> Result<(), String> {
@@ -998,7 +1015,9 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{H2Session, TcpSession, UdpSession, doh_authority, exchange, read_frame};
+    use super::{
+        H2Session, TcpSession, UdpSession, dial_host, doh_authority, exchange, read_frame,
+    };
     use crate::h2::{
         F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
         block_encode, frame_head,
@@ -1575,6 +1594,15 @@ mod tests {
         )
         .expect("the query stream survives goaway");
         assert_eq!(answer.as_slice(), &body[..]);
+    }
+
+    #[test]
+    fn a_known_resolver_name_dials_its_bootstrap_address() {
+        let name = "cloudflare-dns.com";
+        let peer = crate::dnsapp::bootstrap_peer(name).expect("a bootstrap peer");
+        assert_eq!(dial_host(name).as_ref(), peer.to_string());
+        assert_eq!(dial_host("192.0.2.1").as_ref(), "192.0.2.1");
+        assert_eq!(dial_host("printer.local").as_ref(), "printer.local");
     }
 }
 
