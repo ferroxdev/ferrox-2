@@ -41885,7 +41885,7 @@ pub(crate) mod lane_pool {
     pub(crate) const RELAY_LANES: usize = 8;
 
     /// A client pumps both legs of a flow at once, so its ceiling is two legs for every flow of
-    /// the widest standard cell.
+    /// the widest standard cell; the run never grows past what the cores present can carry.
     pub(crate) const CLIENT_LANES: usize = 16;
 
     /// A mux session's flows share these workers: each lane parks on the short clock and an upload
@@ -41901,10 +41901,25 @@ pub(crate) mod lane_pool {
         PROXY_PEER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The client's relay ceiling for a core count: two workers per core, the shape a setup burst
+    /// already uses, so a machine hides a leg's I/O latency without paying context switches for
+    /// workers it cannot run at once. Floored at a server's set and capped at the widest cell's two
+    /// legs per flow, so a wide machine still carries sixteen and a four-core box carries the eight
+    /// active download legs a full cell seats.
+    fn lanes_for_cores(cores: usize) -> usize {
+        cores.saturating_mul(2).clamp(RELAY_LANES, CLIENT_LANES)
+    }
+
+    fn client_lanes() -> usize {
+        let cores =
+            std::thread::available_parallelism().map_or(CLIENT_LANES, std::num::NonZeroUsize::get);
+        lanes_for_cores(cores)
+    }
+
     /// The relay ceiling for a role: the client's two legs per flow, the server's thread peak.
     pub(crate) fn cap_for(proxy_peer: bool) -> usize {
         if proxy_peer {
-            CLIENT_LANES
+            client_lanes()
         } else {
             RELAY_LANES
         }
@@ -43386,16 +43401,26 @@ pub(crate) mod lane_pool {
             }
         }
 
-        /// A client pumps both legs of a flow at once, so its ceiling is the two legs of every
-        /// flow in the widest standard cell; a server keeps its thread peak.
+        /// A client pumps both legs of a flow at once, so its ceiling follows the cores that run
+        /// them: two workers per core, floored at a server's set and capped at the widest cell's
+        /// sixteen legs. A server keeps its thread peak.
         #[test]
-        fn a_client_ceiling_carries_two_legs_per_flow() {
+        fn a_client_ceiling_follows_the_cores_it_runs_on() {
             assert_eq!(cap_for(false), RELAY_LANES);
-            assert_eq!(cap_for(true), CLIENT_LANES);
+            assert_eq!(lanes_for_cores(1), RELAY_LANES);
+            assert_eq!(lanes_for_cores(3), RELAY_LANES);
+            assert_eq!(lanes_for_cores(4), 8);
+            assert_eq!(lanes_for_cores(5), 10);
+            assert_eq!(lanes_for_cores(8), CLIENT_LANES);
+            assert_eq!(lanes_for_cores(64), CLIENT_LANES);
+            let cores = std::thread::available_parallelism()
+                .map_or(CLIENT_LANES, std::num::NonZeroUsize::get);
+            assert_eq!(cap_for(true), lanes_for_cores(cores));
             let widest = 2 * 8;
             assert!(
-                cap_for(true) >= widest,
-                "the widest cell's eight flows queue {widest} legs against a {CLIENT_LANES}-lane ceiling"
+                (RELAY_LANES..=widest).contains(&cap_for(true)),
+                "the client ceiling {} runs outside a server's set through the cell's two legs",
+                cap_for(true)
             );
         }
 
