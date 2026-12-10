@@ -953,6 +953,33 @@ impl AnyTlsStream {
                 return None;
             }
         }
+        // A sealed record reports no partial take, so the whole window goes as slices and the session seals the header with the payload it prefixes, where a write per frame staged a copy.
+        if !writer.ready_is_partial() && data.len() <= 2 * MAX_FRAME {
+            let mut heads = [[0u8; HEADER]; 2];
+            let mut chunks: [&[u8]; 2] = [&[]; 2];
+            let mut count = 0;
+            for chunk in frame_chunks(data) {
+                heads[count] = frame_header(PSH, self.id, chunk.len());
+                chunks[count] = chunk;
+                count += 1;
+            }
+            let mut parts: [&[u8]; 4] = [&[]; 4];
+            parts[0] = &heads[0];
+            parts[1] = chunks[0];
+            if count == 2 {
+                parts[2] = &heads[1];
+                parts[3] = chunks[1];
+            }
+            match writer.offer_slices(&parts[..2 * count]) {
+                proxy::Accepted::All => return Some(proxy::Push::Took(data.len())),
+                proxy::Accepted::Full => {}
+                proxy::Accepted::Lost => {
+                    drop(guard);
+                    self.session.shared.shutdown("anytls session write failed");
+                    return Some(proxy::Push::Lost);
+                }
+            }
+        }
         let mut offset = 0;
         for chunk in frame_chunks(data) {
             let mut head = [0u8; HEADER];
@@ -2482,6 +2509,78 @@ mod tests {
         let written = written.lock().unwrap();
         assert_eq!(written.len(), before + HEADER + payload.len());
         assert_eq!(&written[before + HEADER..], &payload[..]);
+    }
+
+    struct Sealed {
+        out: Arc<Mutex<Vec<u8>>>,
+        offered: Arc<Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl Write for Sealed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::proxy::FrameWrite for Sealed {
+        fn ready_is_partial(&self) -> bool {
+            false
+        }
+
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            for part in parts {
+                self.out.lock().unwrap().extend_from_slice(part);
+            }
+            !parts.is_empty()
+        }
+
+        fn offer_slices(&mut self, parts: &[&[u8]]) -> crate::proxy::Accepted {
+            let mut offered = self.offered.lock().unwrap();
+            for part in parts.iter().skip(1).step_by(2) {
+                offered.push((part.as_ptr() as usize, part.len()));
+            }
+            for part in parts {
+                self.out.lock().unwrap().extend_from_slice(part);
+            }
+            crate::proxy::Accepted::All
+        }
+    }
+
+    #[test]
+    fn a_sealed_window_is_offered_from_the_caller_slice() {
+        let out = Arc::new(Mutex::new(Vec::with_capacity(1 << 18)));
+        let offered = Arc::new(Mutex::new(Vec::with_capacity(4)));
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(
+            Box::new(Sealed {
+                out: Arc::clone(&out),
+                offered: Arc::clone(&offered),
+            }),
+            padding,
+            true,
+        ));
+        let mut stream = test_stream(&shared, 1);
+        let payload = vec![0x5au8; 2 * MAX_FRAME];
+        let base = payload.as_ptr() as usize;
+        assert!(matches!(
+            crate::proxy::LaneWrite::push(&mut stream, &payload),
+            crate::proxy::Push::Took(n) if n == payload.len()
+        ));
+        assert_eq!(
+            *offered.lock().unwrap(),
+            vec![(base, MAX_FRAME), (base + MAX_FRAME, MAX_FRAME)],
+            "the payload reached the session as the caller's own slices"
+        );
+        assert_eq!(
+            *out.lock().unwrap(),
+            stream.data_packet(&payload),
+            "the sealed window's wire bytes equal the staged packet's"
+        );
     }
 
     struct Stalled;

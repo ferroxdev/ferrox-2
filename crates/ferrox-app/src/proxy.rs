@@ -45098,6 +45098,12 @@ pub(crate) trait FrameWrite: Write + Send {
         None
     }
 
+    /// Whether `write_ready` reports a partial take. A sealed record cannot, so its caller offers
+    /// the whole window as slices and lets `offer_slices` park on a full tail.
+    fn ready_is_partial(&self) -> bool {
+        true
+    }
+
     /// Every byte is taken, but a transport with a paced tail may not have put it on the wire yet:
     /// it owns the rest, so a lane never waits on a socket the peer has not drained.
     fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
@@ -45228,6 +45234,10 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             return false;
         }
         out.send().is_ok()
+    }
+
+    fn ready_is_partial(&self) -> bool {
+        false
     }
 
     fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
