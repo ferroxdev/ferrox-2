@@ -5228,7 +5228,7 @@ mod tests {
     fn an_rst_at_the_seen_end_closes_but_an_in_window_rst_only_challenges() {
         let (a, b) = unix_socketpair().unwrap();
         use std::os::fd::{FromRawFd as _, IntoRawFd as _};
-        let b = std::os::unix::net::UnixStream::from_raw_fd(b.into_raw_fd());
+        let b = unsafe { std::os::unix::net::UnixStream::from_raw_fd(b.into_raw_fd()) };
         b.set_read_timeout(Some(Duration::from_millis(500))).ok();
         let device = Device::from_handle(a, DEFAULT_MTU);
         let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
