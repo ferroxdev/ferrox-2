@@ -8435,6 +8435,13 @@ fn apply_fronting_overrides(servers: &mut Vec<Server>, settings: &Settings) {
 /// Apply the overrides with each candidate's own selection limit, so an
 /// initial candidate and an unrestricted one keep separate scan eligibility.
 fn apply_fronting_overrides_selected(servers: &mut Vec<Server>, settings: &Settings) {
+    if settings.cdn_scan_bare {
+        for server in servers.iter_mut() {
+            if server.meek.as_ref().is_some_and(|meek| meek.fronted) {
+                server.scan_cdn = true;
+            }
+        }
+    }
     if !settings.fronted_overrides.is_empty() {
         servers.sort_by_key(|server| {
             let pinned = server.meek.as_ref().is_some_and(|meek| {
@@ -8605,7 +8612,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
             continue;
         }
         // Only entries the selected limit allows to scan take scan candidates.
-        if matches!(front, Front::Tunnel) && !server.scan_cdn && !settings.cdn_scan_bare {
+        if matches!(front, Front::Tunnel) && !server.scan_cdn {
             groups.push(vec![server]);
             continue;
         }
@@ -13578,6 +13585,32 @@ mod tests {
         let off =
             Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
         assert!(!off.cdn_scan_bare);
+    }
+
+    #[test]
+    fn the_builtin_opt_in_surfaces_a_scan_candidate_for_a_bare_front() {
+        let settings = Settings::from_json(Some(
+            &json::parse(
+                r#"{"protocolSelection":"cdn_fronting","FrontedMeekCDNScanUseBuiltInSpec":true}"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        assert!(
+            !settings.cdn_scan_specs.is_empty(),
+            "the builtin opt-in produced no scan specs"
+        );
+        let mut server = scan_test_server();
+        server.scan_cdn = false;
+        let mut servers = vec![server];
+        apply_fronting_overrides_selected(&mut servers, &settings);
+        assert!(
+            servers
+                .iter()
+                .filter_map(|server| server.meek.as_ref())
+                .any(is_builtin_scan_candidate),
+            "the builtin opt-in surfaced no scan candidate for a bare front"
+        );
     }
 
     /// Preferred scan hints outside every current spec are not dialled, and an in-spec hint is never emitted twice across phases.
