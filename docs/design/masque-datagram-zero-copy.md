@@ -35,8 +35,9 @@ Large segments were wired through this same path in the previous slice and measu
 **neutral** (`warp-masque-down-8` ~41.5 vs 42.3 MiB/s with the feature on vs off), even
 though enabling it *added* a fragment copy per datagram. That is direct evidence the cell is
 per-datagram bound, not memcpy bound. Removing copy (2) is therefore a CPU/allocation
-micro-optimisation: it drops one allocation and one memcpy per download datagram, and it is
-provable by a copy-count gate, but it must not be claimed as a throughput win.
+micro-optimisation: it drops the staging memcpy and replaces the full-size staging allocation with
+a fixed 24-byte `Bytes` header (no byte copy), and pointer identity proves the buffer did not move;
+it must not be claimed as a throughput win.
 
 ## The blocker: `headroom` is overloaded
 

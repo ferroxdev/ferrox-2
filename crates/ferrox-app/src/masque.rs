@@ -3093,7 +3093,7 @@ fn frame_owned_datagram(
     let start = headroom.saturating_sub(overhead);
     connectip::datagram_prefix_into(stream, &mut packet[start..headroom]);
     let full = bytes::Bytes::from(packet);
-    let datagram = full.clone().slice(start..);
+    let datagram = full.slice(start..);
     (full, datagram)
 }
 
