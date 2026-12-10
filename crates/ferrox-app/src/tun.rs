@@ -4169,7 +4169,7 @@ fn spawn_leg_reader(
                     last_heard = std::time::Instant::now();
                 }
                 // A dropped packet is not activity: stamping it would keep the leg alive on releases the device never received.
-                Ok(false) => continue,
+                Ok(false) => {}
                 Err(_) => break,
             }
         }
