@@ -1,7 +1,9 @@
 # MASQUE datagram send: removing the second per-datagram copy
 
 Status: decision + plan. Throughput win: none proven. CPU/copy win: targeted. Regression
-budget: zero (the wireguard cell and the masque client stay byte-identical).
+budget: zero (the wireguard cell and the masque client stay byte-identical), and met: the
+same-host A/B of `main` against this branch measured wireguard-raw-down ferrox→ferrox CPU/GiB
+flat (0.0%) with +2.3% throughput, and the masque stable cells at −2.5 to −2.9% CPU/GiB.
 
 ## Why this exists
 
@@ -135,21 +137,25 @@ unchanged.
 
 ## The receive side (this PR, beyond the send decision)
 
-The same slice carries a received datagram as `bytes::Bytes` through the stack instead of a
-`Vec` (`Packet.bytes`, `LanePacket.bytes`), so a datagram the QUIC library hands over as a slice
-reaches a lane or the stack without a `to_vec` at the boundary. On release the buffer is converted
-to a `Vec` only when the carrier supplies a pool: WireGuard's `wg_stack::client`/`server` pass one,
-and the reclaim returns the buffer with `Vec::from(bytes)`, which reclaims the same allocation (no
-realloc) and self-copies to the base because the packet starts there. The masque client and server
-pass `None`, so the received `Bytes` is dropped in place and pays no conversion — the copy the stack
-never needed, which would otherwise cancel the ingest saving on the masque download. The witnesses
-are `a_queue_token_returns_the_received_buffer` (client slot) and
-`a_delivered_datagram_is_the_pool_slot`: both assert the returned pointer is the original base and
-the capacity does not grow.
+`Packet.bytes` and `LanePacket.bytes` are a `wg_stack::Buf`, a two-variant buffer that is either the
+carrier's own `Vec` or a `Bytes` slice of it, so the receive path copies for neither carrier:
 
-Residue: `Bytes::from(Vec)` with spare tail capacity stores a 24-byte `Box<Shared>` beside the
-untouched bytes (no byte copy); an exact-capacity Vec is promotable with no extra allocation. The
-same headroom layout requires the h1 `Session::run` (CONNECT-IP only; the CONNECT-UDP lane reserves
+- WireGuard's reader hands over the `Vec` it read, so `Buf::Vec` reaches a lane and the device pool
+  with no conversion, and on release `Buf::into_vec` returns that same `Vec` by move. The version
+  this replaces wrapped the reader's `Vec` in `Bytes` and rebuilt a `Vec` with `Vec::from(bytes)` on
+  every packet, copying the bytes back to the base — the per-packet memmove the enum removes.
+  Pointer identity witnesses the move: `a_reply_datagram_reaches_its_lane_in_the_readers_buffer`
+  asserts the lane and the pool see the reader's base pointer, and
+  `a_queue_token_returns_the_received_buffer` asserts the returned slot keeps both its base pointer
+  and its capacity.
+- Masque hands over the QUIC library's `Bytes` slice, so `Buf::Bytes` reaches a lane with no
+  `to_vec`. The masque client and server pass no pool (`recycle: None`), so the `Bytes` is dropped
+  in place and never becomes a `Vec`; `a_lane_datagram_keeps_its_prefix` asserts the lane reads the
+  buffer that arrived, at the prefix offset, with the base pointer unchanged.
+
+`Bytes::from(Vec)` with spare tail capacity stores a 24-byte `Box<Shared>` beside the untouched
+bytes (no byte copy); an exact-capacity `Vec` is promotable with no extra allocation. The same
+headroom layout requires the h1 `Session::run` (CONNECT-IP only; the CONNECT-UDP lane reserves
 none) and the h2 `gather` to strip `DATAGRAM_PREFIX_MAX` from stack output before framing.
 
 ## Why this cannot regress the wireguard cell
@@ -164,10 +170,10 @@ none) and the h2 `gather` to strip `DATAGRAM_PREFIX_MAX` from stack output befor
   already reserves `headroom` bytes at the front; setting it to `DATAGRAM_PREFIX_MAX` keeps
   them consistent and only moves the inner offset from 0 to 9 everywhere at once.
 
-What was not removed: WireGuard supplies a loopback pool, so its received `Bytes` is reclaimed as
-a `Vec` on release with one self-copy; the masque client and server pass no pool and drop the
-`Bytes` in place. That is one memmove per received WireGuard packet, still faster than the
-comparator and inside the matrix's run-to-run spread.
+What was not removed: `Bytes::from(Vec)` still wraps a masque fragment's buffer on the send path,
+and a received datagram that a carrier routes to another lane still crosses the receive boundary as
+the carrier handed it over. WireGuard never enters `Bytes`: its receive and reclaim are a pure
+`Vec` move with no memmove, which is the `main`-branch behaviour the `Buf` enum restores.
 
 ## Proof required before landing
 
