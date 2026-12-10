@@ -455,7 +455,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let s = state.clone();
     let weak = ui.as_weak();
     ui.on_save_profile(move |form| {
-        let Some(ui) = weak.upgrade() else { return };
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
         let target = if form.id.is_empty() {
             None
         } else {
@@ -474,7 +476,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             updated.enabled = form.enabled;
             h.post(Command::UpdateProfile(Box::new(updated)));
             s.refresh_profiles(&ui);
-            return;
+            return true;
         }
         let protocol = protocol_at(form.protocol);
         if protocol == Protocol::Wireguard {
@@ -484,7 +486,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 2,
                 &s.toast_seq,
             );
-            return;
+            return false;
         }
         let mut fields = existing
             .as_ref()
@@ -504,7 +506,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             Ok(link) => link,
             Err(error) => {
                 show_toast(&ui, error, 2, &s.toast_seq);
-                return;
+                return false;
             }
         };
         let mut updated = existing.unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
@@ -521,6 +523,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             h.post(Command::AddProfile(Box::new(updated)));
         }
         s.refresh_profiles(&ui);
+        true
     });
 
     let h = handle.clone();

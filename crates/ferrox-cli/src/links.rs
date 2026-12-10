@@ -72,12 +72,12 @@ fn split(link: &str) -> Result<Share, String> {
         None => (
             hostport,
             match scheme.to_ascii_lowercase().as_str() {
-                "snell" => 8388,
+                "snell" | "ss2022" | "shadowsocks" if !userinfo.is_empty() => 8388,
                 "ss" if !userinfo.is_empty() => 8388,
                 "ss" => 0,
                 "wg" | "wireguard" => 51820,
-                "socks" | "socks5" => 1080,
-                "http" => 80,
+                "socks" | "socks5" | "socks5h" => 1080,
+                "http" => 8080,
                 _ => 443,
             },
         ),
@@ -184,7 +184,7 @@ fn stream_from_share(share: &Share) -> Value {
             if truthy(get(share, "allowinsecure").or_else(|| get(share, "insecure"))) {
                 tls["allowInsecure"] = Value::Bool(true);
             }
-            if let Some(pin) = get(share, "pinnedpeercertsha256") {
+            if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
                 tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
             }
             if let Some(alpn) = get(share, "alpn") {
@@ -192,6 +192,21 @@ fn stream_from_share(share: &Share) -> Value {
             }
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 tls["fingerprint"] = Value::String(fp.to_owned());
+            }
+            if let Some(cs) = get(share, "cs") {
+                tls["cipherSuites"] = json!(cs.split(',').collect::<Vec<_>>());
+            }
+            if let Some(cp) = get(share, "cp") {
+                tls["curvePreferences"] = json!(cp.split(',').collect::<Vec<_>>());
+            }
+            if truthy(get(share, "esr")) {
+                tls["enableSessionResumption"] = Value::Bool(true);
+            }
+            if let Some(vcn) = get(share, "vcn") {
+                tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+            }
+            if let Some(ech) = get(share, "ech") {
+                tls["echConfigList"] = Value::String(ech.to_owned());
             }
             stream["tlsSettings"] = tls;
         }
@@ -208,6 +223,9 @@ fn stream_from_share(share: &Share) -> Value {
             }
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 reality["fingerprint"] = Value::String(fp.to_owned());
+            }
+            if let Some(pqv) = get(share, "pqv") {
+                reality["mldsa65Verify"] = Value::String(pqv.to_owned());
             }
             stream["realitySettings"] = reality;
         }
@@ -234,9 +252,16 @@ fn stream_from_share(share: &Share) -> Value {
             stream["wsSettings"] = ws;
         }
         "grpc" => {
-            stream["grpcSettings"] = json!({
+            let mut grpc = json!({
                 "serviceName": get(share, "servicename").or_else(|| get(share, "path")).unwrap_or("")
             });
+            if let Some(authority) = get(share, "authority").or_else(|| get(share, "host")) {
+                grpc["authority"] = Value::String(authority.to_owned());
+            }
+            if get(share, "mode").is_some_and(|mode| mode.eq_ignore_ascii_case("multi")) {
+                grpc["multiMode"] = Value::Bool(true);
+            }
+            stream["grpcSettings"] = grpc;
         }
         "httpupgrade" => {
             stream["httpupgradeSettings"] = json!({
@@ -259,15 +284,31 @@ fn stream_from_share(share: &Share) -> Value {
             stream["httpSettings"] = http;
         }
         "kcp" | "mkcp" => {
-            stream["kcpSettings"] = json!({
+            let mut kcp = json!({
                 "header": {"type": get(share, "headertype").unwrap_or("none")},
-                "seed": get(share, "seed").unwrap_or("")
+                "seed": get(share, "seed").or_else(|| get(share, "path")).unwrap_or("")
             });
+            for (key, target) in [
+                ("mtu", "mtu"),
+                ("tti", "tti"),
+                ("uplinkcapacity", "uplinkCapacity"),
+                ("downlinkcapacity", "downlinkCapacity"),
+                ("congestion", "congestion"),
+                ("readbuffersize", "readBufferSize"),
+                ("writebuffersize", "writeBufferSize"),
+            ] {
+                if let Some(raw) = get(share, key)
+                    && raw.parse::<u64>().is_ok()
+                {
+                    kcp[target] = json!(raw.parse::<u64>().unwrap_or(0));
+                }
+            }
+            stream["kcpSettings"] = kcp;
         }
         "quic" => {
             stream["quicSettings"] = json!({
-                "security": get(share, "quicsecurity").unwrap_or("none"),
-                "key": get(share, "key").unwrap_or(""),
+                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none"),
+                "key": get(share, "key").or_else(|| get(share, "path")).unwrap_or(""),
                 "header": {"type": get(share, "headertype").unwrap_or("none")}
             });
         }
@@ -380,7 +421,11 @@ fn vmess(link: &str) -> Result<Value, String> {
             "port": port,
             "users": [{
                 "id": text("id"),
-                "alterId": value.get("aid").and_then(Value::as_u64).unwrap_or(0),
+                "alterId": value
+                    .get("aid")
+                    .and_then(Value::as_u64)
+                    .or_else(|| value.get("aid").and_then(Value::as_str).and_then(|s| s.parse().ok()))
+                    .unwrap_or(0),
                 "security": if text("scy").is_empty() { "auto" } else { text("scy") }
             }]
         }]},

@@ -11700,8 +11700,8 @@ static PROBE_POOL: Mutex<Option<ResolvePool>> = Mutex::new(None);
 static DNS_APP_POOL: Mutex<Option<ResolvePool>> = Mutex::new(None);
 
 impl ResolvePool {
-    /// Start one set of long-lived workers; a resolver that hangs parks a worker, not a flow's thread.
-    fn new() -> Option<Self> {
+    /// Start one set of long-lived workers; a resolver that hangs parks a worker, not a flow's thread. `pool_id` is the host static's address, marking workers so a re-entrant submission to the *same* pool runs inline while other pools still queue.
+    fn new(pool_id: usize) -> Option<Self> {
         let (queue, receiver) = sync_channel(RESOLVE_QUEUE);
         let receiver = Arc::new(Mutex::new(receiver));
         let mut workers = 0;
@@ -11710,7 +11710,7 @@ impl ResolvePool {
             match thread::Builder::new()
                 .name("ferrox-resolve".to_owned())
                 .stack_size(RESOLVE_STACK)
-                .spawn(move || resolve_worker(receiver.as_ref()))
+                .spawn(move || resolve_worker(receiver.as_ref(), pool_id))
             {
                 Ok(_) => workers += 1,
                 Err(error) => eprintln!("proxy: cannot start a resolver worker: {error}"),
@@ -11730,12 +11730,12 @@ impl ResolvePool {
 }
 
 thread_local! {
-    /// Set on resolve-pool workers: a job whose lookup re-enters `resolve_bounded` runs inline instead of queueing behind its own pool (self-starvation under a dead system resolver).
-    static IN_RESOLVE_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The host-pool identity of the resolve worker this thread is, or 0 off-pool: a job whose lookup re-enters the *same* pool runs inline instead of queueing behind its own workers (self-starvation under a dead system resolver); other pools still queue.
+    static IN_RESOLVE_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn resolve_worker(receiver: &Mutex<Receiver<ResolveJob>>) {
-    IN_RESOLVE_POOL.with(|flag| flag.set(true));
+fn resolve_worker(receiver: &Mutex<Receiver<ResolveJob>>, pool_id: usize) {
+    IN_RESOLVE_POOL.with(|flag| flag.set(pool_id));
     loop {
         let job = {
             let receiver = receiver
@@ -11818,8 +11818,11 @@ where
     if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
-    if IN_RESOLVE_POOL.with(std::cell::Cell::get) {
-        return lookup(host, port).ok().filter(|addrs| !addrs.is_empty());
+    let pool_id = std::ptr::from_ref(pool) as usize;
+    if pool_id != 0 && IN_RESOLVE_POOL.with(std::cell::Cell::get) == pool_id {
+        // Same-pool re-entry: run inline (queueing would wait on peers that may all be nested likewise), preserving the pooled contract — an empty answer is still an answer, and a stop set during the lookup still cancels the result.
+        let addrs = lookup(host, port).ok()?;
+        return (!stopped(stop)).then_some(addrs);
     }
     let (sender, receiver) = sync_channel(1);
     let job = ResolveJob {
@@ -11837,7 +11840,7 @@ where
     let result = if let Some(active) = held.as_ref() {
         active.submit(job)
     } else {
-        *held = ResolvePool::new();
+        *held = ResolvePool::new(pool_id);
         let active = held.as_ref()?;
         active.submit(job)
     };
@@ -12198,7 +12201,7 @@ fn resolve_name_watching(
     resolve_name_all_watching(host, port, local, stop).and_then(|addrs| addrs.first().copied())
 }
 
-fn resolve_name_all_watching(
+pub(crate) fn resolve_name_all_watching(
     host: &str,
     port: u16,
     local: bool,
@@ -23546,14 +23549,20 @@ fn tun_dns_hijack(
 }
 
 /// Parse and validate the TUN spec without opening the device.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
     let stack = tun_stack(inbound);
-    // xray spells this field `MTU`; read its casing beside this build's lowercase name.
-    let mtu = tun_u32(inbound, "mtu")?
-        .or(tun_u32(inbound, "MTU")?)
-        .map(|mtu| mtu as usize);
+    // xray spells this field `MTU`; read its casing beside this build's lowercase name. A mistyped lowercase value falls back to a valid uppercase spelling, but a solely mistyped field still refuses the parse.
+    let mtu = match tun_u32(inbound, "mtu") {
+        Ok(found) => found.or_else(|| tun_u32(inbound, "MTU").ok().flatten()),
+        Err(error) => match tun_u32(inbound, "MTU") {
+            Ok(Some(value)) => Some(value),
+            _ => return Err(error),
+        },
+    }
+    .map(|mtu| mtu as usize);
     let (listed, prefix) = tun_device_addresses(inbound)?;
     let mut addresses = Vec::with_capacity(listed.len());
     for text in &listed {
@@ -98498,7 +98507,7 @@ mod resolve_tests {
             })
             .expect("queues the expired job");
         drop(queue);
-        super::resolve_worker(&std::sync::Mutex::new(receiver));
+        super::resolve_worker(&std::sync::Mutex::new(receiver), 0);
         assert!(
             !ran.load(std::sync::atomic::Ordering::Relaxed),
             "expired work still ran"

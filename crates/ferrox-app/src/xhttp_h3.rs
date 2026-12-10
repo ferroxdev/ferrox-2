@@ -1632,16 +1632,17 @@ impl H3Client {
             quic::lane_controller(quic_params.and_then(|params| params.cc), default_bbr)
         });
         quic::apply_lane_congestion(&mut config, cc, quic_params)?;
-        // Flow-bound when the lane's egress settings allow it; a dialer-proxy shim or family-mismatched source refuses, and the direct wildcard bind (the pre-flow behaviour) carries the lane instead of failing it.
+        // Flow-bound socket; the direct wildcard bind is only for a lane carrying no egress settings at all — when settings exist and binding was refused (dialer-proxy shim down, source family mismatch, underlay failure), failing closed beats widening egress to direct.
         let sock = match crate::proxy::flow_datagram(peer) {
             Some(sock) => sock,
-            None => {
+            None if crate::proxy::flow_bind_settings() == (None, None) => {
                 if peer.is_ipv6() {
                     quic::bind_datagram("[::]:0").ok()?
                 } else {
                     quic::bind_datagram("0.0.0.0:0").ok()?
                 }
             }
+            None => return None,
         };
         let local = sock.local_addr().ok()?;
         let net = quic::network_generation();

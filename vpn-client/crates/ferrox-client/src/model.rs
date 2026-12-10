@@ -110,6 +110,9 @@ pub struct Profile {
     pub link: Option<String>,
     #[serde(default)]
     pub raw: Option<String>,
+    /// For a whole-document profile: the index of the outbound the profile identity stands for, so the built document can route the app front to it explicitly instead of relying on first-outbound default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_outbound: Option<usize>,
     #[serde(default)]
     pub subscription: Option<u64>,
     #[serde(default)]

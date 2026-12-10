@@ -1,7 +1,6 @@
 //! One trace through a front proves a lane carries bytes. The probe is curl on
 //! every platform: Windows ships it, and the two proxy spellings are the same.
 
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -68,6 +67,9 @@ fn curl(args: &[String], timeout: u64) -> String {
     String::new()
 }
 
+const TRACE_HOST: &str = "www.cloudflare.com";
+/// Literal anycast fallbacks for the trace dial, tried after the resolver address: one filtered address must not read as a blocked trace — curl still verifies the `www.cloudflare.com` certificate against whichever literal connected.
+const TRACE_IPS: [&str; 2] = ["104.16.132.229", "104.16.133.229"];
 const TRACE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
 
 fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
@@ -84,8 +86,33 @@ fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) ->
     curl(&args, timeout)
 }
 
+fn through_proxy_at(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
+    let direct = through_proxy(front, host, port, url, timeout);
+    if !direct.is_empty() {
+        return direct;
+    }
+    for literal in TRACE_IPS {
+        let mut args = vec!["-s".to_owned()];
+        if front == "socks" {
+            args.push("--socks5".to_owned());
+            args.push(format!("{host}:{port}"));
+        } else {
+            args.push("-x".to_owned());
+            args.push(format!("http://{host}:{port}"));
+        }
+        args.push("--connect-to".to_owned());
+        args.push(format!("{TRACE_HOST}:443:{literal}:443"));
+        args.push(format!("https://{TRACE_HOST}/cdn-cgi/trace"));
+        let answer = curl(&args, timeout);
+        if !answer.is_empty() {
+            return answer;
+        }
+    }
+    String::new()
+}
+
 pub fn probe_front(front: &str, host: &str, port: u16, timeout: u64) -> String {
-    through_proxy(front, host, port, TRACE_URL, timeout)
+    through_proxy_at(front, host, port, TRACE_URL, timeout)
 }
 
 pub fn probe_plain(front: &str, host: &str, port: u16, timeout: u64) -> String {
@@ -93,15 +120,19 @@ pub fn probe_plain(front: &str, host: &str, port: u16, timeout: u64) -> String {
 }
 
 /// Whether the local front accepts a connection, which separates a dead front
-/// from a live one whose trace target the network blocks.
+/// from a live one whose trace target the network blocks. Literal addresses
+/// only: an unbounded system resolve here could park `up` forever or connect
+/// to an attacker-resolved address that merely accepts TCP.
 pub fn front_listening(host: &str, port: u16) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(addresses) = (host, port).to_socket_addrs() else {
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
-    addresses.into_iter().any(|address| {
-        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3)).is_ok()
-    })
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::new(ip, port),
+        std::time::Duration::from_secs(3),
+    )
+    .is_ok()
 }
 
 pub fn exit_line(answer: &str) -> String {
@@ -149,6 +180,30 @@ pub fn exit_summary(answer: &str, latency_ms: u128) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// `front_listening` never resolves names: a hostname is not listening-probed (no DNS traffic, no hang), a literal loopback listener is.
+    #[test]
+    fn front_listening_accepts_only_literal_addresses() {
+        assert!(
+            !front_listening("localhost", 1),
+            "names are never resolved here"
+        );
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("loopback listener binds");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(
+            front_listening("127.0.0.1", port),
+            "a literal listener is seen"
+        );
+        assert!(
+            TRACE_IPS.iter().all(|ip| {
+                ip.parse::<std::net::Ipv4Addr>().is_ok_and(|addr| {
+                    addr.octets()[0] == 104 && (16..=31).contains(&addr.octets()[1])
+                })
+            }),
+            "every trace literal is a Cloudflare anycast IPv4"
+        );
+    }
 
     /// curl reads `~/.curlrc` before its argv; `-q` must be the first argument to keep a local
     /// configuration from changing a lane probe.

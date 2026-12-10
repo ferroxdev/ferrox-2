@@ -1110,8 +1110,15 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
             if !get("vcn").is_empty() {
                 tls.insert("verifyPeerCertByName".to_owned(), json!(get("vcn")));
             }
-            if !get("pcs").is_empty() {
-                tls.insert("pinnedPeerCertSha256".to_owned(), json!(get("pcs")));
+            let pin = if !get("pcs").is_empty() {
+                get("pcs")
+            } else if !get("pinnedPeerCertSha256").is_empty() {
+                get("pinnedPeerCertSha256")
+            } else {
+                get("pinnedpeercertsha256")
+            };
+            if !pin.is_empty() {
+                tls.insert("pinnedPeerCertSha256".to_owned(), json!(pin));
             }
             if !get("ech").is_empty() {
                 tls.insert("echConfigList".to_owned(), json!(get("ech")));

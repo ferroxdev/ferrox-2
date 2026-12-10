@@ -10,7 +10,7 @@
 //! A key that does not decode is a config error, not a zero key: a tunnel with
 //! one side's public key zeroed would handshake with nobody.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr};
 
 use base64::Engine as _;
 
@@ -318,14 +318,10 @@ fn parse_endpoints(text: &str) -> Result<Vec<SocketAddr>, String> {
     let port: u16 = port_text
         .parse()
         .map_err(|_| format!("wireguard endpoint `{text}` does not resolve"))?;
-    let addresses =
-        crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
-            (host, port)
-                .to_socket_addrs()
-                .map(std::iter::Iterator::collect)
-        })
+    let addresses = crate::proxy::resolve_name_all_watching(host, port, false, None)
         .filter(|addresses| !addresses.is_empty())
-        .ok_or_else(|| format!("wireguard endpoint `{text}` resolves to no address"))?;
+        .ok_or_else(|| format!("wireguard endpoint `{text}` resolves to no address"))?
+        .to_vec();
     let addresses = limit_candidates(addresses);
     if addresses.is_empty() {
         return Err(format!(

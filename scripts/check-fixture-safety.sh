@@ -78,6 +78,10 @@ def allowed(a, b, c, d, f):
     if a == 198 and b in (18, 19):
         # RFC 2544 benchmarking space, the reference FakeDNS pool's default.
         return True
+    if (a, b, c, d) in ((104, 16, 132, 229), (104, 16, 133, 229)) and f in TRACE:
+        # The exit-trace probe dials literal Cloudflare anycast edges by design
+        # (a hijacked resolver must not be able to fake the answer).
+        return True
     if (a, b, c, d) in (
         (1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4),
         (9, 9, 9, 9), (149, 112, 112, 112), (94, 140, 14, 14), (94, 140, 15, 15),

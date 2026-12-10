@@ -386,10 +386,12 @@ pub(crate) mod android {
                     libc::P_PID,
                     pid as libc::id_t,
                     &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
                 )
             };
-            if peeked == 0 {
+            let exited =
+                peeked == 0 && info.si_signo == libc::SIGCHLD && unsafe { info.si_pid() } == pid;
+            if exited {
                 loop {
                     let read = unsafe {
                         libc::read(

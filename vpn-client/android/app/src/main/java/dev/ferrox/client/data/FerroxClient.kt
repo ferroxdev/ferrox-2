@@ -1667,6 +1667,9 @@ class FerroxClient(context: Context) {
 
     private fun fetchExit(port: Int): ExitInfo {
         val started = System.nanoTime()
+        var lastFailure: IOException? = null
+        for (traceIp in listOf(byteArrayOf(1, 1, 1, 1), byteArrayOf(104, 16, 132.toByte(), 229.toByte()), byteArrayOf(104, 16, 133.toByte(), 229.toByte()))) {
+          try {
         Socket().use { socket ->
             socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
             socket.soTimeout = 30_000
@@ -1677,11 +1680,10 @@ class FerroxClient(context: Context) {
             val method = ByteArray(2)
             input.readFully(method)
             if (method[1].toInt() != 0) throw IOException("the front refused authentication")
-            // Dial the resolver by address so no lane needs a lookup; the
-            // probe then speaks TLS on 443, which Foxy and VeePN both carry.
-            val traceHost = "1.1.1.1"
+            val traceHost = if (traceIp.contentEquals(byteArrayOf(1, 1, 1, 1))) "1.1.1.1" else "www.cloudflare.com"
             val connect = ByteArrayOutputStream()
-            connect.write(byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1))
+            connect.write(byteArrayOf(5, 1, 0, 1))
+            connect.write(traceIp)
             connect.write(byteArrayOf(1, 0xBB.toByte()))
             out.write(connect.toByteArray())
             out.flush()
@@ -1733,7 +1735,12 @@ class FerroxClient(context: Context) {
             }
             val latencyMs = ((System.nanoTime() - started) / 1_000_000L).toInt()
             return ExitInfo(ip, country.uppercase(), warp, latencyMs)
+          }
+          } catch (error: IOException) {
+            lastFailure = error
+          }
         }
+        throw lastFailure ?: IOException("the trace endpoint did not answer")
     }
 
     fun generateUuid() = generateTool("UUID", listOf("uuid"))

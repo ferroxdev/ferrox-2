@@ -2986,6 +2986,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             .map_or_else(String::new, |fields| fields.userinfo.clone()),
     );
     userinfo_entry.set_placeholder_text(Some("uuid, password, method:password or PSK"));
+    userinfo_entry.set_visibility(false);
     let sni_entry = Entry::new();
     sni_entry.set_text(
         &fields

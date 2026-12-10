@@ -304,10 +304,16 @@ impl Inner {
                 .local_addr()
                 .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6());
         if rebind {
-            let bound = bind_socket(&bind_for(&self.bind, remote.ip())).and_then(|sock| {
-                self.apply_bind_hook(&sock, remote)?;
-                Ok(sock)
-            });
+            // A connected lane rotates only through a bind hook that can recreate its egress (e.g. re-dial the shim): without one, a plain rebind would silently go direct. Refuse the move and keep the current socket.
+            let hook_present = self.bind_hook.lock().is_ok_and(|hook| hook.is_some());
+            let bound = if self.connected.load(Ordering::Relaxed) && !hook_present {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                bind_socket(&bind_for(&self.bind, remote.ip())).and_then(|sock| {
+                    self.apply_bind_hook(&sock, remote)?;
+                    Ok(sock)
+                })
+            };
             if let Ok(sock) = bound {
                 if self.connected.load(Ordering::Relaxed) {
                     let _ = sock.connect(remote);
@@ -420,8 +426,10 @@ impl Hop {
                 hook(&sock, remote)?;
             }
         }
+        let initial_peer = sock.peer_addr().ok();
         let sock = Arc::new(sock);
-        if connected {
+        // A socket arrived connected to a shim peer (dialer-proxy) keeps that peer unless it already is the remote: repointing it at the KCP server would bypass the shim whatever the family.
+        if connected && initial_peer.as_ref().is_none_or(|peer| *peer == remote) {
             let _ = sock.connect(remote);
         }
         let (tx, rx) = mpsc::sync_channel(INGRESS_DEPTH);
@@ -707,6 +715,43 @@ mod tests {
             from.port(),
             stuck_first.port(),
             "a refused rotation keeps the current socket"
+        );
+    }
+
+    /// A socket arrived connected to a shim keeps that peer at adopt: payloads reach the shim, never the KCP remote directly.
+    #[test]
+    fn a_connected_shim_socket_keeps_its_peer_at_adopt() {
+        let shim = UdpSocket::bind("127.0.0.1:0").expect("shim");
+        shim.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let shim_addr = shim.local_addr().expect("shim addr");
+        let server = UdpSocket::bind("127.0.0.1:0").expect("server");
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let remote = server.local_addr().expect("remote");
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        sock.connect(shim_addr).expect("connected to shim");
+        let hop = Hop::adopt(
+            HopSpec {
+                local: false,
+                remote: false,
+                remote_once: false,
+                interval: (60_000, 60_000),
+                remote_ips: Vec::new(),
+                remote_ports: Vec::new(),
+            },
+            sock,
+            remote,
+        )
+        .expect("hop");
+        hop.send(b"via-shim").expect("send");
+        let mut buf = [0u8; 16];
+        let (n, _from) = shim.recv_from(&mut buf).expect("shim receives");
+        assert_eq!(&buf[..n], b"via-shim");
+        assert!(
+            server.recv_from(&mut buf).is_err(),
+            "the payload never reaches the remote directly"
         );
     }
 

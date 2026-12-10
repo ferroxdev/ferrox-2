@@ -881,11 +881,11 @@ impl SocketOptions {
                     ips.into_iter()
                         .map(|ip| SocketAddr::new(ip, port))
                         .collect::<Vec<_>>()
-                })
-                .filter(|addrs| !addrs.is_empty())
-            {
-                Some(addrs) => addrs,
-                None => crate::proxy::resolve_bounded(
+                }) {
+                Some(addrs) if !addrs.is_empty() => addrs,
+                // Authoritative empty/miss at top level stands; nested inside the resolver's own dial, the bounded system answer breaks the cycle instead.
+                Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
+                _ => crate::proxy::resolve_bounded(
                     host,
                     port,
                     crate::budgets::dial(),
@@ -1186,12 +1186,18 @@ pub(crate) fn resolve_datagram(
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(resolver) = crate::dnsapp::installed()
-        && let Some(addr) = resolver
+    if let Some(resolver) = crate::dnsapp::installed() {
+        if let Some(addr) = resolver
             .lookup_local(host)
             .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
-    {
-        return Ok(addr);
+        {
+            return Ok(addr);
+        }
+        if !crate::dnsapp::in_lookup() {
+            // The installed resolver is authoritative: a miss cools no system fallback at top level (the operator's DNS refused this name deliberately).
+            return Err(format!("ech: {host} resolved to nothing"));
+        }
+        // Nested inside that resolver's own transport dial: fall through to the bounded system resolve so the cycle breaks.
     }
     crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
         (host, port)

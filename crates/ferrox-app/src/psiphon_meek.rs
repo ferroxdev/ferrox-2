@@ -1558,6 +1558,13 @@ impl MeekHttp {
         {
             let _ = sender.rekey(current);
         }
+        if result.is_err()
+            && let (Some(sender), Some((_, current))) =
+                (self.request_padding.as_mut(), self.cookie.as_ref())
+        {
+            // A failed padded attempt advanced the cipher by bytes the origin may never have consumed: retaining that position desyncs every later request. Rebuild the stream fresh under the presented cookie (the parent behaviour re-established the whole client on such failures).
+            let _ = sender.rekey(current);
+        }
         result
     }
 
@@ -2587,6 +2594,75 @@ mod tests {
             b"hello".to_vec()
         );
         server.join().expect("server");
+    }
+
+    /// A non-retryable front failure (404) must not leave the taken sender advanced: the next request pads from a fresh stream the origin can strip.
+    #[test]
+    fn a_failed_padded_attempt_does_not_desync_the_next_request() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let (_, body) = read_request(&mut first);
+            sent.send(body).expect("report the first body");
+            first
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("answer 404");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the second dial");
+            let (_, body) = read_request(&mut second);
+            sent.send(body).expect("report the second body");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("accept");
+            second.flush().expect("flush");
+        });
+        let mut meek = entry();
+        meek.dial = "127.0.0.1".to_owned();
+        meek.port = port;
+        meek.fronts = vec![(Ipv4Addr::LOCALHOST.to_string(), port)];
+        meek.hosts = vec!["cdn.example".to_owned()];
+        meek.https = false;
+        meek.quic = false;
+        {
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.meek_payload_padding = 1.0;
+            shape.meek_payload_padding_min = 8;
+            shape.meek_payload_padding_max = 16;
+            shape.meek_payload_padding_omit = 0.0;
+        }
+        let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
+        assert!(http.request_padding.is_some(), "padding selected");
+        let (_, cookie) = http.cookie.clone().expect("cookie");
+        let mut reply = Vec::new();
+        assert!(
+            http.round_trip_to(b"hello", &mut reply).is_err(),
+            "a 404 front failure is not retried"
+        );
+        let _first_wire = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first body");
+        http.stream = None;
+        http.round_trip_to(b"second", &mut reply)
+            .expect("the next request goes through");
+        let second_wire = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second body");
+        server.join().expect("server");
+        let mut stripper = PaddingReceiver::new(
+            &http.meek.obfuscated_key,
+            &cookie,
+            b"meek-payload-padding-requests",
+        )
+        .expect("receiver");
+        let mut sink = Vec::new();
+        stripper.feed(&second_wire, &mut sink).expect("strips");
+        stripper.finish().expect("clean");
+        assert_eq!(sink, b"second", "the next request pads from a fresh stream");
     }
 
     #[test]

@@ -147,6 +147,24 @@ pub fn compose(fields: &LinkFields) -> Result<String, String> {
     if fields.host.trim().is_empty() {
         return Err("an address is required".to_owned());
     }
+    // A credential-bearing protocol composed without its credential would save a silently broken profile (the legacy-SS/VMess decompose gaps used to feed exactly that): refuse here so every editor surfaces it.
+    let needs_credential = matches!(
+        fields.protocol,
+        Protocol::Vless
+            | Protocol::Vmess
+            | Protocol::Trojan
+            | Protocol::Shadowsocks
+            | Protocol::Shadowsocks2022
+            | Protocol::Tuic
+            | Protocol::Hysteria
+            | Protocol::Hysteria2
+            | Protocol::AnyTls
+            | Protocol::Snell
+            | Protocol::Wireguard
+    );
+    if needs_credential && fields.userinfo.trim().is_empty() {
+        return Err("a credential is required for this protocol".to_owned());
+    }
     let host = fields.host.trim();
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -199,7 +217,11 @@ fn compose_vmess(fields: &LinkFields, port: u16, name: &str) -> String {
         "add": fields.host.trim(),
         "port": port.to_string(),
         "id": fields.userinfo.trim(),
-        "aid": "0",
+        "aid": fields
+            .params
+            .get("aid")
+            .and_then(|text| text.parse::<u64>().ok())
+            .unwrap_or(0),
         "scy": fields.params.get("scy").map_or("auto", String::as_str),
     });
     for (key, target) in [
@@ -306,6 +328,30 @@ pub fn decompose(link: &str) -> Result<LinkFields, String> {
         userinfo: split.userinfo,
         params: split.params,
     };
+    if protocol == Protocol::Shadowsocks {
+        // Legacy `ss://base64(method:password@host:port)` has no `@` for split to find: the whole blob landed in `host`. SIP002 `ss://base64(method:password)@host:port` leaves an encoded userinfo without a colon.
+        let decoded_body = fields.userinfo.is_empty() && fields.port == 0;
+        let blob = if decoded_body {
+            fields.host.clone()
+        } else {
+            fields.userinfo.clone()
+        };
+        if let Some(decoded) = decode_base64(&blob).and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            if decoded_body {
+                if let Some((credentials, hostport)) = decoded.rsplit_once('@')
+                    && let Some((host, port)) = hostport.rsplit_once(':')
+                    && let Ok(port) = port.parse::<u16>()
+                {
+                    credentials.clone_into(&mut fields.userinfo);
+                    host.clone_into(&mut fields.host);
+                    fields.port = port;
+                }
+            } else if decoded.contains(':') {
+                fields.userinfo = decoded;
+            }
+        }
+    }
     if fields.port == 0 {
         fields.port = default_port(protocol);
     }
@@ -348,12 +394,18 @@ fn decompose_vmess(link: &str, name: String) -> Result<LinkFields, String> {
         ("alpn", "alpn"),
         ("fp", "fp"),
         ("scy", "scy"),
-        ("aid", "aid"),
     ] {
         let value = text(source);
         if !value.is_empty() {
             params.insert(target.to_owned(), value);
         }
+    }
+    if let Some(aid) = value.get("aid").and_then(|aid| {
+        aid.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| aid.as_str().map(str::to_owned))
+    }) {
+        params.insert("aid".to_owned(), aid);
     }
     Ok(LinkFields {
         protocol: Protocol::Vmess,
@@ -390,6 +442,41 @@ mod tests {
     use super::*;
     use crate::config::outbound_from_link;
     use crate::import::parse_link;
+
+    /// A legacy whole-body-base64 Shadowsocks link decomposes to its credential, host and port instead of an empty credential over the blob as host.
+    #[test]
+    fn a_legacy_shadowsocks_link_decomposes_its_credential() {
+        let body = STANDARD.encode(b"aes-128-gcm:secret@edge.example:8388");
+        let fields = decompose(&format!("ss://{body}")).expect("decomposes");
+        assert_eq!(fields.userinfo, "aes-128-gcm:secret");
+        assert_eq!(fields.host, "edge.example");
+        assert_eq!(fields.port, 8388);
+        // And a rename-only editor save keeps a usable link.
+        let link = compose(&fields).expect("recomposes with credential");
+        let outbound = outbound_from_link(&link, Protocol::Shadowsocks).expect("usable");
+        assert_eq!(outbound["protocol"], "shadowsocks");
+    }
+
+    /// Composing a credential-bearing protocol without a credential is refused instead of saving a broken profile.
+    #[test]
+    fn compose_refuses_an_empty_credential() {
+        let mut fields = fields(Protocol::Shadowsocks, "");
+        fields.host = "edge.example".to_owned();
+        fields.port = 8388;
+        assert!(compose(&fields).is_err());
+    }
+
+    /// A numeric `VMess` alterId survives decompose→compose instead of resetting to 0.
+    #[test]
+    fn a_vmess_alter_id_round_trips() {
+        let mut fields = fields(Protocol::Vmess, "11111111-1111-1111-1111-111111111111");
+        fields.params.insert("aid".to_owned(), "64".to_owned());
+        let link = compose(&fields).expect("composes");
+        let back = decompose(&link).expect("decomposes");
+        assert_eq!(back.params.get("aid").map(String::as_str), Some("64"));
+        let outbound = outbound_from_link(&link, Protocol::Vmess).expect("usable");
+        assert_eq!(outbound["settings"]["vnext"][0]["users"][0]["alterId"], 64);
+    }
 
     fn round_trip(fields: &LinkFields) {
         let link = compose(fields).expect("composes");

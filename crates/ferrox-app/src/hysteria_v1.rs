@@ -1424,13 +1424,14 @@ fn relay_datagrams(
         else {
             continue;
         };
-        pending.stamp = now_nanos();
+        // Stamp refreshes only on a completed enqueue below; fragment trickle alone must not pin the pending entry forever.
         let whole = pending.assocs.list[at]
             .defrag
             .feed(&message, &mut assembled);
         match whole {
             Ok(Some(message)) if pending.assocs.waiting < MAX_PENDING_DATAGRAMS => {
                 pending.assocs.enqueue(at, message.payload);
+                pending.stamp = now_nanos();
             }
             Ok(_) => {}
             Err(_) => {

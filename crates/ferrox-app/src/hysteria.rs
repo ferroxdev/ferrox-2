@@ -914,30 +914,31 @@ impl Pacer {
         self.tokens -= n as f64;
     }
 
-    /// Reserve `n` bytes atomically under the lock: concurrent writers cannot all peek the same tokens and drive the bucket negative. `false` means wait and retry.
-    #[allow(clippy::cast_precision_loss)]
-    fn try_reserve(&mut self, n: usize) -> bool {
-        self.refill(Instant::now());
-        if self.rate <= 0.0 {
-            return true;
-        }
-        if self.tokens >= n as f64 {
-            self.tokens -= n as f64;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
     fn refund(&mut self, n: usize) {
         self.tokens = (self.tokens + n as f64).min(262_144.0);
     }
 
+    /// Reserve up to `n` bytes, returning how many were actually taken (all of them when the bucket covers `n`): a writer at a tiny rate still makes progress token-by-token instead of waiting for a whole quantum to accrue.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn try_reserve_partial(&mut self, n: usize) -> usize {
+        self.refill(Instant::now());
+        if self.rate <= 0.0 {
+            return n;
+        }
+        let take = (n as f64).min(self.tokens.max(0.0)).floor() as usize;
+        self.tokens -= take as f64;
+        take
+    }
+
     /// A write quantum sized to the rate (~0.1 s of tokens, clamped), so a low advertised rate still makes progress per slice instead of gating a whole 64 KiB chunk for hours.
     fn quantum(&self) -> usize {
-        let tenth = (self.rate / 10.0).clamp(1024.0, 65_536.0);
+        let tenth = (self.rate / 10.0).clamp(1.0, 65_536.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let quantum = tenth as usize;
         quantum.max(1)
@@ -1251,16 +1252,15 @@ impl Write for Flow {
             let mut total = 0usize;
             while total < buf.len() {
                 let end = (total + quantum).min(buf.len());
-                let chunk = &buf[total..end];
-                loop {
-                    let reserved = {
+                let reserved = loop {
+                    let taken = {
                         let mut bucket = pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        bucket.try_reserve(chunk.len())
+                        bucket.try_reserve_partial(end - total)
                     };
-                    if reserved {
-                        break;
+                    if taken > 0 {
+                        break taken;
                     }
                     let closed = self
                         .session
@@ -1271,7 +1271,8 @@ impl Write for Flow {
                         return if total > 0 { Ok(total) } else { Err(broken()) };
                     }
                     std::thread::sleep(STREAM_POLL.min(Duration::from_millis(5)));
-                }
+                };
+                let chunk = &buf[total..total + reserved];
                 let (_, written) =
                     send_all_metered(&self.session, self.stream, chunk, false, Some(&self.meter));
                 if written < chunk.len() {
@@ -2686,16 +2687,11 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
             .name("ferrox-resolve-peer".to_owned())
             .spawn(move || {
                 let _guard = ResolvingGuard(guard_key);
-                if let Some(addrs) = crate::proxy::resolve_bounded(
-                    &host,
-                    port,
-                    crate::budgets::dial(),
-                    |host, port| {
-                        (host, port)
-                            .to_socket_addrs()
-                            .map(std::iter::Iterator::collect)
-                    },
-                ) {
+                // Installed-resolver-first (hosts, filters, bootstrap-global preference), remembered whole: a system-only answer here would bypass the operator's DNS and poison the cache for every later dialer.
+                if let Some(addrs) =
+                    crate::proxy::resolve_name_all_watching(&host, port, false, None)
+                    && !addrs.is_empty()
+                {
                     crate::proxy::remember_lookup(&host, port, &addrs);
                 }
             });
@@ -2886,10 +2882,7 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let idle_budget = crate::budgets::udp_idle();
     loop {
         let (n, src) = match relay.recv_from(&mut buf) {
-            Ok(found) => {
-                last_uplink = Instant::now();
-                found
-            }
+            Ok(found) => found,
             Err(ref error)
                 if matches!(
                     error.kind(),
@@ -2919,6 +2912,7 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
         let Some((dest, payload)) = crate::proxy::parse_socks_udp(&buf[..n]) else {
             continue;
         };
+        last_uplink = Instant::now();
         let Ok(mut conn) = session.shared.lock() else {
             break;
         };
@@ -3065,10 +3059,11 @@ fn client_reader(
             }
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-            if let Ok(mut stamp) = last_reply.lock() {
+            if crate::proxy::send_to_two(relay, front, tail, src).is_ok()
+                && let Ok(mut stamp) = last_reply.lock()
+            {
                 *stamp = Instant::now();
             }
-            let _ = crate::proxy::send_to_two(relay, front, tail, src);
         }
     }
 }
@@ -4048,15 +4043,16 @@ mod tests {
     #[test]
     fn pacer_reserve_is_atomic_and_refundable() {
         let mut bucket = Pacer::new(1_000_000);
-        assert!(bucket.try_reserve(200_000));
+        assert_eq!(bucket.try_reserve_partial(200_000), 200_000);
+        let remainder = bucket.try_reserve_partial(200_000);
         assert!(
-            !bucket.try_reserve(200_000),
-            "the same burst cannot be spent twice"
+            (62_144..200_000).contains(&remainder),
+            "the same burst cannot be spent twice: only the remainder (~62k) is taken, got {remainder}"
         );
         bucket.refund(150_000);
         assert!(
-            bucket.try_reserve(200_000),
-            "refunded tokens are spendable again"
+            bucket.try_reserve_partial(200_000) >= 150_000,
+            "refunded tokens are spendable again (the bucket was drained to zero first)"
         );
         assert_eq!(
             bucket.quantum(),
@@ -4065,8 +4061,19 @@ mod tests {
         );
         assert_eq!(
             Pacer::new(8_000).quantum(),
-            1024,
-            "a tiny rate keeps a small quantum"
+            800,
+            "the quantum is a tenth of a second of rate"
+        );
+        let mut tiny = Pacer::new(10);
+        assert_eq!(
+            tiny.try_reserve_partial(100),
+            10,
+            "a tiny burst drains partially, not all-or-nothing"
+        );
+        assert_eq!(
+            tiny.try_reserve_partial(1),
+            0,
+            "an empty bucket reserves nothing yet"
         );
     }
 

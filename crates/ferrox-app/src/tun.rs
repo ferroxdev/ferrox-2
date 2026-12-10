@@ -292,7 +292,12 @@ impl Spec {
         route_exclude: Vec<(IpAddr, u8)>,
     ) -> Self {
         self.auto_route = auto_route;
-        self.route_address = route_address;
+        // Both table spellings (`auto_system_routing_table` and xray's `autoSystemRoutingTable`) feed this list; a prefix named by both installs once.
+        let mut seen = std::collections::HashSet::new();
+        self.route_address = route_address
+            .into_iter()
+            .filter(|route| seen.insert(*route))
+            .collect();
         self.route_exclude = route_exclude;
         self
     }
@@ -1662,7 +1667,7 @@ impl PacketWriter {
     }
 }
 
-/// The virtio header a GSO packet needs: native-endian fields, checksum offload from the TCP header, and the segment size the kernel splits at.
+/// The virtio header a GSO packet needs: little-endian fields, checksum offload from the TCP header, and the segment size the kernel splits at.
 fn virtio_header(packet: &[u8], gso: Option<u16>) -> [u8; VIRTIO_NET_HDR_LEN] {
     let mut header = [0u8; VIRTIO_NET_HDR_LEN];
     let Some(mss) = gso else {
@@ -2810,14 +2815,20 @@ impl Handler {
         }
     }
 
-    /// `dns_mode: hijack`: a port-53 query rides the configured resolver for its own family, and the answer keeps the address the device asked for because only the frame's destination moves. A family with no configured resolver is not rewritten into the other family's.
+    /// `dns_mode: hijack`: a port-53 query rides the configured resolver (its own family's when both are set, otherwise the one configured), and the answer keeps the address the device asked for because only the frame's destination moves. A single-family config hijacks both families, as every other front does — never leaking the other family's queries to the real resolver.
     fn hijack(&self, destination: IpAddr, port: u16) -> IpAddr {
         if port != 53 {
             return destination;
         }
         match destination {
-            IpAddr::V4(_) => self.dns_hijack_v4.map_or(destination, IpAddr::V4),
-            IpAddr::V6(_) => self.dns_hijack_v6.map_or(destination, IpAddr::V6),
+            IpAddr::V4(_) => self.dns_hijack_v4.map_or_else(
+                || self.dns_hijack_v6.map_or(destination, IpAddr::V6),
+                IpAddr::V4,
+            ),
+            IpAddr::V6(_) => self.dns_hijack_v6.map_or_else(
+                || self.dns_hijack_v4.map_or(destination, IpAddr::V4),
+                IpAddr::V6,
+            ),
         }
     }
 
@@ -3108,13 +3119,14 @@ impl Handler {
             }
         }
         // Record before sending: a fast loopback reply can be checked by the reader before a post-send insert lands, and would be dropped as invented.
+        let mut recorded_new = false;
         {
             let table = self.legs.table();
             if let Some(entry) = table.get(&key)
                 && let Some(sent_arc) = &entry.sent
                 && let Ok(mut sent_set) = sent_arc.lock()
             {
-                record_sent(&mut sent_set, target);
+                recorded_new = record_sent(&mut sent_set, target);
             }
         }
         let mut frame = std::mem::take(&mut self.frame);
@@ -3124,7 +3136,8 @@ impl Handler {
         if sent.is_err() {
             let mut table = self.legs.table();
             let drop_leg = table.get(&key).is_some_and(|leg| leg.id == id);
-            if let Some(entry) = table.get(&key)
+            if recorded_new
+                && let Some(entry) = table.get(&key)
                 && let Some(sent_arc) = &entry.sent
                 && let Ok(mut sent_set) = sent_arc.lock()
             {
@@ -4104,11 +4117,12 @@ fn eim_accepts(sent: &std::collections::HashSet<SocketAddr>, source: Option<Sock
 /// The most destinations one leg remembers: past the cap the set clears and refills, so a leg spraying destinations cannot grow it for its whole idle life (replies from evicted destinations drop).
 const SENT_CAP: usize = 256;
 
-fn record_sent(sent: &mut std::collections::HashSet<SocketAddr>, dest: SocketAddr) {
+/// Record `dest` as sent-to, returning whether this call newly inserted it (a failed send only unrecords its own insertion, never an earlier successful one).
+fn record_sent(sent: &mut std::collections::HashSet<SocketAddr>, dest: SocketAddr) -> bool {
     if sent.len() >= SENT_CAP && !sent.contains(&dest) {
         sent.clear();
     }
-    sent.insert(dest);
+    sent.insert(dest)
 }
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
@@ -4480,10 +4494,10 @@ mod tests {
         let header = virtio_header(&packet, Some(1400));
         assert_eq!(header[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
         assert_eq!(header[1], VIRTIO_NET_HDR_GSO_TCPV6);
-        assert_eq!(u16::from_ne_bytes([header[2], header[3]]), 60);
-        assert_eq!(u16::from_ne_bytes([header[4], header[5]]), 1400);
-        assert_eq!(u16::from_ne_bytes([header[6], header[7]]), 40);
-        assert_eq!(u16::from_ne_bytes([header[8], header[9]]), 16);
+        assert_eq!(u16::from_le_bytes([header[2], header[3]]), 60);
+        assert_eq!(u16::from_le_bytes([header[4], header[5]]), 1400);
+        assert_eq!(u16::from_le_bytes([header[6], header[7]]), 40);
+        assert_eq!(u16::from_le_bytes([header[8], header[9]]), 16);
     }
 
     /// Drives one SYN through the handler and returns the GSO frame the response thread writes for the relay read: the header, the frame bytes, and the payload the read carried.
@@ -4677,7 +4691,7 @@ mod tests {
         );
         assert_eq!(header[1], VIRTIO_NET_HDR_GSO_TCPV4);
         assert_eq!(
-            usize::from(u16::from_ne_bytes([header[4], header[5]])),
+            usize::from(u16::from_le_bytes([header[4], header[5]])),
             60,
             "the split size is the flow's MSS"
         );
@@ -6211,6 +6225,16 @@ mod tests {
         }
         assert!(sent.len() <= 256, "bounded: {}", sent.len());
         assert!(sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299))));
+        let dup = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299));
+        assert!(
+            !record_sent(&mut sent, dup),
+            "a repeat destination was already recorded"
+        );
+        assert_eq!(
+            sent.len(),
+            44,
+            "the cap clear left only the newest destinations"
+        );
     }
 
     #[test]
@@ -6258,7 +6282,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_hijack_only_rewrites_the_family_it_configured() {
+    fn a_single_family_hijack_covers_both_families_on_the_native_front_too() {
         let (a, _peer) = peer_with_deadline().unwrap();
         let spec =
             Spec::new(None, None).with_dns_hijacks(Some(Ipv4Addr::new(203, 0, 113, 53)), None);
@@ -6281,8 +6305,8 @@ mod tests {
         );
         assert_eq!(
             handler.hijack(v6, 53),
-            v6,
-            "a v6 query is not rewritten into the v4 resolver"
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            "a v6 query rides the only configured resolver instead of leaking to the real one"
         );
         assert_eq!(handler.hijack(v4, 5353), v4, "only port 53 is hijacked");
     }
