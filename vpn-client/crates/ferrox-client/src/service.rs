@@ -1736,7 +1736,7 @@ fn fetch_exit_at(
         "www.cloudflare.com"
     };
     let mut request = vec![5u8, 1, 0, 1];
-    request.extend_from_slice(trace_ip);
+    request.extend_from_slice(&trace_ip);
     request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)
