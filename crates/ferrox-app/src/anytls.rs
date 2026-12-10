@@ -251,9 +251,11 @@ impl StreamState {
 
     fn push(&self, data: Vec<u8>, alive: &AtomicBool) {
         if data.is_empty() {
+            give_frame_room(data);
             return;
         }
         if !self.budget.reserve(data.len(), alive) {
+            give_frame_room(data);
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -270,6 +272,7 @@ impl StreamState {
         if inner.terminal.is_some() || !alive.load(Ordering::Relaxed) {
             drop(inner);
             self.budget.release(data.len());
+            give_frame_room(data);
             return;
         }
         let state = &mut *inner;
@@ -279,6 +282,7 @@ impl StreamState {
             state.queue.push_back(data);
         } else if let Some(tail) = state.queue.back_mut() {
             tail.extend_from_slice(&data);
+            give_frame_room(data);
         }
         drop(inner);
         self.wake.notify_all();
@@ -316,7 +320,9 @@ impl StreamState {
                     let drained = state.head == front.len();
                     if drained {
                         state.head = 0;
-                        state.queue.pop_front();
+                        if let Some(done) = state.queue.pop_front() {
+                            give_frame_room(done);
+                        }
                     }
                 }
                 state.queued -= filled;
@@ -1621,7 +1627,7 @@ fn read_server(
     stream_live: &Arc<AtomicUsize>,
 ) {
     let shared = Arc::clone(&session.shared);
-    while let Ok(Some(frame)) = read_frame(reader, &shared.alive) {
+    while let Ok(Some(mut frame)) = read_frame(reader, &shared.alive) {
         if !shared.alive() {
             break;
         }
@@ -1634,7 +1640,7 @@ fn read_server(
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(frame.payload, &shared.alive);
+                    state.push(std::mem::take(&mut frame.payload), &shared.alive);
                 }
             }
             SYN => {
@@ -1788,7 +1794,7 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
 
 fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
     while shared.alive() {
-        let Ok(Some(frame)) = read_frame(reader, &shared.alive) else {
+        let Ok(Some(mut frame)) = read_frame(reader, &shared.alive) else {
             break;
         };
         match frame.command {
@@ -1800,7 +1806,7 @@ fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(frame.payload, &shared.alive);
+                    state.push(std::mem::take(&mut frame.payload), &shared.alive);
                 }
             }
             FIN => {
@@ -1854,6 +1860,12 @@ struct Frame {
     command: u8,
     stream: u32,
     payload: Vec<u8>,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        give_frame_room(std::mem::take(&mut self.payload));
+    }
 }
 
 fn frame_bytes(command: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -1924,6 +1936,45 @@ fn push_waste(out: &mut Vec<u8>, len: usize) {
 
 fn push_header(out: &mut Vec<u8>, command: u8, stream: u32, length: usize) {
     out.extend_from_slice(&frame_header(command, stream, length));
+}
+
+/// A frame read hands the stream its buffer; the stream hands it back once the last byte leaves, so
+/// the next frame skips both the allocation and the zero pass a fresh `vec![0u8; length]` pays.
+const FRAME_POOL_MAX: usize = 32;
+const FRAME_BUF_CAP: usize = MAX_FRAME + 4096;
+static FRAME_POOL: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
+
+fn take_frame_room(length: usize) -> Vec<u8> {
+    take_frame_room_from(&FRAME_POOL, length)
+}
+
+fn take_frame_room_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>, length: usize) -> Vec<u8> {
+    let (mut buf, mut init) = pool
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_default();
+    // SAFETY: `init` names this buffer's initialised bytes; the helper only zeroes the rest.
+    unsafe { ferrox_core::read::init_room(&mut buf, &mut init, length) };
+    buf
+}
+
+fn give_frame_room(buf: Vec<u8>) {
+    give_frame_room_to(&FRAME_POOL, buf);
+}
+
+fn give_frame_room_to(pool: &Mutex<Vec<(Vec<u8>, usize)>>, mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > FRAME_BUF_CAP {
+        return;
+    }
+    let init = buf.len();
+    buf.clear();
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < FRAME_POOL_MAX
+    {
+        pool.push((buf, init));
+    }
 }
 
 fn write_padded(
@@ -2004,17 +2055,26 @@ fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Opti
     let command = header[0];
     let stream = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
     let length = usize::from(u16::from_be_bytes([header[5], header[6]]));
-    let mut payload = vec![0u8; length];
+    let mut payload = if length == 0 {
+        Vec::new()
+    } else {
+        take_frame_room(length)
+    };
     let mut at = 0;
     while at < length {
         if !alive.load(Ordering::Relaxed) {
+            give_frame_room(payload);
             return Ok(None);
         }
         match reader.read(&mut payload[at..]) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            Ok(0) => {
+                give_frame_room(payload);
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
             Ok(n) => at += n,
             Err(error) => {
                 if !is_wait(&error) {
+                    give_frame_room(payload);
                     return Err(error);
                 }
             }
@@ -2482,6 +2542,53 @@ mod tests {
         let written = written.lock().unwrap();
         assert_eq!(written.len(), before + HEADER + payload.len());
         assert_eq!(&written[before + HEADER..], &payload[..]);
+    }
+
+    /// The buffer a drained frame hands back keeps its bytes and its allocation, so the next frame
+    /// of the same length fills it without an allocation or a zero pass; only a longer frame zeroes
+    /// the tail it never reached.
+    #[test]
+    fn a_recycled_frame_room_keeps_its_bytes_and_allocation() {
+        let pool = Mutex::new(Vec::new());
+        let mut buf = Vec::with_capacity(9000);
+        buf.resize(8192, 0x5a);
+        let base = buf.as_ptr();
+        let capacity = buf.capacity();
+        give_frame_room_to(&pool, buf);
+        let room = take_frame_room_from(&pool, 8192);
+        assert_eq!(room.len(), 8192);
+        assert_eq!(room.as_ptr(), base, "the frame room kept its allocation");
+        assert_eq!(room.capacity(), capacity);
+        assert!(
+            room.iter().all(|&byte| byte == 0x5a),
+            "the recycled room was zeroed before the read"
+        );
+        give_frame_room_to(&pool, room);
+        let grown = take_frame_room_from(&pool, 9000);
+        assert!(
+            grown[..8192].iter().all(|&byte| byte == 0x5a),
+            "the bytes a shorter frame left are still there"
+        );
+        assert!(
+            grown[8192..].iter().all(|&byte| byte == 0),
+            "only the tail past the old length is zeroed"
+        );
+    }
+
+    /// Once a frame room of a size is in the pool, taking and returning it again allocates nothing,
+    /// which is what a steady frame stream after its first frame pays.
+    #[test]
+    fn a_recycled_frame_room_allocates_nothing() {
+        let pool = Mutex::new(Vec::new());
+        give_frame_room_to(&pool, vec![0u8; 4096]);
+        give_frame_room_to(&pool, take_frame_room_from(&pool, 4096));
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            give_frame_room_to(&pool, take_frame_room_from(&pool, 4096));
+        });
+        assert_eq!(
+            counts.allocs, 0,
+            "the recycled frame room allocated again: {counts:?}"
+        );
     }
 
     struct Stalled;

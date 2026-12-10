@@ -50,6 +50,7 @@ anytls padded-write-instructions 14414 ferrox-app-anytls::tests::write_record_fa
 anytls padded-write-allocations 0 ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload
 anytls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 anytls payload-copies-per-frame UNBLESSED scripts/count-ops.sh
+anytls frame-buffer-allocations-per-frame 0 ferrox-app-anytls::tests::a_recycled_frame_room_allocates_nothing
 anytls frame-scheme-copies 0 ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme
 anytls step-list-walk-allocations 0 ferrox-app-anytls::tests::a_step_list_is_walked_not_collected
 anytls nanoseconds-per-frame UNBLESSED .github/workflows/bench.yml
