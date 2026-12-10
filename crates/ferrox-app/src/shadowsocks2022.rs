@@ -835,14 +835,14 @@ impl<R: Read> Read for MuxReader<R> {
             if self.done {
                 return Ok(0);
             }
-            let mut sink = MuxSink {
-                room: &mut buf[..],
-                filled: 0,
-                spill: &mut self.pending,
+            let (next, filled) = {
+                let mut sink = MuxSink {
+                    room: &mut buf[..],
+                    filled: 0,
+                    spill: &mut self.pending,
+                };
+                (self.downlink.step(&mut sink, None), sink.filled)
             };
-            let next = self.downlink.step(&mut sink, None);
-            let filled = sink.filled;
-            drop(sink);
             if filled > 0 {
                 if matches!(next, crate::proxy::lane_pool::Next::Done) {
                     self.done = true;
