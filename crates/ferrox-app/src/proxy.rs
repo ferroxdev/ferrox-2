@@ -17962,7 +17962,12 @@ fn flush_batch(
                     ended.mark_failed();
                     return Some(Next::Done);
                 }
-                return Some(Next::Idle);
+                // A wait the descriptor owns parks Idle; an interrupted send registered none, so it retries on the clock the stall budget already bounds.
+                return Some(if crate::proxy::write_wait_pending() {
+                    Next::Idle
+                } else {
+                    Next::Retry
+                });
             }
             Some(Err(_)) => {
                 ended.mark_failed();
