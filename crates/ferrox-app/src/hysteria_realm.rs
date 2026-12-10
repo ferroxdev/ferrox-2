@@ -51,7 +51,7 @@ fn napping(duration: Duration, stopped: impl Fn() -> bool) {
     }
 }
 
-fn push_decimal(out: &mut Vec<u8>, mut value: usize) {
+fn push_decimal_bytes(out: &mut Vec<u8>, mut value: usize) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     loop {
@@ -83,7 +83,7 @@ fn build_request(
     request.extend_from_slice(host.as_bytes());
     if let Some(port) = port {
         request.push(b':');
-        push_decimal(&mut request, usize::from(port));
+        push_decimal_bytes(&mut request, usize::from(port));
     }
     request.extend_from_slice(b"\r\n");
     if !token.is_empty() {
@@ -102,7 +102,7 @@ fn build_request(
         request.extend_from_slice(b"Content-Type: ");
         request.extend_from_slice(content_type.as_bytes());
         request.extend_from_slice(b"\r\nContent-Length: ");
-        push_decimal(&mut request, body.len());
+        push_decimal_bytes(&mut request, body.len());
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"Connection: close\r\n\r\n");
