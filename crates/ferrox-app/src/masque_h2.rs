@@ -3747,7 +3747,7 @@ mod tests {
         let packet = udp_packet(53);
         let mut capsule = Vec::new();
         datagram(&packet, &mut capsule);
-        let (lane, received) = std::sync::mpsc::sync_channel(QUEUED_CAP);
+        let (lane, received) = std::sync::mpsc::channel();
         let mut table = std::collections::HashMap::new();
         table.insert(53, lane);
         let routes = Arc::new(std::sync::Mutex::new(table));

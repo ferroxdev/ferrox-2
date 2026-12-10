@@ -829,7 +829,7 @@ impl MasqueOut {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let tunnel = Arc::clone(self);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(QUEUE);
+        let (ready_tx, ready_rx) = mpsc::channel();
         let port = local.port();
         std::thread::spawn(move || {
             let mut reported = false;
@@ -915,7 +915,7 @@ impl MasqueOut {
         drop(probe);
         let (uplink, uplink_rx) = mpsc::sync_channel(UPLINK_DEPTH);
         let (downlink_tx, downlink) = mpsc::sync_channel(DOWNLINK_DEPTH);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(QUEUE);
+        let (ready_tx, ready_rx) = mpsc::channel();
         let tunnel = Arc::clone(self);
         std::thread::spawn(move || {
             lane_bridge(
@@ -1210,7 +1210,7 @@ fn assemble(
     });
     let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
-    let (flows, flow_rx) = mpsc::sync_channel(QUEUE);
+    let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
     let stack_config = Arc::clone(&config);
     let stack_tunnel = to_tunnel.clone();
@@ -5645,7 +5645,7 @@ mod tests {
     }
 
     fn dead_lane(stable: bool) -> Inner {
-        let (flows, _) = mpsc::sync_channel(QUEUE);
+        let (flows, _) = mpsc::channel();
         let (to_tunnel, _) = mpsc::channel::<Vec<u8>>();
         Inner {
             config: Arc::new(DeviceConfig {
@@ -6067,7 +6067,7 @@ mod tests {
     #[test]
     fn a_lane_datagram_keeps_its_prefix() {
         let (to_stack, _stack_rx) = mpsc::sync_channel(QUEUE);
-        let (lane, lanes) = mpsc::sync_channel(QUEUE);
+        let (lane, lanes) = mpsc::channel();
         let mut table = HashMap::new();
         table.insert(4321, lane);
         let routes = Arc::new(Mutex::new(table));

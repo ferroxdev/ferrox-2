@@ -3604,7 +3604,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let source = client.local_addr().expect("the client's address");
-        let (to_stack, _keep) = mpsc::channel();
+        let (to_stack, _keep) = mpsc::sync_channel(256);
         let mut cookies = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -3659,7 +3659,7 @@ mod tests {
         let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
             return;
         };
-        let (to_stack, _stack) = mpsc::channel();
+        let (to_stack, _stack) = mpsc::sync_channel(256);
         let mut peers = Peers::new(Vec::new());
         let mut cookies = CookieGuard::default();
         let mut incoming = Vec::new();
@@ -4412,7 +4412,7 @@ mod tests {
             .expect("target")
             .local_addr()
             .expect("address");
-        let (to_stack, _packets) = mpsc::channel();
+        let (to_stack, _packets) = mpsc::sync_channel(256);
         let mut sends = Vec::new();
         let mut capacity = 0;
         for _ in 0..2 {
@@ -4780,7 +4780,7 @@ mod tests {
             .expect("timeout");
 
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _) = mpsc::channel();
+        let (to_stack, _) = mpsc::sync_channel(256);
         let mut guard = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -4877,7 +4877,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _) = mpsc::channel();
+        let (to_stack, _) = mpsc::sync_channel(256);
         let mut guard = CookieGuard::default();
         let mut junk = [0u8; INITIATION_SIZE];
         junk[0] = 1;
@@ -4946,7 +4946,7 @@ mod tests {
             dns: Vec::new(),
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _stack) = mpsc::channel();
+        let (to_stack, _stack) = mpsc::sync_channel(256);
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
         routes.lock().expect("routes").insert(9, lane);
