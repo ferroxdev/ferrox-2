@@ -455,7 +455,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let s = state.clone();
     let weak = ui.as_weak();
     ui.on_save_profile(move |form| {
-        let Some(ui) = weak.upgrade() else { return false };
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
         let target = if form.id.is_empty() {
             None
         } else {

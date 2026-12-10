@@ -1306,7 +1306,8 @@ impl Controller {
         port.setFrame(rect(470.0, 228.0, 130.0, 26.0));
         let userinfo_label = NSTextField::labelWithString(&NSString::from_str("Credential"), mtm);
         userinfo_label.setFrame(rect(0.0, 198.0, 80.0, 18.0));
-        let userinfo = NSSecureTextField::initWithFrame(mtm.alloc(), rect(90.0, 192.0, 510.0, 26.0));
+        let userinfo =
+            NSSecureTextField::initWithFrame(mtm.alloc(), rect(90.0, 192.0, 510.0, 26.0));
         userinfo.setStringValue(&NSString::from_str(&userinfo_value));
         userinfo.setPlaceholderString(Some(&NSString::from_str(
             "uuid, password, method:password or PSK",
