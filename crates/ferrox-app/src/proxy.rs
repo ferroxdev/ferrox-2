@@ -91104,6 +91104,50 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed), "the last drop stops the shim");
     }
 
+    /// The real `flow_datagram` path owns the shim stop, not only the wrapper: a clone keeps
+    /// the shim alive and the last drop wakes it, so the socket handed to a carrier cannot
+    /// sever the stop before the clone does.
+    #[test]
+    fn a_flow_datagram_shares_the_shim_stop_with_its_clones() {
+        let closed = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let target = closed.local_addr().expect("addr");
+        let root = crate::json::parse(
+            r#"{"outbounds":[
+                {"tag":"direct","protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"hop"}}},
+                {"tag":"hop","protocol":"freedom","settings":{"redirect":"127.0.0.1:9"}}
+            ],"routing":{}}"#,
+        )
+        .expect("parses");
+        let routing = crate::router::Routing::parse(&root)
+            .expect("parses")
+            .expect("routing");
+        let shared = route_shared(&root, routing, &crate::reverse::Portals::default(), None)
+            .expect("shared");
+        let options = crate::sockopt::parse_outbound(Some(
+            &crate::json::parse(r#"{"dialerProxy":"hop"}"#).expect("parses"),
+        ))
+        .expect("parses")
+        .expect("options");
+        options.install_route(&shared);
+        let dial = FlowDial {
+            source: None,
+            sockopts: Some(Arc::new(options)),
+            strategy: None,
+        };
+        let first = dial
+            .run(|| flow_datagram(target))
+            .expect("the shim hands out a lane");
+        let stop = Arc::clone(&first.stop.as_ref().expect("owned stop").0);
+        let second = first.try_clone().expect("clone");
+        drop(first);
+        assert!(
+            !stop.load(Ordering::Relaxed),
+            "the clone still holds the shim"
+        );
+        drop(second);
+        assert!(stop.load(Ordering::Relaxed), "the last drop stops the shim");
+    }
+
     /// A tagged dial does not draw the original source: the hop supplies its own.
     #[test]
     fn a_tagged_dial_skips_the_original_source_draw() {
