@@ -11818,7 +11818,7 @@ where
     if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
-    let pool_id = pool as *const _ as usize;
+    let pool_id = std::ptr::from_ref(pool) as usize;
     if pool_id != 0 && IN_RESOLVE_POOL.with(std::cell::Cell::get) == pool_id {
         // Same-pool re-entry: run inline (queueing would wait on peers that may all be nested likewise), preserving the pooled contract — an empty answer is still an answer, and a stop set during the lookup still cancels the result.
         let addrs = lookup(host, port).ok()?;
@@ -98503,7 +98503,7 @@ mod resolve_tests {
             })
             .expect("queues the expired job");
         drop(queue);
-        super::resolve_worker(&std::sync::Mutex::new(receiver));
+        super::resolve_worker(&std::sync::Mutex::new(receiver), 0);
         assert!(
             !ran.load(std::sync::atomic::Ordering::Relaxed),
             "expired work still ran"

@@ -916,19 +916,6 @@ impl Pacer {
 
     /// Reserve `n` bytes atomically under the lock: concurrent writers cannot all peek the same tokens and drive the bucket negative. `false` means wait and retry.
     #[allow(clippy::cast_precision_loss)]
-    fn try_reserve(&mut self, n: usize) -> bool {
-        self.refill(Instant::now());
-        if self.rate <= 0.0 {
-            return true;
-        }
-        if self.tokens >= n as f64 {
-            self.tokens -= n as f64;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
     fn refund(&mut self, n: usize) {
@@ -4058,14 +4045,16 @@ mod tests {
     #[test]
     fn pacer_reserve_is_atomic_and_refundable() {
         let mut bucket = Pacer::new(1_000_000);
-        assert!(bucket.try_reserve(200_000));
-        assert!(
-            !bucket.try_reserve(200_000),
-            "the same burst cannot be spent twice"
+        assert_eq!(bucket.try_reserve_partial(200_000), 200_000);
+        assert_eq!(
+            bucket.try_reserve_partial(200_000),
+            62_144,
+            "the same burst cannot be spent twice: only the remainder is taken"
         );
         bucket.refund(150_000);
-        assert!(
-            bucket.try_reserve(200_000),
+        assert_eq!(
+            bucket.try_reserve_partial(200_000),
+            200_000,
             "refunded tokens are spendable again"
         );
         assert_eq!(

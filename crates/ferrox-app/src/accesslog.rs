@@ -116,6 +116,12 @@ enum SinkMsg {
     Shutdown,
 }
 
+/// Where a restart's swap attempt landed, decided under the install lock and acted on after releasing it.
+enum RestartOutcome {
+    Swap(mpsc::Receiver<()>),
+    Fallback(Option<Box<dyn Write + Send>>),
+}
+
 struct SinkWorker {
     tx: SyncSender<SinkMsg>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -453,10 +459,6 @@ pub(crate) fn restart() -> Result<(), String> {
     };
     let writer = open_access(config.access.as_deref())?;
     // The sender clone and swap send run under the install lock (a concurrent install cannot replace the sink between them); only the bounded ack wait and any shutdown run outside it.
-    enum Outcome {
-        Swap(mpsc::Receiver<()>),
-        Fallback(Option<Box<dyn Write + Send>>),
-    }
     let outcome = {
         let _installing = INSTALL_LOCK
             .lock()
@@ -473,7 +475,7 @@ pub(crate) fn restart() -> Result<(), String> {
             Some(tx) => {
                 let (ack_tx, ack_rx) = mpsc::channel();
                 match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
-                    Ok(()) => Outcome::Swap(ack_rx),
+                    Ok(()) => RestartOutcome::Swap(ack_rx),
                     Err(error) => {
                         let message = match error {
                             mpsc::TrySendError::Full(message)
@@ -482,18 +484,18 @@ pub(crate) fn restart() -> Result<(), String> {
                         let SinkMsg::Swap(next, _) = message else {
                             unreachable!("the swap send owns this message shape");
                         };
-                        Outcome::Fallback(next)
+                        RestartOutcome::Fallback(next)
                     }
                 }
             }
-            None => Outcome::Fallback(writer),
+            None => RestartOutcome::Fallback(writer),
         }
     };
     match outcome {
-        Outcome::Swap(ack_rx) => {
+        RestartRestartOutcome::Swap(ack_rx) => {
             let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
-        Outcome::Fallback(next) => {
+        RestartRestartOutcome::Fallback(next) => {
             let old = {
                 let _installing = INSTALL_LOCK
                     .lock()

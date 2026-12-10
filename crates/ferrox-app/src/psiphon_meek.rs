@@ -2653,15 +2653,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second body");
         server.join().expect("server");
-        let mut receiver = PaddingReceiver::new(
+        let mut stripper = PaddingReceiver::new(
             &http.meek.obfuscated_key,
             &cookie,
             b"meek-payload-padding-requests",
         )
         .expect("receiver");
         let mut sink = Vec::new();
-        receiver.feed(&second_wire, &mut sink).expect("strips");
-        receiver.finish().expect("clean");
+        stripper.feed(&second_wire, &mut sink).expect("strips");
+        stripper.finish().expect("clean");
         assert_eq!(sink, b"second", "the next request pads from a fresh stream");
     }
 
