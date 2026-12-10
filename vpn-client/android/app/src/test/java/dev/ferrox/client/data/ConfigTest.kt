@@ -76,6 +76,25 @@ class ConfigTest {
     }
 
     @Test
+    fun routesTunDnsToTheDnsOutbound() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(tun = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(
+            root["outbounds"]!!.jsonArray.any {
+                it.jsonObject["protocol"]?.jsonPrimitive?.content == "dns"
+            },
+        )
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("53", rule["port"]!!.jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun translatesSingBoxOutbound() {
         val profile = Profile(
             name = "ss",

@@ -134,6 +134,8 @@ fun buildLane(
         put("settings", buildJsonObject {})
     }
     rules.addAll(routingRules(settings.routing))
+    val dns = dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)
+    if (tunFd != null && dns != null) routeDns(outbounds, rules)
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
         put("inbounds", JsonArray(inbounds))
@@ -142,7 +144,7 @@ fun buildLane(
             put("domainStrategy", "AsIs")
             put("rules", JsonArray(rules))
         })
-        dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)?.let { put("dns", it) }
+        dns?.let { put("dns", it) }
         fakeDnsBlock(settings.dns)?.let { put("fakeDns", it) }
     }.toMutableMap()
     addMetrics(document, metricsPort)
@@ -1301,33 +1303,36 @@ private fun xrayDocument(
     tunFd: Int?,
     metricsPort: Int?,
 ): JsonObject {
-    val outbounds = buildJsonArray {
-        add(tagged(proxy, "proxy"))
-        add(buildJsonObject {
+    val outbounds = mutableListOf<JsonElement>(
+        tagged(proxy, "proxy"),
+        buildJsonObject {
             put("tag", "direct")
             put("protocol", "freedom")
             put("settings", buildJsonObject {})
-        })
-        add(buildJsonObject {
+        },
+        buildJsonObject {
             put("tag", "block")
             put("protocol", "blackhole")
             put("settings", buildJsonObject {})
-        })
-    }
+        },
+    )
     var inbounds = buildJsonArray {
         add(socksInbound(socksPort))
         if (tunFd != null) add(tunInbound(settings, tunFd))
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
+    val rules = routingRules(settings.routing).toMutableList()
+    val dns = dnsBlock(settings.dns, true)
+    if (tunFd != null && dns != null) routeDns(outbounds, rules)
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
     map["inbounds"] = inbounds
-    map["outbounds"] = outbounds
+    map["outbounds"] = JsonArray(outbounds)
     map["routing"] = buildJsonObject {
         put("domainStrategy", "AsIs")
-        put("rules", routingRules(settings.routing))
+        put("rules", JsonArray(rules))
     }
-    dnsBlock(settings.dns, true)?.let { map["dns"] = it }
+    dns?.let { map["dns"] = it }
     fakeDnsBlock(settings.dns)?.let { map["fakeDns"] = it }
     addMetrics(map, metricsPort)
     return JsonObject(map)
@@ -1410,6 +1415,21 @@ private fun prepareDocument(
         )
         routing["rules"] = JsonArray(rules)
         document["routing"] = JsonObject(routing)
+    }
+    if (tunFd != null && document["dns"] != null) {
+        val current = document["outbounds"] as? JsonArray
+        val hasDns = current?.any {
+            ((it as? JsonObject)?.get("protocol") as? JsonPrimitive)?.contentOrNull == "dns"
+        } == true
+        if (!hasDns) {
+            val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
+            val routing = (document["routing"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
+            routeDns(outbounds, rules)
+            document["outbounds"] = JsonArray(outbounds)
+            routing["rules"] = JsonArray(rules)
+            document["routing"] = JsonObject(routing)
+        }
     }
 }
 
@@ -1562,6 +1582,25 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
         put("queryStrategy", "UseIP")
         put("disableCache", !dns.cache)
     }
+}
+
+private const val DNS_OUT_TAG = "dns-out"
+
+// xray's `dns-out`: the engine resolver answers port-53 flows so a TUN works on a lane with no UDP.
+private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<JsonElement>) {
+    outbounds += buildJsonObject {
+        put("tag", DNS_OUT_TAG)
+        put("protocol", "dns")
+        put("settings", buildJsonObject {})
+    }
+    rules.add(
+        0,
+        buildJsonObject {
+            put("type", "field")
+            put("port", 53)
+            put("outboundTag", DNS_OUT_TAG)
+        },
+    )
 }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =

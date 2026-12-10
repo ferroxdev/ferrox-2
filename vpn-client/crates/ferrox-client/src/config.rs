@@ -125,13 +125,17 @@ pub fn build_lane(
     outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {}}));
     outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
     rules.extend(routing_rules(&settings.routing));
+    let dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
+    if settings.tun && dns.is_some() {
+        route_dns(&mut outbounds, &mut rules);
+    }
     let mut document = json!({
         "log": {"loglevel": settings.log_level.label()},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules}
     });
-    if let Some(dns) = dns_block(&settings.dns, lane_carries_udp(lane.kind)) {
+    if let Some(dns) = dns {
         document["dns"] = dns;
     }
     if let Some(fake) = fake_dns_block(&settings.dns) {
@@ -922,7 +926,7 @@ fn build_raw(
 /// Wraps one xray outbound in the document the app serves, with routing and the
 /// loopback inbound the front uses.
 fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
-    let outbounds = vec![
+    let mut outbounds = vec![
         tagged(proxy, "proxy"),
         json!({"tag": "direct", "protocol": "freedom", "settings": {}}),
         json!({"tag": "block", "protocol": "blackhole", "settings": {}}),
@@ -943,13 +947,18 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
         ));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
+    let mut rules = routing_rules(&settings.routing);
+    let dns = dns_block(&settings.dns, true);
+    if settings.tun && dns.is_some() {
+        route_dns(&mut outbounds, &mut rules);
+    }
     let mut document = json!({
         "log": {"loglevel": settings.log_level.label()},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "routing": {"domainStrategy": "AsIs", "rules": routing_rules(&settings.routing)}
+        "routing": {"domainStrategy": "AsIs", "rules": rules}
     });
-    if let Some(dns) = dns_block(&settings.dns, true) {
+    if let Some(dns) = dns {
         document["dns"] = dns;
     }
     if let Some(fake) = fake_dns_block(&settings.dns) {
@@ -1187,6 +1196,34 @@ fn prepare_document(
             );
         }
     }
+    if settings.tun && matches!(object.get("dns"), Some(dns) if !dns.is_null()) {
+        let has_dns_out = object
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .is_some_and(|outbounds| {
+                outbounds
+                    .iter()
+                    .any(|outbound| outbound["protocol"] == "dns")
+            });
+        if !has_dns_out {
+            if let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut) {
+                outbounds.push(json!({"tag": DNS_OUT_TAG, "protocol": "dns", "settings": {}}));
+            }
+            let routing = object
+                .entry("routing".to_owned())
+                .or_insert_with(|| json!({"rules": []}));
+            if let Some(rules) = routing
+                .as_object_mut()
+                .and_then(|fields| fields.get_mut("rules"))
+                .and_then(Value::as_array_mut)
+            {
+                rules.insert(
+                    0,
+                    json!({"type": "field", "port": 53, "outboundTag": DNS_OUT_TAG}),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1379,6 +1416,17 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
         "queryStrategy": "UseIP",
         "disableCache": !dns.cache
     }))
+}
+
+/// xray's `dns-out`: the engine resolver answers port-53 flows, so a TUN works on a lane that carries no UDP.
+const DNS_OUT_TAG: &str = "dns-out";
+
+fn route_dns(outbounds: &mut Vec<Value>, rules: &mut Vec<Value>) {
+    outbounds.push(json!({"tag": DNS_OUT_TAG, "protocol": "dns", "settings": {}}));
+    rules.insert(
+        0,
+        json!({"type": "field", "port": 53, "outboundTag": DNS_OUT_TAG}),
+    );
 }
 
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
@@ -2941,5 +2989,73 @@ mod tests {
             ..Profile::default()
         };
         assert!(build(&profile, &settings(), 1).is_err());
+    }
+
+    fn dns_route(document: &Value) -> (&Value, &Value) {
+        let outbound = document["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .find(|outbound| outbound["protocol"] == "dns")
+            .expect("a dns outbound");
+        (outbound, &document["routing"]["rules"][0])
+    }
+
+    #[test]
+    fn a_tun_routes_port_53_to_the_dns_outbound() {
+        let settings = Settings {
+            tun: true,
+            ..Settings::default()
+        };
+        let document = xray_document(
+            json!({"tag": "proxy", "protocol": "vless"}),
+            &settings,
+            1000,
+        );
+        let (outbound, rule) = dns_route(&document);
+        assert_eq!(outbound["tag"], DNS_OUT_TAG);
+        assert_eq!(rule["port"], 53);
+        assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+    }
+
+    #[test]
+    fn a_lane_tun_routes_port_53_to_the_dns_outbound() {
+        let settings = Settings {
+            tun: true,
+            ..Settings::default()
+        };
+        let lane = LaneSettings {
+            kind: LaneKind::Psiphon,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let (outbound, rule) = dns_route(&value);
+        assert_eq!(outbound["tag"], DNS_OUT_TAG);
+        assert_eq!(rule["port"], 53);
+        assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+    }
+
+    #[test]
+    fn a_proxy_document_keeps_dns_off_the_rule_set() {
+        let document = xray_document(
+            json!({"tag": "proxy", "protocol": "vless"}),
+            &settings(),
+            1000,
+        );
+        assert!(
+            document["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .all(|outbound| outbound["protocol"] != "dns")
+        );
+        assert!(
+            document["routing"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| rule["port"] != 53)
+        );
     }
 }
