@@ -221,7 +221,7 @@ impl QueueBudget {
 }
 
 struct StreamInner {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<(Vec<u8>, bool)>,
     head: usize,
     queued: usize,
     terminal: Option<Terminal>,
@@ -249,11 +249,13 @@ impl StreamState {
         }
     }
 
-    fn push(&self, data: Vec<u8>, alive: &AtomicBool) {
+    fn push(&self, data: Vec<u8>, recycled: bool, alive: &AtomicBool) {
         if data.is_empty() {
+            recycle_frame(recycled, data);
             return;
         }
         if !self.budget.reserve(data.len(), alive) {
+            recycle_frame(recycled, data);
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -270,15 +272,17 @@ impl StreamState {
         if inner.terminal.is_some() || !alive.load(Ordering::Relaxed) {
             drop(inner);
             self.budget.release(data.len());
+            recycle_frame(recycled, data);
             return;
         }
         let state = &mut *inner;
         state.queued += data.len();
         // A frame keeps its own buffer until the stream holds QUEUE_CHUNKS of them; past that a small frame rides the tail, so a one-byte-frame peer cannot buy one allocation per byte.
         if state.queue.len() < QUEUE_CHUNKS {
-            state.queue.push_back(data);
+            state.queue.push_back((data, recycled));
         } else if let Some(tail) = state.queue.back_mut() {
-            tail.extend_from_slice(&data);
+            tail.0.extend_from_slice(&data);
+            recycle_frame(recycled, data);
         }
         drop(inner);
         self.wake.notify_all();
@@ -308,15 +312,17 @@ impl StreamState {
                     let Some(front) = state.queue.front() else {
                         break;
                     };
-                    let take = (front.len() - state.head).min(buf.len() - filled);
+                    let take = (front.0.len() - state.head).min(buf.len() - filled);
                     buf[filled..filled + take]
-                        .copy_from_slice(&front[state.head..state.head + take]);
+                        .copy_from_slice(&front.0[state.head..state.head + take]);
                     filled += take;
                     state.head += take;
-                    let drained = state.head == front.len();
+                    let drained = state.head == front.0.len();
                     if drained {
                         state.head = 0;
-                        state.queue.pop_front();
+                        if let Some((done, recycled)) = state.queue.pop_front() {
+                            recycle_frame(recycled, done);
+                        }
                     }
                 }
                 state.queued -= filled;
@@ -1648,7 +1654,7 @@ fn read_server(
     stream_live: &Arc<AtomicUsize>,
 ) {
     let shared = Arc::clone(&session.shared);
-    while let Ok(Some(frame)) = read_frame(reader, &shared.alive) {
+    while let Ok(Some(mut frame)) = read_frame(reader, &shared.alive, false) {
         if !shared.alive() {
             break;
         }
@@ -1661,7 +1667,7 @@ fn read_server(
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(frame.payload, &shared.alive);
+                    state.push(std::mem::take(&mut frame.payload), false, &shared.alive);
                 }
             }
             SYN => {
@@ -1815,7 +1821,7 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
 
 fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
     while shared.alive() {
-        let Ok(Some(frame)) = read_frame(reader, &shared.alive) else {
+        let Ok(Some(mut frame)) = read_frame(reader, &shared.alive, true) else {
             break;
         };
         match frame.command {
@@ -1827,7 +1833,7 @@ fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(frame.payload, &shared.alive);
+                    state.push(std::mem::take(&mut frame.payload), true, &shared.alive);
                 }
             }
             FIN => {
@@ -1881,6 +1887,15 @@ struct Frame {
     command: u8,
     stream: u32,
     payload: Vec<u8>,
+    recycled: bool,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if self.recycled {
+            give_frame_room(std::mem::take(&mut self.payload));
+        }
+    }
 }
 
 fn frame_bytes(command: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -1953,6 +1968,53 @@ fn push_header(out: &mut Vec<u8>, command: u8, stream: u32, length: usize) {
     out.extend_from_slice(&frame_header(command, stream, length));
 }
 
+/// A frame read hands the stream its buffer; the stream hands it back once the last byte leaves, so
+/// the next frame skips both the allocation and the zero pass a fresh `vec![0u8; length]` pays.
+const FRAME_POOL_MAX: usize = 32;
+const FRAME_BUF_CAP: usize = MAX_FRAME + 4096;
+static FRAME_POOL: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
+
+/// Only a frame the client received owns a pooled buffer; a server's upload reader keeps the fresh
+/// allocation it read into, so its drain never touches the pool.
+fn recycle_frame(recycled: bool, buf: Vec<u8>) {
+    if recycled {
+        give_frame_room(buf);
+    }
+}
+
+fn take_frame_room(length: usize) -> Vec<u8> {
+    take_frame_room_from(&FRAME_POOL, length)
+}
+
+fn take_frame_room_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>, length: usize) -> Vec<u8> {
+    let (mut buf, mut init) = pool
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_default();
+    // SAFETY: `init` names this buffer's initialised bytes; the helper only zeroes the rest.
+    unsafe { ferrox_core::read::init_room(&mut buf, &mut init, length) };
+    buf
+}
+
+fn give_frame_room(buf: Vec<u8>) {
+    give_frame_room_to(&FRAME_POOL, buf);
+}
+
+fn give_frame_room_to(pool: &Mutex<Vec<(Vec<u8>, usize)>>, mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > FRAME_BUF_CAP {
+        return;
+    }
+    let init = buf.len();
+    buf.clear();
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < FRAME_POOL_MAX
+    {
+        pool.push((buf, init));
+    }
+}
+
 fn write_padded(
     writer: &mut dyn crate::proxy::FrameWrite,
     payload: &[u8],
@@ -2006,7 +2068,11 @@ fn write_padded(
     Ok(())
 }
 
-fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Option<Frame>> {
+fn read_frame(
+    reader: &mut dyn Read,
+    alive: &AtomicBool,
+    recycled: bool,
+) -> std::io::Result<Option<Frame>> {
     let mut header = [0u8; HEADER];
     let mut at = 0;
     while at < header.len() {
@@ -2031,17 +2097,27 @@ fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Opti
     let command = header[0];
     let stream = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
     let length = usize::from(u16::from_be_bytes([header[5], header[6]]));
-    let mut payload = vec![0u8; length];
+    let recycle = recycled && length > 0;
+    let mut payload = if recycle {
+        take_frame_room(length)
+    } else {
+        vec![0u8; length]
+    };
     let mut at = 0;
     while at < length {
         if !alive.load(Ordering::Relaxed) {
+            recycle_frame(recycle, payload);
             return Ok(None);
         }
         match reader.read(&mut payload[at..]) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            Ok(0) => {
+                recycle_frame(recycle, payload);
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
             Ok(n) => at += n,
             Err(error) => {
                 if !is_wait(&error) {
+                    recycle_frame(recycle, payload);
                     return Err(error);
                 }
             }
@@ -2051,6 +2127,7 @@ fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Opti
         command,
         stream,
         payload,
+        recycled: recycle,
     }))
 }
 
@@ -2580,6 +2657,53 @@ mod tests {
             *out.lock().unwrap(),
             stream.data_packet(&payload),
             "the sealed window's wire bytes equal the staged packet's"
+        );
+    }
+
+    /// The buffer a drained frame hands back keeps its bytes and its allocation, so the next frame
+    /// of the same length fills it without an allocation or a zero pass; only a longer frame zeroes
+    /// the tail it never reached.
+    #[test]
+    fn a_recycled_frame_room_keeps_its_bytes_and_allocation() {
+        let pool = Mutex::new(Vec::new());
+        let mut buf = vec![0x5a; 8192];
+        buf.reserve_exact(9000 - 8192);
+        let base = buf.as_ptr();
+        let capacity = buf.capacity();
+        give_frame_room_to(&pool, buf);
+        let room = take_frame_room_from(&pool, 8192);
+        assert_eq!(room.len(), 8192);
+        assert_eq!(room.as_ptr(), base, "the frame room kept its allocation");
+        assert_eq!(room.capacity(), capacity);
+        assert!(
+            room.iter().all(|&byte| byte == 0x5a),
+            "the recycled room was zeroed before the read"
+        );
+        give_frame_room_to(&pool, room);
+        let grown = take_frame_room_from(&pool, 9000);
+        assert!(
+            grown[..8192].iter().all(|&byte| byte == 0x5a),
+            "the bytes a shorter frame left are still there"
+        );
+        assert!(
+            grown[8192..].iter().all(|&byte| byte == 0),
+            "only the tail past the old length is zeroed"
+        );
+    }
+
+    /// Once a frame room of a size is in the pool, taking and returning it again allocates nothing,
+    /// which is what a steady frame stream after its first frame pays.
+    #[test]
+    fn a_recycled_frame_room_allocates_nothing() {
+        let pool = Mutex::new(Vec::new());
+        give_frame_room_to(&pool, vec![0u8; 4096]);
+        give_frame_room_to(&pool, take_frame_room_from(&pool, 4096));
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            give_frame_room_to(&pool, take_frame_room_from(&pool, 4096));
+        });
+        assert_eq!(
+            counts.allocs, 0,
+            "the recycled frame room allocated again: {counts:?}"
         );
     }
 
@@ -3252,7 +3376,7 @@ mod tests {
         encode_address(&destination, &mut encoded).expect("encodes");
         let stream = test_stream(&shared, 1);
         for byte in &encoded {
-            stream.state.push(vec![*byte], &shared.alive);
+            stream.state.push(vec![*byte], false, &shared.alive);
         }
         assert!(matches!(
             read_address_stream(&stream, Instant::now() + OPEN_TIMEOUT),
@@ -3261,7 +3385,7 @@ mod tests {
 
         let short = test_stream(&shared, 2);
         encoded.pop();
-        short.state.push(encoded, &shared.alive);
+        short.state.push(encoded, false, &shared.alive);
         short.state.end(Terminal::Eof);
         let error = read_address_stream(&short, Instant::now() + OPEN_TIMEOUT)
             .err()
@@ -3278,8 +3402,8 @@ mod tests {
             false,
         ));
         let stream = test_stream(&shared, 4);
-        stream.state.push(vec![0xa; 3], &shared.alive);
-        stream.state.push(vec![0xb; 2], &shared.alive);
+        stream.state.push(vec![0xa; 3], false, &shared.alive);
+        stream.state.push(vec![0xb; 2], false, &shared.alive);
         stream.state.end(Terminal::Eof);
         let mut buf = [0u8; 4];
         assert_eq!(
@@ -3320,13 +3444,13 @@ mod tests {
             let payload = vec![0x5a; size];
             let base = payload.as_ptr();
             let room = payload.capacity();
-            stream.state.push(payload, &shared.alive);
+            stream.state.push(payload, false, &shared.alive);
             let inner = stream
                 .state
                 .inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let queued = inner.queue.back().expect("a queued chunk");
+            let queued = &inner.queue.back().expect("a queued chunk").0;
             assert_eq!(queued.as_ptr(), base);
             assert_eq!(queued.capacity(), room);
             drop(inner);
@@ -3352,7 +3476,7 @@ mod tests {
         ));
         let stream = test_stream(&shared, 5);
         for _ in 0..4096 {
-            stream.state.push(vec![0x7], &shared.alive);
+            stream.state.push(vec![0x7], false, &shared.alive);
         }
         let inner = stream
             .state
