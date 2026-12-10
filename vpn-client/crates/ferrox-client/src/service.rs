@@ -1760,7 +1760,7 @@ fn fetch_exit_at(
     stream
         .read_exact(&mut sink)
         .map_err(|error| error.to_string())?;
-    let body = trace_over_tls(&mut stream, trace_host)?;
+    let body = trace_over_tls(&mut stream, "www.cloudflare.com")?;
     let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {

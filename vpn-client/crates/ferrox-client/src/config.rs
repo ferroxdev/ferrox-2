@@ -1102,9 +1102,9 @@ fn prepare_document(
                 };
                 // An imported TUN must never claim a descriptor by number: the engine's TUN fd arrives only through the guarded FERROX_TUN_FD handoff.
                 for key in ["fd", "file_descriptor", "file-descriptor"] {
-                    fields.shift_remove(key);
+                    fields.remove(key);
                     if let Some(inner) = fields.get_mut("settings").and_then(Value::as_object_mut) {
-                        inner.shift_remove(key);
+                        inner.remove(key);
                     }
                 }
                 let stated = [
