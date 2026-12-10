@@ -679,6 +679,7 @@ struct Writer {
 }
 
 const RECORD_HEADER: usize = 5 + V2_TAG;
+const BATCH: usize = 8;
 
 impl Writer {
     /// Frame one record's header and tag into `out`, returning their length, so a `write` batches its records behind one `writev` and a v2 sum rides the first record only.
@@ -744,7 +745,6 @@ impl Write for Writer {
             return Ok(buf.len());
         }
         // Unmasked: frame every record of a chunk and hand the run to one `writev`, so a read costs one syscall rather than one per record.
-        const BATCH: usize = 8;
         let mut offset = 0;
         while offset < buf.len() {
             let mut staged = [0u8; BATCH * RECORD_HEADER];
