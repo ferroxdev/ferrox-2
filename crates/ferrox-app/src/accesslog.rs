@@ -29,12 +29,7 @@ pub(crate) fn snapshot() -> Snapshot {
 }
 
 pub(crate) fn install_snapshot(snapshot: Snapshot) -> FlowGuard {
-    let previous = FLOW.with(|flow| {
-        let mut flow = flow.borrow_mut();
-        let previous = flow.clone();
-        *flow = snapshot.0;
-        previous
-    });
+    let previous = FLOW.with(|flow| std::mem::replace(&mut *flow.borrow_mut(), snapshot.0));
     FlowGuard(previous)
 }
 
@@ -48,7 +43,7 @@ pub(crate) fn flow(source: Option<SocketAddr>, email: &str, level: u32) -> FlowG
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
-        let previous = self.0.clone();
+        let previous = std::mem::take(&mut self.0);
         FLOW.with(|flow| *flow.borrow_mut() = previous);
     }
 }
@@ -2486,5 +2481,70 @@ mod math_order8_cost {
                 "chunk {chunk}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order10_flow_cost {
+    use super::*;
+
+    struct OldGuard(Flow);
+
+    impl Drop for OldGuard {
+        fn drop(&mut self) {
+            let previous = self.0.clone();
+            FLOW.with(|flow| *flow.borrow_mut() = previous);
+        }
+    }
+
+    fn old_install(snapshot: Snapshot) -> OldGuard {
+        let previous = FLOW.with(|flow| {
+            let mut flow = flow.borrow_mut();
+            let previous = flow.clone();
+            *flow = snapshot.0;
+            previous
+        });
+        OldGuard(previous)
+    }
+
+    fn sample() -> Snapshot {
+        Snapshot(Flow {
+            source: Some(SocketAddr::from(([192, 0, 2, 7], 1234))),
+            email: "probe@example.invalid".to_owned(),
+            level: 7,
+        })
+    }
+
+    #[inline(never)]
+    fn old_probe(rounds: usize) -> usize {
+        let snapshot = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let guard = old_install(snapshot.clone());
+            total = total.wrapping_add(identity().0.len());
+            drop(guard);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(rounds: usize) -> usize {
+        let snapshot = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let guard = install_snapshot(snapshot.clone());
+            total = total.wrapping_add(identity().0.len());
+            drop(guard);
+        }
+        total
+    }
+
+    #[test]
+    fn the_flow_swap_moves_the_snapshot() {
+        let guard = install_snapshot(sample());
+        assert_eq!(identity(), ("probe@example.invalid".to_owned(), 7));
+        drop(guard);
+        assert_eq!(identity(), (String::new(), 0));
+        assert_eq!(fast_probe(32), old_probe(32));
     }
 }

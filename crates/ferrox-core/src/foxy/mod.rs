@@ -88,19 +88,18 @@ pub fn edge_peer(host: &str, port: u16) -> Option<std::net::SocketAddr> {
 /// The authority an edge's own head carries, which is not what its socket is keyed by: the name, bracketed when it already spells an address, and the port only when it is not the one the scheme implies. A plain name at the default port is the caller's text, borrowed, so a lane open there spells its authority without taking a buffer.
 #[must_use]
 pub fn edge_authority(host: &str, port: u16) -> std::borrow::Cow<'_, str> {
-    let address = host.contains(':');
     if port == 443 {
-        return if address {
-            std::borrow::Cow::Owned(format!("[{host}]"))
+        return if host.contains(':') {
+            let mut out = String::with_capacity(host.len() + 2);
+            out.push('[');
+            out.push_str(host);
+            out.push(']');
+            std::borrow::Cow::Owned(out)
         } else {
             std::borrow::Cow::Borrowed(host)
         };
     }
-    std::borrow::Cow::Owned(if address {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    })
+    std::borrow::Cow::Owned(authority(host, port))
 }
 
 /// The `Proxy-Authorization` line a pass is presented with: the scheme rides the literal because the record lane's gather stack holds seven runs, and a scheme coded into the value would need an eighth.
@@ -2144,5 +2143,71 @@ mod math_order9_authority_cost {
             }
         }
         assert_eq!(authority_new_probe(1024), authority_old_probe(1024));
+    }
+}
+
+#[cfg(test)]
+mod math_order10_edge_authority_cost {
+    fn old_edge_authority(host: &str, port: u16) -> String {
+        let address = host.contains(':');
+        if port == 443 {
+            return if address {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+        }
+        if address {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    #[inline(never)]
+    fn fast_probe(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::edge_authority(std::hint::black_box(host), std::hint::black_box(port)).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old_probe(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_edge_authority(std::hint::black_box(host), std::hint::black_box(port)).len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_edge_authority_matches_the_format() {
+        for host in [
+            "edge.example.invalid",
+            "localhost",
+            "2001:db8::1",
+            "",
+            "a:b",
+        ] {
+            for port in [0, 1, 443, 8443, 65535] {
+                assert_eq!(
+                    super::edge_authority(host, port).as_ref(),
+                    old_edge_authority(host, port).as_str(),
+                    "{host:?} {port}"
+                );
+            }
+        }
+        for port in [443, 8443] {
+            assert_eq!(
+                fast_probe("edge.example.invalid", port, 64),
+                old_probe("edge.example.invalid", port, 64)
+            );
+        }
     }
 }

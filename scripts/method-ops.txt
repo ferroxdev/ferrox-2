@@ -859,3 +859,19 @@ carrier-foxy  foxy::math_order9_authority_cost::the_authority_spells_the_display
 carrier-foxy  foxy::math_order9_authority_cost::the_authority_spells_the_display  ferrox_core::foxy::math_order9_authority_cost::authority_old_probe
 carrier-foxy  proxy::math_order9_authority_cost::the_authority_spells_the_address  ferrox_app::proxy::math_order9_authority_cost::authority_new_probe
 carrier-foxy  proxy::math_order9_authority_cost::the_authority_spells_the_address  ferrox_app::proxy::math_order9_authority_cost::authority_old_probe
+
+# math-order10: edge authorities, manual addresses, frame headers, flow swaps, connect bodies and hop matches.
+carrier-foxy  foxy::math_order10_edge_authority_cost::the_edge_authority_matches_the_format  ferrox_core::foxy::math_order10_edge_authority_cost::fast_probe
+carrier-foxy  foxy::math_order10_edge_authority_cost::the_edge_authority_matches_the_format  ferrox_core::foxy::math_order10_edge_authority_cost::old_probe
+carrier-quic  quic::math_order10_addr_cost::the_manual_address_matches_the_display  ferrox_app::quic::math_order10_addr_cost::manual_probe
+carrier-quic  quic::math_order10_addr_cost::the_manual_address_matches_the_display  ferrox_app::quic::math_order10_addr_cost::format_probe
+anytls  anytls::math_order10_frame_cost::the_frame_header_matches_the_assembled_one  ferrox_app::anytls::math_order10_frame_cost::fast_probe
+anytls  anytls::math_order10_frame_cost::the_frame_header_matches_the_assembled_one  ferrox_app::anytls::math_order10_frame_cost::old_probe
+engine-api  accesslog::math_order10_flow_cost::the_flow_swap_moves_the_snapshot  ferrox_app::accesslog::math_order10_flow_cost::fast_probe
+engine-api  accesslog::math_order10_flow_cost::the_flow_swap_moves_the_snapshot  ferrox_app::accesslog::math_order10_flow_cost::old_probe
+carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_matches_the_format  ferrox_app::hysteria_realm::math_order10_connect_cost::fast_address_probe
+carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_matches_the_format  ferrox_app::hysteria_realm::math_order10_connect_cost::old_address_probe
+carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_matches_the_format  ferrox_app::hysteria_realm::math_order10_connect_cost::fast_connect_probe
+carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_matches_the_format  ferrox_app::hysteria_realm::math_order10_connect_cost::old_connect_probe
+carrier-psiphon  psiphon_meek::math_order10_hop_cost::the_hop_match_costs_one_length_switch  ferrox_app::psiphon_meek::math_order10_hop_cost::fast_probe
+carrier-psiphon  psiphon_meek::math_order10_hop_cost::the_hop_match_costs_one_length_switch  ferrox_app::psiphon_meek::math_order10_hop_cost::old_probe
