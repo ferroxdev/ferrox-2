@@ -1565,6 +1565,18 @@ impl MeekHttp {
             // A failed padded attempt advanced the cipher by bytes the origin may never have consumed: retaining that position desyncs every later request. Rebuild the stream fresh under the presented cookie (the parent behaviour re-established the whole client on such failures).
             let _ = sender.rekey(current);
         }
+        if result.is_err() && self.response_padding.is_some() {
+            // A strip failure poisons the receiver permanently; rebuild it fresh alongside the sender so a reused client can recover instead of failing every later response until a renewal.
+            if let Some((_, cookie)) = &self.cookie
+                && let Ok(fresh) = PaddingReceiver::new(
+                    &self.meek.obfuscated_key,
+                    cookie,
+                    b"meek-payload-padding-responses",
+                )
+            {
+                self.response_padding = Some(fresh);
+            }
+        }
         result
     }
 
@@ -1577,44 +1589,60 @@ impl MeekHttp {
         let timeout = self.budget()?;
         let deadline = request_deadline(timeout);
         let mut last = "psiphon meek: no front to dial".to_owned();
-        // A live session is bound to its handshake origin; a reconnect redials that same front.
-        let fronts = if self.pinned {
-            1
-        } else {
-            self.meek.fronts.len().max(1)
-        };
-        for _ in 0..fronts {
-            if !self.pinned {
-                self.rotate_front();
-            }
-            if Self::remaining(deadline, timeout).is_none() {
-                break;
-            }
-            let addresses = match &self.proxy {
-                Some(_) => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.meek.port))],
-                None => match self.resolved_addresses(deadline) {
-                    Ok(addresses) => addresses,
-                    Err(why) => {
-                        last = why;
-                        continue;
-                    }
-                },
-            };
-            for address in addresses {
-                if Self::remaining(deadline, timeout).is_none() {
+        // A live session is bound to its handshake origin; a reconnect redials that same front first — but if the pinned front is dead, unpin and rotate through the rest in this same call instead of failing the session outright.
+        let total_fronts = self.meek.fronts.len().max(1);
+        let mut attempts_left = if self.pinned { 1 } else { total_fronts };
+        let mut unpinned_retry_done = false;
+        while attempts_left > 0 {
+            let attempts = attempts_left;
+            attempts_left = 0;
+            for index in 0..attempts {
+                if !self.pinned {
+                    self.rotate_front();
+                }
+                // Per-front slice of the shared deadline: one front's DNS/handshake stall must not starve the fronts behind it.
+                let Some(remaining) = Self::remaining(deadline, timeout) else {
                     break;
-                }
-                match self.open_once(address, deadline) {
-                    Ok(()) => {
-                        if self.meek.fronted {
-                            self.dns
-                                .verify_cache_extension(&self.meek.dial, address.ip());
+                };
+                let fronts_left = attempts - index;
+                let slice = remaining
+                    .checked_div(u32::try_from(fronts_left).unwrap_or(u32::MAX))
+                    .unwrap_or(remaining)
+                    .max(Duration::from_millis(500));
+                let front_deadline = deadline.min(Instant::now() + slice);
+                let addresses = match &self.proxy {
+                    Some(_) => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.meek.port))],
+                    None => match self.resolved_addresses(front_deadline) {
+                        Ok(addresses) => addresses,
+                        Err(why) => {
+                            last = why;
+                            continue;
                         }
-                        return Ok(());
+                    },
+                };
+                for address in addresses {
+                    if Self::remaining(front_deadline, timeout).is_none() {
+                        break;
                     }
-                    Err(why) => last = why,
+                    match self.open_once(address, front_deadline) {
+                        Ok(()) => {
+                            if self.meek.fronted {
+                                self.dns
+                                    .verify_cache_extension(&self.meek.dial, address.ip());
+                            }
+                            return Ok(());
+                        }
+                        Err(why) => last = why,
+                    }
                 }
             }
+            if self.pinned && !unpinned_retry_done {
+                self.pinned = false;
+                unpinned_retry_done = true;
+                attempts_left = total_fronts;
+                continue;
+            }
+            break;
         }
         if self.meek.fronted
             && let Some(provider) = self.meek.provider_id.as_deref()
@@ -2418,6 +2446,31 @@ mod tests {
         http.open().expect("the pinned front reconnects");
         assert_eq!(http.meek.port, second_port);
         assert_eq!(http.front_index, 0);
+    }
+
+    /// A pinned front that refuses unpins and rotates through the remaining fronts in the same `open()` instead of failing the session.
+    #[test]
+    fn a_dead_pinned_front_unpins_and_rotates() {
+        let dead = refused_address();
+        let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the live front");
+        let live_port = live.local_addr().expect("live address").port();
+        let meek = Meek {
+            dial: Ipv4Addr::LOCALHOST.to_string(),
+            port: dead.port(),
+            fronts: vec![
+                (Ipv4Addr::LOCALHOST.to_string(), dead.port()),
+                (Ipv4Addr::LOCALHOST.to_string(), live_port),
+            ],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        http.pinned = true;
+        http.open().expect("unpins and reaches the live front");
+        assert!(!http.pinned, "the dead pin is cleared");
+        assert_eq!(http.meek.port, live_port);
     }
 
     #[test]

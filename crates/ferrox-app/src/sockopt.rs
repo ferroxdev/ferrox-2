@@ -1253,7 +1253,7 @@ pub(crate) fn datagram_at(
 }
 
 /// Resolve a config bind address inside the dial budget: a literal is itself, a name goes through the bounded resolver (installed first), never an unbounded startup `getaddrinfo`.
-fn resolve_bind_addrs(address: &str) -> io::Result<Vec<SocketAddr>> {
+pub(crate) fn resolve_bind_addrs(address: &str) -> io::Result<Vec<SocketAddr>> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Ok(vec![addr]);
     }
@@ -1332,7 +1332,7 @@ pub(crate) fn bind_datagram_inbound_address(
     address: &str,
 ) -> io::Result<UdpSocket> {
     let mut refused = None;
-    for addr in address.to_socket_addrs()? {
+    for addr in resolve_bind_addrs(address)? {
         match bind_datagram_inbound(options, addr) {
             Ok(sock) => return Ok(sock),
             Err(error) => refused = Some(error),

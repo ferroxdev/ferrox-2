@@ -547,6 +547,8 @@ struct Flow {
     pending: bool,
     lease: Option<FlowLease>,
     cancelled: Option<Arc<AtomicBool>>,
+    /// Token of the dial handoff this flow awaits: smoltcp reuses freed handles, so a stale dial result for a recycled handle must not install into this flow.
+    generation: u64,
 }
 
 impl Flow {
@@ -569,6 +571,7 @@ impl Flow {
             pending: false,
             lease: None,
             cancelled: None,
+            generation: 0,
         }
     }
 
@@ -2123,6 +2126,8 @@ struct UdpLane {
     head: Vec<u8>,
     stop: Arc<AtomicBool>,
     last_used: Arc<AtomicU64>,
+    /// Set when the lane's relay thread has exited (its association dial failed): poll reaps the lane at once instead of blackholing the tuple until the idle budget lapses.
+    dead: Arc<AtomicBool>,
 }
 
 impl Drop for UdpLane {
@@ -2169,8 +2174,9 @@ struct ServerStack {
     dns_hijack_v6: Option<std::net::Ipv6Addr>,
     workers: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
-    dial_tx: std::sync::mpsc::Sender<(SocketHandle, Option<Connection>)>,
-    dial_rx: std::sync::mpsc::Receiver<(SocketHandle, Option<Connection>)>,
+    dial_tx: std::sync::mpsc::Sender<(SocketHandle, u64, Option<Connection>)>,
+    dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
+    next_dial_generation: u64,
 }
 
 impl ServerStack {
@@ -2246,6 +2252,7 @@ impl ServerStack {
             stopping: Arc::new(AtomicBool::new(false)),
             dial_tx,
             dial_rx,
+            next_dial_generation: 1,
         }
     }
 
@@ -2353,7 +2360,7 @@ impl ServerStack {
                 return;
             }
             let last_used = Arc::new(AtomicU64::new(elapsed_ms(self.started)));
-            let Some((uplink, stop)) = server_udp(
+            let Some((uplink, stop, dead)) = server_udp(
                 key,
                 dial,
                 self.started,
@@ -2371,6 +2378,7 @@ impl ServerStack {
                     head: Vec::new(),
                     stop,
                     last_used,
+                    dead,
                 },
             );
             let Some(lane) = self.udp.get_mut(&key) else {
@@ -2414,8 +2422,12 @@ impl ServerStack {
         while let Ok(result) = self.dial_rx.try_recv() {
             dialed.push(result);
         }
-        for (handle, direct) in dialed {
-            let Some(flow) = self.flows.iter_mut().find(|flow| flow.handle == handle) else {
+        for (handle, generation, direct) in dialed {
+            let Some(flow) = self
+                .flows
+                .iter_mut()
+                .find(|flow| flow.handle == handle && flow.generation == generation)
+            else {
                 continue;
             };
             if flow.done {
@@ -2486,7 +2498,10 @@ impl ServerStack {
         let stale: Vec<_> = self
             .udp
             .iter()
-            .filter(|(_, lane)| now.saturating_sub(lane.last_used.load(Ordering::Relaxed)) >= idle)
+            .filter(|(_, lane)| {
+                lane.dead.load(Ordering::Relaxed)
+                    || now.saturating_sub(lane.last_used.load(Ordering::Relaxed)) >= idle
+            })
             .map(|(key, _)| *key)
             .collect();
         for key in stale {
@@ -2577,6 +2592,8 @@ impl ServerStack {
             // A lane the rules pick by the client's own addresses or process keeps the relay, which resolves it with the client in hand.
             let dialer = (!self.out.needs_the_client()).then(|| crate::proxy::device_dial(&out));
             let tx = self.dial_tx.clone();
+            let generation = self.next_dial_generation;
+            self.next_dial_generation = self.next_dial_generation.wrapping_add(1).max(1);
             // The worker reports before it relays, so a direct lane installs its origin into the flow and the relay clears the pending bit before draining the loopback.
             self.workers.push(std::thread::spawn(move || {
                 let asked = Destination::Address(destination);
@@ -2589,20 +2606,21 @@ impl ServerStack {
                     None => None,
                 };
                 let Some(stream) = direct else {
-                    let _ = tx.send((handle, None));
+                    let _ = tx.send((handle, generation, None));
                     // Keep the handoff dial's handle, so dropping the stack cancels and joins an upstream connect instead of reporting removal while it is pending.
                     let _ = crate::proxy::with_dial_cancel(stopping, || {
                         serve_device_flow(proxy.with_peer(peer), None, &out, &asked, &target)
                     });
                     return;
                 };
-                let _ = tx.send((handle, Some(stream)));
+                let _ = tx.send((handle, generation, Some(stream)));
             }));
             if tun.set_nonblocking(true).is_err() {
                 self.sockets.remove(handle);
                 continue;
             }
             let mut flow = Flow::new(handle, tun, 0);
+            flow.generation = generation;
             flow.pending = true;
             self.flows.push(flow);
         }
@@ -3520,7 +3538,7 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
     out: &Outbound,
     to_tunnel: &T,
     headroom: usize,
-) -> Option<(UdpUplink, Arc<AtomicBool>)> {
+) -> Option<(UdpUplink, Arc<AtomicBool>, Arc<AtomicBool>)> {
     let (_, source, target) = flow;
     let outbound = match out {
         Outbound::Route(plan) => plan
@@ -3542,7 +3560,11 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
         if let Some(from_inner) = reader {
             spawn_lane_reader(target, from_inner, to_tunnel.clone().into(), headroom);
         }
-        return Some((UdpUplink::Lane(to_inner), Arc::new(AtomicBool::new(false))));
+        return Some((
+            UdpUplink::Lane(to_inner),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ));
     }
     let relay = UdpSocket::bind("127.0.0.1:0").ok()?;
     let relay_address = relay.local_addr().ok()?;
@@ -3553,7 +3575,12 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
 
     let stop = Arc::new(AtomicBool::new(false));
     let relay_stop = Arc::clone(&stop);
-    std::thread::spawn(move || serve_udp_lane(&relay, &outbound, None, None, Some(&relay_stop)));
+    let dead = Arc::new(AtomicBool::new(false));
+    let dead_thread = Arc::clone(&dead);
+    std::thread::spawn(move || {
+        serve_udp_lane(&relay, &outbound, None, None, Some(&relay_stop));
+        dead_thread.store(true, Ordering::Relaxed);
+    });
 
     let reader_stop = Arc::clone(&stop);
     let reader_activity = Arc::clone(last_used);
@@ -3606,7 +3633,7 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
             }
         }
     });
-    Some((UdpUplink::Socket(uplink), stop))
+    Some((UdpUplink::Socket(uplink), stop, dead))
 }
 
 /// Serve a registered inbound lane: raw replies from the inner arrive tagged with the peer they
@@ -4757,7 +4784,7 @@ mod tests {
             .checked_sub(Duration::from_secs(1))
             .expect("instant");
         let last_used = Arc::new(AtomicU64::new(0));
-        let (uplink, _) = server_udp(
+        let (uplink, _, _) = server_udp(
             ([0x11; 32], source, target),
             target,
             started,
@@ -4898,7 +4925,7 @@ mod tests {
             .expect("instant");
         stack.started = started;
         let last_used = Arc::new(AtomicU64::new(0));
-        let (uplink, stop) =
+        let (uplink, stop, dead) =
             server_udp(key, target, started, &last_used, &out, &to_tunnel, 0).expect("lane");
         stack.udp.insert(
             key,
@@ -4907,12 +4934,76 @@ mod tests {
                 head: Vec::new(),
                 stop: Arc::clone(&stop),
                 last_used,
+                dead,
             },
         );
         stack.poll();
         assert!(stack.udp.is_empty(), "an idle lane leaves the table");
         assert!(stop.load(Ordering::Relaxed), "its reader is told to stop");
         crate::budgets::clear();
+    }
+
+    /// A lane whose relay thread died at dial time is reaped on the next poll even though client traffic just refreshed it — the tuple must not blackhole until the idle budget lapses.
+    #[test]
+    fn a_lane_whose_relay_thread_died_is_reaped_despite_fresh_activity() {
+        let closed_port = {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("binds a port to close");
+            listener.local_addr().expect("addr").port()
+        };
+        let config = DeviceConfig {
+            secret: [0u8; 32],
+            addresses: vec!["10.0.0.1".parse().unwrap()],
+            peers: Vec::new(),
+            mtu: 1420,
+            reserved: [0u8; 3],
+            is_client: Some(false),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let (to_tunnel, _) = std::sync::mpsc::channel();
+        let out = Outbound::Socks(crate::proxy::SocksOut::new(
+            "127.0.0.1",
+            closed_port,
+            "",
+            "",
+            crate::socks::Version::V5,
+        ));
+        let mut stack = ServerStack::new(&config, to_tunnel.clone(), out.clone(), 0);
+        let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
+        let target: SocketAddr = "192.0.2.1:7".parse().unwrap();
+        let key = ([0x11; 32], source, target);
+        let started = StdInstant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant");
+        stack.started = started;
+        let last_used = Arc::new(AtomicU64::new(elapsed_ms(started)));
+        let (uplink, stop, dead) =
+            server_udp(key, target, started, &last_used, &out, &to_tunnel, 0).expect("lane");
+        stack.udp.insert(
+            key,
+            UdpLane {
+                uplink,
+                head: Vec::new(),
+                stop: Arc::clone(&stop),
+                last_used,
+                dead: Arc::clone(&dead),
+            },
+        );
+        let deadline = StdInstant::now() + Duration::from_secs(10);
+        while !dead.load(Ordering::Relaxed) {
+            assert!(
+                StdInstant::now() < deadline,
+                "the relay thread dies on the dead dial"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stack.poll();
+        assert!(
+            stack.udp.is_empty(),
+            "a dead lane leaves the table on the next poll despite fresh activity"
+        );
     }
 
     fn echo_v4(source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {

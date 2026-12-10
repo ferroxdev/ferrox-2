@@ -361,12 +361,11 @@ pub(crate) fn build(
             "the userspace stack needs the host's `fd` on this platform",
         )
     })?;
-    // SAFETY: `dup` reads a live descriptor and returns a fresh one this process owns.
-    let duplicated = unsafe { libc::dup(fd) };
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates a live descriptor close-on-exec in one syscall (no dup→fcntl window for another thread's exec to inherit the TUN fd).
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicated < 0 {
         return Err(io::Error::last_os_error());
     }
-    unsafe { libc::fcntl(duplicated, libc::F_SETFD, libc::FD_CLOEXEC) };
     // SAFETY: the duplicate is an owned TUN descriptor and closes with the device.
     let device = unsafe { SyncDevice::from_fd(duplicated)? };
     Ok((device, false, false, Vec::new()))
@@ -648,6 +647,8 @@ pub(crate) fn recv_loop(
                     continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // An oversize GSO/GRO aggregate (segment count past the batch, segment past the MTU buffer) is one dropped read, not a dead device: the kernel already consumed it into `original`.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
                 Err(error) => {
                     eprintln!("tun read: {error}");
                     failed.store(true, Ordering::Relaxed);

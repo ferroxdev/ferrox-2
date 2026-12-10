@@ -3850,12 +3850,8 @@ fn target_ips(target: &Target) -> Vec<std::net::IpAddr> {
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return vec![ip];
     }
-    crate::proxy::resolve_bounded(bare, target.port, crate::budgets::dial(), |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })
-    .map_or_default(|addresses| addresses.into_iter().map(|address| address.ip()).collect())
+    crate::proxy::resolve_name_all_watching(bare, target.port, false, None)
+        .map_or_default(|addresses| addresses.iter().map(|address| address.ip()).collect())
 }
 
 /// The address a followed href connects to: resolved once and checked against the local ranges before the dial, so a name cannot answer a public address to the check and a private one to the socket. A local address is admitted only when it is one the configured endpoint resolved to.
@@ -3869,11 +3865,7 @@ fn pinned_peer(
         return allowed(ip).then_some(std::net::SocketAddr::new(ip, target.port));
     }
     let addresses: Vec<_> =
-        crate::proxy::resolve_bounded(bare, target.port, crate::budgets::dial(), |host, port| {
-            (host, port)
-                .to_socket_addrs()
-                .map(std::iter::Iterator::collect)
-        })?;
+        crate::proxy::resolve_name_all_watching(bare, target.port, false, None)?.into_vec();
     if addresses.iter().any(|address| !allowed(address.ip())) {
         return None;
     }
@@ -4449,24 +4441,9 @@ impl Http {
         let pinned = peer.is_some();
         let peer = match peer {
             Some(peer) => peer,
-            None => crate::proxy::resolve_bounded(
-                address,
-                port,
-                crate::budgets::dial(),
-                |host, port| {
-                    (host, port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                },
-            )
-            .and_then(|mut addresses| {
-                if addresses.is_empty() {
-                    None
-                } else {
-                    Some(addresses.remove(0))
-                }
-            })
-            .ok_or_else(|| carrier_error(format!("{address}:{port} resolves to nothing")))?,
+            None => crate::proxy::resolve_name_all_watching(address, port, false, None)
+                .and_then(|addresses| addresses.first().copied())
+                .ok_or_else(|| carrier_error(format!("{address}:{port} resolves to nothing")))?,
         };
         let client = H3Client::connect_tuned(peer, name, cfg, self.quic.as_ref(), true)
             .ok_or_else(|| {
@@ -4490,25 +4467,11 @@ impl Http {
         let (host, port) = self.endpoint(target);
         let peer = match peer {
             Some(peer) => peer,
-            None => crate::proxy::resolve_bounded(
-                host.as_str(),
-                port,
-                crate::budgets::dial(),
-                |host, port| {
-                    (host, port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                },
-            )
-            .and_then(|mut addresses| {
-                if addresses.is_empty() {
-                    None
-                } else {
-                    Some(addresses.remove(0))
-                }
-            })
-            .ok_or_else(|| carrier_error(format!("{host} resolves to nothing")))?,
+            None => crate::proxy::resolve_name_all_watching(&host, port, false, None)
+                .and_then(|addresses| addresses.first().copied())
+                .ok_or_else(|| carrier_error(format!("{host} resolves to nothing")))?,
         };
+        crate::tun_route::pin_dialled(peer.ip());
         let stream = crate::conn::dial_tcp(&peer, SERVICE_TIMEOUT)
             .map_err(|why| carrier_error(format!("connect {peer}: {why}")))?;
         let _ = stream.set_read_timeout(Some(SERVICE_TIMEOUT));

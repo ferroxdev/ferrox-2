@@ -248,6 +248,11 @@ pub fn start(
         if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
             && (!needs_tun_line || tun_seen)
         {
+            // A squatter bound to the port ahead of the child satisfies this probe while the child dies on bind: only trust the answer while the child is still alive.
+            if let Ok(Some(status)) = child.try_wait() {
+                cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+                return Err(format!("the engine exited before serving ({status})"));
+            }
             break;
         }
         if Instant::now() >= deadline {

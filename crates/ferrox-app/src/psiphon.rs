@@ -1057,16 +1057,15 @@ impl PsiphonOut {
                 }
             }
         }
+        // Front names resolve through the fronting resolver (alternate DNS, hijack-drop for public names), never the bare system answer a censored network poisons into the exclusion set.
+        let dns_cfg = crate::psiphon_dns::Config::from_servers(&[]);
         for (host, port) in fronts {
-            if let Some(addresses) = crate::proxy::resolve_bounded(
-                host.as_str(),
+            if let Ok(addresses) = crate::psiphon_dns::resolve_fronting(
+                &dns_cfg,
+                None,
+                &host,
                 port,
-                crate::budgets::dial(),
-                |host, port| {
-                    (host, port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                },
+                Some(std::time::Instant::now() + crate::budgets::dial()),
             ) {
                 for address in addresses {
                     push(address);
@@ -8586,6 +8585,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
             let candidate_cap = scan_cap.saturating_sub(1);
             let mut group = Vec::with_capacity(scan_cap.min(16));
             let mut variants = 0;
+            let mut scan_seen = HashSet::new();
             push_scan_candidates(
                 &server,
                 front,
@@ -8597,6 +8597,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                 &mut variants,
                 candidate_cap,
                 scan_start,
+                &mut scan_seen,
             );
             let mut overrides = Vec::new();
             let mut override_variants = 0;
@@ -8625,6 +8626,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                 &mut builtin_variants,
                 builtin_cap,
                 scan_start,
+                &mut scan_seen,
             );
             overrides.truncate(override_take);
             interleave_fronted(&mut group, builtin, overrides);
@@ -8759,8 +8761,23 @@ fn push_scan_candidates(
     variants: &mut usize,
     cap: usize,
     start: usize,
+    seen: &mut HashSet<String>,
 ) {
+    // Preferred hints are successes recorded under some spec: only dial those the current specs still contain, and never twice across phases.
+    let any_spec = settings.cdn_scan_user.is_some() || !settings.cdn_scan_builtin.is_empty();
     for candidate in preferred {
+        let accepted = !any_spec
+            || settings
+                .cdn_scan_user
+                .as_ref()
+                .is_some_and(|spec| spec.contains(&candidate.ip, &candidate.sni))
+            || settings
+                .cdn_scan_builtin
+                .iter()
+                .any(|spec| spec.contains(&candidate.ip, &candidate.sni));
+        if !accepted || !seen.insert(candidate.key()) {
+            continue;
+        }
         if !push_scan_variant(server, candidate, front, expanded, variants, cap) {
             return;
         }
@@ -8775,7 +8792,6 @@ fn push_scan_candidates(
     let mut number = u64::try_from(start).unwrap_or(u64::MAX) % count;
     let (offset, step) = spec.probe_plan(shuffle_key);
     let mut emitted = 0;
-    let mut seen = HashSet::new();
     while emitted < count && *variants < cap {
         let Some((candidate, next)) = spec.select_probe_with(number, skipped, offset, step) else {
             return;
@@ -8804,6 +8820,7 @@ fn push_scan_builtin_candidates(
     variants: &mut usize,
     cap: usize,
     start: usize,
+    seen: &mut HashSet<String>,
 ) {
     let sets = &settings.cdn_scan_builtin;
     for (index, spec) in sets.iter().enumerate() {
@@ -8820,7 +8837,6 @@ fn push_scan_builtin_candidates(
         let mut number = u64::try_from(start).unwrap_or(u64::MAX) % total;
         let (offset, step) = spec.probe_plan(shuffle_key);
         let mut emitted = 0;
-        let mut seen = HashSet::new();
         while emitted < want && *variants < cap {
             let Some((candidate, next)) = spec.select_probe_with(number, skipped, offset, step)
             else {
@@ -13524,6 +13540,63 @@ mod tests {
         assert_eq!(protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
     }
 
+    /// Preferred scan hints outside every current spec are not dialled, and an in-spec hint is never emitted twice across phases.
+    #[test]
+    fn preferred_hints_are_filtered_by_spec_and_deduped() {
+        let settings = Settings::from_json(Some(
+            &json::parse(
+                r#"{
+                    "FrontedMeekCDNScanSpec": {
+                        "IPCandidates": ["198.51.100.7"],
+                        "SNIServerNames": ["scan.example"]
+                    }
+                }"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        let server = scan_test_server();
+        let candidate = |ip: &str| crate::psiphon_cdn::ScanCandidate {
+            ip: ip.to_owned(),
+            sni: "scan.example".to_owned(),
+        };
+        let preferred = vec![
+            candidate("198.51.100.7"),
+            candidate("203.0.113.9"),
+            candidate("198.51.100.7"),
+        ];
+        let skipped = HashSet::new();
+        let mut expanded = Vec::new();
+        let mut variants = 0;
+        push_scan_candidates(
+            &server,
+            Front::Tunnel,
+            &settings,
+            &preferred,
+            &skipped,
+            "shuffle",
+            &mut expanded,
+            &mut variants,
+            16,
+            0,
+            &mut HashSet::new(),
+        );
+        let dials: Vec<&str> = expanded
+            .iter()
+            .filter_map(|server| server.meek.as_ref())
+            .map(|meek| meek.dial.as_str())
+            .collect();
+        assert_eq!(
+            dials.iter().filter(|dial| **dial == "198.51.100.7").count(),
+            1,
+            "the in-spec hint is emitted exactly once: {dials:?}"
+        );
+        assert!(
+            !dials.contains(&"203.0.113.9"),
+            "the off-spec hint is never dialled: {dials:?}"
+        );
+    }
+
     #[test]
     fn expand_fronted_walks_own_fronts_before_scan_candidates() {
         let settings = Settings::from_json(Some(
@@ -14241,6 +14314,7 @@ mod tests {
             &mut first_count,
             8,
             0,
+            &mut HashSet::new(),
         );
         let mut next = Vec::new();
         let mut next_count = 0;
@@ -14254,6 +14328,7 @@ mod tests {
             &mut next_count,
             8,
             8,
+            &mut HashSet::new(),
         );
         let keys = |servers: &[Server]| {
             servers

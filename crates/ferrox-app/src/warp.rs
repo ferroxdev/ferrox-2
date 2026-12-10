@@ -11,7 +11,7 @@ use base64::Engine as _;
 use ferrox_core::wireguard::transport::{HEADER_SIZE as WG_HEADER_SIZE, TAG_SIZE as WG_TAG_SIZE};
 use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -965,10 +965,8 @@ fn api_endpoint(spec: &WarpSpec, base: &str) -> Result<Endpoint, String> {
         })?;
         let peer = match host.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port),
-            Err(_) => (host.as_str(), port)
-                .to_socket_addrs()
-                .map_err(|error| format!("warp: apiAddress `{host}`: {error}"))?
-                .next()
+            Err(_) => crate::proxy::resolve_name_all_watching(&host, port, false, None)
+                .and_then(|addresses| addresses.first().copied())
                 .ok_or_else(|| format!("warp: apiAddress `{host}` resolves to nothing"))?,
         };
         endpoint.address = Some(peer);

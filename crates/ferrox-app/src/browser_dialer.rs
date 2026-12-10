@@ -109,7 +109,14 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(crate) fn start(addr: &str) -> Option<Arc<Self>> {
-        let listener = TcpListener::bind(addr).ok()?;
+        let mut listener = None;
+        for candidate in crate::sockopt::resolve_bind_addrs(addr).ok()? {
+            if let Ok(bound) = TcpListener::bind(candidate) {
+                listener = Some(bound);
+                break;
+            }
+        }
+        let listener = listener?;
         let mut local = listener.local_addr().ok()?;
         // The page carries the token and the dialer trusts that page with every request header and payload, so a bridge the network can reach would hand a dial proxy to anyone who opens the port. The reference's page runs beside the proxy, on loopback.
         let listener = if local.ip().is_loopback() {

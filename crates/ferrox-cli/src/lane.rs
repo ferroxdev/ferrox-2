@@ -983,7 +983,7 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        if !opened {
+        if !opened || !running(paths) {
             return false;
         }
     }
