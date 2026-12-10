@@ -1387,7 +1387,7 @@ private fun prepareDocument(
     addMetrics(document, metricsPort)
     // Route the app front to the profile's chosen outbound explicitly: the engine default is the first outbound, often freedom in imported documents.
     val outbounds = document["outbounds"] as? JsonArray
-    if (chosenOutbound in outbounds.indices) {
+    if (outbounds != null && chosenOutbound in outbounds.indices) {
         val chosen = outbounds[chosenOutbound] as? JsonObject
         val tag = (chosen?.get("tag") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         val effectiveTag = tag ?: "ferrox-proxy"
