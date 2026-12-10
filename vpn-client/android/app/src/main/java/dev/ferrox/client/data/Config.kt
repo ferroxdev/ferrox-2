@@ -100,7 +100,7 @@ fun buildLane(
     val outbounds = mutableListOf<JsonElement>(tagged(laneOutbound(lane, laneDir, foxy, upstream), "proxy"))
     val rules = mutableListOf<JsonElement>()
     val inbounds = mutableListOf<JsonElement>(socksInbound(socksPort))
-    if (tunFd != null) inbounds += tunInbound(settings, tunFd)
+    if (tunFd != null) inbounds += tunInbound(settings, tunFd, lane.kind == LaneKind.VEEPN)
     if (settings.dns.fakeDns) {
         val sniffed = applyFakeSniffing(JsonArray(inbounds))
         inbounds.clear()
@@ -1415,7 +1415,7 @@ private fun socksInbound(socksPort: Int): JsonObject = buildJsonObject {
     })
 }
 
-private fun tunInbound(settings: Settings, fd: Int): JsonObject {
+private fun tunInbound(settings: Settings, fd: Int, forceHijack: Boolean = false): JsonObject {
     val addresses = mutableListOf("10.0.0.2/32")
     if (settings.tunIpv6) addresses += "fd00::2/128"
     val settingsObject = buildJsonObject {
@@ -1427,7 +1427,7 @@ private fun tunInbound(settings: Settings, fd: Int): JsonObject {
         put("gso", false)
         put("fd", fd)
         val hijackAddress = settings.dns.tunDnsHijackAddress.trim()
-        if (settings.dns.tunDnsHijack && hijackAddress.isNotEmpty()) {
+        if ((settings.dns.tunDnsHijack || forceHijack) && hijackAddress.isNotEmpty()) {
             put("dns_mode", "hijack")
             put("dns_address", buildJsonArray { add(hijackAddress) })
         }

@@ -1712,9 +1712,8 @@ fn fetch_exit(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let trace_host = "www.cloudflare.com";
-    let mut request = vec![5u8, 1, 0, 3, u8::try_from(trace_host.len()).unwrap_or(0)];
-    request.extend_from_slice(trace_host.as_bytes());
+    let trace_host = "1.1.1.1";
+    let mut request = vec![5u8, 1, 0, 1, 1, 1, 1, 1];
     request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)
@@ -1774,7 +1773,8 @@ fn trace_over_tls(stream: &mut TcpStream, host: &str) -> Result<String, String> 
         .map_err(|error| error.to_string())?;
     let mut tls = rustls::Stream::new(&mut connection, stream);
     tls.write_all(
-        b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n",
+        format!("GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
     )
     .map_err(|error| error.to_string())?;
     let mut body = String::new();

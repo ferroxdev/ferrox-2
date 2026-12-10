@@ -95,6 +95,7 @@ pub fn build_lane(
             &settings.tun_exclude,
             tun_mtu(settings),
             &settings.dns,
+            lane_forces_dns_hijack(lane.kind),
         ));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
@@ -931,6 +932,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
             &settings.tun_exclude,
             tun_mtu(settings),
             &settings.dns,
+            false,
         ));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
@@ -1041,6 +1043,7 @@ fn prepare_document(
                 &settings.tun_exclude,
                 tun_mtu(settings),
                 &settings.dns,
+                false,
             ));
         }
     }
@@ -1164,7 +1167,13 @@ fn tun_mtu(settings: &Settings) -> u16 {
     }
 }
 
-fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings) -> Value {
+/// A lane with no UDP half cannot forward a tunnelled DNS query, so its TUN
+/// answers from the resolver instead of the toggle alone.
+fn lane_forces_dns_hijack(kind: LaneKind) -> bool {
+    kind == LaneKind::Veepn
+}
+
+fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bool) -> Value {
     let mut settings = json!({
         "name": "",
         "mtu": mtu,
@@ -1176,7 +1185,7 @@ fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings) -> Value {
         settings["route_exclude_address"] = json!(exclude);
     }
     let hijack_address = dns.tun_dns_hijack_address.trim();
-    if dns.tun_dns_hijack && !hijack_address.is_empty() {
+    if (dns.tun_dns_hijack || force_hijack) && !hijack_address.is_empty() {
         settings["dns_mode"] = json!("hijack");
         settings["dns_address"] = json!([hijack_address]);
     }
@@ -2297,6 +2306,16 @@ mod tests {
             value["inbounds"][1]["settings"]["dns_address"][0],
             "192.0.2.53"
         );
+    }
+
+    #[test]
+    fn a_lane_without_udp_answers_tun_dns_without_the_toggle() {
+        assert!(lane_forces_dns_hijack(LaneKind::Veepn));
+        assert!(!lane_forces_dns_hijack(LaneKind::Foxy));
+        let dns = settings().dns;
+        let inbound = tun_inbound(&[], 1500, &dns, true);
+        assert_eq!(inbound["settings"]["dns_mode"], "hijack");
+        assert_eq!(inbound["settings"]["dns_address"][0], "1.1.1.1");
     }
 
     #[test]
