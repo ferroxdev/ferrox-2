@@ -460,7 +460,7 @@ fn dial_host(host: &str) -> Cow<'_, str> {
         return Cow::Owned(ip.to_string());
     }
     crate::dnsapp::Resolver::bootstrap_lookup(host)
-        .and_then(|(ips, _)| ips.into_iter().find(crate::proxy::is_global_ip))
+        .and_then(|(ips, _)| ips.into_iter().find(|ip| crate::proxy::is_global_ip(*ip)))
         .map_or(Cow::Borrowed(host), |ip| Cow::Owned(ip.to_string()))
 }
 
@@ -1600,7 +1600,7 @@ mod tests {
     fn a_known_resolver_name_dials_its_bootstrap_address() {
         let name = "cloudflare-dns.com";
         let peer = crate::dnsapp::bootstrap_peer(name).expect("a bootstrap peer");
-        assert_eq!(dial_host(name).as_ref(), peer.to_string());
+        assert_eq!(dial_host(name).as_ref(), peer.to_string().as_str());
         assert_eq!(dial_host("192.0.2.1").as_ref(), "192.0.2.1");
         assert_eq!(dial_host("printer.local").as_ref(), "printer.local");
     }
