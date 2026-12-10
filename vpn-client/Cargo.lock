@@ -1395,10 +1395,12 @@ dependencies = [
  "percent-encoding",
  "png",
  "qrcodegen",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -29,8 +29,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 2000;
-/// A literal Cloudflare edge for the trace, so a hijacked resolver cannot answer with a private address.
-const TRACE_IP: [u8; 4] = [104, 16, 132, 229];
 const TICK: Duration = Duration::from_millis(500);
 const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
@@ -1714,10 +1712,10 @@ fn fetch_exit(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    // A literal target beside the Host name keeps a hijacked resolver from faking this check.
-    let mut request = vec![5u8, 1, 0, 1];
-    request.extend_from_slice(&TRACE_IP);
-    request.extend_from_slice(&80u16.to_be_bytes());
+    let trace_host = "www.cloudflare.com";
+    let mut request = vec![5u8, 1, 0, 3, u8::try_from(trace_host.len()).unwrap_or(0)];
+    request.extend_from_slice(trace_host.as_bytes());
+    request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)
         .map_err(|error| error.to_string())?;
@@ -1744,14 +1742,7 @@ fn fetch_exit(
     stream
         .read_exact(&mut sink)
         .map_err(|error| error.to_string())?;
-    stream
-        .write_all(b"GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\n\r\n")
-        .map_err(|error| error.to_string())?;
-    let mut body = String::new();
-    stream
-        .take(16 * 1024)
-        .read_to_string(&mut body)
-        .map_err(|error| error.to_string())?;
+    let body = trace_over_tls(&mut stream, trace_host)?;
     let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {
@@ -1767,6 +1758,30 @@ fn fetch_exit(
     }
     let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     Ok((ip, country, warp, latency_ms))
+}
+
+fn trace_over_tls(stream: &mut TcpStream, host: &str) -> Result<String, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|error| error.to_string())?
+        .to_owned();
+    let mut connection = rustls::ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|error| error.to_string())?;
+    let mut tls = rustls::Stream::new(&mut connection, stream);
+    tls.write_all(
+        b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n",
+    )
+    .map_err(|error| error.to_string())?;
+    let mut body = String::new();
+    tls.take(16 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|error| error.to_string())?;
+    Ok(body)
 }
 
 fn front_credentials(settings: &Settings) -> Option<(String, String)> {
