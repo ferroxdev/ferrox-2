@@ -142,9 +142,15 @@ pub(crate) enum Buf {
     Bytes(bytes::Bytes),
 }
 
+impl AsRef<[u8]> for Buf {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl PartialEq for Buf {
     fn eq(&self, other: &Self) -> bool {
-        &self[..] == &other[..]
+        self.as_ref() == other.as_ref()
     }
 }
 
@@ -152,19 +158,19 @@ impl Eq for Buf {}
 
 impl PartialEq<Vec<u8>> for Buf {
     fn eq(&self, other: &Vec<u8>) -> bool {
-        &self[..] == other.as_slice()
+        self.as_ref() == other.as_slice()
     }
 }
 
 impl PartialEq<bytes::Bytes> for Buf {
     fn eq(&self, other: &bytes::Bytes) -> bool {
-        &self[..] == &other[..]
+        self.as_ref() == other.as_ref()
     }
 }
 
 impl PartialEq<[u8]> for Buf {
     fn eq(&self, other: &[u8]) -> bool {
-        &self[..] == other
+        self.as_ref() == other
     }
 }
 

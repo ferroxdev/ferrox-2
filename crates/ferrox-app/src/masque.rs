@@ -6107,11 +6107,11 @@ mod tests {
         // The shape this replaced: drain the prefix, moving every packet byte forward.
         let drained = &handed.bytes[offset..];
         let moved = handed.bytes.len() - offset;
-        assert_eq!(&drained[..], packet.as_slice(), "the old shape fronted it");
+        assert_eq!(drained, packet.as_slice(), "the old shape fronted it");
         assert_eq!(moved, packet.len(), "and moved every packet byte");
         assert_eq!(
             &handed.bytes[offset..],
-            &drained[..],
+            drained,
             "the new shape reads the same packet where it lies"
         );
     }
