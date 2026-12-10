@@ -1208,7 +1208,7 @@ fn assemble(
         large_segments,
         dns: Vec::new(),
     });
-    let (packets_tx, packets_rx) = mpsc::channel();
+    let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
@@ -3774,7 +3774,7 @@ fn test_pool() -> AddressPool {
 
 #[cfg(test)]
 pub(crate) fn test_shared() -> Arc<Shared> {
-    let (packets, _packets_rx) = mpsc::channel();
+    let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
     let pool = test_pool();
     Arc::new(Shared {
         local: pool.server.clone(),
@@ -5895,7 +5895,7 @@ mod tests {
 
     #[test]
     fn a_packet_from_outside_the_tunnel_is_not_forwarded() {
-        let (packets, _packets_rx) = mpsc::channel();
+        let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
@@ -5941,7 +5941,7 @@ mod tests {
 
     #[test]
     fn a_full_tunnel_queue_does_not_stall_dispatch_for_other_tunnels() {
-        let (packets, _packets_rx) = mpsc::channel();
+        let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
