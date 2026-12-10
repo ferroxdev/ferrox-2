@@ -305,7 +305,7 @@ impl Inner {
                 .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6());
         if rebind {
             // A connected lane rotates only through a bind hook that can recreate its egress (e.g. re-dial the shim): without one, a plain rebind would silently go direct. Refuse the move and keep the current socket.
-            let hook_present = self.bind_hook.lock().map_or(false, |hook| hook.is_some());
+            let hook_present = self.bind_hook.lock().is_ok_and(|hook| hook.is_some());
             let bound = if self.connected.load(Ordering::Relaxed) && !hook_present {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             } else {
