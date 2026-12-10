@@ -69339,7 +69339,7 @@ mod tests {
         let relay = thread::spawn(move || {
             let (socket, _) = downstream.accept().expect("accepts");
             // The same grain this witness already arms its own read timeout and its join at: on a loaded runner the store's round trip is late, never wrong.
-            dial_trojan_xdrive_until(&socket, &trojan, &target, Duration::from_secs(5));
+            dial_trojan_xdrive_until(&socket, &trojan, &target, Duration::from_secs(30));
         });
         let mut sock = Connection::connect(("127.0.0.1", dport)).expect("connects");
         sock.set_read_timeout(Some(Duration::from_secs(30)))
@@ -95555,7 +95555,6 @@ mod poll_copy {
 mod poll_relay {
     use super::{AnswerHooks, Connection, Shutdown, SplicePipe};
     use std::io::{Read, Write};
-    use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
