@@ -7,7 +7,7 @@ use crate::psiphon_ssh::{
     dial_random, dial_seed_scope, random,
 };
 use crate::psiphon_webrtc::WebRtcStream;
-use aes::cipher::{KeyIvInit, StreamCipher};
+use aes::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use ferrox_core::tls::{ClientSession, RecordAlignment as _, TlsConfig, TlsProvider as _};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -133,13 +133,7 @@ impl PaddingSender {
     /// Rebuild the cipher and fast-forward it to `consumed`, discarding the intervening keystream.
     fn restore(&mut self, consumed: u64) -> Result<(), String> {
         self.cipher = padding_cipher(&self.key, &self.cookie, &self.direction)?;
-        let mut left = consumed;
-        let mut scratch = [0u8; 1024];
-        while left > 0 {
-            let n = left.min(scratch.len() as u64) as usize;
-            self.cipher.apply_keystream(&mut scratch[..n]);
-            left -= n as u64;
-        }
+        self.cipher.seek(consumed);
         self.consumed = consumed;
         Ok(())
     }
@@ -3319,5 +3313,81 @@ mod pad_cost {
             old_pad(&mut old, &body).unwrap().as_slice()
         );
         assert_eq!(pad_fast(&mut fast, &body, 4), pad_old(&mut old, &body, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order9_cost {
+    use super::*;
+
+    fn sender() -> PaddingSender {
+        PaddingSender::new(
+            "obfuscated-key",
+            "cookie-value",
+            b"meek-payload-padding-requests",
+            PaddingConfig {
+                omit: 0.0,
+                min: 8,
+                max: 32,
+            },
+            usize::MAX,
+        )
+        .expect("sender")
+    }
+
+    fn restore_old(sender: &mut PaddingSender, consumed: u64) -> Result<(), String> {
+        sender.cipher = padding_cipher(&sender.key, &sender.cookie, &sender.direction)?;
+        let mut left = consumed;
+        let mut scratch = [0u8; 1024];
+        while left > 0 {
+            let n = left.min(scratch.len() as u64) as usize;
+            sender.cipher.apply_keystream(&mut scratch[..n]);
+            left -= n as u64;
+        }
+        sender.consumed = consumed;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn restore_old_probe(consumed: u64, rounds: usize) -> usize {
+        let mut sender = sender();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            restore_old(&mut sender, std::hint::black_box(consumed)).unwrap();
+            let mut block = [0u8; 16];
+            sender.cipher.apply_keystream(&mut block);
+            total = total.wrapping_add(usize::from(block[0]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn restore_new_probe(consumed: u64, rounds: usize) -> usize {
+        let mut sender = sender();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            sender.restore(std::hint::black_box(consumed)).unwrap();
+            let mut block = [0u8; 16];
+            sender.cipher.apply_keystream(&mut block);
+            total = total.wrapping_add(usize::from(block[0]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_rebuild_seeks_to_the_same_position() {
+        for consumed in [0, 1, 15, 16, 17, 31, 32, 33, 4095, 4096, 65537, 1 << 20] {
+            let mut old = sender();
+            let mut new = sender();
+            restore_old(&mut old, consumed).unwrap();
+            new.restore(consumed).unwrap();
+            let mut old_block = [0u8; 32];
+            let mut new_block = [0u8; 32];
+            old.cipher.apply_keystream(&mut old_block);
+            new.cipher.apply_keystream(&mut new_block);
+            assert_eq!(old.consumed, new.consumed);
+            assert_eq!(old_block, new_block);
+        }
+        assert_eq!(restore_old_probe(65537, 4), restore_new_probe(65537, 4));
     }
 }

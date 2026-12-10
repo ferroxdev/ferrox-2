@@ -54,11 +54,29 @@ impl From<crate::tls::TlsError> for Failure {
 
 #[must_use]
 pub fn authority(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
+    let bracketed = host.contains(':');
+    let mut out = String::with_capacity(host.len() + 2 + 1 + 5);
+    if bracketed {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
     } else {
-        format!("{host}:{port}")
+        out.push_str(host);
     }
+    out.push(':');
+    let mut digits = [0u8; 5];
+    let mut value = port;
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits"));
+    out
 }
 
 /// The peer an edge name already is: a literal address and its port, read straight out of the text — no name built, no buffer taken, no resolver asked. A host that is not a literal answers `None`, so the names that need resolving still reach it.
@@ -2073,5 +2091,58 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order9_authority_cost {
+
+    fn old_authority(host: &str, port: u16) -> String {
+        if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    #[inline(never)]
+    fn authority_new_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let port = (round % 65536) as u16;
+            total = total.wrapping_add(
+                super::authority(std::hint::black_box("edge.example.invalid"), port).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let port = (round % 65536) as u16;
+            total = total.wrapping_add(
+                old_authority(std::hint::black_box("edge.example.invalid"), port).len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_authority_spells_the_display() {
+        for host in [
+            "edge.example.invalid",
+            "localhost",
+            "2001:db8::1",
+            "::1",
+            "a.b.c.d.e.f",
+            "",
+        ] {
+            for port in [0, 1, 9, 10, 99, 100, 443, 8080, 9999, 10000, 65535] {
+                assert_eq!(super::authority(host, port), old_authority(host, port));
+            }
+        }
+        assert_eq!(authority_new_probe(1024), authority_old_probe(1024));
     }
 }

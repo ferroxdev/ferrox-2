@@ -895,10 +895,17 @@ impl Resolver {
     }
 
     fn globals_first(ips: Vec<IpAddr>) -> Vec<IpAddr> {
-        let (global, rest): (Vec<_>, Vec<_>) = ips
-            .into_iter()
-            .partition(|ip| crate::proxy::is_global_ip(*ip));
-        [global, rest].concat()
+        let mut out = Vec::with_capacity(ips.len());
+        out.extend(
+            ips.iter()
+                .copied()
+                .filter(|ip| crate::proxy::is_global_ip(*ip)),
+        );
+        out.extend(
+            ips.into_iter()
+                .filter(|ip| !crate::proxy::is_global_ip(*ip)),
+        );
+        out
     }
 
     fn bootstrap_records(
@@ -4285,5 +4292,57 @@ mod math_order8_cost {
         }
         let text = "example.org";
         assert_eq!(lower_fast(text, 3), lower_old_probe(text, 3));
+    }
+}
+
+#[cfg(test)]
+mod math_order9_globals_first_cost {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn sample() -> Vec<IpAddr> {
+        (0..64u32)
+            .map(|index| {
+                let last = index as u8;
+                if index % 3 == 0 {
+                    IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, last))
+                } else {
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, last))
+                }
+            })
+            .collect()
+    }
+
+    fn old_globals_first(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+        let (global, rest): (Vec<_>, Vec<_>) = ips
+            .into_iter()
+            .partition(|ip| crate::proxy::is_global_ip(*ip));
+        [global, rest].concat()
+    }
+
+    #[inline(never)]
+    fn globals_new_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(Resolver::globals_first(std::hint::black_box(sample())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn globals_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_globals_first(std::hint::black_box(sample())).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_one_buffer_keeps_the_global_order() {
+        let ips = sample();
+        assert_eq!(Resolver::globals_first(ips.clone()), old_globals_first(ips));
+        assert_eq!(globals_new_probe(32), globals_old_probe(32));
     }
 }

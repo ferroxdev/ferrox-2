@@ -1099,7 +1099,22 @@ fn address_at(set: &CdnSet, offset: u64) -> Option<String> {
 }
 
 fn ipaddress(address: u32) -> String {
-    std::net::Ipv4Addr::from(address).to_string()
+    let octets = address.to_be_bytes();
+    let mut out = String::with_capacity(15);
+    for (index, octet) in octets.iter().enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        let value = *octet;
+        if value >= 100 {
+            out.push(char::from(b'0' + value / 100));
+        }
+        if value >= 10 {
+            out.push(char::from(b'0' + (value / 10) % 10));
+        }
+        out.push(char::from(b'0' + value % 10));
+    }
+    out
 }
 
 /// The selected sets' SNI names, in configuration order, without duplicates.
@@ -1244,7 +1259,7 @@ impl ScanSpec {
             if ip_index < size {
                 let address = range.first.checked_add(u32::try_from(ip_index).ok()?)?;
                 return Some(ScanCandidate {
-                    ip: Ipv4Addr::from(address).to_string(),
+                    ip: ipaddress(address),
                     sni: self.snis.get(sni_index).cloned().unwrap_or_default(),
                 });
             }
@@ -2402,5 +2417,61 @@ mod math_order8_cost {
             plan_fast(&spec, &skipped, "seed"),
             plan_old(&spec, &skipped, "seed")
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order9_cost {
+    use std::net::Ipv4Addr;
+
+    #[inline(never)]
+    fn address_new_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let address = std::hint::black_box(0x7f00_0001u32.wrapping_add(round as u32));
+            total = total.wrapping_add(super::ipaddress(address).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let address = std::hint::black_box(0x7f00_0001u32.wrapping_add(round as u32));
+            total = total.wrapping_add(Ipv4Addr::from(address).to_string().len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_decimal_octets_match_the_display() {
+        for address in [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            255,
+            256,
+            0x0102_0304,
+            0x7f00_0001,
+            0xc0a8_0163,
+            0xffff_ffff,
+        ] {
+            assert_eq!(
+                super::ipaddress(address),
+                Ipv4Addr::from(address).to_string()
+            );
+        }
+        let sample: Vec<u32> = (0..=u16::MAX).map(u32::from).collect();
+        for address in sample {
+            assert_eq!(
+                super::ipaddress(address),
+                Ipv4Addr::from(address).to_string()
+            );
+        }
+        assert_eq!(address_new_probe(256), address_old_probe(256));
     }
 }
