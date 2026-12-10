@@ -678,56 +678,44 @@ struct Writer {
     scratch: Vec<u8>,
 }
 
-impl Writer {
-    fn write_parts(&mut self, header: [u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
-        if self.io.has_mask() {
-            let mut out = std::mem::take(&mut self.scratch);
-            out.clear();
-            out.reserve(header.len() + tag.len() + body.len());
-            out.extend_from_slice(&header);
-            out.extend_from_slice(tag);
-            out.extend_from_slice(body);
-            let result = self.io.write_all(&out);
-            self.scratch = out;
-            result
-        } else {
-            let mut parts = [IoSlice::new(&header), IoSlice::new(tag), IoSlice::new(body)];
-            write_vectored_all(&mut self.io, &mut parts)
-        }
-    }
+const RECORD_HEADER: usize = 5 + V2_TAG;
 
-    fn write_record(&mut self, chunks: &[u8]) -> io::Result<()> {
+impl Writer {
+    /// Frame one record's header and tag into `out`, returning their length, so a `write` batches its records behind one `writev` and a v2 sum rides the first record only.
+    fn frame_record(&mut self, out: &mut [u8], body: &[u8]) -> io::Result<usize> {
         match self.version {
-            Version::V1 => self.io.write_all(chunks),
+            Version::V1 => Ok(0),
             Version::V2 => {
-                let prefix = self.v2_sum.take();
-                let body_len = chunks.len() + prefix.map_or(0, |_| V2_TAG);
+                let sum = self.v2_sum.take();
+                let prefix = sum.as_ref().map_or(&[][..], |sum| &sum[..]);
                 let mut header = [23, 3, 3, 0, 0];
                 header[3..].copy_from_slice(
-                    &u16::try_from(body_len)
+                    &u16::try_from(body.len() + prefix.len())
                         .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
                         .to_be_bytes(),
                 );
-                let prefix = prefix.as_ref().map_or(&[][..], |sum| &sum[..]);
-                self.write_parts(header, prefix, chunks)
+                out[..5].copy_from_slice(&header);
+                out[5..5 + prefix.len()].copy_from_slice(prefix);
+                Ok(5 + prefix.len())
             }
             Version::V3 => {
                 let mut hash = self
                     .write
                     .take()
                     .ok_or_else(|| io::Error::other("shadowtls v3: no write key"))?;
-                hash.update(chunks);
+                hash.update(body);
                 let sum = tag(&hash);
                 hash.update(&sum[..TAG]);
                 self.write = Some(hash);
-                let body_len = TAG + chunks.len();
                 let mut header = [23, 3, 3, 0, 0];
                 header[3..].copy_from_slice(
-                    &u16::try_from(body_len)
+                    &u16::try_from(TAG + body.len())
                         .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                         .to_be_bytes(),
                 );
-                self.write_parts(header, &sum[..TAG], chunks)
+                out[..5].copy_from_slice(&header);
+                out[5..5 + TAG].copy_from_slice(&sum[..TAG]);
+                Ok(5 + TAG)
             }
         }
     }
@@ -735,8 +723,59 @@ impl Writer {
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        for chunk in buf.chunks(MAX_PLAIN) {
-            self.write_record(chunk)?;
+        if self.version == Version::V1 {
+            self.io.write_all(buf)?;
+            return Ok(buf.len());
+        }
+        // A masked record is staged alone so the mask covers exactly this record's bytes.
+        if self.io.has_mask() {
+            let mut header = [0u8; RECORD_HEADER];
+            for chunk in buf.chunks(MAX_PLAIN) {
+                let hlen = self.frame_record(&mut header, chunk)?;
+                let mut out = std::mem::take(&mut self.scratch);
+                out.clear();
+                out.reserve(hlen + chunk.len());
+                out.extend_from_slice(&header[..hlen]);
+                out.extend_from_slice(chunk);
+                let result = self.io.write_all(&out);
+                self.scratch = out;
+                result?;
+            }
+            return Ok(buf.len());
+        }
+        // Unmasked: frame every record of a chunk and hand the run to one `writev`, so a read costs one syscall rather than one per record.
+        const BATCH: usize = 8;
+        let mut offset = 0;
+        while offset < buf.len() {
+            let mut staged = [0u8; BATCH * RECORD_HEADER];
+            let mut headers = [0usize; BATCH];
+            let mut takes = [0usize; BATCH];
+            let mut count = 0;
+            let mut consumed = 0;
+            while count < BATCH && offset + consumed < buf.len() {
+                let take = (buf.len() - offset - consumed).min(MAX_PLAIN);
+                let at = count * RECORD_HEADER;
+                let source = &buf[offset + consumed..offset + consumed + take];
+                headers[count] = self.frame_record(&mut staged[at..at + RECORD_HEADER], source)?;
+                takes[count] = take;
+                count += 1;
+                consumed += take;
+            }
+            let empty = &staged[staged.len()..];
+            let mut slices: [IoSlice<'_>; BATCH * 2] =
+                core::array::from_fn(|_| IoSlice::new(empty));
+            let mut at = offset;
+            let mut index = 0;
+            for (record, (&hlen, &take)) in headers.iter().zip(&takes).take(count).enumerate() {
+                let base = record * RECORD_HEADER;
+                slices[index] = IoSlice::new(&staged[base..base + hlen]);
+                let end = at + take;
+                slices[index + 1] = IoSlice::new(&buf[at..end]);
+                index += 2;
+                at = end;
+            }
+            write_vectored_all(&mut self.io, &mut slices[..index])?;
+            offset += consumed;
         }
         Ok(buf.len())
     }
@@ -2621,6 +2660,52 @@ mod tests {
         let mut got = [0u8; 6];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"second");
+    }
+
+    #[test]
+    fn v3_batches_a_multi_record_write_without_staging_the_payload() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        let payload = vec![0x5a; MAX_PLAIN + 3];
+        let ((), counts) =
+            ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
+        assert_eq!(
+            counts.allocs, 0,
+            "a batched write frames straight from the payload"
+        );
+        assert_eq!(writer.scratch.capacity(), 0);
+        writer.flush().unwrap();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let mut got = vec![0u8; payload.len()];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
     }
 
     #[test]
