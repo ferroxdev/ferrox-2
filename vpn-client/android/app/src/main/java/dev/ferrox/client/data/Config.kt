@@ -1546,7 +1546,7 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
         }
         for (server in dns.dohServers) {
             val endpoint = if (server.startsWith("https://")) server else "https://$server/dns-query"
-            add(buildJsonObject { put("address", if (udpLane) endpoint else dohBootstrap(endpoint)) })
+            add(buildJsonObject { put("address", endpoint) })
         }
         for (server in dns.dotServers) {
             val address = if (server.startsWith("tcp://") || server.startsWith("tls://")) {
@@ -1562,22 +1562,6 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
         put("queryStrategy", "UseIP")
         put("disableCache", !dns.cache)
     }
-}
-
-private fun dohBootstrap(address: String): String {
-    val rest = address.removePrefix("https://")
-    if (rest == address) return address
-    val slash = rest.indexOf('/')
-    val authority = if (slash >= 0) rest.substring(0, slash) else rest
-    val path = if (slash >= 0) rest.substring(slash + 1) else ""
-    val peer = when (authority.substringBefore(':').lowercase()) {
-        "cloudflare-dns.com" -> "1.1.1.1"
-        "dns.google" -> "8.8.8.8"
-        "dns.quad9.net" -> "9.9.9.9"
-        "dns.adguard-dns.com" -> "94.140.14.14"
-        else -> return address
-    }
-    return "https://$peer/$path"
 }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =

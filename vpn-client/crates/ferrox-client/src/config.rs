@@ -1364,11 +1364,6 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
         } else {
             format!("https://{server}/dns-query")
         };
-        let address = if udp_lane {
-            address
-        } else {
-            doh_bootstrap(&address)
-        };
         servers.push(json!({"address": address}));
     }
     for server in &dns.dot_servers {
@@ -1384,30 +1379,6 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
         "queryStrategy": "UseIP",
         "disableCache": !dns.cache
     }))
-}
-
-/// A `DoH` endpoint a UDP-less lane cannot resolve locally is dialled at its
-/// bootstrap address; its certificate carries that address too.
-fn doh_bootstrap(address: &str) -> String {
-    let Some(rest) = address.strip_prefix("https://") else {
-        return address.to_owned();
-    };
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = authority
-        .rsplit_once(':')
-        .filter(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
-        .map_or(authority, |(host, _)| host);
-    let peer = match host.to_ascii_lowercase().as_str() {
-        "cloudflare-dns.com" => Some("1.1.1.1"),
-        "dns.google" => Some("8.8.8.8"),
-        "dns.quad9.net" => Some("9.9.9.9"),
-        "dns.adguard-dns.com" => Some("94.140.14.14"),
-        _ => None,
-    };
-    match peer {
-        Some(peer) => format!("https://{peer}/{path}"),
-        None => address.to_owned(),
-    }
 }
 
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
@@ -2668,23 +2639,7 @@ mod tests {
             .collect();
         assert!(!addresses.contains(&"1.1.1.1"));
         assert!(!addresses.contains(&"8.8.8.8"));
-        assert!(addresses.contains(&"https://1.1.1.1/dns-query"));
-    }
-
-    #[test]
-    fn a_doh_endpoint_reaches_its_bootstrap_address_on_a_udp_less_lane() {
-        assert_eq!(
-            doh_bootstrap("https://cloudflare-dns.com/dns-query"),
-            "https://1.1.1.1/dns-query"
-        );
-        assert_eq!(
-            doh_bootstrap("https://dns.google/dns-query"),
-            "https://8.8.8.8/dns-query"
-        );
-        assert_eq!(
-            doh_bootstrap("https://example.com/dns-query"),
-            "https://example.com/dns-query"
-        );
+        assert!(addresses.contains(&"https://cloudflare-dns.com/dns-query"));
     }
 
     #[test]

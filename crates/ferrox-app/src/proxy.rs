@@ -18196,10 +18196,65 @@ pub(crate) fn is_global_ip(ip: std::net::IpAddr) -> bool {
                 || o[0] >= 240)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = nat64_ipv4(v6) {
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
+            if let Some(v4) = dns64_decimal_ipv4(v6)
+                && (v4.is_private() || v4.is_loopback())
+            {
+                return false;
+            }
             let seg = v6.segments();
             seg[0] & 0xe000 == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
+}
+
+/// The IPv4 an RFC 6052 well-known `64:ff9b::/96` prefix carries.
+fn nat64_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let seg = v6.segments();
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|seg| *seg == 0) {
+        let o = v6.octets();
+        return Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    None
+}
+
+/// A hijacking DNS64 on a carrier prefix writes the dotted quad's decimal octets
+/// into the low four hex groups. Decode that spelling so a private answer hidden
+/// in it is never mistaken for a global front, while a real carrier address (whose
+/// groups hold digits that exceed a byte) is left to the global rule.
+fn dns64_decimal_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let seg = v6.segments();
+    if !(seg[0] == 0x2001 && seg[1] == 0x4188) {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (octet, group) in octets.iter_mut().zip(&seg[4..8]) {
+        *octet = dns64_decimal_octet(*group)?;
+    }
+    Some(std::net::Ipv4Addr::from(octets))
+}
+
+/// Read a group's hex spelling as the decimal octet a broken DNS64 wrote there;
+/// `0x808` spells `808` and is not an octet, so it returns none.
+fn dns64_decimal_octet(group: u16) -> Option<u8> {
+    let mut value: u16 = 0;
+    let mut seen = false;
+    for shift in [12u32, 8, 4, 0] {
+        let digit = ((group >> shift) & 0xF) as u8;
+        if digit > 9 {
+            return None;
+        }
+        if seen || digit != 0 {
+            value = value.checked_mul(10)?.checked_add(u16::from(digit))?;
+            if value > u16::from(u8::MAX) {
+                return None;
+            }
+            seen = true;
+        }
+    }
+    u8::try_from(value).ok()
 }
 
 pub(crate) fn is_public_hostname(host: &str) -> bool {
@@ -18301,7 +18356,29 @@ pub(crate) fn with_system_fallback(
 
 #[cfg(test)]
 mod fallback_merge_tests {
-    use super::{SocketAddr, global_first, merge_unique};
+    use super::{SocketAddr, global_first, is_global_ip, merge_unique};
+
+    #[test]
+    fn a_carrier_dns64_of_a_private_answer_is_not_global() {
+        assert!(!is_global_ip(
+            "2001:4188:2:600:10:10:34:36".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_carrier_dns64_of_a_public_answer_stays_global() {
+        assert!(is_global_ip("2001:4188:2:600::808:808".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_well_known_nat64_of_a_private_answer_is_not_global() {
+        assert!(!is_global_ip("64:ff9b::a0a:2224".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_well_known_nat64_of_a_public_answer_stays_global() {
+        assert!(is_global_ip("64:ff9b::808:808".parse().unwrap()));
+    }
 
     #[test]
     fn a_global_bootstrap_candidate_outranks_a_private_answer() {
