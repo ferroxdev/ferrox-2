@@ -694,6 +694,7 @@ struct Settings {
     cdn_scan_user: Option<crate::psiphon_cdn::ScanSpec>,
     cdn_scan_builtin: Vec<crate::psiphon_cdn::ScanSpec>,
     cdn_scan_specs: Vec<crate::psiphon_cdn::ScanSpec>,
+    cdn_scan_bare: bool,
     cdn_scan_state: Arc<Mutex<crate::psiphon_cdn::ScanState>>,
     fronted_overrides: Vec<FrontedOverride>,
     fronted_overrides_probability: f64,
@@ -4455,6 +4456,7 @@ impl Settings {
             cdn_scan_user,
             cdn_scan_builtin,
             cdn_scan_specs,
+            cdn_scan_bare: use_builtin,
             cdn_scan_state,
             fronted_overrides,
             fronted_overrides_probability,
@@ -8603,7 +8605,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
             continue;
         }
         // Only entries the selected limit allows to scan take scan candidates.
-        if matches!(front, Front::Tunnel) && !server.scan_cdn {
+        if matches!(front, Front::Tunnel) && !server.scan_cdn && !settings.cdn_scan_bare {
             groups.push(vec![server]);
             continue;
         }
@@ -13564,6 +13566,18 @@ mod tests {
     fn a_cdn_selection_names_only_its_fronted_protocols() {
         let protocols = selection_protocols(Some("cdn_fronting"));
         assert_eq!(protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
+    }
+
+    #[test]
+    fn the_cdn_scan_opt_in_relaxes_the_bare_scan_gate() {
+        let on = Settings::from_json(Some(
+            &json::parse(r#"{"FrontedMeekCDNScanUseBuiltInSpec":true}"#).expect("settings"),
+        ))
+        .expect("settings");
+        assert!(on.cdn_scan_bare);
+        let off = Settings::from_json(Some(&json::parse(r#"{}"#).expect("settings")))
+            .expect("settings");
+        assert!(!off.cdn_scan_bare);
     }
 
     /// Preferred scan hints outside every current spec are not dialled, and an in-spec hint is never emitted twice across phases.
