@@ -3470,7 +3470,7 @@ fn gecko_msg_id(counter: &std::sync::atomic::AtomicU64) -> u8 {
     let z = counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
     let mut x = z ^ z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 33;
-    x = x.wrapping_mul(0xFF51_AFd7_ED55_8CCD);
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x ^= x >> 33;
     (x >> 56) as u8
 }

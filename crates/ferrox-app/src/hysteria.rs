@@ -3090,7 +3090,7 @@ fn take_reply_classified<'a>(
         Ok(None) | Err(_) => return Reply::Incomplete,
     };
     before_source();
-    let Some(src) = *lane.source.get() else {
+    let Some(src) = lane.source.get().copied() else {
         return Reply::Stale;
     };
     Reply::Ready(destination, src, payload)

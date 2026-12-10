@@ -4075,10 +4075,19 @@ fn demux(
             // Collect the senders and drop the routes lock before signalling: a blocking send under the lock would hang `register_sources` behind any worker too busy to recv its Stop.
             let workers: Vec<_> = routes
                 .lock()
-                .map(|table| table.values().cloned().collect())
+                .map(|table| table.values().map(|(_, tx)| tx.clone()).collect())
                 .unwrap_or_default();
             for tx in workers {
-                let _ = tx.send_timeout(Arrival::Stop, std::time::Duration::from_millis(200));
+                let until = Instant::now() + std::time::Duration::from_millis(200);
+                loop {
+                    match tx.try_send(Arrival::Stop) {
+                        Ok(()) => break,
+                        Err(std::sync::mpsc::TrySendError::Full(_)) if Instant::now() < until => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             while live.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {

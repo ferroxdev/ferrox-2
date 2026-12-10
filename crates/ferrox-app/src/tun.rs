@@ -1778,7 +1778,7 @@ fn write_framed_stopping(
             break;
         }
         // Recheck after the wait: stop may have been set while parked writable, and no packet leaves after it.
-        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(false);
         }
     }
@@ -3558,7 +3558,7 @@ impl Handler {
                 self.emit = emit;
                 return match wrote {
                     // A replay that meets a stopping/full device is dropped, not an error: the device retransmits its SYN, and erroring here would abort the rest of its GRO batch (and log per retransmit).
-                    Ok(true) | Ok(false) => Ok(()),
+                    Ok(_) => Ok(()),
                     Err(error) => Err(error),
                 };
             }
@@ -3936,7 +3936,7 @@ impl Handler {
             self.emit = emit;
             return match wrote {
                 // As the SYN-ACK replay: an undelivered echo reply is dropped for the device's retransmit, not an error aborting its batch.
-                Ok(true) | Ok(false) => Ok(()),
+                Ok(_) => Ok(()),
                 Err(error) => Err(error),
             };
         }

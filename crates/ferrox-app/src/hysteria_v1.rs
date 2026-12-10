@@ -634,7 +634,7 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
             continue;
         }
-        let Some(ip) = message.host.parse::<std::net::IpAddr>() else {
+        let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
             // Retained (no refund): a flood of complete datagrams naming no IP still spends the bucket, or the flood pacing above never engages. The incomplete-fragment arm retains for the same reason; only local routing misses below refund.
             continue;
         };

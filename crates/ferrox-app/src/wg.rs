@@ -991,6 +991,24 @@ impl WireGuardOut {
         addresses(&answer, qtype)
     }
 
+    /// Send into the bounded tunnel queue within `deadline`, retrying `try_send` in slices: a full queue must not stretch the exchange past it.
+    fn send_before(&self, packet: Vec<u8>, deadline: Instant) -> bool {
+        let mut packet = packet;
+        loop {
+            match self.to_tunnel.try_send(packet) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    packet = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
     /// Ask one DNS server through the tunnel, resending a prefixed query when the first is lost.
     fn exchange(
         &self,
@@ -1033,11 +1051,7 @@ impl WireGuardOut {
         };
         // The deadline is computed before the first send and every send is bounded by what remains of it: a full tunnel queue must not stretch the exchange past DNS_TIMEOUT (the route reserved above leaks with it).
         let deadline = Instant::now() + DNS_TIMEOUT;
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            self.remove_dns_route(port);
-            return None;
-        };
-        if self.to_tunnel.send_timeout(packet, left).is_err() {
+        if !self.send_before(packet, deadline) {
             self.remove_dns_route(port);
             return None;
         }
@@ -1051,10 +1065,7 @@ impl WireGuardOut {
                 let Some(packet) = build() else {
                     break None;
                 };
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                    break None;
-                };
-                if self.to_tunnel.send_timeout(packet, left).is_err() {
+                if !self.send_before(packet, deadline) {
                     break None;
                 }
                 resend_at = now + DNS_RETRY;

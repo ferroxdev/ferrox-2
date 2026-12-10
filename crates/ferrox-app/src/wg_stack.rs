@@ -691,15 +691,32 @@ impl ToTunnel {
         }
     }
 
-    /// Send within a caller's own deadline: an unbounded lane ignores it, a bounded lane waits at most `timeout` — a full queue must never stretch a DNS exchange past the deadline it already computed.
+    /// Send within a caller's deadline: an unbounded lane ignores it, a bounded lane retries `try_send` in slices until the deadline — a full queue must never stretch a DNS exchange past the deadline it already computed.
     fn send_timeout(
         &self,
         packet: Vec<u8>,
-        timeout: std::time::Duration,
+        deadline: StdInstant,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) => sender.send_timeout(packet, timeout),
+            Self::Bounded(sender) => {
+                let mut packet = packet;
+                loop {
+                    match sender.try_send(packet) {
+                        Ok(()) => return Ok(()),
+                        Err(mpsc::TrySendError::Full(returned)) => {
+                            packet = returned;
+                            if StdInstant::now() >= deadline {
+                                return Err(mpsc::SendError(packet));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(mpsc::TrySendError::Disconnected(returned)) => {
+                            return Err(mpsc::SendError(returned));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3176,10 +3193,8 @@ fn query_tunnel(
     };
     // Deadline first, send bounded by what remains of it: a full tunnel queue must not outlast the exchange budget.
     let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
-    let sent = udp_datagram(&datagram, &mut packet)
-        && deadline
-            .checked_duration_since(StdInstant::now())
-            .is_some_and(|left| to_tunnel.send_timeout(packet, left).is_ok());
+    let sent =
+        udp_datagram(&datagram, &mut packet) && to_tunnel.send_timeout(packet, deadline).is_ok();
     let answer = if sent {
         loop {
             let Some(left) = deadline.checked_duration_since(StdInstant::now()) else {
