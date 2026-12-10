@@ -4226,6 +4226,7 @@ impl SuccinctSet {
         self.selects.get(index).map(|value| *value as usize)
     }
 
+    #[cfg(test)]
     fn has_adguard(&self, key: &[u8], node: usize, bit: usize, depth: usize) -> bool {
         let mut failed = std::collections::HashSet::new();
         self.has_adguard_with(key, node, bit, depth, &mut failed)
@@ -4354,11 +4355,11 @@ impl SuccinctSet {
             }
         } else {
             let reversed = reverse_domain(domain).into_bytes();
-            working[1..1 + reversed.len()].copy_from_slice(&reversed);
+            working[1..=reversed.len()].copy_from_slice(&reversed);
         }
         working[0] = SUFFIX_LABEL;
         let mut failed = std::collections::HashSet::new();
-        if self.has_adguard_with(&working[1..1 + domain.len()], 0, 0, 0, &mut failed) {
+        if self.has_adguard_with(&working[1..=domain.len()], 0, 0, 0, &mut failed) {
             return true;
         }
         let mut start = 1usize;

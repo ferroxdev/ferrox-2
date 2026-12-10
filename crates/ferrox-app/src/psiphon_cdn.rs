@@ -2422,7 +2422,6 @@ mod math_order8_cost {
 
 #[cfg(test)]
 mod math_order9_cost {
-    use super::*;
     use std::net::Ipv4Addr;
 
     #[inline(never)]

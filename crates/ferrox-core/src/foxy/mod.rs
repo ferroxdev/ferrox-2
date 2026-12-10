@@ -2096,7 +2096,6 @@ mod tests {
 
 #[cfg(test)]
 mod math_order9_authority_cost {
-    use super::*;
 
     fn old_authority(host: &str, port: u16) -> String {
         if host.contains(':') {

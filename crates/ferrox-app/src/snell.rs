@@ -6103,7 +6103,7 @@ mod math_order9_request_cost {
             Destination::Name("edge.example.invalid".to_owned(), 443),
             Destination::Name("a".to_owned(), 1),
             Destination::Address(std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 8388,
             )),
             Destination::Address(std::net::SocketAddr::new(
@@ -6111,7 +6111,7 @@ mod math_order9_request_cost {
                 65535,
             )),
             Destination::Address(std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::new(255, 255, 255, 255)),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
                 10000,
             )),
         ]
