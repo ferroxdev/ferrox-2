@@ -2446,17 +2446,16 @@ mod tests {
         assert_eq!(http.front_index, 0);
     }
 
-    /// A pinned front that refuses unpins and rotates through the remaining fronts in the same `open()` instead of failing the session.
+    /// A pinned front that cannot resolve unpins and rotates through the remaining fronts in the same `open()` instead of failing the session.
     #[test]
     fn a_dead_pinned_front_unpins_and_rotates() {
-        let dead = refused_address();
         let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the live front");
         let live_port = live.local_addr().expect("live address").port();
         let meek = Meek {
-            dial: Ipv4Addr::LOCALHOST.to_string(),
-            port: dead.port(),
+            dial: "dead.invalid".to_owned(),
+            port: 443,
             fronts: vec![
-                (Ipv4Addr::LOCALHOST.to_string(), dead.port()),
+                ("dead.invalid".to_owned(), 443),
                 (Ipv4Addr::LOCALHOST.to_string(), live_port),
             ],
             hosts: vec!["cdn.example".to_owned()],

@@ -4636,6 +4636,7 @@ mod tests {
     /// A peer persistently probing a shut window keeps the flow alive past one idle budget; only when probes stop does `room` give up.
     #[test]
     fn a_zero_window_probe_extends_the_park_deadline() {
+        let _guard = crate::stats::test_lock();
         crate::budgets::apply(&crate::config::Budgets {
             udp_idle: Some(Duration::from_millis(100)),
             ..Default::default()

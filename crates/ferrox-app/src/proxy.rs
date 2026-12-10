@@ -12217,12 +12217,14 @@ pub(crate) fn resolve_client_endpoint_watching(
         )
         .and_then(|addrs| addrs.first().copied());
     }
-    resolve_bounded_watching(host, port, budgets::dial(), stop, |host, port| {
+    let addrs = resolve_bounded_watching(host, port, budgets::dial(), stop, |host, port| {
         (host, port)
             .to_socket_addrs()
             .map(std::iter::Iterator::collect)
-    })
-    .and_then(|addrs| addrs.first().copied())
+    })?;
+    let first = addrs.first().copied();
+    remember_lookup(host, port, &addrs);
+    first
 }
 
 fn resolve_name(host: &str, port: u16, local: bool) -> Option<SocketAddr> {

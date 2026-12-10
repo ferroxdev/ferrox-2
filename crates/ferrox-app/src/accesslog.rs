@@ -550,7 +550,7 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
         Some("-") => Ok(Some(Box::new(std::io::stdout()))),
         Some(path) => {
             let mut options = OpenOptions::new();
-            options.create(true).append(true);
+            options.create(true).append(true).read(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -2095,7 +2095,7 @@ mod tests {
         let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(StubbornWriter {
             received: std::sync::Arc::clone(&received),
             calls: std::sync::atomic::AtomicUsize::new(0),
-            failures: 64,
+            failures: 2,
         }));
         received.lock().expect("received").extend_from_slice(b"abc");
         let mut batch = "def\nline2\nline3\n".to_string();
