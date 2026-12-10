@@ -1129,15 +1129,20 @@ fn fronting_drop_hijacked(
         return Ok(resolved);
     }
     // Keep only the real CDN answer; the hijack can ride beside it in the same list.
-    if let Some(global) = fronting_global_only(resolved) {
-        return Ok(global);
+    let global = fronting_global_only(resolved);
+    // An AAAA-only answer on a v4-only censored network is a hijack: re-ask for the A.
+    if let Some(addresses) = &global
+        && (addresses.iter().any(SocketAddr::is_ipv4)
+            || (config.preferred.is_empty() && config.servers.is_empty()))
+    {
+        return Ok(addresses.clone());
     }
     let alternate = resolve_with_mode(config, host, port, deadline, Some(true))
         .map_or_default(|addrs| crate::proxy::with_system_fallback(host, port, addrs));
-    fronting_global_only(alternate).ok_or_else(|| {
+    fronting_global_only(alternate).or(global).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "fronting host resolved only to a hijacked private address",
+            "fronting host resolved only to a hijacked address",
         )
     })
 }
@@ -2496,6 +2501,19 @@ mod tests {
             super::fronting_drop_hijacked(&config, "front.example", 443, resolved, None)
                 .expect("mixed"),
             vec!["192.0.2.9:443".parse().expect("edge")]
+        );
+    }
+
+    #[test]
+    /// An AAAA-only answer with no evasive server to ask still answers the AAAA, so a
+    /// genuinely IPv6 front is never dropped when there is nothing better to resolve.
+    fn an_aaaa_only_front_without_alternates_falls_back_to_the_aaaa() {
+        let config = Config::from_servers(&[]);
+        let edge: std::net::SocketAddr = "[2001:4188:2:600::808:808]:443".parse().expect("edge");
+        assert_eq!(
+            super::fronting_drop_hijacked(&config, "front.example", 443, vec![edge], None)
+                .expect("fallback"),
+            vec![edge]
         );
     }
 
