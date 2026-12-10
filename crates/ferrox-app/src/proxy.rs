@@ -48152,23 +48152,29 @@ fn enable_user_stats() {
 }
 
 fn same_vless_user(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    // Full 16-byte equality: masking bytes 6–7 would accept any UUID colliding outside them (~12 bits less auth entropy) and merge distinct configured accounts.
-    a == b
+    // Bytes 6–7 (the version/variant region) are masked: clients in the wild present UUIDs differing exactly there and the reference serves them (see `the_mux_route_bytes_are_not_identity`). Every other byte must match exactly.
+    a[..6] == b[..6] && a[8..] == b[8..]
 }
 
 #[cfg(test)]
 #[test]
-fn vless_user_matching_is_exact_in_every_byte() {
+fn vless_user_matching_masks_only_the_version_variant_bytes() {
     let base = *b"0123456789abcdef";
     assert!(same_vless_user(&base, &base));
     for index in [6usize, 7] {
         let mut other = base;
         other[index] ^= 0xff;
         assert!(
-            !same_vless_user(&base, &other),
-            "byte {index} participates in authentication"
+            same_vless_user(&base, &other),
+            "byte {index} is in the masked region"
         );
     }
+    let mut other = base;
+    other[0] ^= 0xff;
+    assert!(
+        !same_vless_user(&base, &other),
+        "byte 0 still authenticates"
+    );
 }
 
 fn inbound_users(inbound: &Json, portals: &crate::reverse::Portals) -> VlessUsers {

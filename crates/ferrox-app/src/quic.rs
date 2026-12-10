@@ -8829,6 +8829,7 @@ mod tests {
         let mut touched = std::collections::HashSet::new();
         let mut chunks = std::collections::HashSet::new();
         let mut total: Option<u8> = None;
+        let mut expected_id: Option<u8> = None;
         for listener in &listeners {
             let mut buf = [0u8; 2048];
             while let Ok((n, _)) = listener.recv_from(&mut buf) {
@@ -8851,7 +8852,8 @@ mod tests {
                     assert!(!ours, "this lane's fragment of {n} bytes did not decode");
                     continue;
                 };
-                if frame.msg_id != 0 {
+                let expected_id = *expected_id.get_or_insert(frame.msg_id);
+                if frame.msg_id != expected_id {
                     continue;
                 }
                 total.get_or_insert(frame.total_chunks);
@@ -8872,7 +8874,7 @@ mod tests {
             touched.len() > 1,
             "the fragments moved off the single dialed port"
         );
-        let total = total.expect("a message-zero fragment arrived");
+        let total = total.expect("a fragment of the dialed message arrived");
         assert_eq!(
             chunks.len(),
             usize::from(total),
