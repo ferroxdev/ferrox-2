@@ -16,6 +16,7 @@ on:
         options:
           - ferrox
           - xray-core
+          - sing-box
       tier:
         description: "Matrix tier the cell lives in"
         required: true
@@ -62,7 +63,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq linux-tools-common linux-tools-generic protobuf-compiler binutils strace
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic protobuf-compiler binutils
           perf=""
           for candidate in /usr/lib/linux-tools/*/perf "$(command -v perf || true)"; do
             [[ -n "$candidate" && -x "$candidate" ]] || continue
@@ -74,10 +75,15 @@ jobs:
           [[ -n "$perf" ]] || { echo "::error::no working perf binary" >&2; exit 1; }
           sudo ln -sf "$perf" /usr/local/bin/perf
           sudo sysctl -w kernel.perf_event_paranoid=-1
+          # perf sched samples the sched tracepoints, which the non-root recorder can only
+          # read once tracefs is world-readable; without this the scheduler leg is invisible.
+          sudo mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
+          sudo mount -o remount,mode=755 /sys/kernel/tracing/ 2>/dev/null || true
+          sudo chmod -R a+r /sys/kernel/tracing/events/sched 2>/dev/null || true
           perf --version
       - name: fetch the reference
         shell: bash
-        run: ./scripts/fetch-upstream.sh --only xray-core,aether
+        run: ./scripts/fetch-upstream.sh --only xray-core,aether,sing-box
       - name: build with symbols and frame pointers
         shell: bash
         env:
@@ -92,7 +98,7 @@ jobs:
           PROFILE_SERVER: ${{ inputs.engine }}
         run: |
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
-            --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether \
+            --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether,sing-box \
             --repeats 3 --no-build --out profile/out || true
           ls -la profile profile/out/cells 2>/dev/null || true
           sampled=0
@@ -127,6 +133,13 @@ jobs:
               --sort symbol --percent-limit "$limit" > "$base.symbols.txt" 2>&1 || true
             perf report --stdio --no-children -g caller -i "$data" \
               --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
+            perf report --stdio --no-children -i "$data" \
+              --sort comm,dso,symbol --percent-limit 0.5 > "$base.comm.txt" 2>&1 || true
+          done
+          for data in profile/*.sched.data; do
+            base="${data%.sched.data}"
+            perf report --stdio --no-children -g none -i "$data" \
+              --sort comm,symbol --percent-limit 0 > "$base.sched-comm.txt" 2>&1 || true
           done
           du -sh profile || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -139,7 +152,13 @@ jobs:
       - name: summary
         shell: bash
         run: |
-          for report in profile/*.report.txt; do
-            echo "## $(basename "$report" .report.txt)"
-            head -40 "$report" || true
-          done >> "$GITHUB_STEP_SUMMARY"
+          {
+            for report in profile/*.sched-comm.txt; do
+              echo "## $(basename "$report" .sched-comm.txt) sched events per comm"
+              grep -E 'ferrox-app|ferrox-relay|ferrox-dialer|ferrox-bench|sing-box|xray|aether|context-switches' "$report" | head -80 || true
+            done
+            for report in profile/*.report.txt; do
+              echo "## $(basename "$report" .report.txt)"
+              head -40 "$report" || true
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

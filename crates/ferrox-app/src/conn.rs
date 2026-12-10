@@ -44,6 +44,13 @@ use winunix::{
 pub(crate) enum Connection {
     Tcp(TcpStream),
     Masked(Masked),
+    /// A plaintext stream whose codec runs on a tunnel held at `inner`: reads decode a record and
+    /// writes frame one, so a fused dialerProxy drives this on the relay's leg. `inner` carries the
+    /// socket's timeouts, addresses and teardown; the codec owns the blocking record loop.
+    Codec {
+        inner: Box<Connection>,
+        codec: std::sync::Arc<crate::shadowtls::CodecStream>,
+    },
     /// The same stream with a flow's counters and policy above it; every read and write reaches
     /// the socket through the meter, and a clone shares the counters rather than starting new ones.
     Metered(Metered),
@@ -1058,6 +1065,7 @@ impl Connection {
                 inner: Box::new(inner.with_sni(shape)),
                 flow,
             },
+            this @ Connection::Codec { .. } => this,
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => Connection::Unix(stream),
         }
@@ -1098,6 +1106,7 @@ impl Connection {
                 inner: Box::new(inner.read_past_mark()),
                 flow,
             },
+            this @ Connection::Codec { .. } => this,
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => Connection::Unix(stream),
         }
@@ -1118,9 +1127,9 @@ impl Connection {
         match self {
             Connection::Masked(masked) => masked.ensure_header(),
             Connection::Metered(metered) => metered.inner.complete_header(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.complete_header()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.complete_header(),
             Connection::Tcp(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Ok(()),
@@ -1132,6 +1141,7 @@ impl Connection {
     pub(crate) fn masked(&self) -> bool {
         match self {
             Connection::Masked(masked) => !masked.is_plain(),
+            Connection::Codec { .. } => true,
             Connection::Metered(metered) => metered.inner.masked(),
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.masked()
@@ -1147,9 +1157,9 @@ impl Connection {
         match self {
             Connection::Masked(masked) => masked.complete_xmc(),
             Connection::Metered(metered) => metered.inner.complete_xmc(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.complete_xmc()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.complete_xmc(),
             Connection::Tcp(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Ok(()),
@@ -1161,9 +1171,9 @@ impl Connection {
         match self {
             Connection::Metered(metered) if metered.meter.counts() => Some(metered.meter.clone()),
             Connection::Metered(metered) => metered.inner.ktls_read_account(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.ktls_read_account()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.ktls_read_account(),
             _ => None,
         }
     }
@@ -1172,9 +1182,9 @@ impl Connection {
     pub(crate) fn metered(&self) -> bool {
         match self {
             Connection::Metered(metered) => metered.meter.counts(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.metered()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.metered(),
             Connection::Masked(_) => false,
             Connection::Tcp(_) => false,
             #[cfg(any(unix, windows))]
@@ -1223,6 +1233,7 @@ impl Connection {
         match self {
             Connection::Metered(metered) => metered.inner.policy(),
             Connection::Proxied { inner, .. } => inner.policy(),
+            Connection::Codec { inner, .. } => inner.policy(),
             Connection::Policied { flow, .. } => Some(*flow),
             Connection::Masked(_) | Connection::Tcp(_) => None,
             #[cfg(any(unix, windows))]
@@ -1262,9 +1273,9 @@ impl std::os::fd::AsRawFd for Connection {
             Connection::Tcp(stream) => stream.as_raw_fd(),
             Connection::Masked(masked) => masked.stream.as_raw_fd(),
             Connection::Metered(metered) => metered.inner.as_raw_fd(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.as_raw_fd()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.as_raw_fd(),
             Connection::Unix(stream) => stream.as_raw_fd(),
         }
     }
@@ -1281,9 +1292,9 @@ impl std::os::windows::io::AsRawSocket for Connection {
             Connection::Tcp(stream) => stream.as_raw_socket(),
             Connection::Masked(masked) => masked.stream.as_raw_socket(),
             Connection::Metered(metered) => metered.inner.as_raw_socket(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.as_raw_socket()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.as_raw_socket(),
             Connection::Unix(stream) => stream.as_raw_socket(),
         }
     }
@@ -1301,9 +1312,9 @@ impl Connection {
         match self {
             Connection::Masked(masked) => masked.ensure_header(),
             Connection::Metered(metered) => metered.inner.start_mask(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.start_mask()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.start_mask(),
             Connection::Tcp(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Ok(()),
@@ -1325,9 +1336,9 @@ impl Connection {
                     }
                     Err(error) => Err(error),
                 },
-                Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                    inner.read_ready(buf)
-                }
+                Connection::Proxied { inner, .. }
+                | Connection::Policied { inner, .. }
+                | Connection::Codec { inner, .. } => inner.read_ready(buf),
                 Connection::Unix(stream) => recv_ready(stream, buf),
             };
             if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1401,9 +1412,9 @@ impl Connection {
                 }
                 Err(error) => Err(error),
             },
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.write_ready(parts)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.write_ready(parts),
             Connection::Unix(stream) => sendmsg_ready(stream, parts),
         };
         if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1424,9 +1435,9 @@ impl Connection {
         match self {
             Connection::Masked(masked) if masked.xmc.is_none() => masked.flush_chain(),
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.flush_ready_outcome()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
             _ => (0, Ok(())),
         }
     }
@@ -1455,7 +1466,9 @@ impl Connection {
                 }
                 return outcome;
             }
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => {
                 return inner.write_ready(parts);
             }
             _ => {}
@@ -1577,9 +1590,9 @@ impl Connection {
         }
         match self {
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.flush_ready_outcome()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
             _ => (0, Ok(())),
         }
     }
@@ -1682,6 +1695,7 @@ impl Read for Connection {
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.read(buf)
             }
+            Connection::Codec { codec, .. } => codec.read(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.read(buf),
         };
@@ -1706,6 +1720,7 @@ impl Read for Connection {
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.read_vectored(bufs)
             }
+            Connection::Codec { codec, .. } => codec.read_vectored(bufs),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.read_vectored(bufs),
         };
@@ -1729,6 +1744,7 @@ impl Write for Connection {
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.write(buf)
             }
+            Connection::Codec { codec, .. } => codec.write(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.write(buf),
         }
@@ -1747,6 +1763,7 @@ impl Write for Connection {
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.write_vectored(bufs)
             }
+            Connection::Codec { codec, .. } => codec.write_vectored(bufs),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.write_vectored(bufs),
         }
@@ -1758,6 +1775,7 @@ impl Write for Connection {
             Connection::Masked(masked) => masked.flush(),
             Connection::Metered(metered) => metered.inner.flush(),
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => inner.flush(),
+            Connection::Codec { codec, .. } => codec.flush(),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.flush(),
         }
@@ -1787,6 +1805,7 @@ impl Read for &Connection {
                 let mut inner = &**inner;
                 inner.read(buf)
             }
+            Connection::Codec { codec, .. } => codec.read(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -1820,6 +1839,7 @@ impl Read for &Connection {
                 let mut inner = &**inner;
                 inner.read_vectored(bufs)
             }
+            Connection::Codec { codec, .. } => codec.read_vectored(bufs),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -1851,6 +1871,7 @@ impl Write for &Connection {
                 let mut inner = &**inner;
                 inner.write(buf)
             }
+            Connection::Codec { codec, .. } => codec.write(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -1876,6 +1897,7 @@ impl Write for &Connection {
                 let mut inner = &**inner;
                 inner.write_vectored(bufs)
             }
+            Connection::Codec { codec, .. } => codec.write_vectored(bufs),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -1899,6 +1921,7 @@ impl Write for &Connection {
                 let mut inner = &**inner;
                 inner.flush()
             }
+            Connection::Codec { codec, .. } => codec.flush(),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -1915,11 +1938,27 @@ impl Connection {
     pub(crate) fn has_mask(&self) -> bool {
         match self {
             Connection::Masked(masked) => !masked.is_plain(),
+            Connection::Codec { .. } => true,
             Connection::Metered(metered) => metered.inner.has_mask(),
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 inner.has_mask()
             }
             Connection::Tcp(_) => false,
+            #[cfg(any(unix, windows))]
+            Connection::Unix(_) => false,
+        }
+    }
+
+    /// Whether the stream carries the fused `ShadowTLS` codec: its reads block on a record, so the
+    /// relay drives it with a blocking copy instead of the nonblocking lane pump.
+    pub(crate) fn is_codec(&self) -> bool {
+        match self {
+            Connection::Codec { .. } => true,
+            Connection::Metered(metered) => metered.inner.is_codec(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.is_codec()
+            }
+            Connection::Tcp(_) | Connection::Masked(_) => false,
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => false,
         }
@@ -1964,6 +2003,12 @@ impl Connection {
                     flow: *flow,
                 })
             }
+            Connection::Codec { inner, codec } => {
+                inner.try_clone().map(|inner| Connection::Codec {
+                    inner: Box::new(inner),
+                    codec: std::sync::Arc::clone(codec),
+                })
+            }
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.try_clone().map(Connection::Unix),
         }
@@ -1982,9 +2027,9 @@ impl Connection {
                 masked.stream.shutdown(how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.shutdown(how)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.shutdown(how),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.shutdown(how),
         }
@@ -1998,9 +2043,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.peek(buf),
             Connection::Masked(masked) => masked.peek(buf),
             Connection::Metered(metered) => metered.inner.peek(buf),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.peek(buf)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.peek(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => unix_peek(stream, buf),
         }
@@ -2024,6 +2069,7 @@ impl Connection {
             Connection::Metered(metered) => metered.inner.peer_addr(),
             Connection::Proxied { peer, .. } => Ok(*peer),
             Connection::Policied { inner, .. } => inner.peer_addr(),
+            Connection::Codec { inner, .. } => inner.peer_addr(),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -2039,9 +2085,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.peer_addr(),
             Connection::Masked(masked) => masked.stream.peer_addr(),
             Connection::Metered(metered) => metered.inner.socket_peer(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.socket_peer()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.socket_peer(),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -2057,9 +2103,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.local_addr(),
             Connection::Masked(masked) => masked.stream.local_addr(),
             Connection::Metered(metered) => metered.inner.local_addr(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.local_addr()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.local_addr(),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -2075,9 +2121,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.set_nonblocking(nonblocking),
             Connection::Masked(masked) => masked.stream.set_nonblocking(nonblocking),
             Connection::Metered(metered) => metered.inner.set_nonblocking(nonblocking),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.set_nonblocking(nonblocking)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.set_nonblocking(nonblocking),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.set_nonblocking(nonblocking),
         }
@@ -2095,7 +2141,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.as_raw_socket(),
             Connection::Masked(masked) => masked.stream.as_raw_socket(),
             Connection::Metered(metered) => return metered.inner.writable(timeout),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => {
                 return inner.writable(timeout);
             }
             Connection::Unix(stream) => stream.as_raw_socket(),
@@ -2133,9 +2181,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.set_read_timeout(timeout),
             Connection::Masked(masked) => masked.stream.set_read_timeout(timeout),
             Connection::Metered(metered) => metered.inner.set_read_timeout(timeout),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.set_read_timeout(timeout)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.set_read_timeout(timeout),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => set_socket_timeout(stream, SO_RCVTIMEO, timeout),
         }
@@ -2152,7 +2200,9 @@ impl Connection {
                 masked.arm_xmc(until);
             }
             Connection::Metered(metered) => metered.inner.set_read_until(until),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => {
                 inner.set_read_until(until);
             }
             _ => {}
@@ -2165,9 +2215,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.set_write_timeout(timeout),
             Connection::Masked(masked) => masked.stream.set_write_timeout(timeout),
             Connection::Metered(metered) => metered.inner.set_write_timeout(timeout),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.set_write_timeout(timeout)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.set_write_timeout(timeout),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => set_socket_timeout(stream, SO_SNDTIMEO, timeout),
         }
@@ -2181,9 +2231,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.read_timeout(),
             Connection::Masked(masked) => masked.stream.read_timeout(),
             Connection::Metered(metered) => metered.inner.read_timeout(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.read_timeout()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.read_timeout(),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => get_socket_timeout(stream, SO_RCVTIMEO),
         }
@@ -2196,9 +2246,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.write_timeout(),
             Connection::Masked(masked) => masked.stream.write_timeout(),
             Connection::Metered(metered) => metered.inner.write_timeout(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.write_timeout()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.write_timeout(),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => get_socket_timeout(stream, SO_SNDTIMEO),
         }
@@ -2213,9 +2263,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.set_nodelay(nodelay),
             Connection::Masked(masked) => masked.stream.set_nodelay(nodelay),
             Connection::Metered(metered) => metered.inner.set_nodelay(nodelay),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.set_nodelay(nodelay)
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.set_nodelay(nodelay),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Ok(()),
         }
@@ -3431,9 +3481,9 @@ impl Connection {
             Connection::Tcp(stream) => stream.nodelay(),
             Connection::Masked(masked) => masked.stream.nodelay(),
             Connection::Metered(metered) => metered.inner.nodelay(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.nodelay()
-            }
+            Connection::Proxied { inner, .. }
+            | Connection::Policied { inner, .. }
+            | Connection::Codec { inner, .. } => inner.nodelay(),
             #[cfg(any(unix, windows))]
             Connection::Unix(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -5640,7 +5690,8 @@ mod tests {
             | Connection::Masked(_)
             | Connection::Metered(_)
             | Connection::Proxied { .. }
-            | Connection::Policied { .. } => {
+            | Connection::Policied { .. }
+            | Connection::Codec { .. } => {
                 unreachable!("a unix pair yields a unix stream")
             }
         }

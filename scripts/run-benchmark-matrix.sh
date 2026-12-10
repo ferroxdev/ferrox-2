@@ -992,7 +992,7 @@ PY
     fi
     perf_pid=""
     client_perf_pid=""
-    client_strace_pid=""
+    client_sched_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
@@ -1031,10 +1031,11 @@ PY
       perf record -F 997 -g --call-graph fp -a \
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
-      if command -v strace >/dev/null 2>&1; then
-        strace -f -c -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
-        client_strace_pid=$!
-      fi
+      # Per-comm scheduler hops: a software context-switches counter, sampled once per switch,
+      # because this perf rejects tracepoint data but reads its own software-event files.
+      perf record -e context-switches -a -c 1 \
+        -o "$PROFILE_DIR/$cell.cli.sched.data" -- sleep 600 &
+      client_sched_pid=$!
       if wait "$bench_pid"; then code=0; else code=$?; fi
     else
       if "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1; then code=0; else code=$?; fi
@@ -1061,9 +1062,9 @@ PY
       kill -INT "$client_perf_pid" 2>/dev/null || true
       wait "$client_perf_pid" 2>/dev/null || true
     fi
-    if [[ -n "$client_strace_pid" ]]; then
-      kill -INT "$client_strace_pid" 2>/dev/null || true
-      wait "$client_strace_pid" 2>/dev/null || true
+    if [[ -n "$client_sched_pid" ]]; then
+      kill -INT "$client_sched_pid" 2>/dev/null || true
+      wait "$client_sched_pid" 2>/dev/null || true
     fi
     matrix_stop_server
     {
