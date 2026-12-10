@@ -3645,12 +3645,8 @@ impl Gecko {
     ) -> std::io::Result<Option<usize>> {
         let total = usize::from(frame.total_chunks);
         let index = usize::from(frame.chunk_idx);
-        // Keyed by address (and port on the fixed-socket lane): a hop opens a fresh socket per stay, so one split message can arrive from several source ports there; on a fixed socket the port distinguishes interleaved clients behind one NAT.
-        let key = (
-            from.ip(),
-            if self.hop.is_some() { 0 } else { from.port() },
-            frame.msg_id,
-        );
+        // Keyed by address only: a hopped sender arrives from several source ports mid-message, and the receiver cannot tell a hopping sender from two fixed clients behind one NAT — the entropy-seeded message id is what separates those clients (see `gecko_seed`).
+        let key = (from.ip(), 0, frame.msg_id);
         let now = Instant::now();
         let Ok(mut table) = self.reassembly.lock() else {
             return Ok(None);
