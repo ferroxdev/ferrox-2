@@ -206,7 +206,7 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 pub(crate) struct WireGuardOut {
     config: Arc<DeviceConfig>,
     flows: Sender<ClientFlow>,
-    to_tunnel: Sender<Vec<u8>>,
+    to_tunnel: SyncSender<Vec<u8>>,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
     dns_servers: Vec<IpAddr>,
@@ -1706,7 +1706,7 @@ fn io(
     config: DeviceConfig,
     transport: Transport,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: Sender<Packet>,
+    to_stack: SyncSender<Packet>,
     routes: Option<UdpRoutes>,
     stop: Option<Arc<AtomicBool>>,
     recycle: Sender<Vec<u8>>,

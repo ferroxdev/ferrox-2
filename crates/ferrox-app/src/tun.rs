@@ -1773,7 +1773,7 @@ fn write_framed_stopping(
     // Virtio/Utun framed writes park the same way a raw write can: wait writable in stop-bounded slices first, so joining a closing inbound never hangs behind a full TUN ring.
     if let Some(stop) = stop {
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(false);
             }
             #[cfg(unix)]

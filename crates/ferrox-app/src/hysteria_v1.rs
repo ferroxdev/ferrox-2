@@ -1751,7 +1751,6 @@ fn authenticate(
         }
     };
     inbound.peer_recv_bps = hello.recv_bps;
-    inbound.negotiated_recv_bps = negotiated_recv;
     let Some((ok, pending, negotiated_recv)) =
         answer_hello(conn, &hello, auths, brutal_up, brutal_down)
     else {
@@ -1759,6 +1758,7 @@ fn authenticate(
         crate::quic::flush_egress(conn, sock);
         return None;
     };
+    inbound.negotiated_recv_bps = negotiated_recv;
     crate::quic::flush_egress(conn, sock);
     inbound.auth_buf.clear();
     inbound.hello_ok = ok;

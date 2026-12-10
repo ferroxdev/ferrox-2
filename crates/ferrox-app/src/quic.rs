@@ -8605,7 +8605,7 @@ mod tests {
         let now = Instant::now();
         let mut table = Reassembly {
             messages: HashMap::from([(
-                (IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1),
+                (IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0, 1),
                 GeckoMessage {
                     slots: Vec::new(),
                     arena: Vec::new(),
@@ -8727,7 +8727,7 @@ mod tests {
         table
             .messages
             .keys()
-            .filter(|(at, _)| *at == source)
+            .filter(|(at, _, _)| *at == source)
             .count()
     }
 
@@ -8745,7 +8745,7 @@ mod tests {
         for id in 1..=u32::try_from(GECKO_MAX_MESSAGES).expect("fits") {
             let at = IpAddr::V4(std::net::Ipv4Addr::from(id));
             table.messages.insert(
-                (at, 0),
+                (at, 0, 0),
                 GeckoMessage {
                     slots: Vec::new(),
                     arena: Vec::new(),

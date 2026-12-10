@@ -3652,7 +3652,7 @@ impl TunnelQueue {
 pub(crate) struct Shared {
     pool: Mutex<AddressPool>,
     pub(crate) tunnels: Mutex<HashMap<IpAddr, TunnelQueue>>,
-    packets: Sender<Packet>,
+    packets: SyncSender<Packet>,
     local: Vec<IpAddr>,
 }
 
