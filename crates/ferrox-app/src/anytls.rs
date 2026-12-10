@@ -2576,7 +2576,11 @@ mod tests {
             vec![(base, MAX_FRAME), (base + MAX_FRAME, MAX_FRAME)],
             "the payload reached the session as the caller's own slices"
         );
-        assert_eq!(out.lock().unwrap().len(), payload.len() + 2 * HEADER);
+        assert_eq!(
+            *out.lock().unwrap(),
+            stream.data_packet(&payload),
+            "the sealed window's wire bytes equal the staged packet's"
+        );
     }
 
     struct Stalled;
