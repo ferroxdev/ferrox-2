@@ -835,20 +835,8 @@ impl<R: Read> Read for MuxReader<R> {
             if self.done {
                 return Ok(0);
             }
-            let (next, filled) = {
-                let mut sink = MuxSink {
-                    room: &mut buf[..],
-                    filled: 0,
-                    spill: &mut self.pending,
-                };
-                (self.downlink.step(&mut sink, None), sink.filled)
-            };
-            if filled > 0 {
-                if matches!(next, crate::proxy::lane_pool::Next::Done) {
-                    self.done = true;
-                }
-                return Ok(filled);
-            }
+            let mut sink = MuxSink(&mut self.pending);
+            let next = self.downlink.step(&mut sink, None);
             if self.pending.is_empty() {
                 match next {
                     crate::proxy::lane_pool::Next::Done => {
@@ -867,23 +855,11 @@ impl<R: Read> Read for MuxReader<R> {
     }
 }
 
-/// The opened batch lands in the caller's room where it fits and spills only the bytes past it, so a
-/// mux downlink is not copied through a staging vector before the demux reads it.
-struct MuxSink<'a> {
-    room: &'a mut [u8],
-    filled: usize,
-    spill: &'a mut Vec<u8>,
-}
+struct MuxSink<'a>(&'a mut Vec<u8>);
 
 impl Write for MuxSink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let room = self.room.len() - self.filled;
-        let take = buf.len().min(room);
-        self.room[self.filled..self.filled + take].copy_from_slice(&buf[..take]);
-        self.filled += take;
-        if take < buf.len() {
-            self.spill.extend_from_slice(&buf[take..]);
-        }
+        self.0.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -2880,52 +2856,6 @@ mod tests {
         );
         assert_eq!(reader.read(&mut []).expect("empty read"), 0);
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
-    }
-
-    /// The opened batch lands in the caller's room and only the bytes past it spill, so a smaller
-    /// caller still reads every byte in order.
-    #[test]
-    fn a_mux_read_fills_the_callers_room_before_it_spills() {
-        let mut room = [0u8; 4];
-        let mut spill = Vec::new();
-        {
-            let mut sink = MuxSink {
-                room: &mut room,
-                filled: 0,
-                spill: &mut spill,
-            };
-            crate::proxy::write_all_parts::<2>(&mut sink, &[&b"ab"[..], &b"cdef"[..]])
-                .expect("the sink never fails");
-        }
-        assert_eq!(&room, b"abcd");
-        assert_eq!(spill, b"ef");
-    }
-
-    /// A batch opens into the caller's room and the reader still returns every byte in order, with
-    /// the next read at the end of the wire reporting the stream's end rather than a stage.
-    #[test]
-    fn a_mux_read_hands_the_whole_batch_to_the_caller_buffer() {
-        let salt = [7u8; 32];
-        let method = Method::Aes256Gcm;
-        let mut send = Cipher::from_psk(method, &[7u8; 32], &salt).expect("derives");
-        let mut wire = Vec::new();
-        for part in [&b"first-"[..], &b"second"[..]] {
-            let mut msg = vec![0u8; SEAL_HEAD + part.len() + TAG_LEN];
-            msg[SEAL_HEAD..SEAL_HEAD + part.len()].copy_from_slice(part);
-            seal_all(&mut send, &mut msg, part.len(), &mut wire).expect("seals");
-        }
-        let recv = Cipher::from_psk(method, &[7u8; 32], &salt).expect("derives");
-        let mut reader = MuxReader::new(std::io::Cursor::new(wire), Recv::Ready(recv));
-        let mut room = [0u8; 1024];
-        let mut got = Vec::new();
-        loop {
-            match reader.read(&mut room) {
-                Ok(0) => break,
-                Ok(n) => got.extend_from_slice(&room[..n]),
-                Err(error) => panic!("the batch read failed: {error}"),
-            }
-        }
-        assert_eq!(got, b"first-second");
     }
 
     fn wire_buffer() -> Vec<u8> {

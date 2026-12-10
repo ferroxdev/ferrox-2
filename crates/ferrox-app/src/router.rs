@@ -4357,19 +4357,20 @@ impl SuccinctSet {
             let reversed = reverse_domain(domain).into_bytes();
             working[1..=reversed.len()].copy_from_slice(&reversed);
         }
+        let end = 1 + domain.len();
         working[0] = SUFFIX_LABEL;
         let mut failed = std::collections::HashSet::new();
-        if self.has_adguard_with(&working[1..=domain.len()], 0, 0, 0, &mut failed) {
+        if self.has_adguard_with(&working[1..end], 0, 0, 0, &mut failed) {
             return true;
         }
         let mut start = 1usize;
         loop {
             failed.clear();
             working[start - 1] = SUFFIX_LABEL;
-            if self.has_adguard_with(&working[start - 1..], 0, 0, 0, &mut failed) {
+            if self.has_adguard_with(&working[start - 1..end], 0, 0, 0, &mut failed) {
                 return true;
             }
-            let Some(dot) = ferrox_core::foxy::octet_in(&working[start..], 0, b'.') else {
+            let Some(dot) = ferrox_core::foxy::octet_in(&working[start..end], 0, b'.') else {
                 return false;
             };
             start += dot + 1;
@@ -8864,6 +8865,44 @@ mod tests {
     }
 
     #[test]
+    fn the_in_place_suffix_walk_matches_the_allocating_one_on_a_populated_set() {
+        let mut body = Vec::new();
+        put_succinct(
+            &mut body,
+            &[
+                domain_key(0, "*a.baa*"),
+                domain_key(0, "**."),
+                domain_key(ROOT_LABEL, "ads.test"),
+                domain_key(0, "exact.test"),
+                domain_key(SUFFIX_LABEL, "suffix.test"),
+                domain_key(0, "例子.test"),
+            ],
+        );
+        let mut reader = SrsReader::body(&body);
+        let set = read_succinct(&mut reader).expect("reads");
+        for domain in [
+            ".*bb**",
+            "ads.test",
+            "x.ads.test",
+            "exact.test",
+            "x.exact.test",
+            "suffix.test",
+            "x.suffix.test",
+            "ads.test.evil",
+            "例子.test",
+            "x.例子.test",
+            "",
+            "a",
+        ] {
+            assert_eq!(
+                set.matches_adguard(domain),
+                super::math_order9_adguard_cost::old_matches_adguard(&set, domain),
+                "domain {domain}"
+            );
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn a_binary_rule_set_reads_logical_process_and_invert() {
         let mut body = Vec::new();
@@ -11244,7 +11283,7 @@ mod math_order9_adguard_cost {
         }
     }
 
-    fn old_matches_adguard(set: &SuccinctSet, domain: &str) -> bool {
+    pub(super) fn old_matches_adguard(set: &SuccinctSet, domain: &str) -> bool {
         if domain.len() > 255 {
             return false;
         }

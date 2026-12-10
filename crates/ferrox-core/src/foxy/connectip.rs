@@ -256,10 +256,20 @@ pub fn connect_ip_qpack_named_protocol(
     qpack_field(out, b"capsule-protocol", b"?1");
 }
 
+/// The widest [`datagram_prefix`]: an eight-byte varint for the largest stream id plus the context byte. A buffer that reserves this much headroom can take any prefix.
+pub const DATAGRAM_PREFIX_MAX: usize = 9;
+
 /// The prefix one IP packet carries inside a QUIC DATAGRAM on a CONNECT-IP stream (RFC 9484 §5): the stream id divided by four as a varint, then context zero. The datagram's length comes from the QUIC frame, so none is written here.
 pub fn datagram_prefix(stream: u64, out: &mut Vec<u8>) {
     quic_varint(out, stream / 4);
     out.push(0);
+}
+
+/// [`datagram_prefix`] written into headroom the caller already reserved before its packet, returning the prefix's width; the packet follows in the same buffer, so no second `Vec` is staged. The buffer must hold at least [`DATAGRAM_PREFIX_MAX`] bytes.
+pub fn datagram_prefix_into(stream: u64, out: &mut [u8]) -> usize {
+    let width = quic_varint_into(out, stream / 4);
+    out[width] = 0;
+    width + 1
 }
 
 /// Splits one QUIC DATAGRAM on a CONNECT-IP stream into its stream id and packet, refusing a context this lane does not read; the inverse of [`datagram_prefix`].

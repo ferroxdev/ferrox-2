@@ -142,7 +142,7 @@ fun buildLane(
             put("domainStrategy", "AsIs")
             put("rules", JsonArray(rules))
         })
-        dnsBlock(settings.dns)?.let { put("dns", it) }
+        dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)?.let { put("dns", it) }
         fakeDnsBlock(settings.dns)?.let { put("fakeDns", it) }
     }.toMutableMap()
     addMetrics(document, metricsPort)
@@ -1327,7 +1327,7 @@ private fun xrayDocument(
         put("domainStrategy", "AsIs")
         put("rules", routingRules(settings.routing))
     }
-    dnsBlock(settings.dns)?.let { map["dns"] = it }
+    dnsBlock(settings.dns, true)?.let { map["dns"] = it }
     fakeDnsBlock(settings.dns)?.let { map["fakeDns"] = it }
     addMetrics(map, metricsPort)
     return JsonObject(map)
@@ -1523,10 +1523,11 @@ private fun routingRules(rules: List<RoutingRule>): JsonArray = buildJsonArray {
     }
 }
 
-private fun dnsBlock(dns: DnsSettings): JsonObject? {
+private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
     if (dns.servers.isEmpty() && dns.dohServers.isEmpty() && dns.dotServers.isEmpty() && !dns.fakeDns) {
         return null
     }
+    val encrypted = dns.dohServers.isNotEmpty() || dns.dotServers.isNotEmpty()
     val servers = buildJsonArray {
         if (dns.split) {
             add(buildJsonObject {
@@ -1540,10 +1541,12 @@ private fun dnsBlock(dns: DnsSettings): JsonObject? {
             })
         }
         if (dns.fakeDns) add(buildJsonObject { put("address", "fakedns") })
-        for (server in dns.servers) add(buildJsonObject { put("address", server) })
+        if (udpLane || !encrypted) {
+            for (server in dns.servers) add(buildJsonObject { put("address", server) })
+        }
         for (server in dns.dohServers) {
-            val address = if (server.startsWith("https://")) server else "https://$server/dns-query"
-            add(buildJsonObject { put("address", address) })
+            val endpoint = if (server.startsWith("https://")) server else "https://$server/dns-query"
+            add(buildJsonObject { put("address", if (udpLane) endpoint else dohBootstrap(endpoint)) })
         }
         for (server in dns.dotServers) {
             val address = if (server.startsWith("tcp://") || server.startsWith("tls://")) {
@@ -1559,6 +1562,22 @@ private fun dnsBlock(dns: DnsSettings): JsonObject? {
         put("queryStrategy", "UseIP")
         put("disableCache", !dns.cache)
     }
+}
+
+private fun dohBootstrap(address: String): String {
+    val rest = address.removePrefix("https://")
+    if (rest == address) return address
+    val slash = rest.indexOf('/')
+    val authority = if (slash >= 0) rest.substring(0, slash) else rest
+    val path = if (slash >= 0) rest.substring(slash + 1) else ""
+    val peer = when (authority.substringBefore(':').lowercase()) {
+        "cloudflare-dns.com" -> "1.1.1.1"
+        "dns.google" -> "8.8.8.8"
+        "dns.quad9.net" -> "9.9.9.9"
+        "dns.adguard-dns.com" -> "94.140.14.14"
+        else -> return address
+    }
+    return "https://$peer/$path"
 }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =

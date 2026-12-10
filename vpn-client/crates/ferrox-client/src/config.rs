@@ -131,7 +131,7 @@ pub fn build_lane(
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules}
     });
-    if let Some(dns) = dns_block(&settings.dns) {
+    if let Some(dns) = dns_block(&settings.dns, lane_carries_udp(lane.kind)) {
         document["dns"] = dns;
     }
     if let Some(fake) = fake_dns_block(&settings.dns) {
@@ -949,7 +949,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": routing_rules(&settings.routing)}
     });
-    if let Some(dns) = dns_block(&settings.dns) {
+    if let Some(dns) = dns_block(&settings.dns, true) {
         document["dns"] = dns;
     }
     if let Some(fake) = fake_dns_block(&settings.dns) {
@@ -1305,6 +1305,12 @@ fn lane_forces_dns_hijack(kind: LaneKind) -> bool {
     kind == LaneKind::Veepn
 }
 
+/// A lane with no UDP half cannot carry a plain DNS datagram; its queries use
+/// the encrypted transports that ride the lane's TCP.
+fn lane_carries_udp(kind: LaneKind) -> bool {
+    !lane_forces_dns_hijack(kind)
+}
+
 fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bool) -> Value {
     let mut settings = json!({
         "name": "",
@@ -1328,7 +1334,7 @@ fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bo
     })
 }
 
-fn dns_block(dns: &DnsSettings) -> Option<Value> {
+fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
     if dns.servers.is_empty()
         && dns.doh_servers.is_empty()
         && dns.dot_servers.is_empty()
@@ -1346,14 +1352,22 @@ fn dns_block(dns: &DnsSettings) -> Option<Value> {
     if dns.fake_dns {
         servers.push(json!({"address": "fakedns"}));
     }
-    for server in &dns.servers {
-        servers.push(json!({"address": server}));
+    let encrypted = !dns.doh_servers.is_empty() || !dns.dot_servers.is_empty();
+    if udp_lane || !encrypted {
+        for server in &dns.servers {
+            servers.push(json!({"address": server}));
+        }
     }
     for server in &dns.doh_servers {
         let address = if server.starts_with("https://") {
             server.clone()
         } else {
             format!("https://{server}/dns-query")
+        };
+        let address = if udp_lane {
+            address
+        } else {
+            doh_bootstrap(&address)
         };
         servers.push(json!({"address": address}));
     }
@@ -1370,6 +1384,30 @@ fn dns_block(dns: &DnsSettings) -> Option<Value> {
         "queryStrategy": "UseIP",
         "disableCache": !dns.cache
     }))
+}
+
+/// A `DoH` endpoint a UDP-less lane cannot resolve locally is dialled at its
+/// bootstrap address; its certificate carries that address too.
+fn doh_bootstrap(address: &str) -> String {
+    let Some(rest) = address.strip_prefix("https://") else {
+        return address.to_owned();
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
+        .map_or(authority, |(host, _)| host);
+    let peer = match host.to_ascii_lowercase().as_str() {
+        "cloudflare-dns.com" => Some("1.1.1.1"),
+        "dns.google" => Some("8.8.8.8"),
+        "dns.quad9.net" => Some("9.9.9.9"),
+        "dns.adguard-dns.com" => Some("94.140.14.14"),
+        _ => None,
+    };
+    match peer {
+        Some(peer) => format!("https://{peer}/{path}"),
+        None => address.to_owned(),
+    }
 }
 
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
@@ -2611,6 +2649,62 @@ mod tests {
         let inbound = tun_inbound(&[], 1500, &dns, true);
         assert_eq!(inbound["settings"]["dns_mode"], "hijack");
         assert_eq!(inbound["settings"]["dns_address"][0], "1.1.1.1");
+    }
+
+    #[test]
+    fn a_udp_less_lane_keeps_only_the_encrypted_dns_servers() {
+        let settings = settings();
+        let lane = LaneSettings {
+            kind: LaneKind::Veepn,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let addresses: Vec<&str> = value["dns"]["servers"]
+            .as_array()
+            .expect("servers")
+            .iter()
+            .filter_map(|server| server["address"].as_str())
+            .collect();
+        assert!(!addresses.contains(&"1.1.1.1"));
+        assert!(!addresses.contains(&"8.8.8.8"));
+        assert!(addresses.contains(&"https://1.1.1.1/dns-query"));
+    }
+
+    #[test]
+    fn a_doh_endpoint_reaches_its_bootstrap_address_on_a_udp_less_lane() {
+        assert_eq!(
+            doh_bootstrap("https://cloudflare-dns.com/dns-query"),
+            "https://1.1.1.1/dns-query"
+        );
+        assert_eq!(
+            doh_bootstrap("https://dns.google/dns-query"),
+            "https://8.8.8.8/dns-query"
+        );
+        assert_eq!(
+            doh_bootstrap("https://example.com/dns-query"),
+            "https://example.com/dns-query"
+        );
+    }
+
+    #[test]
+    fn a_udp_lane_keeps_its_plain_dns_servers() {
+        let settings = settings();
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let addresses: Vec<&str> = value["dns"]["servers"]
+            .as_array()
+            .expect("servers")
+            .iter()
+            .filter_map(|server| server["address"].as_str())
+            .collect();
+        assert!(addresses.contains(&"1.1.1.1"));
+        assert!(addresses.contains(&"8.8.8.8"));
+        assert!(addresses.contains(&"https://cloudflare-dns.com/dns-query"));
     }
 
     #[test]

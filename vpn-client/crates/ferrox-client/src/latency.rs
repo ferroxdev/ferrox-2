@@ -14,15 +14,30 @@ use std::time::{Duration, Instant};
 const TCP_TIMEOUT: Duration = Duration::from_secs(4);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Milliseconds for a TCP handshake to `host:port`, or `None` when it fails.
+/// Milliseconds for a TCP handshake to `host:port`, or `None` when it fails. The resolve itself is budget-bounded on a worker thread: a stalling system resolver must not park the whole latency batch past the caller's timeout.
 pub fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Option<u32> {
     if host.is_empty() || port == 0 {
         return None;
     }
-    let addresses: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    let deadline = Instant::now() + timeout;
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = host.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                (owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map_or_default(std::iter::Iterator::collect),
+            );
+        });
+        rx.recv_timeout(timeout).ok()?
+    };
     for address in addresses {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
         let started = Instant::now();
-        if TcpStream::connect_timeout(&address, timeout).is_ok() {
+        if TcpStream::connect_timeout(&address, remaining).is_ok() {
             return Some(millis(started.elapsed()));
         }
     }
@@ -146,6 +161,21 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    /// An unresolvable name returns `None` inside the timeout instead of parking in `getaddrinfo` past it.
+    #[test]
+    fn a_tcp_ping_unresolvable_name_stays_inside_the_budget() {
+        let started = Instant::now();
+        assert_eq!(
+            tcp_ping("slow.invalid", 443, Duration::from_millis(200)),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded by the caller budget: {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn a_tcp_ping_measures_a_listening_socket() {

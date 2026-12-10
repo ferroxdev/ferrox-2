@@ -1165,7 +1165,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
 /// One packet for the reply worker: a datagram's own buffer, or a slice of a uni stream's read
 /// shared with every packet that read carried, so a run of N packets costs one allocation.
 enum Reply {
-    Whole(Vec<u8>),
+    Whole(bytes::Bytes),
     Inside {
         bytes: Arc<Vec<u8>>,
         at: std::ops::Range<usize>,

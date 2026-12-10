@@ -599,6 +599,10 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         if known == 0 || u64::from(message.session) + 1 != known {
             continue;
         }
+        // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly.
+        if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
+            continue;
+        }
         let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
             continue;
         };
@@ -615,9 +619,6 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         let Some(src) = lane.client.get().copied() else {
             continue;
         };
-        if !crate::hysteria::pace_datagram(session, payload.len(), stop) {
-            continue;
-        }
         let (front, tail) = crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
         let _ = crate::proxy::send_to_two(relay, front, tail, src);
     }
@@ -1313,6 +1314,24 @@ fn relay_datagrams(
         let Ok(message) = wire::decode_udp(&data) else {
             continue;
         };
+        // Per-fragment peer-rate charge without sleeping under the lane lock: an unaffordable fragment is shed whole (refunding any partial take).
+        if let Some(pacer) = &lane.peer_pacer {
+            let taken = {
+                let mut bucket = pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                bucket.try_reserve_partial(message.payload.len())
+            };
+            if taken < message.payload.len() {
+                if taken > 0 {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(taken);
+                }
+                continue;
+            }
+        }
         let session = message.session;
         let host = message.host;
         let port = message.port;
@@ -1457,11 +1476,13 @@ fn udp_blocked(lane: &Arc<Mutex<UdpLane>>, host: &str, port: u16) -> bool {
 fn resolve_udp_peer(host: &str, port: u16) -> Option<SocketAddr> {
     crate::proxy::resolve_bounded(host, port, UDP_RESOLVE_BUDGET, |host, port| {
         if let Some(resolver) = crate::dnsapp::installed() {
-            return Ok(resolver.lookup(host).map_or_else(Vec::new, |(ips, _)| {
-                ips.into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
-            }));
+            return Ok(resolver
+                .lookup_client(host)
+                .map_or_else(Vec::new, |(ips, _)| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }));
         }
         (host, port)
             .to_socket_addrs()
@@ -2009,13 +2030,12 @@ pub(crate) fn serve_loop(
     v6_only: bool,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
-    let Some(bound) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
-        return;
-    };
     let Ok(sock) = bind_lane(address, v6_only) else {
         return;
     };
-    let local = sock.local_addr().unwrap_or(bound);
+    let Ok(local) = sock.local_addr() else {
+        return;
+    };
     serve_socket(sock, local, auths, identity, serve, config, None, plan);
 }
 

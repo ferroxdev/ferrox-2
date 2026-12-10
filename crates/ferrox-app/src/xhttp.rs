@@ -1632,7 +1632,8 @@ impl XhttpSettings {
                 let (from, to) = parse_range(node)?;
                 if from == 0 && to == 0 {
                     (100, 1000)
-                } else if from == 0 || to == 0 {
+                } else if from == 0 || to == 0 || from > 65_536 || to > 65_536 {
+                    // Padding is materialised per request; an unbounded range is a config typo that would abort the process allocating it.
                     return None;
                 } else {
                     (from, to)
@@ -1685,6 +1686,9 @@ impl XhttpSettings {
             .get("sessionIDLength")
             .and_then(parse_range)
             .map_or((0, 0), |(from, to)| (from as usize, to as usize));
+        if out.session_id_length.1 > 4096 {
+            return None;
+        }
         xhttp
             .get("sessionIDTable")
             .and_then(crate::json::Json::as_str)
@@ -1693,17 +1697,18 @@ impl XhttpSettings {
         out.sc_max_each_post = xhttp
             .get("scMaxEachPostBytes")
             .and_then(parse_range)
-            .map_or(1_000_000, |(_, to)| to as usize);
+            .map_or(1_000_000, |(_, to)| (to as usize).min(16 * 1024 * 1024));
         if out.sc_max_each_post == 0 {
             out.sc_max_each_post = 1_000_000;
         }
         // `GetNormalizedUplinkChunkSize` (config.go:181) draws from a placement-sized range by default and floors a written `from` at 64.
         out.uplink_chunk = match xhttp.get("uplinkChunkSize").and_then(parse_range) {
             Some((from, to)) if to > 0 => {
+                let to = (to as usize).min(16 * 1024 * 1024);
                 if from < 64 {
-                    (64, usize::try_from(to).unwrap_or(usize::MAX).max(64))
+                    (64, to.max(64))
                 } else {
-                    (from as usize, to as usize)
+                    ((from as usize).min(to), to)
                 }
             }
             _ => match out.uplink_data_placement {
@@ -5212,6 +5217,21 @@ mod tests {
         let bad_padding =
             crate::json::parse(r#"{"xhttpSettings": {"xPaddingBytes": -3}}"#).expect("parses");
         assert!(XhttpSettings::from_json(Some(&bad_padding)).is_none());
+        // Allocation-driving ranges are refused/clamped at parse instead of aborting the process on first dial.
+        let huge_session = crate::json::parse(
+            r#"{"xhttpSettings": {"sessionIDTable": "hex", "sessionIDLength": 4000000000}}"#,
+        )
+        .expect("parses");
+        assert!(XhttpSettings::from_json(Some(&huge_session)).is_none());
+        let huge_padding =
+            crate::json::parse(r#"{"xhttpSettings": {"xPaddingBytes": 4000000000}}"#)
+                .expect("parses");
+        assert!(XhttpSettings::from_json(Some(&huge_padding)).is_none());
+        let huge_post =
+            crate::json::parse(r#"{"xhttpSettings": {"scMaxEachPostBytes": 4000000000}}"#)
+                .expect("parses");
+        let clamped = XhttpSettings::from_json(Some(&huge_post)).expect("clamps");
+        assert!(clamped.sc_max_each_post <= 16 * 1024 * 1024);
         let missing = crate::json::parse(r#"{"network": "tcp"}"#).expect("parses");
         assert!(XhttpSettings::from_json(Some(&missing)).is_none());
         assert!(XhttpSettings::from_json(None).is_none());

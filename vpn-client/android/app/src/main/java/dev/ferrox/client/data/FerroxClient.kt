@@ -1668,7 +1668,13 @@ class FerroxClient(context: Context) {
     private fun fetchExit(port: Int): ExitInfo {
         val started = System.nanoTime()
         var lastFailure: IOException? = null
-        for (traceIp in listOf(byteArrayOf(1, 1, 1, 1), byteArrayOf(104, 16, 132.toByte(), 229.toByte()), byteArrayOf(104, 16, 133.toByte(), 229.toByte()))) {
+        val targets: List<Pair<String, ByteArray?>> = listOf(
+            "www.cloudflare.com" to null,
+            "www.cloudflare.com" to byteArrayOf(104, 16, 132.toByte(), 229.toByte()),
+            "www.cloudflare.com" to byteArrayOf(104, 16, 133.toByte(), 229.toByte()),
+            "1.1.1.1" to byteArrayOf(1, 1, 1, 1),
+        )
+        for ((traceHost, traceIp) in targets) {
           try {
         Socket().use { socket ->
             socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
@@ -1680,10 +1686,17 @@ class FerroxClient(context: Context) {
             val method = ByteArray(2)
             input.readFully(method)
             if (method[1].toInt() != 0) throw IOException("the front refused authentication")
-            val traceHost = if (traceIp.contentEquals(byteArrayOf(1, 1, 1, 1))) "1.1.1.1" else "www.cloudflare.com"
             val connect = ByteArrayOutputStream()
-            connect.write(byteArrayOf(5, 1, 0, 1))
-            connect.write(traceIp)
+            connect.write(byteArrayOf(5, 1, 0))
+            if (traceIp == null) {
+                val name = traceHost.toByteArray(Charsets.US_ASCII)
+                connect.write(3)
+                connect.write(name.size)
+                connect.write(name)
+            } else {
+                connect.write(1)
+                connect.write(traceIp)
+            }
             connect.write(byteArrayOf(1, 0xBB.toByte()))
             out.write(connect.toByteArray())
             out.flush()

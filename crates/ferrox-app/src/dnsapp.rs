@@ -507,6 +507,17 @@ pub(crate) fn in_lookup() -> bool {
     IN_LOOKUP.with(|depth| depth.get() > 0)
 }
 
+/// The address a bootstrap resolver's own name is dialled at. A configured
+/// `DoH`/`DoT` endpoint must not be asked of the system resolver a hijacked
+/// network poisons, and the bootstrap set already carries the pair.
+pub(crate) fn bootstrap_peer(name: &str) -> Option<IpAddr> {
+    let name = name.trim_end_matches('.');
+    BOOTSTRAP_RESOLVERS
+        .iter()
+        .find(|(_, dns_name)| !dns_name.is_empty() && dns_name.eq_ignore_ascii_case(name))
+        .and_then(|(host, _)| host.parse().ok())
+}
+
 impl Resolver {
     /// The built resolver a root config names, or `None` when the config has
     /// no `dns` block. A block with no servers is the reference's localhost
@@ -2865,6 +2876,19 @@ mod resolver_tests {
 
     fn root(text: &str) -> Json {
         crate::json::parse(text).expect("config")
+    }
+
+    #[test]
+    fn a_known_doh_name_has_a_bootstrap_address() {
+        assert_eq!(
+            bootstrap_peer("cloudflare-dns.com"),
+            Some("1.1.1.1".parse().unwrap())
+        );
+        assert_eq!(
+            bootstrap_peer("dns.google."),
+            Some("8.8.8.8".parse().unwrap())
+        );
+        assert_eq!(bootstrap_peer("example.com"), None);
     }
 
     #[test]

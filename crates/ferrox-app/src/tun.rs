@@ -1481,11 +1481,11 @@ impl Device {
         {
             use std::os::fd::FromRawFd;
             let owner = ExplicitOwner::acquire(fd)?;
-            let duplicated = unsafe { libc::dup(fd) };
+            // One syscall: the duplicate is born close-on-exec, closing the dup→fcntl window where another thread's exec could inherit the TUN fd.
+            let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if duplicated < 0 {
                 return Err(io::Error::last_os_error());
             }
-            unsafe { libc::fcntl(duplicated, libc::F_SETFD, libc::FD_CLOEXEC) };
             if nonblocking {
                 let flags = unsafe { libc::fcntl(duplicated, libc::F_GETFL) };
                 if flags >= 0 {
@@ -2244,24 +2244,44 @@ fn build_ipv6_tcp_packet(
 struct SendWindow {
     /// `una << 32 | window`, the window in bytes after the peer's shift.
     state: AtomicU64,
+    /// Monotonic nanos (process-epoch) of the last accepted ACK/probe: a persistently probing peer keeps the flow alive past one idle budget.
+    last_ack: AtomicU64,
     closed: AtomicBool,
     parked: AtomicBool,
     thread: std::sync::OnceLock<std::thread::Thread>,
+}
+
+fn ack_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn ack_nanos() -> u64 {
+    u64::try_from(ack_epoch().elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl SendWindow {
     fn new(una: u32, window: u32) -> Self {
         Self {
             state: AtomicU64::new((u64::from(una) << 32) | u64::from(window)),
+            last_ack: AtomicU64::new(ack_nanos()),
             closed: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             thread: std::sync::OnceLock::new(),
         }
     }
 
+    fn last_ack_instant(&self) -> std::time::Instant {
+        ack_epoch() + std::time::Duration::from_nanos(self.last_ack.load(SeqCst))
+    }
+
     /// Fold one device ACK into the window, already scaled by the shift the peer offered; a stale number never moves the cursor, and a zero-window probe still opens the window.
     fn acked(&self, ack: u32, window: u32, sent: u32) {
         let mut state = self.state.load(SeqCst);
+        if ack.wrapping_sub((state >> 32) as u32) < 1u32 << 31 {
+            // A fresh ACK (including a zero-window persist probe) is peer activity.
+            self.last_ack.store(ack_nanos(), SeqCst);
+        }
         loop {
             let una = (state >> 32) as u32;
             if ack.wrapping_sub(una) >= 1u32 << 31 {
@@ -2308,7 +2328,6 @@ impl SendWindow {
     /// Room the peer's window leaves right now; `None` when the flow ended or a silent peer kept the window shut past the idle budget.
     fn room(&self, sent: &AtomicU32) -> Option<u32> {
         // The clock is only read when the window is shut: an open window returns without a syscall per segment.
-        let mut deadline = None;
         loop {
             if self.closed.load(SeqCst) {
                 return None;
@@ -2332,7 +2351,7 @@ impl SendWindow {
                 continue;
             }
             let now = std::time::Instant::now();
-            let deadline = *deadline.get_or_insert(now + budgets::udp_idle());
+            let deadline = self.last_ack_instant() + budgets::udp_idle();
             if now >= deadline {
                 self.parked.store(false, SeqCst);
                 return None;
@@ -3014,6 +3033,14 @@ impl Handler {
                 Lane::Direct(relay) => (Some(relay), true),
             }
         };
+        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex.
+        let mut preopened = None;
+        if selected && (render.is_some() || direct_relay.is_none()) {
+            match Association::open(&self.associate) {
+                Ok(association) => preopened = Some(association),
+                Err(_) => return Ok(()),
+            }
+        }
         let (id, leg) = loop {
             let mut table = self.legs.table();
             let full = table.len() >= TUN_FLOW_CAP;
@@ -3041,29 +3068,25 @@ impl Handler {
                     let id = self.legs.next_id();
                     // The front lane pins the first datagram source an association sees, so each leg opens its own association instead of sharing one relay and being refused as a second source. A hijacked DNS query keys a separate leg per resolver, and a shared direct association would pin the first source, so those legs take the front lane too.
                     let separate_dns = render.is_some();
-                    let (relay, control, direct, association) = if separate_dns {
+                    if (separate_dns || direct_relay.is_none()) && preopened.is_none() {
+                        drop(table);
                         match Association::open(&self.associate) {
-                            Ok(association) => (
-                                association.relay,
-                                Some(association.control),
-                                None,
-                                Some(association.relay),
-                            ),
+                            Ok(association) => preopened = Some(association),
                             Err(_) => return Ok(()),
                         }
-                    } else {
-                        match direct_relay {
+                        continue;
+                    }
+                    let (relay, control, direct, association) = match preopened.take() {
+                        Some(association) => (
+                            association.relay,
+                            Some(association.control),
+                            None,
+                            Some(association.relay),
+                        ),
+                        None => match direct_relay {
                             Some(relay) => (relay, None, Some(relay), None),
-                            None => match Association::open(&self.associate) {
-                                Ok(association) => (
-                                    association.relay,
-                                    Some(association.control),
-                                    None,
-                                    Some(association.relay),
-                                ),
-                                Err(_) => return Ok(()),
-                            },
-                        }
+                            None => return Ok(()),
+                        },
                     };
                     let stop = Arc::new(AtomicBool::new(false));
                     let heard = Arc::new(Mutex::new(Instant::now()));
@@ -3517,7 +3540,7 @@ impl Handler {
         let signaled = Arc::new(AtomicBool::new(false));
         let send = Arc::new(SendWindow::new(
             server_isn.wrapping_add(1),
-            u32::from(tcp.window),
+            u32::from(tcp.window) << peer_shift.unwrap_or(0),
         ));
         let id = self.flows.next_id();
         let flow = Arc::new(Flow {
@@ -3823,6 +3846,8 @@ impl Handler {
                     }
                 }
                 let _ = ended_tx.send(Ended::Stream(key, id));
+                // The upload half is done too (the device FINed): shut our write side so the relay leg ends and the fd frees now instead of lingering until the next dispatch reaps the entry.
+                let _ = reader.shutdown(Shutdown::Write);
                 return;
             }
             // Queue the entry's removal before the shutdown that wakes the relay leg, so a caller that sees the leg end can reap the entry at its next dispatch.
@@ -4606,6 +4631,37 @@ mod tests {
         partial.acked(1_900, 1_000, 1_800);
         assert_eq!(partial.cursor(), 1_400);
         assert_eq!(partial.room(&sent), Some(600));
+    }
+
+    /// A zero-window persist probe restamps activity, and a later opening ACK wakes `room` with the new window.
+    #[test]
+    fn a_zero_window_probe_restamps_activity_and_an_opening_ack_wakes_room() {
+        let window = Arc::new(SendWindow::new(1_000, 0));
+        let sent = Arc::new(AtomicU32::new(1_000));
+        let before = window.last_ack_instant();
+        std::thread::sleep(Duration::from_millis(2));
+        window.acked(1_000, 0, 1_000);
+        assert!(
+            window.last_ack_instant() > before,
+            "a zero-window probe counts as peer activity"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let parked = Arc::clone(&window);
+        let sent_thread = Arc::clone(&sent);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(parked.room(&sent_thread));
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "still parked at a shut window"
+        );
+        window.acked(1_000, 100, 1_000);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("room returns"),
+            Some(100)
+        );
+        handle.join().expect("room thread");
     }
 
     #[test]

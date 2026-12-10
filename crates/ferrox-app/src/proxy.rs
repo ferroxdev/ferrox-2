@@ -1593,7 +1593,7 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
                 crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
                     .map_err(|error| format!("cannot bind {address}: {error}"))?
             } else {
-                UdpSocket::bind(address)
+                crate::sockopt::bind_datagram_inbound_address(None, address)
                     .map_err(|error| format!("cannot bind {address}: {error}"))?
             };
             held.push(Reservation::Udp(socket));
@@ -12185,6 +12185,48 @@ pub(crate) fn resolve_endpoint_watching(
     resolve_name_watching(host, port, false, stop)
 }
 
+/// A client-requested destination: the configured resolver is authoritative, so its private/filtered/no answer stands — never the bootstrap set's public answer substituted (`resolve_endpoint`'s edge semantics). With no resolver installed the bounded system answer is the only one there is.
+pub(crate) fn resolve_client_endpoint_watching(
+    host: &str,
+    port: u16,
+    stop: Option<&AtomicBool>,
+) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    if stopped(stop) {
+        return None;
+    }
+    if let Some(resolver) = crate::dnsapp::installed() {
+        return resolve_on(
+            &DNS_APP_POOL,
+            host,
+            port,
+            budgets::dial(),
+            stop,
+            move |host, port| {
+                resolver
+                    .lookup_client(host)
+                    .map(|(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect()
+                    })
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+        )
+        .and_then(|addrs| addrs.first().copied());
+    }
+    let addrs = resolve_bounded_watching(host, port, budgets::dial(), stop, |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })?;
+    let first = addrs.first().copied();
+    remember_lookup(host, port, &addrs);
+    first
+}
+
 fn resolve_name(host: &str, port: u16, local: bool) -> Option<SocketAddr> {
     resolve_name_watching(host, port, local, None)
 }
@@ -18230,6 +18272,17 @@ pub(crate) fn with_system_fallback(
                 .collect(),
         );
     }
+    // The bootstrap set dials its DoH servers by address, so it answers where a hijacked system resolver points at one private address.
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && let Some((ips, _)) = crate::dnsapp::Resolver::bootstrap_lookup(host)
+    {
+        merge_unique(
+            &mut merged,
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        );
+    }
     // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline.
     if merged.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
         let budget = crate::dnsapp::system_budget(crate::budgets::dial());
@@ -20816,7 +20869,16 @@ fn serve_kcp_bound(
     stop: Option<&Arc<Stop>>,
 ) -> bool {
     let crate::config::KcpCarrier { config, xdns } = carrier;
-    let Some(server) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+    let Some(server) = crate::sockopt::resolve_bind_addrs(address)
+        .ok()
+        .and_then(|mut it| {
+            if it.is_empty() {
+                None
+            } else {
+                Some(it.remove(0))
+            }
+        })
+    else {
         return false;
     };
     let listener = if let Some(icmp) = config.icmp.clone() {
@@ -22614,10 +22676,10 @@ fn inbound_ss_destinations(inbound: &Json, method: &str) -> Vec<(Vec<u8>, Socket
         else {
             continue;
         };
-        let Ok(mut addrs) = format!("{addr}:{port}").to_socket_addrs() else {
+        let Ok(addrs) = crate::sockopt::resolve_bind_addrs(&format!("{addr}:{port}")) else {
             continue;
         };
-        let Some(target) = addrs.next() else {
+        let Some(target) = addrs.first().copied() else {
             continue;
         };
         out.push((psk, target));
@@ -22683,7 +22745,7 @@ fn bind_udp_front(address: &str, tcp: bool, wanted: bool, label: &str) -> UdpFro
     if !wanted {
         return UdpFront::Unasked;
     }
-    match UdpSocket::bind(address) {
+    match crate::sockopt::bind_datagram_inbound_address(None, address) {
         Ok(socket) => UdpFront::Bound(socket),
         Err(error) if !tcp => {
             eprintln!("{label} on {address}: {error}; refused, not served");
@@ -45036,6 +45098,12 @@ pub(crate) trait FrameWrite: Write + Send {
         None
     }
 
+    /// Whether `write_ready` reports a partial take. A sealed record cannot, so its caller offers
+    /// the whole window as slices and lets `offer_slices` park on a full tail.
+    fn ready_is_partial(&self) -> bool {
+        true
+    }
+
     /// Every byte is taken, but a transport with a paced tail may not have put it on the wire yet:
     /// it owns the rest, so a lane never waits on a socket the peer has not drained.
     fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
@@ -45166,6 +45234,10 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             return false;
         }
         out.send().is_ok()
+    }
+
+    fn ready_is_partial(&self) -> bool {
+        false
     }
 
     fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
@@ -91561,7 +91633,7 @@ mod tests {
         let target: std::net::SocketAddr = "192.0.2.1:7".parse().unwrap();
         let source: std::net::SocketAddr = "10.0.0.2:1234".parse().unwrap();
         let last_used = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-        let (uplink, _) = crate::wg_stack::server_udp(
+        let (uplink, _, _) = crate::wg_stack::server_udp(
             ([0x11; 32], source, target),
             target,
             std::time::Instant::now(),

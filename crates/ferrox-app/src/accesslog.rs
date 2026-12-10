@@ -211,13 +211,20 @@ fn terminate_line(writer: &mut Option<Box<dyn Write + Send>>) {
     }
 }
 
-/// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it.
+/// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it. Writes are segmented at line boundaries (≤ `MAX_LINE` each): a SIGKILL mid-flush then tears at most the one line in flight, and a pipe/stdout sink receives each segment as one atomic ≤`PIPE_BUF` write.
 fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -> bool {
     let mut written_any = false;
     if let Some(w) = writer.as_mut() {
         let mut written = 0usize;
         while written < batch.len() {
-            match w.write(&batch.as_bytes()[written..]) {
+            let window_end = (written + MAX_LINE).min(batch.len());
+            let mut seg_end = window_end;
+            if seg_end < batch.len()
+                && let Some(pos) = batch[written..seg_end].rfind('\n')
+            {
+                seg_end = written + pos + 1;
+            }
+            match w.write(&batch.as_bytes()[written..seg_end]) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     written_any = true;
@@ -243,11 +250,34 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
     batch.is_empty()
 }
 
-/// Abandon a retained suffix at a writer switch or stop: terminate the torn line on the old writer instead of splicing the suffix into the next file or record.
-fn abandon_suffix(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
-    if !flush_batch(writer, batch) && !batch.is_empty() {
+/// Abandon a retained suffix at a writer switch or stop. The torn partial line is terminated on the old writer; complete lines behind it are carried (returned) for the next writer instead of being discarded with it. With `carry_back` false (shutdown) the complete remainder is written best-effort to the old writer before returning.
+fn abandon_suffix(
+    writer: &mut Option<Box<dyn Write + Send>>,
+    batch: &mut String,
+    carry_back: bool,
+) -> String {
+    if flush_batch(writer, batch) || batch.is_empty() {
+        batch.clear();
+        return String::new();
+    }
+    let Some(pos) = batch.find('\n') else {
         terminate_line(writer);
         batch.clear();
+        return String::new();
+    };
+    let mut head = batch[..=pos].to_string();
+    if !flush_batch(writer, &mut head) {
+        terminate_line(writer);
+    }
+    let carry = batch[pos + 1..].to_string();
+    batch.clear();
+    if carry_back {
+        carry
+    } else {
+        if let Some(w) = writer.as_mut() {
+            let _ = w.write_all(carry.as_bytes());
+        }
+        String::new()
     }
 }
 
@@ -276,12 +306,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Swap(next, ack)) => {
-                                    abandon_suffix(&mut current, &mut batch);
+                                    batch = abandon_suffix(&mut current, &mut batch, true);
                                     current = next;
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Shutdown) => {
-                                    abandon_suffix(&mut current, &mut batch);
+                                    let _carry = abandon_suffix(&mut current, &mut batch, false);
                                     return;
                                 }
                                 Err(_) => break,
@@ -294,12 +324,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Swap(next, ack)) => {
-                        abandon_suffix(&mut current, &mut batch);
+                        batch = abandon_suffix(&mut current, &mut batch, true);
                         current = next;
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Shutdown) | Err(_) => {
-                        abandon_suffix(&mut current, &mut batch);
+                        let _carry = abandon_suffix(&mut current, &mut batch, false);
                         return;
                     }
                 }
@@ -520,16 +550,27 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
         Some("-") => Ok(Some(Box::new(std::io::stdout()))),
         Some(path) => {
             let mut options = OpenOptions::new();
-            options.create(true).append(true);
+            options.create(true).append(true).read(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.mode(0o600);
             }
-            options
+            let mut file = options
                 .open(path)
-                .map(|file| Some(Box::new(file) as Box<dyn Write + Send>))
-                .map_err(|error| format!("cannot open access log `{path}`: {error}"))
+                .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
+            // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment.
+            if file.metadata().map_or(0, |meta| meta.len()) > 0 {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let torn = file.seek(SeekFrom::End(-1)).is_ok() && {
+                    let mut last = [0u8; 1];
+                    file.read_exact(&mut last).is_ok() && last[0] != b'\n'
+                };
+                if torn {
+                    let _ = file.write_all(b"\n");
+                }
+            }
+            Ok(Some(Box::new(file) as Box<dyn Write + Send>))
         }
         None => Ok(None),
     }
@@ -2021,10 +2062,111 @@ mod tests {
             .expect("the swap completes");
         assert_eq!(
             received.lock().expect("received").clone(),
-            b"abc\n",
-            "the old file ends at a line boundary"
+            b"abcdef\n",
+            "the torn line completes on the old writer instead of being dropped"
         );
         worker.shutdown();
+    }
+
+    /// A retained suffix behind a torn line carries its complete lines to the next writer; only the torn head is terminated on the old one.
+    #[test]
+    fn abandon_suffix_carries_complete_lines_behind_the_torn_head() {
+        struct StubbornWriter {
+            received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            calls: std::sync::atomic::AtomicUsize,
+            failures: usize,
+        }
+        impl std::io::Write for StubbornWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.failures {
+                    return Err(std::io::Error::other("stuck"));
+                }
+                self.received
+                    .lock()
+                    .expect("received")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(StubbornWriter {
+            received: std::sync::Arc::clone(&received),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            failures: 2,
+        }));
+        received.lock().expect("received").extend_from_slice(b"abc");
+        let mut batch = "def\nline2\nline3\n".to_string();
+        let carry = abandon_suffix(&mut writer, &mut batch, true);
+        assert_eq!(carry, "line2\nline3\n");
+        assert_eq!(
+            received.lock().expect("received").clone(),
+            b"abc\n",
+            "the torn head is terminated on the old writer"
+        );
+    }
+
+    /// A torn final line from a killed earlier process is terminated at open, before the first new record.
+    #[test]
+    fn a_torn_tail_from_a_dead_process_is_terminated_at_open() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-torn-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, b"abc").expect("seed a torn tail");
+        install(&access_root(&path)).expect("access log installs");
+        record(
+            Some("192.0.2.10:1234".parse().expect("source")),
+            true,
+            &"198.51.100.7:443",
+            None,
+            "",
+            "",
+        );
+        flush();
+        let text = std::fs::read_to_string(&path).expect("reads back");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("abc\n"), "tail terminated first: {text:?}");
+        assert_eq!(text.lines().count(), 2, "fragment line plus the new record");
+    }
+
+    /// Segmented flushes never write more than `MAX_LINE` at once and always end at a line boundary.
+    #[test]
+    fn flush_batch_segments_at_line_boundaries() {
+        struct BytesWriter(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+        impl std::io::Write for BytesWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("writes").push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let segments = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> =
+            Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
+        let mut batch = String::new();
+        let line = format!("{}\n", "y".repeat(511));
+        for _ in 0..20 {
+            batch.push_str(&line);
+        }
+        assert!(flush_batch(&mut writer, &mut batch));
+        let recorded = segments.lock().expect("segments");
+        assert!(recorded.len() > 1, "many lines flush in several segments");
+        for write in recorded.iter() {
+            assert!(write.len() <= MAX_LINE, "segment bounded: {}", write.len());
+            assert_eq!(
+                write.last(),
+                Some(&b'\n'),
+                "segment ends at a line boundary"
+            );
+        }
     }
 
     /// A Vec shared behind a mutex, as a Write sink double.
