@@ -678,6 +678,66 @@ struct Writer {
     scratch: Vec<u8>,
 }
 
+/// A record's fixed five-byte header and tag bytes, of which `tag_len` are used.
+struct RecordFraming {
+    header: [u8; 5],
+    tag: [u8; V2_TAG],
+    tag_len: usize,
+}
+
+/// Frame one record's header and tag, advancing its HMAC; `None` for v1, which frames nothing.
+fn encode_record(
+    version: Version,
+    write: &mut Option<Hmac>,
+    v2_sum: &mut Option<[u8; V2_TAG]>,
+    body: &[u8],
+) -> io::Result<Option<RecordFraming>> {
+    match version {
+        Version::V1 => Ok(None),
+        Version::V2 => {
+            let prefix = v2_sum.take();
+            let mut tagbuf = [0u8; V2_TAG];
+            let tag_len = prefix.map_or(0, |sum| {
+                tagbuf.copy_from_slice(&sum);
+                V2_TAG
+            });
+            let mut header = [23, 3, 3, 0, 0];
+            header[3..].copy_from_slice(
+                &u16::try_from(tag_len + body.len())
+                    .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
+                    .to_be_bytes(),
+            );
+            Ok(Some(RecordFraming {
+                header,
+                tag: tagbuf,
+                tag_len,
+            }))
+        }
+        Version::V3 => {
+            let mut hash = write
+                .take()
+                .ok_or_else(|| io::Error::other("shadowtls v3: no write key"))?;
+            hash.update(body);
+            let sum = tag(&hash);
+            hash.update(&sum[..TAG]);
+            *write = Some(hash);
+            let mut tagbuf = [0u8; V2_TAG];
+            tagbuf[..TAG].copy_from_slice(&sum[..TAG]);
+            let mut header = [23, 3, 3, 0, 0];
+            header[3..].copy_from_slice(
+                &u16::try_from(TAG + body.len())
+                    .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
+                    .to_be_bytes(),
+            );
+            Ok(Some(RecordFraming {
+                header,
+                tag: tagbuf,
+                tag_len: TAG,
+            }))
+        }
+    }
+}
+
 impl Writer {
     fn write_parts(&mut self, header: [u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
         if self.io.has_mask() {
@@ -697,38 +757,11 @@ impl Writer {
     }
 
     fn write_record(&mut self, chunks: &[u8]) -> io::Result<()> {
-        match self.version {
-            Version::V1 => self.io.write_all(chunks),
-            Version::V2 => {
-                let prefix = self.v2_sum.take();
-                let body_len = chunks.len() + prefix.map_or(0, |_| V2_TAG);
-                let mut header = [23, 3, 3, 0, 0];
-                header[3..].copy_from_slice(
-                    &u16::try_from(body_len)
-                        .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
-                        .to_be_bytes(),
-                );
-                let prefix = prefix.as_ref().map_or(&[][..], |sum| &sum[..]);
-                self.write_parts(header, prefix, chunks)
+        match encode_record(self.version, &mut self.write, &mut self.v2_sum, chunks)? {
+            Some(framing) => {
+                self.write_parts(framing.header, &framing.tag[..framing.tag_len], chunks)
             }
-            Version::V3 => {
-                let mut hash = self
-                    .write
-                    .take()
-                    .ok_or_else(|| io::Error::other("shadowtls v3: no write key"))?;
-                hash.update(chunks);
-                let sum = tag(&hash);
-                hash.update(&sum[..TAG]);
-                self.write = Some(hash);
-                let body_len = TAG + chunks.len();
-                let mut header = [23, 3, 3, 0, 0];
-                header[3..].copy_from_slice(
-                    &u16::try_from(body_len)
-                        .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
-                        .to_be_bytes(),
-                );
-                self.write_parts(header, &sum[..TAG], chunks)
-            }
+            None => self.io.write_all(chunks),
         }
     }
 }
