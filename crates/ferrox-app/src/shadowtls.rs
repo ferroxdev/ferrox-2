@@ -1004,7 +1004,7 @@ impl Decoder {
     }
 }
 
-/// A ShadowTLS server's inner codec as two directions on the shared lanes: its decoder and its encoder each own a socket handle, so a download write never holds the upload read.
+/// A `ShadowTLS` server's inner codec as two directions on the shared lanes: its decoder and its encoder each own a socket handle, so a download write never holds the upload read.
 struct ShadowLaneCodec {
     read_io: Connection,
     write_io: Connection,

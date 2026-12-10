@@ -17603,7 +17603,7 @@ fn relay_lanes_handoff<
     flow
 }
 
-/// Relay a ShadowTLS server's inner codec against its detour socket on the shared lanes, so one direction parks instead of blocking the flow's thread.
+/// Relay a `ShadowTLS` server's inner codec against its detour socket on the shared lanes, so one direction parks instead of blocking the flow's thread.
 pub(crate) fn relay_lane_codec<C>(codec: C, peer: Connection)
 where
     C: Read + LaneWrite + Duplicate + HalfShut + Send + 'static,
