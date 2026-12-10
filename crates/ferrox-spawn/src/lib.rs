@@ -389,7 +389,7 @@ pub(crate) mod android {
                     libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
                 )
             };
-            if peeked == 0 && info.si_signo == libc::SIGCHLD && info.si_pid == pid {
+            if peeked == 0 && info.si_signo == libc::SIGCHLD && info.si_pid() == pid {
                 loop {
                     let read = unsafe {
                         libc::read(
