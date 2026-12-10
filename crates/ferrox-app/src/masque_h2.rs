@@ -3605,7 +3605,7 @@ mod tests {
         for _ in 0..QUEUED_CAP {
             client.capsule(&[0, 2, 0, 42]);
         }
-        let (to_stack, _) = mpsc::sync_channel(QUEUE);
+        let (to_stack, _) = mpsc::sync_channel(QUEUED_CAP);
         let routes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         client.run(&receiver, &to_stack, &routes, None, &AtomicBool::new(true));
         assert!(
@@ -3656,7 +3656,7 @@ mod tests {
         sender.send(vec![43]).expect("a packet");
         let mut client = bare_client();
         client.wire.stream = Box::new(std::io::Cursor::new(Vec::<u8>::new().into_boxed_slice()));
-        let (to_stack, _) = mpsc::sync_channel(QUEUE);
+        let (to_stack, _) = mpsc::sync_channel(QUEUED_CAP);
         let routes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         client.run(&receiver, &to_stack, &routes, None, &AtomicBool::new(true));
         assert!(client.wire.closed);
@@ -3679,7 +3679,7 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(masque::QUEUE);
         drop(sender);
-        let (to_stack, _) = mpsc::sync_channel(QUEUE);
+        let (to_stack, _) = mpsc::sync_channel(QUEUED_CAP);
         let routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
         client.run(
             &receiver,
@@ -3747,11 +3747,11 @@ mod tests {
         let packet = udp_packet(53);
         let mut capsule = Vec::new();
         datagram(&packet, &mut capsule);
-        let (lane, received) = std::sync::mpsc::sync_channel(QUEUE);
+        let (lane, received) = std::sync::mpsc::sync_channel(QUEUED_CAP);
         let mut table = std::collections::HashMap::new();
         table.insert(53, lane);
         let routes = Arc::new(std::sync::Mutex::new(table));
-        let (to_stack, _stack_rx) = std::sync::mpsc::sync_channel(QUEUE);
+        let (to_stack, _stack_rx) = std::sync::mpsc::sync_channel(QUEUED_CAP);
         let mut client = bare_client();
         client.routes = Some(routes);
         client.to_stack = Some(to_stack);
