@@ -5227,6 +5227,8 @@ mod tests {
     #[test]
     fn an_rst_at_the_seen_end_closes_but_an_in_window_rst_only_challenges() {
         let (a, b) = unix_socketpair().unwrap();
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+        let b = std::os::unix::net::UnixStream::from_raw_fd(b.into_raw_fd());
         b.set_read_timeout(Some(Duration::from_millis(500))).ok();
         let device = Device::from_handle(a, DEFAULT_MTU);
         let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
@@ -5256,7 +5258,10 @@ mod tests {
             "an in-window RST does not close the flow"
         );
         let mut buf = [0u8; 2048];
-        let (n, _) = b.recv_from(&mut buf).expect("challenge ACK arrives");
+        let n = {
+            use std::io::Read as _;
+            (&b).read(&mut buf).expect("challenge ACK arrives")
+        };
         let (_ip, body) = ip_head(&buf[..n]).expect("ip packet");
         let (tcp, _) = tcp_head(body).expect("tcp packet");
         assert_eq!(tcp.flags & FLAG_ACK, FLAG_ACK, "a challenge ACK is emitted");
