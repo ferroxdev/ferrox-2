@@ -843,6 +843,8 @@ carrier-psiphon  psiphon_meek::math_order9_cost::the_rebuild_seeks_to_the_same_p
 carrier-psiphon  psiphon_meek::math_order9_cost::the_rebuild_seeks_to_the_same_position  ferrox_app::psiphon_meek::math_order9_cost::restore_old_probe
 snell  snell::math_order9_cost::the_swapped_runs_match_the_byte_walk  ferrox_app::snell::math_order9_cost::interleave_new_probe
 snell  snell::math_order9_cost::the_swapped_runs_match_the_byte_walk  ferrox_app::snell::math_order9_cost::interleave_old_probe
+snell  snell::math_order9_cost::the_swapped_runs_match_the_byte_walk  ferrox_app::snell::math_order9_cost::alternating_new_probe
+snell  snell::math_order9_cost::the_swapped_runs_match_the_byte_walk  ferrox_app::snell::math_order9_cost::alternating_old_probe
 snell  snell::math_order9_request_cost::the_connect_bytes_match_without_the_host_string  ferrox_app::snell::math_order9_request_cost::request_new_probe
 snell  snell::math_order9_request_cost::the_connect_bytes_match_without_the_host_string  ferrox_app::snell::math_order9_request_cost::request_old_probe
 carrier-psiphon  psiphon_cdn::math_order9_cost::the_decimal_octets_match_the_display  ferrox_app::psiphon_cdn::math_order9_cost::address_new_probe
