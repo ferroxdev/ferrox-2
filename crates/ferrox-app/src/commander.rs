@@ -7,7 +7,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -367,9 +366,9 @@ impl Api {
                     .map_err(|error| format!("cannot resolve {address}: {error}"))?,
             ]
         } else {
-            address
-                .to_socket_addrs()
+            crate::sockopt::resolve_bind_addrs(&address)
                 .map_err(|error| format!("cannot resolve {address}: {error}"))?
+                .into_iter()
                 .map(crate::conn::Target::Ip)
                 .collect()
         };

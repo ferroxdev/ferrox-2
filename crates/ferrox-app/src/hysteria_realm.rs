@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 trait Io: Read + Write + Send {}
 impl<T: Read + Write + Send> Io for T {}
 type DynStream = Box<dyn Io>;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use ferrox_core::realm::{self, Config, Family, Metadata, PacketType};
@@ -242,19 +242,11 @@ impl Client {
         read_timeout: Option<Duration>,
         on_connect: impl FnOnce(TcpStream) -> bool,
     ) -> Option<(DynStream, TcpStream)> {
-        let candidates = crate::proxy::resolve_bounded(
-            self.host.as_str(),
-            self.port,
-            crate::budgets::dial(),
-            |host, port| {
-                (host, port)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect)
-            },
-        )?;
+        let candidates =
+            crate::proxy::resolve_name_all_watching(&self.host, self.port, false, None)?;
         let mut stream = None;
-        for address in candidates {
-            if let Ok(connected) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        for address in candidates.iter() {
+            if let Ok(connected) = TcpStream::connect_timeout(address, Duration::from_secs(5)) {
                 stream = Some(connected);
                 break;
             }
@@ -881,16 +873,9 @@ pub(crate) fn stun_discover(
     let mut targets: Vec<SocketAddr> = Vec::with_capacity(servers.len());
     for server in servers {
         let (host, port) = split_server(server);
-        let Some(resolved) = crate::proxy::resolve_bounded(
-            host.as_str(),
-            port,
-            crate::budgets::dial(),
-            |host, port| {
-                (host, port)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect)
-            },
-        ) else {
+        let Some(resolved) =
+            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.to_vec())
+        else {
             continue;
         };
         let Some(target) = resolved
@@ -1069,16 +1054,9 @@ pub(crate) fn stun_discover_via_state(
     let mut results: Vec<SocketAddr> = Vec::new();
     for server in servers {
         let (host, port) = split_server(server);
-        let Some(resolved) = crate::proxy::resolve_bounded(
-            host.as_str(),
-            port,
-            crate::budgets::dial(),
-            |host, port| {
-                (host, port)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect)
-            },
-        ) else {
+        let Some(resolved) =
+            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.to_vec())
+        else {
             continue;
         };
         let Some(target) = resolved

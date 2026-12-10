@@ -1,7 +1,7 @@
 use bytes::BufMut as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -897,7 +897,8 @@ impl Pacer {
         self.tokens = (self.tokens + elapsed * self.rate).min(262_144.0);
     }
 
-    /// How long a read of `n` bytes must wait for tokens; peeking deducts nothing, so a retry after waiting charges once. `Some` is the deficit.
+    /// How long a read of `n` bytes must wait for tokens; peeking deducts nothing, so a retry after waiting charges once. `Some` is the deficit. Test-only since reads reserve atomically.
+    #[cfg(test)]
     #[allow(clippy::cast_precision_loss)]
     fn wait_for(&mut self, now: Instant, n: usize) -> Option<Duration> {
         self.refill(now);
@@ -908,7 +909,8 @@ impl Pacer {
             .then(|| Duration::from_secs_f64((n as f64 - self.tokens) / self.rate))
     }
 
-    /// Deduct the bytes a completed read actually delivered.
+    /// Deduct the bytes a completed read actually delivered. Test-only since reads reserve atomically.
+    #[cfg(test)]
     #[allow(clippy::cast_precision_loss)]
     fn commit(&mut self, n: usize) {
         self.tokens -= n as f64;
@@ -916,7 +918,7 @@ impl Pacer {
 
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
-    fn refund(&mut self, n: usize) {
+    pub(crate) fn refund(&mut self, n: usize) {
         self.tokens = (self.tokens + n as f64).min(262_144.0);
     }
 
@@ -926,7 +928,7 @@ impl Pacer {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn try_reserve_partial(&mut self, n: usize) -> usize {
+    pub(crate) fn try_reserve_partial(&mut self, n: usize) -> usize {
         self.refill(Instant::now());
         if self.rate <= 0.0 {
             return n;
@@ -1128,13 +1130,26 @@ impl Flow {
         Ok(())
     }
 
-    /// Charge the bucket for the bytes this turn delivered; the wait that gated them peeked without deducting.
-    fn commit_paced(&self, n: usize) {
-        if let Some(pacer) = &self.pacer {
+    /// Reserve up to `want` paced bytes atomically (0 when the bucket is empty): concurrent flows cannot peek-spend the same tokens.
+    fn reserve_paced(&self, want: usize) -> usize {
+        match &self.pacer {
+            Some(pacer) => pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_reserve_partial(want),
+            None => want,
+        }
+    }
+
+    /// Return an unused reservation.
+    fn refund_paced(&self, n: usize) {
+        if n > 0
+            && let Some(pacer) = &self.pacer
+        {
             pacer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .commit(n);
+                .refund(n);
         }
     }
 
@@ -1146,24 +1161,16 @@ impl Flow {
         if buf.is_empty() {
             return Ok(Some(0));
         }
-        if let Some(pacer) = &self.pacer {
-            let deficit = {
-                let mut bucket = pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bucket.wait_for(Instant::now(), buf.len())
-            };
-            if let Some(deficit) = deficit {
-                std::thread::sleep(deficit.min(STREAM_POLL));
-                return Ok(None);
-            }
-        }
         self.drain_reply()?;
         if self.at < self.backlog.len() {
-            let n = (self.backlog.len() - self.at).min(buf.len());
+            let avail = (self.backlog.len() - self.at).min(buf.len());
+            let n = self.reserve_paced(avail);
+            if n == 0 {
+                std::thread::sleep(STREAM_POLL.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
             buf[..n].copy_from_slice(&self.backlog[self.at..self.at + n]);
             self.at += n;
-            self.commit_paced(n);
             self.meter.read(n);
             return Ok(Some(n));
         }
@@ -1172,25 +1179,38 @@ impl Flow {
         }
         loop {
             let before = self.wake.as_ref().map_or(0, |wake| wake.seen());
+            let cap = self.reserve_paced(buf.len());
+            if cap == 0 {
+                std::thread::sleep(STREAM_POLL.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
             let read = {
                 let Ok(mut conn) = self.session.shared.lock() else {
+                    self.refund_paced(cap);
                     return Err(broken());
                 };
                 if conn.is_closed() {
+                    self.refund_paced(cap);
                     return Ok(Some(0));
                 }
-                match conn.stream_recv(self.stream, buf) {
+                match conn.stream_recv(self.stream, &mut buf[..cap]) {
                     Ok((n, fin)) => {
                         self.peer_fin |= fin;
                         crate::quic::flush_egress(&mut conn, &self.session.sock);
+                        self.refund_paced(cap - n);
                         Some(n)
                     }
-                    Err(quiche::Error::Done) => None,
-                    Err(_) => return Err(broken()),
+                    Err(quiche::Error::Done) => {
+                        self.refund_paced(cap);
+                        None
+                    }
+                    Err(_) => {
+                        self.refund_paced(cap);
+                        return Err(broken());
+                    }
                 }
             };
             if let Some(n) = read {
-                self.commit_paced(n);
                 self.meter.read(n);
                 if n == 0 && self.peer_fin {
                     return Ok(Some(0));
@@ -3010,24 +3030,25 @@ pub(crate) fn pace_datagram(session: &Session, n: usize, stop: &AtomicBool) -> b
 
 /// Pace one completed datagram against an explicit bucket (a server pacing one client's downlink at the rate that client advertised).
 pub(crate) fn pace_with(pacer: &Arc<Mutex<Pacer>>, n: usize, stop: &AtomicBool) -> bool {
-    loop {
+    // Charge in partial reservations: a datagram larger than one burst still completes (the old whole-buffer peek could never be satisfied), and concurrent chargers cannot peek-spend the same tokens.
+    let mut remaining = n;
+    while remaining > 0 {
         if stop.load(Ordering::Relaxed) {
             return false;
         }
-        let deficit = {
+        let taken = {
             let mut bucket = pacer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match bucket.wait_for(Instant::now(), n) {
-                None => {
-                    bucket.commit(n);
-                    return true;
-                }
-                Some(deficit) => deficit,
-            }
+            bucket.try_reserve_partial(remaining)
         };
-        std::thread::sleep(deficit.min(Duration::from_millis(5)));
+        if taken > 0 {
+            remaining -= taken;
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    true
 }
 
 /// Drive the connection and hand every whole datagram of the flow being relayed back to the relay socket, re-wrapped in the socks5 UDP frame the client sent its first packet in. The drive stays `drive_once`'s, shared with the TCP pump, so writer and reader take the connection lock in the same one-turn shape and neither holds it across a socket wait; the `UDP_POLL` bound is how long a stop flag outlives the reader, since a UDP socket has no shutdown to wake a blocked read.
@@ -3049,14 +3070,15 @@ fn client_reader(
             let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
                 continue;
             };
+            // Charge per fragment at decode: incomplete-fragment floods are paced too, not only completed messages.
+            if !pace_datagram(session, message.payload.len(), stop) {
+                continue;
+            }
             let Some((destination, src, payload)) =
                 take_reply(lane, &message, &mut assembled, || {})
             else {
                 continue;
             };
-            if !pace_datagram(session, payload.len(), stop) {
-                continue;
-            }
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
             if crate::proxy::send_to_two(relay, front, tail, src).is_ok()
@@ -3096,6 +3118,7 @@ fn asked_of(address: &str) -> Option<crate::proxy::Destination> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn relay_datagrams(
     inbound: &mut Inbound,
     sock: &Arc<crate::quic::Datagram>,
@@ -3113,6 +3136,24 @@ fn relay_datagrams(
         let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
             continue;
         };
+        // Charge the negotiated peer rate per fragment without sleeping under the connection lock: an unaffordable fragment is shed whole (UDP semantics; the sender retries), a partly affordable one is refunded.
+        if let Some(pacer) = &inbound.peer_pacer {
+            let taken = {
+                let mut bucket = pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                bucket.try_reserve_partial(message.payload.len())
+            };
+            if taken < message.payload.len() {
+                if taken > 0 {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(taken);
+                }
+                continue;
+            }
+        }
         let session = message.session;
         let stopped = inbound
             .udp
@@ -3759,17 +3800,13 @@ pub(crate) fn prepare(
     quic: Option<&hysteria::QuicParams>,
     v6_only: bool,
 ) -> Option<Prepared> {
-    let bound = address
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())?;
     let sock = if v6_only {
         crate::quic::bind_datagram_v6_only(address)
     } else {
         crate::quic::bind_datagram(address)
     }
     .ok()?;
-    let local = sock.local_addr().unwrap_or(bound);
+    let local = sock.local_addr().ok()?;
     let template = server_config(identity, cc, quic)?;
     let sock = match hysteria::Salamander::new(obfs_password) {
         Some(obfs) => crate::quic::Datagram::obfuscated(sock, obfs),

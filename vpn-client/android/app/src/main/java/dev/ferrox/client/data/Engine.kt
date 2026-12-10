@@ -279,10 +279,15 @@ class Engine(
 
     private fun startNativeLogPump(ready: AtomicBoolean, failed: AtomicBoolean, pid: Int) {
         val fd = runCatching { nativeTakeLogFd(pid) }.getOrDefault(-1)
-        if (fd < 0) return
+        if (fd < 0) {
+            // No log pump will ever drain this engine: its pipe fills and wedges it (and the TUN-ready line never arrives). Stop it like a pump-start failure instead of leaking a live, unreadable child.
+            runCatching { nativeStop(pid) }
+            return
+        }
         val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: run {
             // The fd was already taken from the native slot; leaving it open leaks it for the process life.
             runCatching { nativeCloseFd(fd) }
+            runCatching { nativeStop(pid) }
             return
         }
         val thread = Thread {

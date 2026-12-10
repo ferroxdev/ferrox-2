@@ -133,7 +133,7 @@ fn bind(listen: &str) -> Result<TcpListener, String> {
     } else {
         listen.to_owned()
     };
-    TcpListener::bind(&address)
+    crate::sockopt::bind_tcp_address(&address, false, false)
         .map_err(|error| format!("cannot listen for metrics on `{listen}`: {error}"))
 }
 

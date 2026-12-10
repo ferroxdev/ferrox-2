@@ -362,7 +362,7 @@ impl<S: Read + Write + RelayPoll> Session<S> {
                 read_exact_within(&mut self.stream, &mut body[..name_len + 2], self.until)?;
                 let name = std::str::from_utf8(&body[..name_len]).ok()?;
                 let port = u16::from_be_bytes([body[name_len], body[name_len + 1]]);
-                crate::proxy::resolve_endpoint(name, port)
+                crate::proxy::resolve_client_endpoint_watching(name, port, None)
             }
             _ => None,
         }

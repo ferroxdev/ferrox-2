@@ -207,7 +207,7 @@ pub(crate) mod android {
             .map(|pair| pair.split('=').next().unwrap_or(pair.as_str()))
             .collect();
         let mut merged: Vec<CString> = Vec::new();
-        // Copy each string the moment its pointer is read: a concurrent setenv racing this walk is POSIX UB regardless, and copying in the same step keeps the window at one read+copy instead of a full pointer-array linger.
+        // One read per string: copy the bytes the moment the pointer is read and derive the name from the copy, so name and value can never be torn from different generations. The host process must not `setenv` concurrently with a spawn (POSIX makes `environ` itself racy then); nothing in the app sets env vars after startup.
         unsafe {
             let mut index = 0;
             loop {
@@ -215,14 +215,17 @@ pub(crate) mod android {
                 if ptr.is_null() {
                     break;
                 }
-                let existing = std::ffi::CStr::from_ptr(ptr);
-                let owned = existing.to_string_lossy();
-                let name = owned.split('=').next().unwrap_or("");
+                let owned_bytes = std::ffi::CStr::from_ptr(ptr).to_bytes().to_vec();
+                let eq = owned_bytes
+                    .iter()
+                    .position(|byte| *byte == b'=')
+                    .unwrap_or(owned_bytes.len());
+                let name = std::str::from_utf8(&owned_bytes[..eq]).unwrap_or("");
                 if (drop_tun && name == "FERROX_TUN_FD") || keys.contains(&name) {
                     index += 1;
                     continue;
                 }
-                if let Ok(value) = CString::new(existing.to_bytes()) {
+                if let Ok(value) = CString::new(owned_bytes) {
                     merged.push(value);
                 }
                 index += 1;
@@ -347,6 +350,11 @@ pub(crate) mod android {
         let mut exec_failed = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         while got < verdict.len() {
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                exec_failed = true;
+                break;
+            }
             let mut pfd = libc::pollfd {
                 fd: err_read,
                 events: libc::POLLIN,
@@ -474,6 +482,19 @@ pub(crate) mod android {
         }
     }
 
+    /// Drop log fds whose pid no longer exists (never taken by a pump): the engine's pipe would otherwise stay open here forever.
+    fn sweep_log_fds() {
+        let mut map = log_fds();
+        map.retain(|pid, fd| {
+            let alive = unsafe { libc::kill(*pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                unsafe { libc::close(*fd) };
+            }
+            alive
+        });
+    }
+
     fn log_fds() -> std::sync::MutexGuard<'static, std::collections::HashMap<i32, i32>> {
         LOG_FDS
             .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -494,13 +515,25 @@ pub(crate) mod android {
         let Ok(env_pairs) = strings(&mut env, &env_pairs) else {
             return -1;
         };
+        sweep_log_fds();
         match spawn(&argv, &env_pairs, tun_fd, true) {
             Ok((pid, read_fd)) => {
-                let displaced = log_fds().insert(pid, read_fd);
-                if let Some(old) = displaced {
-                    unsafe { libc::close(old) };
+                // The child already exec'd: a panic here must not fall through to the entry wrapper's bare -1 with the child left running (Kotlin would launch a second engine beside it).
+                let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let displaced = log_fds().insert(pid, read_fd);
+                    if let Some(old) = displaced {
+                        unsafe { libc::close(old) };
+                    }
+                    pid
+                }));
+                match guarded {
+                    Ok(pid) => pid,
+                    Err(_) => {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                        let _ = wait_pid(pid, true);
+                        -1
+                    }
                 }
-                pid
             }
             Err(_) => -1,
         }
@@ -561,45 +594,67 @@ pub(crate) mod android {
         let Ok((pid, read_fd)) = spawn(&argv, &env_pairs, -1, true) else {
             return std::ptr::null_mut();
         };
-        let (mut collected, overflowed, timed_out) = if read_fd >= 0 {
-            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-            read_capped(&mut file, pid, deadline)
-        } else {
-            (Vec::new(), false, false)
-        };
-        let (waited, status) = if overflowed || timed_out {
-            wait_status(pid)
-        } else {
-            wait_status_deadline(pid, deadline)
-        };
-        if timed_out {
-            collected.clear();
-        }
-        let text = if overflowed {
-            "output exceeded 1 MiB".to_owned()
-        } else if timed_out {
-            "command timed out".to_owned()
-        } else {
-            String::from_utf8_lossy(&collected).into_owned()
-        };
-        let success = !overflowed
-            && !timed_out
-            && waited == pid
-            && libc::WIFEXITED(status)
-            && libc::WEXITSTATUS(status) == 0;
-        if success {
-            match env.new_string(&text) {
-                Ok(value) => value.into_raw(),
-                // An encode failure is not a spawn failure: throw so the caller never re-runs a command that already ran.
-                Err(_) => {
-                    let _ =
-                        env.throw_new("java/lang/Exception", "command result could not be encoded");
-                    std::ptr::null_mut()
-                }
+        // From here the command has started: a panic must throw (never the bare-null fallback signal, which would re-run it) after killing and reaping the child.
+        let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut collected, overflowed, timed_out) = if read_fd >= 0 {
+                let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+                read_capped(&mut file, pid, deadline)
+            } else {
+                (Vec::new(), false, false)
+            };
+            let (waited, status) = if overflowed || timed_out {
+                wait_status(pid)
+            } else {
+                wait_status_deadline(pid, deadline)
+            };
+            if timed_out {
+                collected.clear();
             }
-        } else {
-            let _ = env.throw_new("java/lang/Exception", &text);
-            std::ptr::null_mut()
+            let text = if overflowed {
+                "output exceeded 1 MiB".to_owned()
+            } else if timed_out {
+                "command timed out".to_owned()
+            } else {
+                String::from_utf8_lossy(&collected).into_owned()
+            };
+            let success = !overflowed
+                && !timed_out
+                && waited == pid
+                && libc::WIFEXITED(status)
+                && libc::WEXITSTATUS(status) == 0;
+            if success {
+                match env.new_string(&text) {
+                    Ok(value) => value.into_raw(),
+                    // An encode failure is not a spawn failure: throw so the caller never re-runs a command that already ran.
+                    Err(_) => {
+                        let _ = env.throw_new(
+                            "java/lang/Exception",
+                            "command result could not be encoded",
+                        );
+                        std::ptr::null_mut()
+                    }
+                }
+            } else {
+                let message = if libc::WIFEXITED(status) {
+                    format!("{text} (exit {})", libc::WEXITSTATUS(status))
+                } else {
+                    text
+                };
+                let _ = env.throw_new("java/lang/Exception", &message);
+                std::ptr::null_mut()
+            }
+        }));
+        match guarded {
+            Ok(value) => value,
+            Err(_) => {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                let _ = wait_pid(pid, true);
+                let _ = env.throw_new(
+                    "java/lang/Exception",
+                    "command aborted after start; not retried",
+                );
+                std::ptr::null_mut()
+            }
         }
     }
 
