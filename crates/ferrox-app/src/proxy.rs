@@ -18230,6 +18230,17 @@ pub(crate) fn with_system_fallback(
                 .collect(),
         );
     }
+    // The bootstrap set dials its DoH servers by address, so it answers where a hijacked system resolver points at one private address.
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && let Some((ips, _)) = crate::dnsapp::Resolver::bootstrap_lookup(host)
+    {
+        merge_unique(
+            &mut merged,
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        );
+    }
     // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline.
     if merged.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
         let budget = crate::dnsapp::system_budget(crate::budgets::dial());

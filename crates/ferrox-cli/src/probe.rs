@@ -68,9 +68,12 @@ fn curl(args: &[String], timeout: u64) -> String {
 }
 
 const TRACE_HOST: &str = "www.cloudflare.com";
-/// Literal anycast fallbacks for the trace dial, tried after the resolver address: one filtered address must not read as a blocked trace — curl still verifies the `www.cloudflare.com` certificate against whichever literal connected.
+/// Literal anycast fallbacks for the trace dial, tried after the name the front
+/// resolves: one filtered name must not read as a blocked trace — curl still
+/// verifies the `www.cloudflare.com` certificate against whichever literal
+/// connected.
 const TRACE_IPS: [&str; 2] = ["104.16.132.229", "104.16.133.229"];
-const TRACE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
+const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
 fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
     let mut args = vec!["-s".to_owned()];
@@ -295,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trace_dials_the_resolver_without_a_lookup() {
+    fn a_trace_lets_the_front_resolve_the_name() {
         let command = curl_command(
             std::path::Path::new("curl"),
             &["--socks5-hostname".to_owned(), TRACE_URL.to_owned()],
@@ -305,6 +308,6 @@ mod tests {
         assert!(args.contains(&OsStr::new("--socks5-hostname")));
         assert!(args.contains(&OsStr::new(TRACE_URL)));
         assert!(!args.contains(&OsStr::new("--connect-to")));
-        assert!(TRACE_URL.contains("1.1.1.1"));
+        assert!(TRACE_URL.contains("www.cloudflare.com"));
     }
 }

@@ -29,8 +29,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 2000;
-/// Literal Cloudflare edges for the trace dial, tried in order (TLS on 443): a hijacked resolver cannot fake the probe, and one filtered literal does not read as a dead lane.
-const TRACE_IPS: [[u8; 4]; 3] = [[1, 1, 1, 1], [104, 16, 132, 229], [104, 16, 133, 229]];
+/// Trace targets in order: the name lets the front resolve and present a
+/// certificate edge SNI, and the literals keep one filtered address from
+/// reading as a dead lane. TLS on 443 throughout.
+#[derive(Clone, Copy)]
+enum TraceTarget {
+    Domain(&'static str),
+    Ip([u8; 4], &'static str),
+}
+
+impl TraceTarget {
+    fn host(self) -> &'static str {
+        match self {
+            Self::Domain(host) | Self::Ip(_, host) => host,
+        }
+    }
+}
+
+const TRACE_TARGETS: [TraceTarget; 4] = [
+    TraceTarget::Domain("www.cloudflare.com"),
+    TraceTarget::Ip([104, 16, 132, 229], "www.cloudflare.com"),
+    TraceTarget::Ip([104, 16, 133, 229], "www.cloudflare.com"),
+    TraceTarget::Ip([1, 1, 1, 1], "1.1.1.1"),
+];
 const TICK: Duration = Duration::from_millis(500);
 const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
@@ -1671,8 +1692,8 @@ fn fetch_exit(
 ) -> Result<(String, String, bool, u32), String> {
     let started = Instant::now();
     let mut last_error = None;
-    for trace_ip in TRACE_IPS {
-        match fetch_exit_at(port, credentials, trace_ip, started) {
+    for target in TRACE_TARGETS {
+        match fetch_exit_at(port, credentials, target, started) {
             Ok(found) => return Ok(found),
             Err(error) => last_error = Some(error),
         }
@@ -1683,7 +1704,7 @@ fn fetch_exit(
 fn fetch_exit_at(
     port: u16,
     credentials: Option<&(String, String)>,
-    trace_ip: [u8; 4],
+    target: TraceTarget,
     started: Instant,
 ) -> Result<(String, String, bool, u32), String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
@@ -1730,13 +1751,19 @@ fn fetch_exit_at(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let trace_host = if trace_ip == [1, 1, 1, 1] {
-        "1.1.1.1"
-    } else {
-        "www.cloudflare.com"
-    };
-    let mut request = vec![5u8, 1, 0, 1];
-    request.extend_from_slice(&trace_ip);
+    let trace_host = target.host();
+    let mut request = vec![5u8, 1, 0];
+    match target {
+        TraceTarget::Domain(name) => {
+            request.push(3);
+            request.push(u8::try_from(name.len()).map_err(|_| "the trace host is too long")?);
+            request.extend_from_slice(name.as_bytes());
+        }
+        TraceTarget::Ip(ip, _) => {
+            request.push(1);
+            request.extend_from_slice(&ip);
+        }
+    }
     request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)
