@@ -23549,6 +23549,7 @@ fn tun_dns_hijack(
 }
 
 /// Parse and validate the TUN spec without opening the device.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
