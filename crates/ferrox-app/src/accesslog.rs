@@ -492,10 +492,10 @@ pub(crate) fn restart() -> Result<(), String> {
         }
     };
     match outcome {
-        RestartRestartOutcome::Swap(ack_rx) => {
+        RestartOutcome::Swap(ack_rx) => {
             let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
-        RestartRestartOutcome::Fallback(next) => {
+        RestartOutcome::Fallback(next) => {
             let old = {
                 let _installing = INSTALL_LOCK
                     .lock()

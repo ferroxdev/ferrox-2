@@ -914,8 +914,6 @@ impl Pacer {
         self.tokens -= n as f64;
     }
 
-    /// Reserve `n` bytes atomically under the lock: concurrent writers cannot all peek the same tokens and drive the bucket negative. `false` means wait and retry.
-    #[allow(clippy::cast_precision_loss)]
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
     fn refund(&mut self, n: usize) {
