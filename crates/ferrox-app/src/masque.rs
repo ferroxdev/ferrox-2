@@ -829,7 +829,7 @@ impl MasqueOut {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let tunnel = Arc::clone(self);
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(QUEUE);
         let port = local.port();
         std::thread::spawn(move || {
             let mut reported = false;
@@ -915,7 +915,7 @@ impl MasqueOut {
         drop(probe);
         let (uplink, uplink_rx) = mpsc::sync_channel(UPLINK_DEPTH);
         let (downlink_tx, downlink) = mpsc::sync_channel(DOWNLINK_DEPTH);
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(QUEUE);
         let tunnel = Arc::clone(self);
         std::thread::spawn(move || {
             lane_bridge(
@@ -1210,7 +1210,7 @@ fn assemble(
     });
     let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
-    let (flows, flow_rx) = mpsc::channel();
+    let (flows, flow_rx) = mpsc::sync_channel(QUEUE);
     let routes: UdpRoutes = Arc::default();
     let stack_config = Arc::clone(&config);
     let stack_tunnel = to_tunnel.clone();
@@ -5334,7 +5334,7 @@ mod tests {
 
     #[test]
     fn the_tunnel_queue_is_bounded() {
-        let (release, held) = mpsc::channel();
+        let (release, held) = mpsc::sync_channel(QUEUE);
         let inner = assemble(
             Vec::new(),
             DEFAULT_MTU,
@@ -5347,8 +5347,8 @@ mod tests {
             },
         );
         let sender = inner.to_tunnel.clone();
-        let (filled, filling) = mpsc::channel();
-        let (sent, done) = mpsc::channel();
+        let (filled, filling) = mpsc::sync_channel(QUEUE);
+        let (sent, done) = mpsc::sync_channel(QUEUE);
         let producer = std::thread::spawn(move || {
             for packet in 0..QUEUE {
                 sender
@@ -5645,7 +5645,7 @@ mod tests {
     }
 
     fn dead_lane(stable: bool) -> Inner {
-        let (flows, _) = mpsc::channel();
+        let (flows, _) = mpsc::sync_channel(QUEUE);
         let (to_tunnel, _) = mpsc::channel::<Vec<u8>>();
         Inner {
             config: Arc::new(DeviceConfig {
@@ -5958,7 +5958,7 @@ mod tests {
             tunnels.insert(blocked, TunnelQueue::new(blocked_tx, None));
             tunnels.insert(open, TunnelQueue::new(open_tx, None));
         }
-        let (stack, from_stack) = mpsc::channel();
+        let (stack, from_stack) = mpsc::sync_channel(QUEUE);
         let dispatcher = std::thread::spawn(move || dispatch(&shared, from_stack, None));
         stack
             .send(stack_packet(&ipv4_packet([10, 14, 0, 2], [10, 14, 0, 3])))
@@ -6034,7 +6034,7 @@ mod tests {
 
     #[test]
     fn a_delivered_datagram_is_the_buffer_that_arrived() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let mut packet = ipv4_packet([10, 14, 0, 2], [192, 0, 2, 1]);
         packet[9] = 6;
@@ -6066,8 +6066,8 @@ mod tests {
     /// offset rather than a copy that moved it.
     #[test]
     fn a_lane_datagram_keeps_its_prefix() {
-        let (to_stack, _stack_rx) = mpsc::channel();
-        let (lane, lanes) = mpsc::channel();
+        let (to_stack, _stack_rx) = mpsc::sync_channel(QUEUE);
+        let (lane, lanes) = mpsc::sync_channel(QUEUE);
         let mut table = HashMap::new();
         table.insert(4321, lane);
         let routes = Arc::new(Mutex::new(table));
@@ -6119,7 +6119,7 @@ mod tests {
     /// A first IPv4 UDP fragment goes to the stack, not the datagram lane.
     #[test]
     fn an_ipv4_udp_fragment_reaches_the_stack() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let payload = vec![0x5a; 3000];
         let datagram = connectip::UdpDatagram {
@@ -6150,7 +6150,7 @@ mod tests {
 
     #[test]
     fn an_ipv6_fragment_reaches_the_stack() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let packet = ipv6_fragment();
         deliver(&to_stack, &routes, &packet);

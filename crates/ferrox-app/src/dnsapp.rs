@@ -1769,6 +1769,7 @@ impl Resolver {
     }
 
     /// Raw SRV/TXT records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn query_records(&self, name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
         let name = fqdn(name);
         for server in &self.servers {

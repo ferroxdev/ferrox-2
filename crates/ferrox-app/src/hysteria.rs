@@ -3585,6 +3585,7 @@ impl Router<'_> {
     }
 
     /// Hand one received packet to the route it names, then let every route that took it send once. Returns whether a route carried the packet, so the caller probes the table once rather than checking and driving.
+    #[allow(clippy::too_many_lines)]
     fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) -> bool {
         let Self {
             routes,

@@ -2040,8 +2040,7 @@ fn serve_tcp_or_udp(
     let (pacer, uplink_pacer) = lane
         .lock()
         .ok()
-        .map(|lane| (lane.peer_pacer.clone(), lane.uplink_pacer.clone()))
-        .unwrap_or_default();
+        .map_or_default(|lane| (lane.peer_pacer.clone(), lane.uplink_pacer.clone()));
     let mut flow = Flow::from_parts(
         Arc::clone(shared),
         Arc::clone(sock),
