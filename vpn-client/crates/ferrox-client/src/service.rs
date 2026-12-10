@@ -1671,7 +1671,7 @@ fn fetch_exit(
 ) -> Result<(String, String, bool, u32), String> {
     let started = Instant::now();
     let mut last_error = None;
-    for trace_ip in &TRACE_IPS {
+    for trace_ip in TRACE_IPS {
         match fetch_exit_at(port, credentials, trace_ip, started) {
             Ok(found) => return Ok(found),
             Err(error) => last_error = Some(error),
@@ -1683,7 +1683,7 @@ fn fetch_exit(
 fn fetch_exit_at(
     port: u16,
     credentials: Option<&(String, String)>,
-    trace_ip: &[u8; 4],
+    trace_ip: [u8; 4],
     started: Instant,
 ) -> Result<(String, String, bool, u32), String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
@@ -1730,7 +1730,7 @@ fn fetch_exit_at(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let trace_host = if *trace_ip == [1, 1, 1, 1] {
+    let trace_host = if trace_ip == [1, 1, 1, 1] {
         "1.1.1.1"
     } else {
         "www.cloudflare.com"
@@ -1764,7 +1764,7 @@ fn fetch_exit_at(
     stream
         .read_exact(&mut sink)
         .map_err(|error| error.to_string())?;
-    let body = trace_over_tls(&mut stream, "www.cloudflare.com")?;
+    let body = trace_over_tls(&mut stream, trace_host)?;
     let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {

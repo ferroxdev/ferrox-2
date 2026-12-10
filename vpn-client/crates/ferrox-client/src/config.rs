@@ -997,6 +997,9 @@ fn expanded_inbound_ports(inbound: &Value) -> Vec<u64> {
     ports
 }
 
+const MAX_KEPT_INBOUNDS: usize = 64;
+
+#[allow(clippy::too_many_lines)]
 fn prepare_document(
     document: &mut Value,
     settings: &Settings,
@@ -1015,7 +1018,7 @@ fn prepare_document(
     if !object.contains_key("outbounds") {
         return Err("raw config has no `outbounds`".to_owned());
     }
-    let mut inbounds = object
+    let inbounds = object
         .remove("inbounds")
         .and_then(|value| match value {
             Value::Array(items) => Some(items),
@@ -1058,7 +1061,6 @@ fn prepare_document(
     }
     let mut inbounds = kept;
     // Bound the kept listener set: the engine would happily expand range ports into thousands of binds.
-    const MAX_KEPT_INBOUNDS: usize = 64;
     if inbounds.len() > MAX_KEPT_INBOUNDS {
         eprintln!(
             "ferrox-client: imported config names {} inbounds; keeping the first {MAX_KEPT_INBOUNDS}",
@@ -1123,9 +1125,7 @@ fn prepare_document(
                             .and_then(Value::as_object)
                             .is_some_and(|inner| inner.contains_key(*key))
                 });
-                if !stated {
-                    fields.insert("auto_route".to_owned(), Value::Bool(true));
-                } else {
+                if stated {
                     let auto_route = fields
                         .get("auto_route")
                         .or_else(|| {
@@ -1140,6 +1140,8 @@ fn prepare_document(
                             "ferrox-client: the imported TUN inbound sets auto_route=false; app TUN capture will not route through it"
                         );
                     }
+                } else {
+                    fields.insert("auto_route".to_owned(), Value::Bool(true));
                 }
             }
         } else {

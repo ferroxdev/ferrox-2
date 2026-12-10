@@ -343,8 +343,8 @@ pub fn decompose(link: &str) -> Result<LinkFields, String> {
                     && let Some((host, port)) = hostport.rsplit_once(':')
                     && let Ok(port) = port.parse::<u16>()
                 {
-                    fields.userinfo = credentials.to_owned();
-                    fields.host = host.to_owned();
+                    credentials.clone_into(&mut fields.userinfo);
+                    host.clone_into(&mut fields.host);
                     fields.port = port;
                 }
             } else if decoded.contains(':') {
@@ -466,7 +466,7 @@ mod tests {
         assert!(compose(&fields).is_err());
     }
 
-    /// A numeric VMess alterId survives decompose→compose instead of resetting to 0.
+    /// A numeric `VMess` alterId survives decompose→compose instead of resetting to 0.
     #[test]
     fn a_vmess_alter_id_round_trips() {
         let mut fields = fields(Protocol::Vmess, "11111111-1111-1111-1111-111111111111");
