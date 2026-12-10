@@ -1193,7 +1193,7 @@ fn assemble(
     addresses: Vec<IpAddr>,
     mtu: usize,
     large_segments: bool,
-    initial: Vec<Vec<u8>>,
+    initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
     run: impl FnOnce(Receiver<Vec<u8>>, Sender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
@@ -1234,7 +1234,7 @@ fn assemble(
     std::thread::spawn(move || {
         let opened = Instant::now();
         for packet in initial {
-            deliver(&packets_tx, &io_routes, &packet);
+            deliver_owned(&packets_tx, &io_routes, packet, 0);
         }
         run(from_tunnel, packets_tx, io_routes, stop);
         if opened.elapsed() >= RECONNECT_STABLE {
@@ -1260,7 +1260,7 @@ struct Lane {
     stream: u64,
     addresses: Vec<IpAddr>,
     mtu: usize,
-    packets: Vec<Vec<u8>>,
+    packets: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
 }
 
@@ -2665,13 +2665,13 @@ struct Stream {
     status: Option<u16>,
     pending: Vec<Owned>,
     done: bool,
-    packets: Vec<Vec<u8>>,
+    packets: Vec<bytes::Bytes>,
     early_bytes: usize,
 }
 
 impl Stream {
     /// Hold a datagram until the stack attaches, within the early-buffer caps.
-    fn stash(&mut self, datagram: Vec<u8>) -> bool {
+    fn stash(&mut self, datagram: bytes::Bytes) -> bool {
         if self.packets.len() >= EARLY_PACKETS
             || self.early_bytes.saturating_add(datagram.len()) > EARLY_BYTES
         {
@@ -2724,7 +2724,7 @@ impl Stream {
             };
             if stream == self.id {
                 let offset = datagram.len() - packet.len();
-                if !self.stash(datagram[offset..].to_vec()) {
+                if !self.stash(datagram.slice(offset..)) {
                     return Err(
                         "masque: the edge sent too many datagrams before assigning an address"
                             .to_owned(),
@@ -8045,19 +8045,33 @@ mod tests {
         assert_eq!((EARLY_PACKETS, EARLY_BYTES), (64, 1 << 20));
         let mut stream = Stream::default();
         for _ in 0..EARLY_PACKETS {
-            assert!(stream.stash(vec![0; 32]));
+            assert!(stream.stash(bytes::Bytes::from(vec![0; 32])));
         }
-        assert!(!stream.stash(vec![0; 32]), "the count cap holds");
+        assert!(
+            !stream.stash(bytes::Bytes::from(vec![0; 32])),
+            "the count cap holds"
+        );
         assert_eq!(stream.packets.len(), EARLY_PACKETS);
 
         let mut stream = Stream::default();
-        let packet = vec![0u8; EARLY_BYTES / EARLY_PACKETS + 1];
+        let packet = bytes::Bytes::from(vec![0u8; EARLY_BYTES / EARLY_PACKETS + 1]);
         let mut accepted = 0;
         while stream.stash(packet.clone()) {
             accepted += 1;
         }
         assert!(accepted < EARLY_PACKETS, "the byte cap holds");
         assert!(stream.early_bytes <= EARLY_BYTES);
+
+        let base = bytes::Bytes::from(vec![7u8; 40]);
+        let inner = base.slice(8..);
+        let base_ptr = inner.as_ptr();
+        let mut stream = Stream::default();
+        assert!(stream.stash(inner));
+        assert_eq!(
+            stream.packets[0].as_ptr(),
+            base_ptr,
+            "the early buffer is the arrived slice, not a copy"
+        );
     }
 
     /// The poll path, not just the stash helper, ends the session on a pre-address flood.

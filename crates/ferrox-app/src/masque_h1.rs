@@ -14,7 +14,7 @@ use ferrox_core::foxy::{connectip, frames};
 use ferrox_core::tls::{TlsConfig, TlsProvider as _};
 
 use crate::httpupgrade::HEAD_LIMIT;
-use crate::masque::{self, AUTH_REALM, ServerSpec, Shared, deliver, withdrawn};
+use crate::masque::{self, AUTH_REALM, ServerSpec, Shared, deliver, deliver_owned, withdrawn};
 use crate::masque_h2::Deadline;
 use crate::wg_stack::{Packet, UdpRoutes};
 
@@ -290,7 +290,7 @@ pub(crate) struct Client {
     capsule_at: usize,
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) mtu: usize,
-    pub(crate) packets: Vec<Vec<u8>>,
+    pub(crate) packets: Vec<bytes::Bytes>,
     early_bytes: usize,
     to_stack: Option<Sender<Packet>>,
     routes: Option<UdpRoutes>,
@@ -416,7 +416,7 @@ impl Client {
         self.to_stack = Some(to_stack.clone());
         self.routes = Some(routes.clone());
         for packet in self.packets.drain(..) {
-            deliver(to_stack, routes, &packet);
+            deliver_owned(to_stack, routes, packet, 0);
         }
         self.early_bytes = 0;
         let mut capsule = Vec::new();
@@ -509,7 +509,7 @@ impl Client {
                     self.end = true;
                 } else {
                     self.early_bytes += packet.len();
-                    self.packets.push(packet.to_vec());
+                    self.packets.push(bytes::Bytes::copy_from_slice(packet));
                 }
                 None
             }

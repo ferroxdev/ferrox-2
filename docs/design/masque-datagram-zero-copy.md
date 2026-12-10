@@ -154,6 +154,10 @@ carrier's own `Vec` or a `Bytes` slice of it, so the receive path copies for nei
   in place and never becomes a `Vec`; `a_lane_datagram_keeps_its_prefix` asserts the lane reads the
   buffer that arrived, at the prefix offset, with the base pointer unchanged.
 
+The pre-address early buffer (`Stream::packets`, and each h1/h2 `Client.packets`) carries `Bytes`
+too: stashing is a `slice` and the handoff to the stack is a move, where `main` fronted the datagram
+with `Vec::drain` (h3) and then copied it again in `deliver`.
+
 `Bytes::from(Vec)` with spare tail capacity stores a 24-byte `Box<Shared>` beside the untouched
 bytes (no byte copy); an exact-capacity `Vec` is promotable with no extra allocation. The same
 headroom layout requires the h1 `Session::run` (CONNECT-IP only; the CONNECT-UDP lane reserves

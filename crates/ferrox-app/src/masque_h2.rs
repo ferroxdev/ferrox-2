@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::conn::Connection;
 use crate::h2::{self, Decoder};
 use crate::masque::{
-    self, AUTH_REALM, Granted, ListenerDone, ServerSpec, Shared, deliver, withdrawn,
+    self, AUTH_REALM, Granted, ListenerDone, ServerSpec, Shared, deliver, deliver_owned, withdrawn,
 };
 use crate::wg_stack::{Packet, UdpRoutes};
 
@@ -708,7 +708,7 @@ pub(crate) struct Client {
     capsule_at: usize,
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) mtu: usize,
-    pub(crate) packets: Vec<Vec<u8>>,
+    pub(crate) packets: Vec<bytes::Bytes>,
     early_bytes: usize,
     to_stack: Option<Sender<Packet>>,
     routes: Option<UdpRoutes>,
@@ -1036,7 +1036,7 @@ impl Client {
         self.to_stack = Some(to_stack.clone());
         self.routes = Some(routes.clone());
         for packet in self.packets.drain(..) {
-            deliver(to_stack, routes, &packet);
+            deliver_owned(to_stack, routes, packet, 0);
         }
         self.early_bytes = 0;
         let mut capsule = Vec::new();
@@ -1356,7 +1356,7 @@ impl Client {
                     self.end = true;
                 } else {
                     self.early_bytes += packet.len();
-                    self.packets.push(packet.to_vec());
+                    self.packets.push(bytes::Bytes::copy_from_slice(packet));
                 }
                 None
             }
