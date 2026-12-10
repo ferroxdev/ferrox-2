@@ -1519,6 +1519,18 @@ impl Drop for H3Client {
     }
 }
 
+fn direct_datagram(peer: SocketAddr) -> Option<(std::net::UdpSocket, Option<Arc<AtomicBool>>)> {
+    if crate::proxy::flow_bind_settings() != (None, None) {
+        return None;
+    }
+    let sock = if peer.is_ipv6() {
+        quic::bind_datagram("[::]:0").ok()?
+    } else {
+        quic::bind_datagram("0.0.0.0:0").ok()?
+    };
+    Some((sock, None))
+}
+
 impl H3Client {
     /// Whether the shared connection can still open a stream: the pump clears this once the
     /// connection closes, and a pooled client that fails this is dropped rather than reused.
@@ -1632,22 +1644,21 @@ impl H3Client {
             quic::lane_controller(quic_params.and_then(|params| params.cc), default_bbr)
         });
         quic::apply_lane_congestion(&mut config, cc, quic_params)?;
-        // Flow-bound socket; the direct wildcard bind is only for a lane carrying no egress settings at all — when settings exist and binding was refused (dialer-proxy shim down, source family mismatch, underlay failure), failing closed beats widening egress to direct.
-        let sock = match crate::proxy::flow_datagram(peer) {
-            Some(sock) => sock,
-            None if crate::proxy::flow_bind_settings() == (None, None) => {
-                if peer.is_ipv6() {
-                    quic::bind_datagram("[::]:0").ok()?
-                } else {
-                    quic::bind_datagram("0.0.0.0:0").ok()?
-                }
-            }
-            None => return None,
+        // Flow-bound socket; a dialer-proxy shim rides as a proxied lane. The direct wildcard bind is only for a lane carrying no egress settings at all — when settings exist and binding was refused, failing closed beats widening egress to direct.
+        let (sock, stop) = match crate::proxy::flow_datagram_parts(peer) {
+            Some(parts) => parts,
+            None => direct_datagram(peer)?,
         };
         let local = sock.local_addr().ok()?;
         let net = quic::network_generation();
-        let sock = Arc::new(Datagram::plain(sock));
-        sock.remember_source(peer)?;
+        let direct = stop.is_none();
+        let sock = Arc::new(match stop {
+            Some(stop) => Datagram::proxied(sock, peer, stop),
+            None => Datagram::plain(sock),
+        });
+        if direct {
+            sock.remember_source(peer)?;
+        }
         let mut scid = [0u8; 16];
         getrandom::fill(&mut scid).ok()?;
         let cid = quiche::ConnectionId::from_ref(&scid);

@@ -2647,7 +2647,7 @@ struct Leg {
     /// The last outbound datagram on this leg: a one-way flow's leg lives while it keeps sending.
     heard: Arc<Mutex<Instant>>,
     /// Every destination this endpoint-independent leg has sent to (pinned legs record nothing): a reply renders only from one of these, never from an invented source.
-    sent: Option<Arc<Mutex<std::collections::HashSet<SocketAddr>>>>,
+    sent: Option<Arc<Mutex<Sent>>>,
     relay: Option<SocketAddr>,
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     association: Option<SocketAddr>,
@@ -3092,7 +3092,7 @@ impl Handler {
                     let heard = Arc::new(Mutex::new(Instant::now()));
                     let sent = expected
                         .is_none()
-                        .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+                        .then(|| Arc::new(Mutex::new(Sent::default())));
                     let socket = Arc::new(leg_socket(relay, self.udp_idle)?);
                     self.legs.watch(&stop);
                     let sent_for_reader = sent.clone();
@@ -4030,7 +4030,7 @@ fn spawn_leg_reader(
     control: Option<Connection>,
     stop: &Arc<AtomicBool>,
     heard: Arc<Mutex<Instant>>,
-    sent: Option<Arc<Mutex<std::collections::HashSet<SocketAddr>>>>,
+    sent: Option<Arc<Mutex<Sent>>>,
 ) -> io::Result<()> {
     let reader = leg.try_clone()?;
     let mut dev_writer = device.clone_writer_stopping(Some(Arc::clone(stop)))?;
@@ -4135,19 +4135,46 @@ fn spawn_leg_reader(
 }
 
 /// Whether an endpoint-independent leg renders a reply claiming `source`: only destinations the leg itself sent to, never an invented address.
-fn eim_accepts(sent: &std::collections::HashSet<SocketAddr>, source: Option<SocketAddr>) -> bool {
+fn eim_accepts(sent: &Sent, source: Option<SocketAddr>) -> bool {
     source.is_some_and(|source| sent.contains(&source))
 }
 
-/// The most destinations one leg remembers: past the cap the set clears and refills, so a leg spraying destinations cannot grow it for its whole idle life (replies from evicted destinations drop).
+/// The most destinations one leg remembers: past the cap the oldest is evicted, so a spray of
+/// new destinations cannot grow the set for the leg's whole idle life without also dropping
+/// every live reply the way clearing the whole set did.
 const SENT_CAP: usize = 256;
 
-/// Record `dest` as sent-to, returning whether this call newly inserted it (a failed send only unrecords its own insertion, never an earlier successful one).
-fn record_sent(sent: &mut std::collections::HashSet<SocketAddr>, dest: SocketAddr) -> bool {
-    if sent.len() >= SENT_CAP && !sent.contains(&dest) {
-        sent.clear();
+/// The destinations one leg sent to, most recent last, bounded at `SENT_CAP`.
+#[derive(Default)]
+struct Sent {
+    set: std::collections::HashSet<SocketAddr>,
+    order: std::collections::VecDeque<SocketAddr>,
+}
+
+impl Sent {
+    fn contains(&self, dest: &SocketAddr) -> bool {
+        self.set.contains(dest)
     }
-    sent.insert(dest)
+
+    fn remove(&mut self, dest: &SocketAddr) {
+        if self.set.remove(dest) {
+            self.order.retain(|held| held != dest);
+        }
+    }
+}
+
+/// Record `dest` as sent-to, returning whether this call newly inserted it (a failed send only unrecords its own insertion, never an earlier successful one).
+fn record_sent(sent: &mut Sent, dest: SocketAddr) -> bool {
+    if !sent.set.insert(dest) {
+        return false;
+    }
+    sent.order.push_back(dest);
+    while sent.set.len() > SENT_CAP {
+        if let Some(oldest) = sent.order.pop_front() {
+            sent.set.remove(&oldest);
+        }
+    }
+    true
 }
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
@@ -4460,6 +4487,43 @@ mod tests {
                 assert_ne!(tcp.flags & FLAG_FIN, 0, "the last segment carries FIN");
             }
         }
+    }
+
+    /// The MSS a virtio frame carries is little-endian, the same endianness the writer emits.
+    /// A host that writes 1400 must read 1400, not a byte-swapped 65535 or 5.
+    #[cfg(unix)]
+    #[test]
+    fn a_virtio_gso_frame_reads_its_mss_little_endian() {
+        use std::io::Write;
+        let (a, mut peer) = peer_with_deadline().expect("pair");
+        let mut device = Device {
+            handle: Handle::File(a),
+            name: String::new(),
+            mtu: 1500,
+            framing: Framing::Virtio,
+            gso: true,
+            gso_size: 0,
+            bridge: None,
+            _owner: None,
+            _fd_owner: None,
+            frame: Vec::new(),
+        };
+        let packet = build_tcp_packet(
+            ([10, 0, 0, 2], 12345),
+            ([10, 0, 0, 1], 80),
+            1000,
+            7,
+            FLAG_ACK,
+            4096,
+            b"0123456789",
+        );
+        let mut frame = virtio_header(&packet, Some(1400)).to_vec();
+        frame.extend_from_slice(&packet);
+        peer.write_all(&frame).expect("writes");
+        let mut buf = vec![0u8; MAX_PACKET];
+        let n = device.read_packet(&mut buf).expect("reads");
+        assert_eq!(device.gso_size, 1400);
+        assert_eq!(&buf[..n], &packet[..]);
     }
 
     #[test]
@@ -6269,35 +6333,36 @@ mod tests {
     }
 
     /// An endpoint-independent leg renders a reply only from a destination it sent to.
-    /// The sent-to set is bounded: past the cap it clears instead of growing for the leg's life.
+    /// The sent-to set is bounded by evicting the oldest, not by clearing every live entry.
     #[test]
     fn record_sent_bounds_the_set() {
-        let mut sent = std::collections::HashSet::new();
+        let mut sent = Sent::default();
         for port in 0..300u16 {
             record_sent(
                 &mut sent,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000 + port),
             );
         }
-        assert!(sent.len() <= 256, "bounded: {}", sent.len());
-        assert!(sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299))));
+        assert_eq!(sent.set.len(), 256, "bounded at the cap, not cleared");
+        assert!(
+            sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299))),
+            "the newest destination is kept"
+        );
+        assert!(
+            !sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000))),
+            "the oldest destination is the one evicted"
+        );
         let dup = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299));
         assert!(
             !record_sent(&mut sent, dup),
             "a repeat destination was already recorded"
         );
-        assert_eq!(
-            sent.len(),
-            44,
-            "the cap clear left only the newest destinations"
-        );
     }
 
     #[test]
     fn an_endpoint_independent_leg_accepts_only_sent_to_sources() {
-        let sent: std::collections::HashSet<SocketAddr> = ["192.0.2.8:53".parse().expect("addr")]
-            .into_iter()
-            .collect();
+        let mut sent = Sent::default();
+        record_sent(&mut sent, "192.0.2.8:53".parse().expect("addr"));
         assert!(eim_accepts(
             &sent,
             Some("192.0.2.8:53".parse().expect("addr"))

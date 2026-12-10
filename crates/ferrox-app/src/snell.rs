@@ -5199,7 +5199,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
                 }
             }
         });
-    let mut sockets: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+    let mut sockets: HashMap<SocketAddr, Arc<crate::proxy::FlowDatagram>> = HashMap::new();
     let v5_custom = session.cfg.version != 6;
     let mut record: Vec<u8> = Vec::new();
     loop {
@@ -5241,9 +5241,6 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
             let Some(socket) = crate::proxy::flow_datagram(address) else {
                 continue;
             };
-            if socket.connect(address).is_err() {
-                continue;
-            }
             let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
             let socket = Arc::new(socket);
             let reply_socket = Arc::clone(&socket);
@@ -5255,9 +5252,9 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
                     let mut buf = vec![0u8; 65535];
                     while !reply_done.load(Ordering::SeqCst) {
                         match reply_socket.recv_from(&mut buf) {
-                            Ok((n, source)) => {
+                            Ok((n, _)) => {
                                 let mut packet = Vec::with_capacity(19 + n);
-                                write_udp_response_address(&mut packet, source);
+                                write_udp_response_address(&mut packet, address);
                                 packet.extend_from_slice(&buf[..n]);
                                 if reply_tx.send(packet).is_err() {
                                     break;

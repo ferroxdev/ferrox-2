@@ -285,7 +285,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "kcp" | "mkcp" => {
             let mut kcp = json!({
-                "header": {"type": get(share, "headertype").unwrap_or("none")},
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()},
                 "seed": get(share, "seed").or_else(|| get(share, "path")).unwrap_or("")
             });
             for (key, target) in [
@@ -307,12 +307,12 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "quic" => {
             stream["quicSettings"] = json!({
-                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none"),
+                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none").to_ascii_lowercase(),
                 "key": get(share, "key").or_else(|| get(share, "path")).unwrap_or(""),
-                "header": {"type": get(share, "headertype").unwrap_or("none")}
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()}
             });
         }
-        "tcp" if get(share, "headertype") == Some("http") => {
+        "tcp" if get(share, "headertype").is_some_and(|kind| kind.eq_ignore_ascii_case("http")) => {
             stream["tcpSettings"] = json!({
                 "header": {
                     "type": "http",
@@ -904,6 +904,18 @@ mod tests {
             out.push(if chunk.len() > 2 { digit(0) } else { '=' });
         }
         out
+    }
+
+    #[test]
+    fn a_kcp_link_reads_a_camel_case_header_type() {
+        let value = outbound(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=kcp&headerType=WeChat-Video",
+        )
+        .expect("parses");
+        assert_eq!(
+            value["streamSettings"]["kcpSettings"]["header"]["type"],
+            "wechat-video"
+        );
     }
 
     #[test]

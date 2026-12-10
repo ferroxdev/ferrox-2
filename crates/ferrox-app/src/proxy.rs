@@ -11275,7 +11275,7 @@ impl<R: Read> Read for CarriedReader<R> {
 /// The peer a fallback row dials: a stream the relay holds, or a datagram socket.
 enum FallbackPeer {
     Socket(Connection),
-    Udp(UdpSocket),
+    Udp(FlowDatagram),
 }
 
 impl Read for FallbackPeer {
@@ -23869,13 +23869,7 @@ fn tun_routes(
         }
     }
     let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep).with_pins(&pins);
-    if plan.dropped() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "tun inbound: the device carries no family for an explicit route; refusing to capture only part of the config",
-        ));
-    }
-    if plan.is_empty() && plan.keep().is_empty() {
+    if !plan.is_servable() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "tun inbound: `auto_route` captured nothing; refusing to report the tunnel up while its traffic leaks around it",
@@ -37591,9 +37585,53 @@ pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
 }
 
 /// One connected datagram socket for a known destination, egressing per the flow's dial settings.
-pub(crate) fn flow_datagram(dest: SocketAddr) -> Option<UdpSocket> {
+/// A socket that rode a `dialerProxy` shim keeps the shim's stop flag owned here, so the last
+/// clone to drop wakes the shim's loops instead of leaking them for the life of the process.
+pub(crate) fn flow_datagram(dest: SocketAddr) -> Option<FlowDatagram> {
+    flow_datagram_parts(dest).map(|(socket, stop)| FlowDatagram {
+        socket,
+        stop: stop.map(|stop| Arc::new(StopOnDrop(stop))),
+    })
+}
+
+/// The same dial with the shim's stop flag still in the caller's hand, for a lane
+/// (`Datagram::proxied`) that stops the shim when the lane itself drops.
+pub(crate) fn flow_datagram_parts(
+    dest: SocketAddr,
+) -> Option<(UdpSocket, Option<Arc<AtomicBool>>)> {
     let dial = FlowDial::capture();
-    datagram_uplink(dest, dial.source, dial.sockopts.as_deref()).map(|(socket, _stop)| socket)
+    datagram_uplink(dest, dial.source, dial.sockopts.as_deref())
+}
+
+/// A connected datagram socket whose shim threads stop when every clone has dropped.
+pub(crate) struct FlowDatagram {
+    socket: UdpSocket,
+    stop: Option<Arc<StopOnDrop>>,
+}
+
+impl FlowDatagram {
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+            stop: self.stop.clone(),
+        })
+    }
+}
+
+impl std::ops::Deref for FlowDatagram {
+    type Target = UdpSocket;
+
+    fn deref(&self) -> &UdpSocket {
+        &self.socket
+    }
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// One datagram socket for a direct destination: the family it dials, the source the outbound
@@ -37881,7 +37919,7 @@ const DNS_IDLE: Duration = Duration::from_secs(300);
 /// The upstream lane the direct half rides: a stream the DNS framing carries, or a socket that answers each datagram.
 enum DnsUpstream {
     Tcp(Connection),
-    Udp(UdpSocket),
+    Udp(FlowDatagram),
 }
 
 /// One message the source network's own frame carries: a length-prefixed read into the caller's
@@ -38709,7 +38747,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
 
 /// One local source's UDP association: its own connected uplink to the server, and the reply cipher that source seals with.
 struct SsUdpClientSource {
-    uplink: UdpSocket,
+    uplink: FlowDatagram,
     hop: Option<ferrox_core::shadowsocks::Cipher>,
     last: Instant,
 }
@@ -38806,7 +38844,7 @@ impl SsUdpLane {
 }
 
 struct Ss2022UdpSource {
-    uplink: UdpSocket,
+    uplink: FlowDatagram,
     datagrams: crate::shadowsocks2022::Datagrams,
     last: Instant,
     done: Arc<AtomicBool>,
@@ -41080,7 +41118,7 @@ where
                 Next::More
             }
             Err(error) if is_timeout(&error) => {
-                note_wait_fd(wait_key(&down));
+                note_wait_fd(wait_key(&down.socket));
                 note_wait_finish(&parked);
                 if reply_finish.ended()
                     && (awaiting.load(Ordering::Relaxed) == 0
@@ -91046,6 +91084,26 @@ mod tests {
         );
     }
 
+    /// A shim-owned lane stops only when its last clone drops, so a lane that cloned the socket
+    /// for a reader does not leave the shim's loops running for the process lifetime.
+    #[test]
+    fn a_flow_datagram_stops_the_shim_on_the_last_drop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let first = FlowDatagram {
+            socket,
+            stop: Some(Arc::new(StopOnDrop(Arc::clone(&stop)))),
+        };
+        let second = first.try_clone().expect("clone");
+        drop(first);
+        assert!(
+            !stop.load(Ordering::Relaxed),
+            "one clone still holds the lane"
+        );
+        drop(second);
+        assert!(stop.load(Ordering::Relaxed), "the last drop stops the shim");
+    }
+
     /// A tagged dial does not draw the original source: the hop supplies its own.
     #[test]
     fn a_tagged_dial_skips_the_original_source_draw() {
@@ -96068,7 +96126,7 @@ mod poll_relay {
         read_fd: libc::c_int,
         write: Connection,
         write_fd: libc::c_int,
-        udp: UdpSocket,
+        udp: super::FlowDatagram,
         finish: Arc<super::RelayFinish>,
         awaiting: usize,
         up_pending: Vec<u8>,
