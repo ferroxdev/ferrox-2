@@ -1677,12 +1677,11 @@ class FerroxClient(context: Context) {
             val method = ByteArray(2)
             input.readFully(method)
             if (method[1].toInt() != 0) throw IOException("the front refused authentication")
-            // The front resolves the trace name with the lane's resolver; the
+            // Dial the resolver by address so no lane needs a lookup; the
             // probe then speaks TLS on 443, which Foxy and VeePN both carry.
-            val traceHost = "www.cloudflare.com"
+            val traceHost = "1.1.1.1"
             val connect = ByteArrayOutputStream()
-            connect.write(byteArrayOf(5, 1, 0, 3, traceHost.length.toByte()))
-            connect.write(traceHost.toByteArray(Charsets.US_ASCII))
+            connect.write(byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1))
             connect.write(byteArrayOf(1, 0xBB.toByte()))
             out.write(connect.toByteArray())
             out.flush()

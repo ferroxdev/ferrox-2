@@ -39,6 +39,7 @@ DEFAULT_DNS = {
     "dist/USAGE.md",
 }
 CLIENT_DNS = {
+    "vpn-client/crates/ferrox-client/src/config.rs",
     "vpn-client/crates/ferrox-client/src/model.rs",
     "vpn-client/crates/ferrox-gui-native/src/linux_gtk.rs",
     "vpn-client/crates/ferrox-gui-native/src/macos.rs",
@@ -49,6 +50,11 @@ CLIENT_DNS = {
     "vpn-client/android/app/src/main/java/dev/ferrox/client/vpn/FerroxVpnService.kt",
 }
 ROUTE_TESTS = {"vpn-client/android/app/src/test/java/dev/ferrox/client/vpn/RoutePlanTest.kt"}
+TRACE = {
+    "crates/ferrox-cli/src/probe.rs",
+    "vpn-client/crates/ferrox-client/src/service.rs",
+    "vpn-client/android/app/src/main/java/dev/ferrox/client/data/FerroxClient.kt",
+}
 def allowed(a, b, c, d, f):
     if f in ROUTE_TESTS:
         # Route-plan arithmetic asserts split prefixes, not connection targets.
@@ -58,6 +64,9 @@ def allowed(a, b, c, d, f):
         # puts in the address field to say a name follows; neither is routable.
         return True
     if a == 127 or a == 10:
+        return True
+    if (a, b, c, d) == (1, 1, 1, 1) and f in TRACE:
+        # The exit trace dials the resolver by address so no lane needs a lookup.
         return True
     if a == 172 and 16 <= b <= 31:
         return True
