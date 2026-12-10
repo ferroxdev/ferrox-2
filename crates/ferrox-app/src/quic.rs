@@ -2824,7 +2824,17 @@ fn sendto_ready(sock: &UdpSocket, buf: &[u8], to: SocketAddr) -> std::io::Result
         let fd = sock.as_raw_fd();
         let sent = sendto_flags(fd, buf, &storage, name_len);
         if sent < 0 {
-            Err(std::io::Error::last_os_error())
+            let error = std::io::Error::last_os_error();
+            // A socket the flow already connected refuses `sendto` on BSD; its one destination is `send`.
+            if error.raw_os_error() == Some(libc::EISCONN) {
+                let sent = send_flags(fd, buf);
+                return if sent < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(sent as usize)
+                };
+            }
+            Err(error)
         } else {
             Ok(sent as usize)
         }
@@ -6837,6 +6847,27 @@ mod tests {
                 .only_v6()
                 .expect("reads the option")
         );
+    }
+
+    /// A flow-bound lane is a connected socket: BSD refuses `sendto` with its destination (EISCONN),
+    /// so the one datagram must leave by `send`. This is the macOS H3 loopback handshake that stalled.
+    #[test]
+    fn a_connected_lane_sends_without_addressing_its_peer() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("binds the receiver");
+        let peer = receiver.local_addr().expect("the receiver's address");
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("arms the receiver");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("binds the sender");
+        sender.connect(peer).expect("connects, as flow_datagram does");
+        let source = sender.local_addr().expect("the sender's address");
+        let payload = b"one datagram over a connected lane";
+        let sent = sendto_ready(&sender, payload, peer).expect("a connected lane still sends");
+        assert_eq!(sent, payload.len());
+        let mut room = [0u8; 64];
+        let (found, from) = receiver.recv_from(&mut room).expect("the datagram arrives");
+        assert_eq!(&room[..found], payload);
+        assert_eq!(from, source);
     }
 
     /// The masked reader hands back only plaintext: a header stage decodes to a subslice inside the
