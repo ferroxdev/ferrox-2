@@ -311,8 +311,9 @@ impl WireGuardOut {
         dns_servers: Vec<IpAddr>,
         noise: crate::noize::WireGuardNoize,
     ) -> Self {
-        let (packets_tx, packets_rx) = mpsc::channel();
-        let (to_tunnel, from_tunnel) = mpsc::channel();
+        // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
+        let (packets_tx, packets_rx) = mpsc::sync_channel(256);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -1335,8 +1336,8 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::channel();
-    let (to_tunnel, from_tunnel) = mpsc::channel();
+    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();

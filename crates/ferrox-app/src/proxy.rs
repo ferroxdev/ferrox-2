@@ -18391,6 +18391,20 @@ mod fallback_merge_tests {
     }
 }
 
+/// `resolve_outbound_stopping` with the caller's sockopts explicit (pooled relay threads may not carry the capturing thread-locals): same strategy filtering, pinning and cancel watching.
+pub(crate) fn resolve_outbound_with_options(
+    options: Option<&crate::sockopt::SocketOptions>,
+    address: &str,
+    port: u16,
+) -> Option<SocketAddr> {
+    let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
+    let resolved = resolve_outbound_watching(options, address, port, stop.as_deref());
+    if let Some(server) = resolved {
+        crate::tun_route::pin_dialled(server.ip());
+    }
+    resolved
+}
+
 fn resolve_outbound_stopping(
     address: &str,
     port: u16,
@@ -18424,12 +18438,11 @@ fn resolve_outbound_watching(
     let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
         .ok()
         .flatten();
-    if let Some(options) = options
-        && options.happy_eyeballs_races()
-    {
+    if let Some(options) = options {
+        // The sockopt's domain strategy filters the candidate set whether or not happy-eyeballs racing is armed; racing only decides whether alternatives are armed, never which address is picked.
         let set = options.race_set(&addrs, source);
         if let Some(primary) = set.first().copied() {
-            if set.len() >= 2 {
+            if options.happy_eyeballs_races() && set.len() >= 2 {
                 for addr in &set {
                     crate::tun_route::pin_dialled(addr.ip());
                 }
@@ -48139,7 +48152,23 @@ fn enable_user_stats() {
 }
 
 fn same_vless_user(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    a[..6] == b[..6] && a[8..] == b[8..]
+    // Full 16-byte equality: masking bytes 6–7 would accept any UUID colliding outside them (~12 bits less auth entropy) and merge distinct configured accounts.
+    a == b
+}
+
+#[cfg(test)]
+#[test]
+fn vless_user_matching_is_exact_in_every_byte() {
+    let base = *b"0123456789abcdef";
+    assert!(same_vless_user(&base, &base));
+    for index in [6usize, 7] {
+        let mut other = base;
+        other[index] ^= 0xff;
+        assert!(
+            !same_vless_user(&base, &other),
+            "byte {index} participates in authentication"
+        );
+    }
 }
 
 fn inbound_users(inbound: &Json, portals: &crate::reverse::Portals) -> VlessUsers {

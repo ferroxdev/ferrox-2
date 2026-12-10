@@ -3265,7 +3265,7 @@ pub(crate) fn serve_inbound(
     let sock = sock.with_options(spec.sockopt.clone());
     let sock = Arc::new(sock.with_gso(spec.quic.is_none_or(|params| !params.disable_gso)));
     let _ = sock.set_read_timeout(Some(DEMUX_POLL));
-    let (packets, packets_rx) = mpsc::channel();
+    let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
     let shared = Arc::new(Shared {
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
@@ -3356,7 +3356,7 @@ fn serve_cleartext_inbound(
             .apply_to_listener(&listener)
             .map_err(|error| format!("masque sockopt on `{address}`: {error}"))?;
     }
-    let (packets, packets_rx) = mpsc::channel();
+    let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
     let shared = Arc::new(Shared {
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
@@ -5978,7 +5978,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_datagram_is_the_buffer_that_arrived() {
-        let (packets, packets_rx) = mpsc::channel();
+        let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),

@@ -1768,6 +1768,158 @@ impl Resolver {
         }
     }
 
+    /// Raw SRV/TXT records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
+    pub(crate) fn query_records(&self, name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
+        let name = fqdn(name);
+        for server in &self.servers {
+            if matches!(server.transport, Transport::Local | Transport::Fake) {
+                continue;
+            }
+            let Some(endpoint) = server.endpoint.as_ref() else {
+                continue;
+            };
+            let timeout = system_budget(server.timeout);
+            if timeout.is_zero() {
+                continue;
+            }
+            let id = match server.transport {
+                Transport::Doh { .. } | Transport::Doq => 0,
+                _ => next_req_id(server),
+            };
+            let padding = match server.transport {
+                Transport::Doh { .. } => random_padding(),
+                _ => 0,
+            };
+            let edns = Edns {
+                client_ip: server.client_ip,
+                padding,
+            };
+            let Some(query) = build_query(id, name.as_bytes(), qtype, Some(edns)) else {
+                continue;
+            };
+            let answer_packet = match &server.transport {
+                Transport::Udp => {
+                    let Ok(answer) = crate::dnsnet::udp(
+                        &endpoint.host,
+                        endpoint.port,
+                        &query,
+                        server.tag.as_deref(),
+                        None,
+                        timeout,
+                        server.local_dial,
+                    ) else {
+                        continue;
+                    };
+                    if parse_answer(&answer).is_some_and(|answer| answer.truncated)
+                        || truncated_reply(&query, &answer)
+                    {
+                        match crate::dnsnet::tcp(
+                            &endpoint.host,
+                            endpoint.port,
+                            &query,
+                            server.tag.as_deref(),
+                            None,
+                            timeout,
+                            server.local_dial,
+                        ) {
+                            Ok(answer) => answer,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        answer
+                    }
+                }
+                Transport::Tcp => {
+                    match crate::dnsnet::tcp(
+                        &endpoint.host,
+                        endpoint.port,
+                        &query,
+                        server.tag.as_deref(),
+                        None,
+                        timeout,
+                        server.local_dial,
+                    ) {
+                        Ok(answer) => answer,
+                        Err(_) => continue,
+                    }
+                }
+                Transport::Tls => {
+                    match crate::dnsnet::tls(
+                        &endpoint.host,
+                        endpoint.port,
+                        &query,
+                        server.tag.as_deref(),
+                        None,
+                        timeout,
+                        server.local_dial,
+                    ) {
+                        Ok(answer) => answer,
+                        Err(_) => continue,
+                    }
+                }
+                Transport::Doh { cleartext } => {
+                    match crate::dnsnet::doh(
+                        &endpoint.host,
+                        endpoint.port,
+                        &server.path,
+                        *cleartext,
+                        &query,
+                        server.tag.as_deref(),
+                        None,
+                        timeout,
+                        server.local_dial,
+                    ) {
+                        Ok(answer) => answer,
+                        Err(_) => continue,
+                    }
+                }
+                Transport::Doq => {
+                    match crate::dnsnet::doq(&endpoint.host, endpoint.port, &query, timeout) {
+                        Ok(answer) => answer,
+                        Err(_) => continue,
+                    }
+                }
+                Transport::Local | Transport::Fake => continue,
+            };
+            if answer_packet.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+                continue;
+            }
+            if id != 0
+                && !ferrox_core::dns::answer_matches_question(
+                    &answer_packet,
+                    name.as_bytes(),
+                    qtype,
+                )
+            {
+                continue;
+            }
+            let Some(answer) = parse_answer(&answer_packet) else {
+                continue;
+            };
+            if id != 0 && answer.id != id {
+                continue;
+            }
+            if answer.rcode != 0 {
+                continue;
+            }
+            let Some(reachable) =
+                ferrox_core::dns::reachable_owners(&answer_packet, name.as_bytes())
+            else {
+                continue;
+            };
+            let records: Vec<Vec<u8>> = answer
+                .records
+                .into_iter()
+                .filter(|record| record.kind == qtype && reachable.contains(&record.owner))
+                .map(|record| record.rdata)
+                .collect();
+            if !records.is_empty() {
+                return Some(records);
+            }
+        }
+        None
+    }
+
     fn host_lookup(&self, name: &str, lower: &str, v4: bool, v6: bool) -> Option<HostAnswer> {
         if self.hosts.is_empty() {
             return None;

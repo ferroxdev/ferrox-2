@@ -1455,8 +1455,18 @@ impl Device {
     }
 
     fn clone_writer_stopping(&self, stopping: Option<Arc<AtomicBool>>) -> io::Result<PacketWriter> {
+        let handle = self.handle.try_clone()?;
+        // A stoppable writer must never park in writev behind a full ring: nonblocking (shared file description, as the userspace serve loop already does) so the poll-then-write in `write_framed_stopping` cannot block.
+        #[cfg(unix)]
+        if stopping.is_some() {
+            let fd = handle.fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            }
+        }
         Ok(PacketWriter {
-            handle: self.handle.try_clone()?,
+            handle,
             framing: self.framing,
             gso: self.gso,
             bridge: self.bridge.clone(),
@@ -1759,6 +1769,22 @@ fn write_framed_stopping(
 ) -> io::Result<bool> {
     if matches!(framing, Framing::Raw) {
         return write_packet_to_stopping(handle, packet, stop);
+    }
+    // Virtio/Utun framed writes park the same way a raw write can: wait writable in stop-bounded slices first, so joining a closing inbound never hangs behind a full TUN ring.
+    if let Some(stop) = stop {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                if wait_writable_fd(handle.fd(), std::time::Duration::from_millis(200))? {
+                    break;
+                }
+            }
+            #[cfg(not(unix))]
+            break;
+        }
     }
     write_framed(handle, framing, gso, packet)
 }
@@ -2278,10 +2304,6 @@ impl SendWindow {
     /// Fold one device ACK into the window, already scaled by the shift the peer offered; a stale number never moves the cursor, and a zero-window probe still opens the window.
     fn acked(&self, ack: u32, window: u32, sent: u32) {
         let mut state = self.state.load(SeqCst);
-        if ack.wrapping_sub((state >> 32) as u32) < 1u32 << 31 {
-            // A fresh ACK (including a zero-window persist probe) is peer activity.
-            self.last_ack.store(ack_nanos(), SeqCst);
-        }
         loop {
             let una = (state >> 32) as u32;
             if ack.wrapping_sub(una) >= 1u32 << 31 {
@@ -2296,7 +2318,11 @@ impl SendWindow {
                 .state
                 .compare_exchange_weak(state, next, SeqCst, SeqCst)
             {
-                Ok(_) => break,
+                Ok(_) => {
+                    // Only an accepted update (including a same-cursor zero-window probe) is peer activity; future/stale ACKs rejected below must not restamp.
+                    self.last_ack.store(ack_nanos(), SeqCst);
+                    break;
+                }
                 Err(seen) => state = seen,
             }
         }
@@ -3033,9 +3059,12 @@ impl Handler {
                 Lane::Direct(relay) => (Some(relay), true),
             }
         };
-        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex.
+        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex. Skip it entirely when the tuple already has a leg or the table is full — a full table used to pay a handshake per datagram before dropping it.
         let mut preopened = None;
-        if selected && (render.is_some() || direct_relay.is_none()) {
+        if selected && (render.is_some() || direct_relay.is_none()) && {
+            let table = self.legs.table();
+            !table.contains_key(&key) && table.len() < TUN_FLOW_CAP
+        } {
             match Association::open(&self.associate) {
                 Ok(association) => preopened = Some(association),
                 Err(_) => return Ok(()),
@@ -3504,7 +3533,14 @@ impl Handler {
                     .device
                     .write_packet_stopping(&emit, self.stopping.as_deref());
                 self.emit = emit;
-                return wrote.map(|_| ());
+                return match wrote {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tun syn-ack replay not delivered",
+                    )),
+                    Err(error) => Err(error),
+                };
             }
             return Ok(());
         }
@@ -3876,7 +3912,14 @@ impl Handler {
                 .device
                 .write_packet_stopping(&emit, self.stopping.as_deref());
             self.emit = emit;
-            return wrote.map(|_| ());
+            return match wrote {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "tun echo reply not delivered",
+                )),
+                Err(error) => Err(error),
+            };
         }
         if let Some((key, seq)) = icmp_error_flow(ip.protocol, body) {
             let Some(flow) = self.flows.table().get(&key).cloned() else {
@@ -4121,10 +4164,14 @@ fn spawn_leg_reader(
             if !udp_datagram(&datagram, &mut out) {
                 continue;
             }
-            if dev_writer.write_packet(&out).is_err() {
-                break;
+            match dev_writer.write_packet(&out) {
+                Ok(true) => {
+                    last_heard = std::time::Instant::now();
+                }
+                // A dropped packet is not activity: stamping it would keep the leg alive on releases the device never received.
+                Ok(false) => continue,
+                Err(_) => break,
             }
-            last_heard = std::time::Instant::now();
         }
         let _ = ended.send(Ended::Datagram(key, id));
     });
@@ -4708,6 +4755,14 @@ mod tests {
         assert!(
             window.last_ack_instant() > before,
             "a zero-window probe counts as peer activity"
+        );
+        let stamped = window.last_ack_instant();
+        std::thread::sleep(Duration::from_millis(2));
+        window.acked(1_001, 0, 1_000);
+        assert_eq!(
+            window.last_ack_instant(),
+            stamped,
+            "an ACK past the sent cursor is rejected and must not restamp activity"
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let parked = Arc::clone(&window);

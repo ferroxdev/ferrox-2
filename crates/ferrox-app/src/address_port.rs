@@ -214,6 +214,12 @@ fn valid_name(named: &str) -> bool {
 }
 
 fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
+    // The installed resolver's transports first (encrypted where configured): the system path below is only the no-resolver fallback, never a plaintext detour around the operator's DNS.
+    if let Some(resolver) = crate::dnsapp::installed()
+        && let Some(records) = resolver.query_records(name, qtype)
+    {
+        return Some(records);
+    }
     let mut id = [0u8; 2];
     getrandom::fill(&mut id).ok()?;
     let id = u16::from_be_bytes(id);
@@ -560,6 +566,37 @@ mod tests {
             replace(AddressPortStrategy::SrvAddressOnly, host, 1),
             Some(("edge.example.test".to_owned(), 1))
         );
+    }
+
+    /// With a resolver installed, SRV answers come through its (possibly encrypted) transports — the plaintext system-nameserver path with its spoofable answer is not consulted.
+    #[test]
+    fn an_srv_strategy_prefers_the_installed_resolver_over_system_servers() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::an_srv_strategy_prefers_the_installed_resolver_over_system_servers",
+        ) {
+            return;
+        }
+        let resolver_target = ["resolver-edge", "example", "test"];
+        let resolver_server = nameserver(SRV, vec![srv_rdata(0, 0, 9001, &resolver_target)]);
+        let system_target = ["spoofed", "example", "test"];
+        let system_server = nameserver(SRV, vec![srv_rdata(0, 0, 9000, &system_target)]);
+        let _servers = test_servers(vec![system_server]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}"]}}}}"#,
+                resolver_server.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolvers installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(got, Some(("resolver-edge.example.test".to_owned(), 9001)));
     }
 
     #[test]

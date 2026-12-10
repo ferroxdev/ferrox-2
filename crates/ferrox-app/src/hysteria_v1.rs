@@ -162,6 +162,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         udp_supported: true,
         cc_rx: 0,
         rx_pacer: None,
+        tx_pacer: None,
         driver: None,
         send_wake: None,
         keep_alive,
@@ -204,6 +205,8 @@ fn connect(dial: &Dial) -> Option<Session> {
     session.cc_rx = server.send_bps;
     session.rx_pacer = (server.send_bps > 0)
         .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(server.send_bps))));
+    session.tx_pacer = (server.recv_bps > 0)
+        .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(server.recv_bps))));
     Some(session)
 }
 
@@ -518,6 +521,11 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             frags: 1,
             payload,
         };
+        if let Some(tx_pacer) = &session.tx_pacer
+            && !crate::hysteria::pace_with(tx_pacer, payload.len(), &stop)
+        {
+            break;
+        }
         let Ok(fragments) = wire::fragments_udp(&message, max) else {
             continue;
         };
@@ -604,6 +612,12 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             continue;
         }
         let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
+            if let Some(pacer) = &session.rx_pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(message.payload.len());
+            }
             continue;
         };
         let destination = SocketAddr::new(ip, message.port);
@@ -617,6 +631,12 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             continue;
         };
         let Some(src) = lane.client.get().copied() else {
+            if let Some(pacer) = &session.rx_pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(message.payload.len());
+            }
             continue;
         };
         let (front, tail) = crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
@@ -930,6 +950,8 @@ impl UdpLane {
 struct UdpLane {
     /// The downlink bucket at the rate this client advertised on its hello, shared by the lane's flows.
     peer_pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
+    /// The uplink bucket at this lane's negotiated receive rate; directions never share a bucket.
+    uplink_pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
     sessions: HashSet<u32>,
     flows: HashMap<u32, UdpFlow>,
@@ -984,6 +1006,8 @@ struct Inbound {
     hello_ok: bool,
     /// The receive rate the client's hello advertised, held until its hello is answered so a split hello still arms the downlink pacer.
     peer_recv_bps: u64,
+    /// The negotiated uplink rate from the answered hello, held for the split-hello path like `peer_recv_bps`.
+    negotiated_recv_bps: u64,
     served: HashSet<u64>,
     wakes: HashMap<u64, Arc<StreamWake>>,
     send: Arc<StreamWake>,
@@ -1014,7 +1038,7 @@ fn answer_hello(
     auths: &[String],
     brutal_up: u64,
     brutal_down: u64,
-) -> Option<(bool, Vec<u8>)> {
+) -> Option<(bool, Vec<u8>, u64)> {
     let mut ok = false;
     for auth in auths {
         ok |= crate::proxy::constant_time_eq(auth.as_bytes(), hello.auth);
@@ -1042,10 +1066,10 @@ fn answer_hello(
     )
     .is_err()
     {
-        return Some((false, Vec::new()));
+        return Some((false, Vec::new(), recv_bps));
     }
     let pending = send_hello(conn, &reply)?;
-    Some((ok, pending))
+    Some((ok, pending, recv_bps))
 }
 
 /// Send as much of the server hello as the control stream's credit allows, returning the unsent
@@ -1342,6 +1366,12 @@ fn relay_datagrams(
             known = true;
             flow.last.store(now, Ordering::Relaxed);
             let Some(at) = flow.slot(host, port, now) else {
+                if let Some(pacer) = &lane.peer_pacer {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(message.payload.len());
+                }
                 continue;
             };
             let whole = flow.assocs.list[at].defrag.feed(&message, &mut assembled);
@@ -1399,6 +1429,12 @@ fn relay_datagrams(
             continue;
         }
         if !lane.sessions.contains(&session) {
+            if let Some(pacer) = &lane.peer_pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(message.payload.len());
+            }
             continue;
         }
         let UdpLane {
@@ -1415,6 +1451,12 @@ fn relay_datagrams(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 if at_cap || !can_spawn {
+                    if let Some(pacer) = &lane.peer_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
                     continue;
                 }
                 *next_token = next_token.wrapping_add(1);
@@ -1636,6 +1678,7 @@ fn resolve_dest(
 /// Read the binary hello off stream 0 and answer it; `None` when the connection should stop, either to wait for more bytes or because it was refused.
 /// Arm the lane's downlink pacer at the accepted hello's negotiated send rate (the lesser of this server's upload cap and the client's advertised receive rate).
 fn arm_peer_pacer(inbound: &mut Inbound, brutal_up: u64) {
+    let uplink_rate = inbound.negotiated_recv_bps;
     let effective = match (brutal_up, inbound.peer_recv_bps) {
         (0, peer) => peer,
         (_, 0) => 0,
@@ -1645,6 +1688,8 @@ fn arm_peer_pacer(inbound: &mut Inbound, brutal_up: u64) {
         (effective > 0).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(effective))));
     if let Ok(mut lane) = inbound.udp.lock() {
         lane.peer_pacer = pacer;
+        lane.uplink_pacer = (uplink_rate > 0)
+            .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(uplink_rate))));
     }
 }
 
@@ -1706,7 +1751,10 @@ fn authenticate(
         }
     };
     inbound.peer_recv_bps = hello.recv_bps;
-    let Some((ok, pending)) = answer_hello(conn, &hello, auths, brutal_up, brutal_down) else {
+    inbound.negotiated_recv_bps = negotiated_recv;
+    let Some((ok, pending, negotiated_recv)) =
+        answer_hello(conn, &hello, auths, brutal_up, brutal_down)
+    else {
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
         return None;
@@ -1799,6 +1847,7 @@ impl Router<'_> {
             hello_pending: Vec::new(),
             hello_ok: false,
             peer_recv_bps: 0,
+            negotiated_recv_bps: 0,
             served: HashSet::new(),
             wakes: HashMap::new(),
             send: StreamWake::new(),
@@ -1988,7 +2037,11 @@ fn serve_tcp_or_udp(
     wake: &Arc<StreamWake>,
     send: &Arc<StreamWake>,
 ) {
-    let pacer = lane.lock().ok().and_then(|lane| lane.peer_pacer.clone());
+    let (pacer, uplink_pacer) = lane
+        .lock()
+        .ok()
+        .map(|lane| (lane.peer_pacer.clone(), lane.uplink_pacer.clone()))
+        .unwrap_or_default();
     let mut flow = Flow::from_parts(
         Arc::clone(shared),
         Arc::clone(sock),
@@ -2000,6 +2053,7 @@ fn serve_tcp_or_udp(
     )
     .with_wake(Some(Arc::clone(wake)))
     .with_write_pacer(pacer)
+    .with_read_pacer(uplink_pacer)
     .with_send_wake(Arc::clone(send));
     let deadline = Instant::now() + crate::quic::HANDSHAKE_TIMEOUT;
     let Some((udp, host, port)) = read_request(&mut flow, deadline) else {
@@ -2227,6 +2281,7 @@ mod tests {
             udp_supported: false,
             cc_rx: 0,
             rx_pacer: None,
+            tx_pacer: None,
             driver: None,
             send_wake: None,
             keep_alive: None,
@@ -2577,6 +2632,7 @@ mod tests {
                 hello_pending: Vec::new(),
                 hello_ok: true,
                 peer_recv_bps: 0,
+                negotiated_recv_bps: 0,
                 served: HashSet::new(),
                 wakes: HashMap::new(),
                 send: StreamWake::new(),
@@ -2674,6 +2730,7 @@ mod tests {
                     hello_pending: Vec::new(),
                     hello_ok: true,
                     peer_recv_bps: 0,
+                    negotiated_recv_bps: 0,
                     served: HashSet::new(),
                     wakes: HashMap::new(),
                     send: StreamWake::new(),

@@ -643,6 +643,10 @@ impl SizeAead {
     }
     /// The wire's 18 bytes seal the frame's body total less the tag, the shape the reference's encoder writes (`AEADChunkSizeParser::Encode`) and its nonce steps beside the body's.
     fn seal_len(&mut self, total: u16, sealed: &mut [u8; SIZE_FIELD]) -> bool {
+        // Never wrap: a reused (key, nonce) pair reuses the AEAD keystream for both confidentiality and forgery. The next chunk after the last nonce ends the flow instead (fresh connection, fresh IV).
+        if self.counter == u16::MAX {
+            return false;
+        }
         let mut plain = total.wrapping_sub(TAG_LEN as u16).to_be_bytes();
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
@@ -737,6 +741,10 @@ impl Flow {
         &self.nonce
     }
     fn seal_onto(&mut self, plain: &[u8], out: &mut Vec<u8>) -> bool {
+        // AEAD legs must never reuse a (key, nonce) pair: at counter exhaustion the flow ends here (callers already treat `false` as fatal) and the caller redials with a fresh IV+key. The plain leg has no nonce to reuse.
+        if self.counter == u16::MAX && !matches!(self.aead, Aead::Plain) {
+            return false;
+        }
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
         match &self.aead {
@@ -4929,7 +4937,7 @@ mod tests {
     }
 
     #[test]
-    fn counter_wrap_matches_the_reference() {
+    fn a_sender_never_wraps_its_aead_counter() {
         for cipher in [Cipher::Chacha, Cipher::Aes, Cipher::None] {
             let mut send = Flow::fresh(
                 cipher,
@@ -4939,32 +4947,25 @@ mod tests {
                 &[0x66u8; 16],
             )
             .expect("fresh");
-            let mut recv = Flow::fresh(
-                cipher,
-                &[0x55u8; 16],
-                &[0x66u8; 16],
-                OPT_STREAM,
-                &[0x66u8; 16],
-            )
-            .expect("fresh");
             send.counter = u16::MAX;
-            recv.counter = u16::MAX;
             let mut sealed = Vec::new();
-            assert!(send.seal_onto(b"ping", &mut sealed));
-            let back = recv.open_chunk(&mut sealed).expect("opens");
-            assert_eq!(&sealed[..back], b"ping");
-            assert_eq!(send.counter, 0);
-            assert_eq!(recv.counter, 0);
-            let mut again = Vec::new();
-            assert!(send.seal_onto(b"pong", &mut again));
-            let back = recv.open_chunk(&mut again).expect("opens");
-            assert_eq!(&again[..back], b"pong");
-            let mut field = [0u8; SIZE_FIELD];
-            if let Some(sizes) = send.len_seal.as_mut() {
-                sizes.counter = u16::MAX;
-                assert!(sizes.seal_len(32, &mut field));
-                assert_eq!(sizes.counter, 0);
-                assert!(sizes.seal_len(32, &mut field));
+            if cipher == Cipher::None {
+                // The plain leg has no nonce to reuse: wrapping is harmless and stays interoperable.
+                assert!(send.seal_onto(b"ping", &mut sealed));
+                assert_eq!(send.counter, 0);
+            } else {
+                assert!(
+                    !send.seal_onto(b"ping", &mut sealed),
+                    "an AEAD sender must end the flow rather than reuse chunk 0's nonce"
+                );
+                assert!(sealed.is_empty(), "nothing is emitted past exhaustion");
+                assert_eq!(send.counter, u16::MAX);
+                let mut field = [0u8; SIZE_FIELD];
+                if let Some(sizes) = send.len_seal.as_mut() {
+                    sizes.counter = u16::MAX;
+                    assert!(!sizes.seal_len(32, &mut field));
+                    assert_eq!(sizes.counter, u16::MAX);
+                }
             }
         }
     }

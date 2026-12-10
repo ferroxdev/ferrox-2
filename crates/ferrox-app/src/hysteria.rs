@@ -62,6 +62,8 @@ pub(crate) struct Session {
     pub(crate) cc_rx: u64,
     /// The session's one receive-rate bucket at `cc_rx`, shared by its flows and its datagram lane so the aggregate honours the advertised rate.
     pub(crate) rx_pacer: Option<Arc<Mutex<Pacer>>>,
+    /// The session's send-rate bucket (the negotiated upload cap), shared likewise; `None` when no upload rate was negotiated.
+    pub(crate) tx_pacer: Option<Arc<Mutex<Pacer>>>,
     /// The pooled connection's one socket reader; `None` on a dial that drives the socket itself.
     pub(crate) driver: Option<Arc<Driver>>,
     /// Wakes a writer whose stream filled its window when the reader has taken a datagram: an ACK frees send capacity, and a 5 ms poll on a loopback ACK is fifty times too coarse.
@@ -242,6 +244,7 @@ impl Driver {
                 udp_supported: false,
                 cc_rx: 0,
                 rx_pacer: None,
+                tx_pacer: None,
                 driver: None,
                 send_wake: None,
                 keep_alive,
@@ -807,6 +810,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         udp_supported: false,
         cc_rx: 0,
         rx_pacer: None,
+        tx_pacer: None,
         driver: None,
         send_wake: None,
         keep_alive,
@@ -824,6 +828,12 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     session.cc_rx = advertised_cc_rx;
     session.rx_pacer =
         (advertised_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
+    let brutal_up = dial
+        .config
+        .quic
+        .as_ref()
+        .map_or(0, |params| params.brutal_up);
+    session.tx_pacer = (brutal_up > 0).then(|| Arc::new(Mutex::new(Pacer::new(brutal_up))));
     Some(session)
 }
 
@@ -987,6 +997,11 @@ impl Flow {
         self
     }
 
+    pub(crate) fn with_read_pacer(mut self, pacer: Option<Arc<Mutex<Pacer>>>) -> Self {
+        self.pacer = pacer;
+        self
+    }
+
     pub(crate) fn with_send_wake(mut self, wake: Arc<StreamWake>) -> Self {
         self.session.send_wake = Some(wake);
         self
@@ -1007,6 +1022,8 @@ impl Flow {
         self.session.migrated = Arc::clone(&session.migrated);
         self.session.cc_rx = session.cc_rx;
         self.session.rx_pacer.clone_from(&session.rx_pacer);
+        self.session.tx_pacer.clone_from(&session.tx_pacer);
+        self.write_pacer.clone_from(&session.tx_pacer);
         self.pacer = session.rx_pacer.clone().or_else(|| {
             (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
         });
@@ -1034,6 +1051,7 @@ impl Flow {
                 udp_supported: false,
                 cc_rx: 0,
                 rx_pacer: None,
+                tx_pacer: None,
                 driver: None,
                 send_wake: None,
                 keep_alive: None,
@@ -1357,7 +1375,7 @@ fn open_flow_with_reply(
         pacer: session.rx_pacer.clone().or_else(|| {
             (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
         }),
-        write_pacer: None,
+        write_pacer: session.tx_pacer.clone(),
     })
 }
 
@@ -1792,6 +1810,8 @@ struct Inbound {
     cc_rx: u64,
     /// The receive-rate bucket for this client's datagram downlink, at the lesser of the listener's hint and the client's advertised receive rate; `None` until auth (or when neither side advertised one).
     peer_pacer: Option<Arc<Mutex<Pacer>>>,
+    /// The uplink bucket for this client's datagrams and TCP reads, at the listener's own receive hint; kept separate from the downlink bucket so directions cannot starve each other.
+    rx_pacer: Option<Arc<Mutex<Pacer>>>,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
 }
 
@@ -1853,6 +1873,7 @@ fn serve_stream(
     wake: Arc<StreamWake>,
     send_wake: Arc<StreamWake>,
     pacer: Option<Arc<Mutex<Pacer>>>,
+    rx_pacer: Option<Arc<Mutex<Pacer>>>,
 ) {
     let mut head = Vec::with_capacity(8);
     let mut room = Unfilled::<64>::new();
@@ -1924,7 +1945,7 @@ fn serve_stream(
     if let Some(drain) = wake.drain.clone() {
         flow = flow.with_drain(drain);
     }
-    flow = flow.with_write_pacer(pacer);
+    flow = flow.with_write_pacer(pacer).with_read_pacer(rx_pacer);
     flow.wake = Some(wake);
     flow = flow.with_send_wake(send_wake);
     // The prefix stays in the buffer and the cursor steps over it, so no payload byte is moved.
@@ -2933,6 +2954,12 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             continue;
         };
         last_uplink = Instant::now();
+        // Pace the uplink before taking the connection lock: the charge sleeps in slices and must not hold the session lock.
+        if let Some(tx_pacer) = &session.tx_pacer
+            && !pace_with(tx_pacer, payload.len(), &stop)
+        {
+            break;
+        }
         let Ok(mut conn) = session.shared.lock() else {
             break;
         };
@@ -3034,6 +3061,12 @@ pub(crate) fn pace_with(pacer: &Arc<Mutex<Pacer>>, n: usize, stop: &AtomicBool) 
     let mut remaining = n;
     while remaining > 0 {
         if stop.load(Ordering::Relaxed) {
+            if remaining < n {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(n - remaining);
+            }
             return false;
         }
         let taken = {
@@ -3137,7 +3170,7 @@ fn relay_datagrams(
             continue;
         };
         // Charge the negotiated peer rate per fragment without sleeping under the connection lock: an unaffordable fragment is shed whole (UDP semantics; the sender retries), a partly affordable one is refunded.
-        if let Some(pacer) = &inbound.peer_pacer {
+        if let Some(pacer) = &inbound.rx_pacer {
             let taken = {
                 let mut bucket = pacer
                     .lock()
@@ -3170,6 +3203,12 @@ fn relay_datagrams(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 if full {
+                    if let Some(pacer) = &inbound.rx_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
                     continue;
                 }
                 if inbound.plan.as_ref().is_some_and(|plan| {
@@ -3177,14 +3216,32 @@ fn relay_datagrams(
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 }) {
+                    if let Some(pacer) = &inbound.rx_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
                     continue;
                 }
                 let Some(peer) = target_peer(message.address) else {
+                    if let Some(pacer) = &inbound.rx_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
                     continue;
                 };
                 let Some(opened) =
                     open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
                 else {
+                    if let Some(pacer) = &inbound.rx_pacer {
+                        pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refund(message.payload.len());
+                    }
                     continue;
                 };
                 vacant.insert(opened)
@@ -3419,6 +3476,8 @@ fn auth_exchange(
             (own, peer) => own.min(peer),
         };
         inbound.peer_pacer = (effective > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
+        inbound.rx_pacer =
+            (inbound.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(inbound.cc_rx))));
         Some(Auth::Ok)
     } else {
         Some(Auth::Refused)
@@ -3473,6 +3532,7 @@ impl Router<'_> {
             udp: HashMap::new(),
             cc_rx: self.cc_rx,
             peer_pacer: None,
+            rx_pacer: None,
             plan: self.plan.clone(),
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
@@ -3607,6 +3667,7 @@ impl Router<'_> {
                 let thread_masq = Arc::clone(masq);
                 let thread_send = Arc::clone(&inbound.wakes.send);
                 let thread_pacer = inbound.peer_pacer.clone();
+                let thread_rx = inbound.rx_pacer.clone();
                 let local = *local;
                 streams.push(std::thread::spawn(move || {
                     let _slot = slot;
@@ -3621,6 +3682,7 @@ impl Router<'_> {
                         wake,
                         thread_send,
                         thread_pacer,
+                        thread_rx,
                     );
                 }));
             }
@@ -4860,6 +4922,7 @@ mod tests {
             udp: HashMap::new(),
             cc_rx: 0,
             peer_pacer: None,
+            rx_pacer: None,
             plan: None,
         }
     }
@@ -5277,6 +5340,7 @@ mod tests {
             udp: HashMap::new(),
             cc_rx: 0,
             peer_pacer: None,
+            rx_pacer: None,
             plan: None,
         };
         let auths: Vec<String> = Vec::new();
@@ -5426,6 +5490,7 @@ mod tests {
                     udp,
                     cc_rx: 0,
                     peer_pacer: None,
+                    rx_pacer: None,
                     plan: None,
                 },
             );
@@ -5621,6 +5686,7 @@ mod tests {
                     udp: HashMap::new(),
                     cc_rx: 0,
                     peer_pacer: None,
+                    rx_pacer: None,
                     plan: None,
                 },
             )]),
@@ -5698,6 +5764,7 @@ mod tests {
             udp_supported: false,
             cc_rx: 0,
             rx_pacer: None,
+            tx_pacer: None,
             driver: None,
             send_wake: None,
             keep_alive: None,

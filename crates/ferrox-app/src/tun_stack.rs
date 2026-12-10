@@ -334,6 +334,9 @@ pub(crate) fn build(
     if let Some(address) = primary_address {
         attached.insert(0, IpAddr::V4(address));
     }
+    // Narrow the freshly built device to TCP offloads (mirrors the native handler): an un-narrowed USO-capable device delivers UDP aggregates this stack drops whole.
+    #[cfg(target_os = "linux")]
+    let _ = tcp_only_offload(&device);
     #[cfg(target_os = "linux")]
     let offload = device.tcp_gso();
     #[cfg(not(target_os = "linux"))]

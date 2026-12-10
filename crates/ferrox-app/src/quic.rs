@@ -3387,7 +3387,7 @@ struct GeckoMessage {
 /// datagram that lands on an unexpired table.
 #[derive(Default)]
 struct Reassembly {
-    messages: HashMap<(IpAddr, u8), GeckoMessage>,
+    messages: HashMap<(IpAddr, u16, u8), GeckoMessage>,
     per_source: HashMap<IpAddr, usize>,
     spare: Vec<GeckoMessage>,
     next_expiry: Option<Instant>,
@@ -3459,6 +3459,12 @@ pub(crate) struct Gecko {
     reassembly: Mutex<Reassembly>,
 }
 
+/// Entropy-seeded start for the 1-byte fragment message id: two clients behind one NAT must not both begin at 0 and collide deterministically inside the reassembly TTL.
+fn gecko_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+}
+
 impl Gecko {
     fn new(
         sock: UdpSocket,
@@ -3471,7 +3477,7 @@ impl Gecko {
             obfs,
             min: usize::from(window.min_pkt),
             max: usize::from(window.max_pkt),
-            msg: AtomicU64::new(0),
+            msg: AtomicU64::new(gecko_seed()),
             fragment: Mutex::new(None),
             reassembly: Mutex::new(Reassembly::default()),
         }
@@ -3489,7 +3495,7 @@ impl Gecko {
             obfs,
             min: usize::from(window.min_pkt),
             max: usize::from(window.max_pkt),
-            msg: AtomicU64::new(0),
+            msg: AtomicU64::new(gecko_seed()),
             fragment: Mutex::new(None),
             reassembly: Mutex::new(Reassembly::default()),
         })
@@ -3639,8 +3645,12 @@ impl Gecko {
     ) -> std::io::Result<Option<usize>> {
         let total = usize::from(frame.total_chunks);
         let index = usize::from(frame.chunk_idx);
-        // Keyed by address, not address-and-port: a hop opens a fresh socket per stay, so one split message can arrive from several source ports.
-        let key = (from.ip(), frame.msg_id);
+        // Keyed by address (and port on the fixed-socket lane): a hop opens a fresh socket per stay, so one split message can arrive from several source ports there; on a fixed socket the port distinguishes interleaved clients behind one NAT.
+        let key = (
+            from.ip(),
+            if self.hop.is_some() { 0 } else { from.port() },
+            frame.msg_id,
+        );
         let now = Instant::now();
         let Ok(mut table) = self.reassembly.lock() else {
             return Ok(None);
@@ -4572,10 +4582,7 @@ pub(crate) fn udp_to_server_with_source(
     options: Option<&crate::sockopt::SocketOptions>,
     source: Option<IpAddr>,
 ) -> Option<(UdpSocket, SocketAddr, SocketAddr)> {
-    let peer = match options {
-        Some(options) => options.resolve_addr(address, port)?,
-        None => crate::proxy::resolve_outbound(address, port)?,
-    };
+    let peer = crate::proxy::resolve_outbound_with_options(options, address, port)?;
     let (sock, local) = datagram_to_with_source(peer, options, source)?;
     Some((sock, peer, local))
 }
