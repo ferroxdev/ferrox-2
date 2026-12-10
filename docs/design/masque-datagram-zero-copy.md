@@ -2,8 +2,9 @@
 
 Status: decision + plan. Throughput win: none proven. CPU/copy win: targeted. Regression
 budget: zero (the wireguard cell and the masque client stay byte-identical), and met: the
-same-host A/B of `main` against this branch measured wireguard-raw-down ferrox→ferrox CPU/GiB
-flat (0.0%) with +2.3% throughput, and the masque stable cells at −2.5 to −2.9% CPU/GiB.
+same-host A/B of `main` (`0b2893d4`) against this branch (`1e4292bc`) kept every stable ferrox
+cell flat-to-better — wireguard-raw-down ferrox→ferrox at −1.9% CPU/GiB and +1.1% throughput,
+the masque-h2 stable cell at 0.0% CPU/GiB — with no >10% mover on a stable cell.
 
 ## Why this exists
 
