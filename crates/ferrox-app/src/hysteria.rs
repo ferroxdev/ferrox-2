@@ -4052,8 +4052,8 @@ mod tests {
         bucket.refund(150_000);
         assert_eq!(
             bucket.try_reserve_partial(200_000),
-            200_000,
-            "refunded tokens are spendable again"
+            150_000,
+            "refunded tokens are spendable again (the bucket was drained to zero first)"
         );
         assert_eq!(
             bucket.quantum(),

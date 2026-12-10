@@ -9030,8 +9030,8 @@ fn add_fronted_variants(
         }
         return;
     }
-    // A candidate list wider than the cap still names every dial once per round: round 0 gives each dial its paired SNI, later rounds rotate so a configured custom SNI is tried for every edge before any edge burns a third slot on covers.
-    for round in 0..snis.len() {
+    // A candidate list wider than the cap still names every dial once per round: round 0 gives each dial its paired SNI, round 1 rotates so a configured custom SNI is tried for every edge before any edge burns a third slot on covers.
+    for round in 0..snis.len().min(2) {
         for (index, (dial, port)) in dials.iter().enumerate() {
             let sni = &snis[(index + round) % snis.len()];
             if !push_fronted_variant(
@@ -14732,10 +14732,19 @@ mod tests {
         for ip in &ips {
             assert_eq!(
                 meeks.iter().filter(|meek| meek.dial == *ip).count(),
-                2,
-                "{ip}"
+                4,
+                "{ip}: the paired round plus the rotated round, per protocol sibling"
             );
         }
+        let first_snis: std::collections::HashSet<&str> = meeks
+            .iter()
+            .filter(|meek| meek.dial == ips[0])
+            .map(|meek| meek.sni.as_str())
+            .collect();
+        assert!(
+            first_snis.len() >= 2,
+            "the first dial carries both its paired SNI and a rotated one: {first_snis:?}"
+        );
     }
 
     #[test]

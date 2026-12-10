@@ -6234,7 +6234,7 @@ mod tests {
             sent.len(),
             44,
             "the cap clear left only the newest destinations"
-        )
+        );
     }
 
     #[test]

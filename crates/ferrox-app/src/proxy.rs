@@ -23553,12 +23553,15 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
     let stack = tun_stack(inbound);
-    // xray spells this field `MTU`; read its casing beside this build's lowercase name. A mistyped lowercase value falls back to the uppercase spelling instead of failing the whole TUN parse.
-    let mtu = tun_u32(inbound, "mtu")
-        .ok()
-        .flatten()
-        .or(tun_u32(inbound, "MTU")?)
-        .map(|mtu| mtu as usize);
+    // xray spells this field `MTU`; read its casing beside this build's lowercase name. A mistyped lowercase value falls back to a valid uppercase spelling, but a solely mistyped field still refuses the parse.
+    let mtu = match tun_u32(inbound, "mtu") {
+        Ok(found) => found.or_else(|| tun_u32(inbound, "MTU").ok().flatten()),
+        Err(error) => match tun_u32(inbound, "MTU") {
+            Ok(Some(value)) => Some(value),
+            _ => return Err(error),
+        },
+    }
+    .map(|mtu| mtu as usize);
     let (listed, prefix) = tun_device_addresses(inbound)?;
     let mut addresses = Vec::with_capacity(listed.len());
     for text in &listed {
