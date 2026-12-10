@@ -6859,7 +6859,9 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .expect("arms the receiver");
         let sender = UdpSocket::bind("127.0.0.1:0").expect("binds the sender");
-        sender.connect(peer).expect("connects, as flow_datagram does");
+        sender
+            .connect(peer)
+            .expect("connects, as flow_datagram does");
         let source = sender.local_addr().expect("the sender's address");
         let payload = b"one datagram over a connected lane";
         let sent = sendto_ready(&sender, payload, peer).expect("a connected lane still sends");
