@@ -133,7 +133,7 @@ const REASSEMBLY_RANGES: usize = 256;
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_FRAGMENT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// A received buffer as its carrier handed it over: a WireGuard reader's pooled `Vec` (returned to
+/// A received buffer as its carrier handed it over: a `WireGuard` reader's pooled `Vec` (returned to
 /// the batch by a move) or a QUIC `Bytes` slice of the tunnel datagram. Carrying the carrier's own
 /// owner keeps both from copying on the way to `smoltcp`.
 #[derive(Clone, Debug)]
