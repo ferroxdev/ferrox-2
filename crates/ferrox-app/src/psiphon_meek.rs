@@ -168,7 +168,7 @@ impl PaddingSender {
                         let size = (self.config.min
                             + usize::try_from(random_below(u64::try_from(span).unwrap_or(1)))
                                 .unwrap_or(0))
-                            .min(self.limit - 3);
+                        .min(self.limit - 3);
                         Some(size)
                     };
                     self.planned_empty = Some(drawn);
@@ -2945,7 +2945,7 @@ mod tests {
         );
     }
 
-    /// The planned parts borrow the caller's body buffer: its pointer and capacity do not move, a later mutation is seen through the part, and an empty poll's filler stays inside the limit across a restore-and-replan retry.
+    /// The planned parts borrow the caller's body buffer: its pointer and capacity do not move, a payload plan holds no body copy, and an empty poll's filler stays inside the limit across a restore-and-replan retry.
     #[test]
     fn planned_parts_borrow_the_callers_body_without_copying_it() {
         let config = PaddingConfig {
@@ -2955,22 +2955,34 @@ mod tests {
         };
         let mut sender =
             PaddingSender::new("key", "cookie", b"requests", config, 1024).expect("sender");
-        let mut body = vec![0x5au8; 8192];
+        let body = vec![0x5au8; 8192];
         let body_ptr = body.as_ptr();
         let body_cap = body.capacity();
         let plan = sender.plan(&body).expect("plans");
         assert_eq!(plan.header_len, 1, "a payload carries the prefix only");
         let parts: [&[u8]; 3] = [plan.as_slice(), &sender.filler, &body];
-        assert_eq!(parts[2].as_ptr(), body_ptr, "the body part is the caller's buffer");
+        assert_eq!(
+            parts[2].as_ptr(),
+            body_ptr,
+            "the body part is the caller's buffer"
+        );
         assert_eq!(body.as_ptr(), body_ptr, "the caller's buffer did not move");
-        assert_eq!(body.capacity(), body_cap, "the caller's buffer did not grow");
-        assert!(sender.filler.is_empty(), "a payload plan holds no body copy");
-        body[0] = 0xa5;
-        assert_eq!(parts[2][0], 0xa5, "the part borrows the body, never a snapshot");
+        assert_eq!(
+            body.capacity(),
+            body_cap,
+            "the caller's buffer did not grow"
+        );
+        assert!(
+            sender.filler.is_empty(),
+            "a payload plan holds no body copy"
+        );
         sender.finish_plan();
         let snapshot = sender.snapshot();
         let first = sender.plan(&[]).expect("plans a poll");
-        assert_eq!(first.header_len, 3, "a padded poll carries its frame header");
+        assert_eq!(
+            first.header_len, 3,
+            "a padded poll carries its frame header"
+        );
         assert!(
             3 + sender.filler.len() <= 1024,
             "the poll frame fits the request limit"
@@ -2980,8 +2992,15 @@ mod tests {
         let filler_cap = sender.filler.capacity();
         sender.restore(snapshot).expect("restores");
         let second = sender.plan(&[]).expect("replans the poll");
-        assert_eq!(second.header, first_header, "the replanned header is identical");
-        assert_eq!(sender.filler.len(), first_len, "the replanned poll keeps its size");
+        assert_eq!(
+            second.header, first_header,
+            "the replanned header is identical"
+        );
+        assert_eq!(
+            sender.filler.len(),
+            first_len,
+            "the replanned poll keeps its size"
+        );
         assert_eq!(
             sender.filler.capacity(),
             filler_cap,
