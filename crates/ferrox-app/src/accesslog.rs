@@ -2071,14 +2071,14 @@ mod tests {
     /// A retained suffix behind a torn line carries its complete lines to the next writer; only the torn head is terminated on the old one.
     #[test]
     fn abandon_suffix_carries_complete_lines_behind_the_torn_head() {
-        struct FailFirst {
+        struct StubbornWriter {
             received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
             calls: std::sync::atomic::AtomicUsize,
-            fail_first: usize,
+            failures: usize,
         }
-        impl std::io::Write for FailFirst {
+        impl std::io::Write for StubbornWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.fail_first {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.failures {
                     return Err(std::io::Error::other("stuck"));
                 }
                 self.received
@@ -2092,10 +2092,10 @@ mod tests {
             }
         }
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(FailFirst {
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(StubbornWriter {
             received: std::sync::Arc::clone(&received),
             calls: std::sync::atomic::AtomicUsize::new(0),
-            fail_first: 64,
+            failures: 64,
         }));
         received.lock().expect("received").extend_from_slice(b"abc");
         let mut batch = "def\nline2\nline3\n".to_string();
@@ -2135,7 +2135,7 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "fragment line plus the new record");
     }
 
-    /// Segmented flushes never write more than MAX_LINE at once and always end at a line boundary.
+    /// Segmented flushes never write more than `MAX_LINE` at once and always end at a line boundary.
     #[test]
     fn flush_batch_segments_at_line_boundaries() {
         struct BytesWriter(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
@@ -2153,7 +2153,10 @@ mod tests {
             Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
         let mut batch = String::new();
         for _ in 0..20 {
-            batch.push_str(&format!("{}\n", "y".repeat(511)));
+            {
+                use std::fmt::Write as _;
+                let _ = write!(batch, "{}\n", "y".repeat(511));
+            }
         }
         assert!(flush_batch(&mut writer, &mut batch));
         let recorded = segments.lock().expect("segments");

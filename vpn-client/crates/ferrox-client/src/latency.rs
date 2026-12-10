@@ -29,8 +29,7 @@ pub fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Option<u32> {
             let _ = tx.send(
                 (owned.as_str(), port)
                     .to_socket_addrs()
-                    .map(|addresses| addresses.collect::<Vec<_>>())
-                    .unwrap_or_default(),
+                    .map_or_default(std::iter::Iterator::collect),
             );
         });
         rx.recv_timeout(timeout).ok()?
