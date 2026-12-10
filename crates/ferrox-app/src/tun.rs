@@ -3022,14 +3022,6 @@ impl Handler {
             )
         };
         let expected = pinned.map(|_| (target.ip(), target.port()));
-        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex.
-        let mut preopened = None;
-        if selected && (render.is_some() || direct_relay.is_none()) {
-            match Association::open(&self.associate) {
-                Ok(association) => preopened = Some(association),
-                Err(_) => return Ok(()),
-            }
-        }
         // A tuple that already has a leg keeps it while the direct lane is still opening; only a datagram that needs a new association waits.
         let (mut direct_relay, mut selected) = if self.legs.table().contains_key(&key) {
             (None, false)
@@ -3041,6 +3033,14 @@ impl Handler {
                 Lane::Direct(relay) => (Some(relay), true),
             }
         };
+        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex.
+        let mut preopened = None;
+        if selected && (render.is_some() || direct_relay.is_none()) {
+            match Association::open(&self.associate) {
+                Ok(association) => preopened = Some(association),
+                Err(_) => return Ok(()),
+            }
+        }
         let (id, leg) = loop {
             let mut table = self.legs.table();
             let full = table.len() >= TUN_FLOW_CAP;

@@ -91621,7 +91621,7 @@ mod tests {
         let target: std::net::SocketAddr = "192.0.2.1:7".parse().unwrap();
         let source: std::net::SocketAddr = "10.0.0.2:1234".parse().unwrap();
         let last_used = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-        let (uplink, _) = crate::wg_stack::server_udp(
+        let (uplink, _, _) = crate::wg_stack::server_udp(
             ([0x11; 32], source, target),
             target,
             std::time::Instant::now(),

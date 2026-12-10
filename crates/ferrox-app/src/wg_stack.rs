@@ -5157,7 +5157,7 @@ mod tests {
         let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
         let started = StdInstant::now();
         let last_used = Arc::new(AtomicU64::new(0));
-        let (uplink, stop) = server_udp(
+        let (uplink, stop, _) = server_udp(
             ([0x11; 32], source, lane),
             lane,
             started,

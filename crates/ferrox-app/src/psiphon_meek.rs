@@ -1591,11 +1591,9 @@ impl MeekHttp {
         let mut last = "psiphon meek: no front to dial".to_owned();
         // A live session is bound to its handshake origin; a reconnect redials that same front first — but if the pinned front is dead, unpin and rotate through the rest in this same call instead of failing the session outright.
         let total_fronts = self.meek.fronts.len().max(1);
-        let mut attempts_left = if self.pinned { 1 } else { total_fronts };
+        let mut attempts = if self.pinned { 1 } else { total_fronts };
         let mut unpinned_retry_done = false;
-        while attempts_left > 0 {
-            let attempts = attempts_left;
-            attempts_left = 0;
+        loop {
             for index in 0..attempts {
                 if !self.pinned {
                     self.rotate_front();
@@ -1639,7 +1637,7 @@ impl MeekHttp {
             if self.pinned && !unpinned_retry_done {
                 self.pinned = false;
                 unpinned_retry_done = true;
-                attempts_left = total_fronts;
+                attempts = total_fronts;
                 continue;
             }
             break;

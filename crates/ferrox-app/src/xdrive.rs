@@ -9,7 +9,7 @@ use sha2::Digest as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::ToSocketAddrs as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
@@ -3865,7 +3865,7 @@ fn pinned_peer(
         return allowed(ip).then_some(std::net::SocketAddr::new(ip, target.port));
     }
     let addresses: Vec<_> =
-        crate::proxy::resolve_name_all_watching(bare, target.port, false, None)?.into_vec();
+        crate::proxy::resolve_name_all_watching(bare, target.port, false, None)?.to_vec();
     if addresses.iter().any(|address| !allowed(address.ip())) {
         return None;
     }

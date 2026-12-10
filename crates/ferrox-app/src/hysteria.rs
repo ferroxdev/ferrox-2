@@ -1,7 +1,7 @@
 use bytes::BufMut as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -918,7 +918,7 @@ impl Pacer {
 
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
-    fn refund(&mut self, n: usize) {
+    pub(crate) fn refund(&mut self, n: usize) {
         self.tokens = (self.tokens + n as f64).min(262_144.0);
     }
 
@@ -928,7 +928,7 @@ impl Pacer {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn try_reserve_partial(&mut self, n: usize) -> usize {
+    pub(crate) fn try_reserve_partial(&mut self, n: usize) -> usize {
         self.refill(Instant::now());
         if self.rate <= 0.0 {
             return n;

@@ -306,12 +306,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Swap(next, ack)) => {
-                                    abandon_suffix(&mut current, &mut batch);
+                                    batch = abandon_suffix(&mut current, &mut batch, true);
                                     current = next;
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Shutdown) => {
-                                    abandon_suffix(&mut current, &mut batch);
+                                    let _carry = abandon_suffix(&mut current, &mut batch, false);
                                     return;
                                 }
                                 Err(_) => break,
@@ -324,12 +324,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Swap(next, ack)) => {
-                        abandon_suffix(&mut current, &mut batch);
+                        batch = abandon_suffix(&mut current, &mut batch, true);
                         current = next;
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Shutdown) | Err(_) => {
-                        abandon_suffix(&mut current, &mut batch);
+                        let _carry = abandon_suffix(&mut current, &mut batch, false);
                         return;
                     }
                 }
@@ -2148,15 +2148,15 @@ mod tests {
                 Ok(())
             }
         }
-        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let segments = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut writer: Option<Box<dyn Write + Send>> =
-            Some(Box::new(BytesWriter(std::sync::Arc::clone(&writes))));
+            Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
         let mut batch = String::new();
         for _ in 0..20 {
             batch.push_str(&format!("{}\n", "y".repeat(511)));
         }
         assert!(flush_batch(&mut writer, &mut batch));
-        let writes = writes.lock().expect("writes");
+        let writes = segments.lock().expect("segments");
         assert!(writes.len() > 1, "many lines flush in several segments");
         for write in writes.iter() {
             assert!(write.len() <= MAX_LINE, "segment bounded: {}", write.len());

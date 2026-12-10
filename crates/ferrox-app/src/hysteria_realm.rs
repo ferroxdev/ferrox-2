@@ -245,7 +245,7 @@ impl Client {
         let candidates =
             crate::proxy::resolve_name_all_watching(&self.host, self.port, false, None)?;
         let mut stream = None;
-        for address in candidates {
+        for address in candidates.iter().copied() {
             if let Ok(connected) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
                 stream = Some(connected);
                 break;
@@ -874,7 +874,7 @@ pub(crate) fn stun_discover(
     for server in servers {
         let (host, port) = split_server(server);
         let Some(resolved) =
-            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.into_vec())
+            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.to_vec())
         else {
             continue;
         };
@@ -1055,7 +1055,7 @@ pub(crate) fn stun_discover_via_state(
     for server in servers {
         let (host, port) = split_server(server);
         let Some(resolved) =
-            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.into_vec())
+            crate::proxy::resolve_name_all_watching(&host, port, false, None).map(|a| a.to_vec())
         else {
             continue;
         };
