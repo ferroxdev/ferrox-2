@@ -1345,6 +1345,7 @@ pub(crate) fn serve_inbound(
     let stack_stop = stop.map(|stop| stop.shared());
     let io_closed = stop.cloned();
     let stack_config = config;
+    let stack_fragment = stack_config.mtu;
     let stack_tunnel = to_tunnel;
     let stack_out = out.clone();
     let stack = std::thread::spawn(move || {
@@ -1354,6 +1355,7 @@ pub(crate) fn serve_inbound(
             packets_rx,
             stack_out,
             WG_HEADER_SIZE,
+            stack_fragment,
             Some(recycle),
             stack_stop,
         );
@@ -2642,7 +2644,7 @@ fn deliver_data(
             && let Some(lane) = table.get(&port)
         {
             let packet = wg_stack::LanePacket {
-                bytes: inner,
+                bytes: inner.into(),
                 at,
                 recycle: recycle.filter(|_| at != 0).cloned(),
             };
@@ -2654,7 +2656,7 @@ fn deliver_data(
     }
     let _ = to_stack.send(Packet {
         peer: peers[index].config.public,
-        bytes: inner,
+        bytes: inner.into(),
         at,
     });
 }
@@ -4272,7 +4274,7 @@ mod tests {
                         .get(&datagram.source_port)
                         .expect("the exchange reserved a route")
                         .send(wg_stack::LanePacket {
-                            bytes: inner,
+                            bytes: inner.into(),
                             at: 0,
                             recycle: None,
                         })

@@ -8,20 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The stream buffers quiche keeps: `Bytes` is what `stream_send_zc` appends without copying, and a clone is a refcount bump.
+/// The buffers quiche keeps: `Bytes` is what `stream_send_zc` appends without copying, a clone is a refcount bump, and a datagram can be a `Bytes` slice of the caller's buffer rather than a fresh `Vec`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BytesBufFactory;
 
 impl quiche::BufFactory for BytesBufFactory {
     type Buf = bytes::Bytes;
-    type DgramBuf = Vec<u8>;
+    type DgramBuf = bytes::Bytes;
 
     fn buf_from_slice(buf: &[u8]) -> bytes::Bytes {
         bytes::Bytes::copy_from_slice(buf)
     }
 
-    fn dgram_buf_from_slice(buf: &[u8]) -> Vec<u8> {
-        buf.to_vec()
+    fn dgram_buf_from_slice(buf: &[u8]) -> bytes::Bytes {
+        bytes::Bytes::copy_from_slice(buf)
     }
 }
 

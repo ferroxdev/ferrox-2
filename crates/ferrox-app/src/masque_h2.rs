@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::conn::Connection;
 use crate::h2::{self, Decoder};
 use crate::masque::{
-    self, AUTH_REALM, Granted, ListenerDone, ServerSpec, Shared, deliver, withdrawn,
+    self, AUTH_REALM, Granted, ListenerDone, ServerSpec, Shared, deliver, deliver_owned, withdrawn,
 };
 use crate::wg_stack::{Packet, UdpRoutes};
 
@@ -708,7 +708,7 @@ pub(crate) struct Client {
     capsule_at: usize,
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) mtu: usize,
-    pub(crate) packets: Vec<Vec<u8>>,
+    pub(crate) packets: Vec<bytes::Bytes>,
     early_bytes: usize,
     to_stack: Option<Sender<Packet>>,
     routes: Option<UdpRoutes>,
@@ -1036,7 +1036,7 @@ impl Client {
         self.to_stack = Some(to_stack.clone());
         self.routes = Some(routes.clone());
         for packet in self.packets.drain(..) {
-            deliver(to_stack, routes, &packet);
+            deliver_owned(to_stack, routes, packet, 0);
         }
         self.early_bytes = 0;
         let mut capsule = Vec::new();
@@ -1356,7 +1356,7 @@ impl Client {
                     self.end = true;
                 } else {
                     self.early_bytes += packet.len();
-                    self.packets.push(packet.to_vec());
+                    self.packets.push(bytes::Bytes::copy_from_slice(packet));
                 }
                 None
             }
@@ -2038,10 +2038,10 @@ impl Session {
             if wire.closed || self.end || self.queued.len() + 1 >= QUEUED_CAP {
                 break;
             }
-            let packet = if let Some(udp) = &self.udp {
+            let (packet, from_stack) = if let Some(udp) = &self.udp {
                 match udp.try_recv() {
-                    Ok(packet) => Some(packet),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Ok(packet) => (Some(packet), false),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (None, false),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = wire.send(h2::T_DATA, h2::F_END, id, &[]);
                         self.end = true;
@@ -2051,23 +2051,31 @@ impl Session {
                 }
             } else if let Some(rx) = self.outgoing.as_ref() {
                 match rx.try_recv() {
-                    Ok(packet) => Some(packet),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Ok(packet) => (Some(packet), true),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (None, false),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         origin_closed = true;
-                        None
+                        (None, false)
                     }
                 }
             } else {
-                None
+                (None, false)
             };
             let Some(packet) = packet else {
                 break;
             };
-            if self.warp {
-                bare_datagram(&packet, frame);
+            // The stack left `DATAGRAM_PREFIX_MAX` bytes of headroom before the inner packet so the h3 worker can write the stream prefix without copying; here it is not needed, so the packet is framed from its start in the same buffer.
+            let packet = if from_stack {
+                packet
+                    .get(connectip::DATAGRAM_PREFIX_MAX..)
+                    .unwrap_or_default()
             } else {
-                datagram(&packet, frame);
+                &packet[..]
+            };
+            if self.warp {
+                bare_datagram(packet, frame);
+            } else {
+                datagram(packet, frame);
             }
             pulled += 1;
             if frame.len() - FRAME_HEAD >= BATCH_BODY {
@@ -2624,7 +2632,9 @@ mod tests {
         session.outgoing = Some(outgoing);
         let mut expected = Vec::new();
         for _ in 0..4 {
-            sender.send(udp_packet(53)).expect("a packet");
+            let mut headed = vec![0u8; connectip::DATAGRAM_PREFIX_MAX];
+            headed.extend_from_slice(&udp_packet(53));
+            sender.send(headed).expect("a packet");
             datagram(&udp_packet(53), &mut expected);
         }
         let out = Arc::new(Mutex::new(Vec::new()));
@@ -2664,8 +2674,10 @@ mod tests {
         let (sender, outgoing) = mpsc::sync_channel(masque::QUEUE);
         session.outgoing = Some(outgoing);
         let packet = vec![7u8; 1400];
+        let mut headed = vec![0u8; connectip::DATAGRAM_PREFIX_MAX];
+        headed.extend_from_slice(&packet);
         for _ in 0..QUEUED_CAP {
-            sender.send(packet.clone()).expect("a packet");
+            sender.send(headed.clone()).expect("a packet");
         }
         let out = Arc::new(Mutex::new(Vec::new()));
         let writes = Arc::new(AtomicUsize::new(0));
