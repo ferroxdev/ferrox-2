@@ -1,7 +1,6 @@
 //! One trace through a front proves a lane carries bytes. The probe is curl on
 //! every platform: Windows ships it, and the two proxy spellings are the same.
 
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -202,7 +201,7 @@ mod tests {
                     addr.octets()[0] == 104 && (16..=31).contains(&addr.octets()[1])
                 })
             }),
-            "every trace literal is a Cloudflare anycast IPv4 (104.16.0.0/12)"
+            "every trace literal is a Cloudflare anycast IPv4"
         );
     }
 
