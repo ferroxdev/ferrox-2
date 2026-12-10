@@ -4073,19 +4073,18 @@ fn demux(
             .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
         {
             // Collect the senders and drop the routes lock before signalling: a blocking send under the lock would hang `register_sources` behind any worker too busy to recv its Stop.
-            let workers: Vec<_> = routes
-                .lock()
-                .map(|table| table.values().map(|(_, tx)| tx.clone()).collect())
-                .unwrap_or_default();
+            let workers: Vec<_> = match routes.lock() {
+                Ok(table) => table.values().map(|(_, tx)| tx.clone()).collect(),
+                Err(_) => Vec::new(),
+            };
             for tx in workers {
                 let until = Instant::now() + std::time::Duration::from_millis(200);
                 loop {
                     match tx.try_send(Arrival::Stop) {
-                        Ok(()) => break,
                         Err(std::sync::mpsc::TrySendError::Full(_)) if Instant::now() < until => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        Err(_) => break,
+                        Ok(()) | Err(_) => break,
                     }
                 }
             }

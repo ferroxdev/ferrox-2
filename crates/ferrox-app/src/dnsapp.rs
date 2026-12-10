@@ -1806,7 +1806,7 @@ impl Resolver {
                 }
             }
         }
-        if !final_hit && !(self.disable_fallback || (self.disable_fallback_if_match && matched)) {
+        if !(final_hit || self.disable_fallback || self.disable_fallback_if_match && matched) {
             for (index, server) in self.servers.iter().enumerate() {
                 if used[index] || server.skip_fallback {
                     continue;

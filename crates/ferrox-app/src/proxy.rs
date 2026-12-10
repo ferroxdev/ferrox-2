@@ -18391,16 +18391,7 @@ mod fallback_merge_tests {
     }
 }
 
-/// `resolve_outbound_stopping` with the caller's sockopts explicit (pooled relay threads may not carry the capturing thread-locals): same strategy filtering, pinning and cancel watching.
-pub(crate) fn resolve_outbound_with_options(
-    options: Option<&crate::sockopt::SocketOptions>,
-    address: &str,
-    port: u16,
-) -> Option<SocketAddr> {
-    resolve_outbound_with_options_source(options, address, port, None)
-}
-
-/// `resolve_outbound_with_options` with the caller's flow source explicit and no happy-eyeballs race armed: a UDP lane never consumes the armed race (only a TCP dial does), so arming one here would leak stale candidates onto the pooled thread.
+/// `resolve_outbound_stopping`'s explicit-options form, with the caller's flow source explicit and no happy-eyeballs race armed: a UDP lane never consumes the armed race (only a TCP dial does), so arming one here would leak stale candidates onto the pooled thread.
 pub(crate) fn resolve_outbound_with_options_source(
     options: Option<&crate::sockopt::SocketOptions>,
     address: &str,

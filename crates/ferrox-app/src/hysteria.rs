@@ -3004,17 +3004,14 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             address,
             payload,
         };
-        let fragments = match hysteria::fragments_udp_allow_empty(&message, max) {
-            Ok(fragments) => fragments,
-            Err(_) => {
-                if let Some(tx_pacer) = &session.tx_pacer {
-                    tx_pacer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(payload.len());
-                }
-                continue;
+        let Ok(fragments) = hysteria::fragments_udp_allow_empty(&message, max) else {
+            if let Some(tx_pacer) = &session.tx_pacer {
+                tx_pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(payload.len());
             }
+            continue;
         };
         let mut accepted = 0usize;
         for frag in fragments {
@@ -3055,6 +3052,7 @@ enum Reply<'a> {
     Stale,
 }
 
+#[cfg(test)]
 fn take_reply<'a>(
     lane: &Lane,
     message: &UdpMessage<'a>,
@@ -3084,10 +3082,9 @@ fn take_reply_classified<'a>(
     }
     let destination = association.destination;
     let complete = state.defrag.feed_allow_empty(message, assembled);
-    let payload = match complete {
-        Ok(Some((_address, payload))) => payload,
-        // Still fragmenting, or forged: the charge stands either way.
-        Ok(None) | Err(_) => return Reply::Incomplete,
+    // Still fragmenting, or forged: the charge stands either way.
+    let Ok(Some((_address, payload))) = complete else {
+        return Reply::Incomplete;
     };
     before_source();
     let Some(src) = lane.source.get().copied() else {

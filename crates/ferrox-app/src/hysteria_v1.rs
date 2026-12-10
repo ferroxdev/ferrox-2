@@ -527,18 +527,15 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             frags: 1,
             payload,
         };
-        let fragments = match wire::fragments_udp(&message, max) {
-            Ok(fragments) => fragments,
-            Err(_) => {
-                drop(conn);
-                if let Some(tx_pacer) = &session.tx_pacer {
-                    tx_pacer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(payload.len());
-                }
-                continue;
+        let Ok(fragments) = wire::fragments_udp(&message, max) else {
+            drop(conn);
+            if let Some(tx_pacer) = &session.tx_pacer {
+                tx_pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(payload.len());
             }
+            continue;
         };
         let mut accepted = 0usize;
         for frag in fragments {

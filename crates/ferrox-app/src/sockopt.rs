@@ -798,6 +798,7 @@ impl SocketOptions {
     }
 
     /// Whether a failed lookup is fatal for this strategy rather than a fallback to the name.
+    #[cfg(test)]
     pub(crate) fn forces_domain(&self) -> bool {
         self.domain.forces()
     }
