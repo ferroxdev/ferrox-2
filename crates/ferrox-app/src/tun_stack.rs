@@ -666,7 +666,7 @@ pub(crate) fn recv_loop(
             };
             let packet = Packet {
                 peer: [0; 32],
-                bytes: bytes::Bytes::from(bytes),
+                bytes: bytes.into(),
                 at: headroom,
             };
             if !send_packet(&packets, packet, stopping.as_deref()) {
@@ -778,7 +778,7 @@ pub(crate) fn recv_loop(
         let bytes = packet_bytes(&reuse, &buffer[..size]);
         let packet = Packet {
             peer: [0; 32],
-            bytes: bytes::Bytes::from(bytes),
+            bytes: bytes.into(),
             at: 0,
         };
         if !send_packet(&packets, packet, stopping.as_deref()) {

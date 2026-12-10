@@ -2884,7 +2884,7 @@ fn io(
                 Emission::TooLarge(icmp) => {
                     let _ = to_stack.send(Packet {
                         peer: [0u8; 32],
-                        bytes: bytes::Bytes::from(icmp),
+                        bytes: bytes::Bytes::from(icmp).into(),
                         at: 0,
                     });
                 }
@@ -2971,7 +2971,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
     match delivery(routes, packet) {
         Some(Delivery::Udp(lane)) => {
             let _ = lane.send(wg_stack::LanePacket {
-                bytes: bytes::Bytes::copy_from_slice(packet),
+                bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
                 recycle: None,
             });
@@ -2979,7 +2979,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
         Some(Delivery::Stack) => {
             let _ = to_stack.send(Packet {
                 peer: [0u8; 32],
-                bytes: bytes::Bytes::copy_from_slice(packet),
+                bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
             });
         }
@@ -3000,7 +3000,7 @@ fn deliver_owned(
     match to {
         Delivery::Udp(lane) => {
             let _ = lane.send(wg_stack::LanePacket {
-                bytes: datagram,
+                bytes: datagram.into(),
                 at: offset,
                 recycle: None,
             });
@@ -3008,7 +3008,7 @@ fn deliver_owned(
         Delivery::Stack => {
             let _ = to_stack.send(Packet {
                 peer: [0u8; 32],
-                bytes: datagram,
+                bytes: datagram.into(),
                 at: offset,
             });
         }
@@ -4288,7 +4288,7 @@ fn worker(
                     OwnedSend::TooLarge(icmp) => {
                         let _ = shared.packets.send(Packet {
                             peer: [0u8; 32],
-                            bytes: bytes::Bytes::from(icmp),
+                            bytes: bytes::Bytes::from(icmp).into(),
                             at: 0,
                         });
                         break;
@@ -5079,7 +5079,7 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
         Some(Forward::Stack) => {
             let _ = shared.packets.send(Packet {
                 peer: peer_key(addrs),
-                bytes: bytes::Bytes::copy_from_slice(packet),
+                bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
             });
         }
@@ -5112,7 +5112,7 @@ fn forward_owned(
         Forward::Stack => {
             let _ = shared.packets.send(Packet {
                 peer: peer_key(addrs),
-                bytes: datagram,
+                bytes: datagram.into(),
                 at: offset,
             });
         }
@@ -6105,7 +6105,7 @@ mod tests {
         );
 
         // The shape this replaced: drain the prefix, moving every packet byte forward.
-        let drained = handed.bytes.slice(offset..);
+        let drained = &handed.bytes[offset..];
         let moved = handed.bytes.len() - offset;
         assert_eq!(&drained[..], packet.as_slice(), "the old shape fronted it");
         assert_eq!(moved, packet.len(), "and moved every packet byte");

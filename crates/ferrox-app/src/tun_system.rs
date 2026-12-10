@@ -682,8 +682,8 @@ fn packet_loop(
         };
         let peer = packet.peer;
         let at = packet.at;
-        // The NAT rewrites an IP header in place, so the `Bytes` becomes the `Vec` it already owns on the way in and back on the way out; only a non-unique buffer copies.
-        let mut bytes = Vec::from(packet.bytes);
+        // The NAT rewrites an IP header in place, so the pooled slot becomes the `Vec` it already is and a shared slice copies; the packet goes back out in the carrier's own buffer.
+        let mut bytes = packet.bytes.into_vec();
         let outcome = match nat.lock() {
             Ok(mut nat) => nat.rewrite(&mut bytes),
             Err(_) => return,
