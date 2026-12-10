@@ -1730,7 +1730,11 @@ fn fetch_exit_at(
     } else if reply[1] != 0 {
         return Err("the front refused authentication".to_owned());
     }
-    let trace_host = if *trace_ip == [1, 1, 1, 1] { "1.1.1.1" } else { "www.cloudflare.com" };
+    let trace_host = if *trace_ip == [1, 1, 1, 1] {
+        "1.1.1.1"
+    } else {
+        "www.cloudflare.com"
+    };
     let mut request = vec![5u8, 1, 0, 1];
     request.extend_from_slice(trace_ip);
     request.extend_from_slice(&443u16.to_be_bytes());
