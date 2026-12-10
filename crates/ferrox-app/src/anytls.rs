@@ -2550,8 +2550,8 @@ mod tests {
     #[test]
     fn a_recycled_frame_room_keeps_its_bytes_and_allocation() {
         let pool = Mutex::new(Vec::new());
-        let mut buf = Vec::with_capacity(9000);
-        buf.resize(8192, 0x5a);
+        let mut buf = vec![0x5a; 8192];
+        buf.reserve_exact(9000 - 8192);
         let base = buf.as_ptr();
         let capacity = buf.capacity();
         give_frame_room_to(&pool, buf);

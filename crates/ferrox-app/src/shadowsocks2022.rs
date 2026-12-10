@@ -2894,7 +2894,7 @@ mod tests {
                 filled: 0,
                 spill: &mut spill,
             };
-            sink.write_vectored(&[std::io::IoSlice::new(b"ab"), std::io::IoSlice::new(b"cdef")])
+            crate::proxy::write_all_parts::<2>(&mut sink, &[&b"ab"[..], &b"cdef"[..]])
                 .expect("the sink never fails");
         }
         assert_eq!(&room, b"abcd");
