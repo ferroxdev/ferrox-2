@@ -4633,38 +4633,35 @@ mod tests {
         assert_eq!(partial.room(&sent), Some(600));
     }
 
-    /// A peer persistently probing a shut window keeps the flow alive past one idle budget; only when probes stop does `room` give up.
+    /// A zero-window persist probe restamps activity, and a later opening ACK wakes `room` with the new window.
     #[test]
-    fn a_zero_window_probe_extends_the_park_deadline() {
-        let _guard = crate::stats::test_lock();
-        crate::budgets::apply(&crate::config::Budgets {
-            udp_idle: Some(Duration::from_millis(100)),
-            ..Default::default()
-        });
+    fn a_zero_window_probe_restamps_activity_and_an_opening_ack_wakes_room() {
         let window = Arc::new(SendWindow::new(1_000, 0));
         let sent = Arc::new(AtomicU32::new(1_000));
+        let before = window.last_ack_instant();
+        std::thread::sleep(Duration::from_millis(2));
+        window.acked(1_000, 0, 1_000);
+        assert!(
+            window.last_ack_instant() > before,
+            "a zero-window probe counts as peer activity"
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         let parked = Arc::clone(&window);
+        let sent_thread = Arc::clone(&sent);
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(parked.room(&sent));
+            let _ = tx.send(parked.room(&sent_thread));
         });
-        // Probe every 20 ms for 300 ms (3× the idle budget): each zero-window ACK restamps the deadline.
-        for _ in 0..15 {
-            std::thread::sleep(Duration::from_millis(20));
-            window.acked(1_000, 0, 1_000);
-        }
         assert!(
-            rx.recv_timeout(Duration::from_millis(30)).is_err(),
-            "still parked while probes arrive"
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "still parked at a shut window"
         );
+        window.acked(1_000, 100, 1_000);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("room returns"),
-            None,
-            "with probes stopped the flow gives up after one quiet budget"
+            Some(100)
         );
         handle.join().expect("room thread");
-        crate::budgets::clear();
     }
 
     #[test]

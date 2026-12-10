@@ -13585,10 +13585,23 @@ mod tests {
             .filter_map(|server| server.meek.as_ref())
             .map(|meek| meek.dial.as_str())
             .collect();
+        assert!(
+            dials.contains(&"198.51.100.7"),
+            "the in-spec hint is emitted: {dials:?}"
+        );
+        let pairs: std::collections::HashSet<(&str, &str)> = expanded
+            .iter()
+            .filter_map(|server| server.meek.as_ref())
+            .map(|meek| (meek.dial.as_str(), meek.sni.as_str()))
+            .collect();
+        let pair_count = expanded
+            .iter()
+            .filter_map(|server| server.meek.as_ref())
+            .count();
         assert_eq!(
-            dials.iter().filter(|dial| **dial == "198.51.100.7").count(),
-            1,
-            "the in-spec hint is emitted exactly once: {dials:?}"
+            pairs.len(),
+            pair_count,
+            "no (dial, sni) candidate is emitted twice across phases: {dials:?}"
         );
         assert!(
             !dials.contains(&"203.0.113.9"),

@@ -2153,10 +2153,7 @@ mod tests {
             Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
         let mut batch = String::new();
         for _ in 0..20 {
-            {
-                use std::fmt::Write as _;
-                let _ = write!(batch, "{}\n", "y".repeat(511));
-            }
+            batch.push_str(&format!("{}\n", "y".repeat(511)));
         }
         assert!(flush_batch(&mut writer, &mut batch));
         let recorded = segments.lock().expect("segments");
