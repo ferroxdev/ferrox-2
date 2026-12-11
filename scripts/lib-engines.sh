@@ -91,13 +91,17 @@ build() {
   binary="$engine_dir/$name$(exe_suffix)"
   if cached="$(built "$binary")" &&
     { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; }; then
-    # A cache hit carries another lane's adapter beside its runtime: the one
-    # script this tree edits is copied over it, or the cell runs the stale one.
-    [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
-    [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
-    [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
-    echo "$cached"
-    return 0
+    if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
+      # A cache hit carries another lane's adapter beside its runtime: the one
+      # script this tree edits is copied over it, or the cell runs the stale one.
+      [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
+      [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
+      [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
+      echo "$cached"
+      return 0
+    fi
+    note "$name at $binary was not built from $rev; rebuilding"
+    rm -f "$binary" "$binary.rev"
   fi
   # The artifact lane hands checkouts between jobs, and a checkout that did
   # not survive the handoff is re-fetched at its pin here, never guessed: the
@@ -212,6 +216,8 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       fail "unknown engine source `$name`"
       ;;
   esac
+  built "$binary" >/dev/null || return 1
+  printf '%s\n' "$rev" >"$binary.rev"
   built "$binary"
 }
 

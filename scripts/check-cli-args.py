@@ -151,6 +151,11 @@ def main() -> int:
     env["FERROX_CONF_DIR"] = str(conf)
     env["FERROX_STATE_DIR"] = str(state)
     env["FERROX_BIN"] = shutil.which("true") or "/bin/true"
+    stubs = root / "bin"
+    stubs.mkdir()
+    (stubs / "networksetup").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (stubs / "networksetup").chmod(0o755)
+    env["PATH"] = f"{stubs}{os.pathsep}{env.get('PATH', '')}"
     for label, args, want in CASES:
         try:
             run = subprocess.run(

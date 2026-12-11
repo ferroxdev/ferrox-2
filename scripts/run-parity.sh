@@ -32,10 +32,15 @@ verify_checkout() {
   if [[ ! -d "upstream/$name/.git" ]]; then
     fail "upstream/$name is missing; run scripts/fetch-upstream.sh"
   fi
-  local have
-  have="$(GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" rev-parse HEAD 2>/dev/null)" || \
+  local have dirty
+  have="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" rev-parse HEAD 2>/dev/null)" || \
     fail "upstream/$name has no readable HEAD; re-run scripts/fetch-upstream.sh"
   [[ "$have" == "$rev" ]] || fail "upstream/$name is at $have, not the pinned $rev"
+  dirty="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" status --porcelain --untracked-files=no 2>/dev/null)" || \
+    fail "upstream/$name has no readable status; re-run scripts/fetch-upstream.sh"
+  [[ -z "$dirty" ]] || fail "upstream/$name has uncommitted changes; a binary built from it would not be the pin"
 }
 
 exe_suffix() {

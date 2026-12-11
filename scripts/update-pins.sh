@@ -19,6 +19,10 @@ remote_tip() {
   git ls-remote -- "$1" "refs/heads/$2" 2>/dev/null | cut -f1 || true
 }
 
+foreign_staged() {
+  git diff --cached --name-only | grep -vxF "$pins_file" | grep -q .
+}
+
 selftest() {
   local root src tip marker bad
   root="$(mktemp -d)"
@@ -47,6 +51,17 @@ selftest() {
   if [[ -n "$(remote_tip "$bad" main)" ]] || [[ -e "$marker" ]]; then
     rm -rf "$root"
     echo "::error::self-test: the ext transport was executed"
+    return 1
+  fi
+  echo other >"$src/other.txt"
+  if ! (cd "$src" && git add other.txt && pins_file=file.txt foreign_staged); then
+    rm -rf "$root"
+    echo "::error::self-test: an unrelated staged file was not detected"
+    return 1
+  fi
+  if (cd "$src" && git reset --quiet && pins_file=file.txt foreign_staged); then
+    rm -rf "$root"
+    echo "::error::self-test: a clean index was taken for foreign staged changes"
     return 1
   fi
   rm -rf "$root"
@@ -138,6 +153,10 @@ if ! git diff --quiet -- "$pins_file"; then
 fi
 
 if [[ "$open_pr" -eq 1 ]]; then
+  if foreign_staged; then
+    echo "::error::--pr refuses to commit unrelated staged changes; unstage them and rerun"
+    exit 1
+  fi
   if ! command -v gh >/dev/null 2>&1; then
     echo "::error::--pr given but gh is not installed; the change is left unstaged"
     exit 1

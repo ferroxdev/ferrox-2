@@ -786,8 +786,8 @@ multipath-quic seconds-per-relayed-megabyte UNBLESSED .github/workflows/bench.ym
 security-utls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 security-utls syscalls-per-shaped-dial UNBLESSED scripts/count-ops.sh
 security-utls seconds-per-shaped-dial UNBLESSED CI benchmark-matrix.yml (no handshake clock)
-security-utls oracle-cases-replayed 50 ferrox-core-tls::shaped::hello::tests::oracle_replay_matches_utls
-security-utls distinct-presets-behind-those-names 31 ferrox-core-tls::shaped::hello::tests::oracle_replay_matches_utls
+security-utls oracle-cases-replayed 52 ferrox-core-tls::shaped::hello::tests::oracle_replay_matches_utls
+security-utls distinct-presets-behind-those-names 33 ferrox-core-tls::shaped::hello::tests::oracle_replay_matches_utls
 security-utls shaped-dials-that-complete-a-tls13-handshake 1 ferrox-core-tls::rustls_backend::tests::a_shaped_chrome_handshake_reaches_a_stock_server
 security-utls shaped-dials-that-answer-a-tls13-client-auth-request 1 ferrox-core-tls::rustls_backend::tests::a_shaped_chrome_handshake_answers_a_client_certificate_request
 security-utls shaped-dials-that-complete-a-tls12-handshake 3 ferrox-core-tls::rustls_backend::tests::a_shaped_dial_finishes_every_tls12_record_shape
@@ -946,7 +946,7 @@ finalmask sudoku-entropy-getrandoms 512 ferrox-core-finalmask-sudoku::tests::the
 finalmask sudoku-encoder-capacity-growth 0 ferrox-core-finalmask-sudoku::tests::the_encoder_buffer_holds_its_capacity
 finalmask sudoku-pure-octets-per-plaintext-octet 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
 finalmask sudoku-packed-octets-per-three-octets 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
-finalmask ops-retired-instructions 381464 scripts/count-ops.sh
+finalmask ops-retired-instructions 389911 scripts/count-ops.sh
 finalmask pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_delayed_piece_hands_the_body_over_where_it_lies
 finalmask filter-verdicts-from-one-list 5 ferrox-app-config::tests::a_finalmask_filter_reads_both_lists
 finalmask merged-pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_merged_run_gathers_the_callers_body_without_restaging_it

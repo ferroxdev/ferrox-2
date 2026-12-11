@@ -38,6 +38,7 @@ if [[ "${1:-}" == "--selftest" ]]; then
   ensure_seed_link "$tmp/target" "$tmp/missing"
   [[ ! -e "$tmp/target" && ! -L "$tmp/target" ]] ||
     { echo "claim-target selftest: a missing seed was linked" >&2; exit 1; }
+  ferrox_pointer_selftest || exit 1
   echo "claim-target selftest: ok"
   exit 0
 fi

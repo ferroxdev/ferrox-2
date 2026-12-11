@@ -48,6 +48,7 @@ var presets = map[string]utls.ClientHelloID{
 	"HelloChrome_120_PQ":               utls.HelloChrome_120_PQ,
 	"HelloChrome_131":                  utls.HelloChrome_131,
 	"HelloChrome_133":                  utls.HelloChrome_133,
+	"HelloChrome_155":                  utls.HelloChrome_155,
 	"HelloEdge_85":                     utls.HelloEdge_85,
 	"HelloEdge_106":                    utls.HelloEdge_106,
 	"HelloQQ_11_1":                     utls.HelloQQ_11_1,
@@ -66,7 +67,7 @@ var presets = map[string]utls.ClientHelloID{
 	"HelloSafari_26_3":                 utls.HelloSafari_26_3,
 }
 
-// helloRand zeroes the four hello-phase draws — random, session id, the ten GREASE
+// helloRand zeroes the four hello-phase draws — random, session id, the sixteen GREASE
 // bytes and the session id ApplyPreset overwrites — and forwards the rest so key
 // generation still sees valid scalars. The oracle erases that key material later.
 type helloRand struct{ zeros int }
@@ -98,7 +99,7 @@ func readHello(id utls.ClientHelloID) []byte {
 	cfg := &utls.Config{
 		ServerName:         "example.com",
 		InsecureSkipVerify: true,
-		Rand:               &helloRand{zeros: 106},
+		Rand:               &helloRand{zeros: 112},
 		OmitEmptyPsk:       true,
 	}
 	uconn := utls.UClient(client, cfg, utls.HelloCustom)

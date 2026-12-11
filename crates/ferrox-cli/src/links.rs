@@ -74,13 +74,25 @@ fn split(link: &str) -> Result<Share, String> {
             match scheme.to_ascii_lowercase().as_str() {
                 "snell" | "ss2022" | "shadowsocks" if !userinfo.is_empty() => 8388,
                 "ss" if !userinfo.is_empty() => 8388,
-                "ss" => 0,
+                "ss" | "ss2022" | "shadowsocks" => 0,
                 "wg" | "wireguard" => 51820,
                 "socks" | "socks5" | "socks5h" => 1080,
-                "http" => 8080,
+                "http" => 80,
                 _ => 443,
             },
         ),
+    };
+    // A legacy `ss://` link carries the whole method:password@host:port body in base64 with no `@`.
+    let (userinfo, host) = if userinfo.is_empty()
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "ss" | "shadowsocks" | "ss2022"
+        )
+        && port == 0
+    {
+        (hostport, "")
+    } else {
+        (userinfo, host)
     };
     let host = host
         .strip_prefix('[')
@@ -471,6 +483,10 @@ fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
             .unwrap_or_else(|| share.userinfo.clone());
         (decoded, share.host.clone(), share.port)
     };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
     let (method, password) = credentials.split_once(':').ok_or_else(|| {
         "an ss link is ss://method:password@host:port; nothing was started.".to_owned()
     })?;
@@ -732,6 +748,35 @@ mod tests {
 
     fn protocol(value: &Value) -> &str {
         value["protocol"].as_str().unwrap_or_default()
+    }
+
+    #[test]
+    fn portless_links_use_their_scheme_defaults() {
+        let snell = outbound("snell://the-psk@example.com#S").expect("snell");
+        assert_eq!(snell["settings"]["server_port"], 8388);
+        let http = outbound("http://example.com#H").expect("http");
+        assert_eq!(http["settings"]["servers"][0]["port"], 80);
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_ipv6_host_loses_its_brackets() {
+        let body = encode_base64(b"aes-256-gcm:the-password@[::1]:8388");
+        let value = outbound(&format!("ss://{body}#legacy")).expect("parses");
+        assert_eq!(value["settings"]["servers"][0]["address"], "::1");
+        assert_eq!(value["settings"]["servers"][0]["port"], 8388);
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_link_carries_its_whole_body() {
+        let body = encode_base64(b"aes-256-gcm:the-password@example.com:8388");
+        for scheme in ["ss", "ss2022", "shadowsocks"] {
+            let value = outbound(&format!("{scheme}://{body}#legacy")).expect("parses");
+            assert_eq!(protocol(&value), "shadowsocks");
+            assert_eq!(value["settings"]["servers"][0]["address"], "example.com");
+            assert_eq!(value["settings"]["servers"][0]["port"], 8388);
+            assert_eq!(value["settings"]["servers"][0]["method"], "aes-256-gcm");
+            assert_eq!(value["settings"]["servers"][0]["password"], "the-password");
+        }
     }
 
     #[test]

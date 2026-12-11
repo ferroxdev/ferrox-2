@@ -202,16 +202,17 @@ impl Fingerprint {
     }
 }
 
-/// The eleven browser shapes xray draws `random` from once per process.
+/// The twelve browser shapes xray draws `random` from once per process.
 fn random_profile() -> &'static Profile {
     static PICK: OnceLock<&'static Profile> = OnceLock::new();
     PICK.get_or_init(|| {
-        const POOL: [&str; 11] = [
+        const POOL: [&str; 12] = [
             "hellofirefox_120",
             "hellofirefox_148",
             "hellochrome_120",
             "hellochrome_131",
             "hellochrome_133",
+            "hellochrome_155",
             "helloios_13",
             "helloios_14",
             "helloedge_106",
@@ -659,13 +660,20 @@ mod tests {
             "chrome_padding_psk_shuffle",
             "chrome_pq",
             "chrome_pq_psk",
-            "chrome-133",
-            "HelloChrome.133",
-            "hello_chrome_133",
+            "chrome-155",
+            "HelloChrome.155",
+            "hello_chrome_155",
         ] {
             assert_eq!(
                 Fingerprint::resolve(name),
                 Some(Fingerprint::default()),
+                "{name}"
+            );
+        }
+        for name in ["chrome-133", "HelloChrome.133", "hello_chrome_133"] {
+            assert_eq!(
+                Fingerprint::resolve(name),
+                Fingerprint::resolve("hellochrome_133"),
                 "{name}"
             );
         }

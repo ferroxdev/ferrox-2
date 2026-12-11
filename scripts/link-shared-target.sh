@@ -23,7 +23,7 @@ if [[ $check_only == 0 ]]; then
   ferrox_require_shared_writable "$shared"
 fi
 
-top="$(git rev-parse --show-toplevel)"
+top="$(ferrox_git rev-parse --show-toplevel)"
 here="$(cd "$top" && pwd -P)"
 
 # `git worktree list` is the only list of the branches that exist; a pointer
@@ -35,7 +35,7 @@ while IFS= read -r path; do
   [[ -d $path ]] || continue
   path="$(cd "$path" && pwd -P)"
   is_main=0
-  if [[ "$(git -C "$path" rev-parse --git-dir)" == "$(git -C "$path" rev-parse --git-common-dir)" ]]; then
+  if [[ "$(ferrox_git -C "$path" rev-parse --git-dir)" == "$(ferrox_git -C "$path" rev-parse --git-common-dir)" ]]; then
     is_main=1
   fi
 
@@ -93,13 +93,13 @@ while IFS= read -r path; do
   # tree every clone starts from.
   if [[ "$path" == "$here" || $claim_all == 1 ]] &&
       ! ferrox_target_is_own "$path" &&
-      [[ "$(git -C "$path" rev-parse --git-dir)" != "$(git -C "$path" rev-parse --git-common-dir)" ]]; then
+      [[ "$(ferrox_git -C "$path" rev-parse --git-dir)" != "$(ferrox_git -C "$path" rev-parse --git-common-dir)" ]]; then
     ferrox_claim_target "$path" "$shared"
     target_state="own"
   fi
 
   [[ $worktree_drift == 1 || $target_state == "missing" ]] || echo "ok: $path (target=$target_state)"
-done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
+done < <(ferrox_git worktree list --porcelain | sed -n 's/^worktree //p')
 
 if [[ $check_only == 1 ]]; then
   if [[ $drift != 0 || $unclaimed != 0 || $target_bad != 0 ]]; then

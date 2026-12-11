@@ -106,8 +106,21 @@ load_gap_bases() {
   done < <(filed_gap_bases)
 }
 
+# Give a server a bounded grace period to exit on SIGTERM, then terminate and reap it,
+# so a wrapper that ignores the signal cannot block the next cell or the summary.
+matrix_graceful_stop() {
+  local pid="$1" i
+  kill "$pid" 2>/dev/null || true
+  for ((i = 0; i < 20; i++)); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  return 0
+}
+
 selftest_gaps() {
-  local base ids unfiled filed unreached=0 failed=0
+  local base ids unfiled filed unreached=0 failed=0 stubborn started
   load_gap_bases
   ((${#gap_bases[@]})) || { echo "selftest: scripts/leg-gaps.txt files no scenario bases" >&2; return 1; }
   ids="$(scenarios full | awk '{print $1}')"
@@ -328,8 +341,13 @@ selftest_gaps() {
   matrix_engine_skip_reason corduit http-raw-down-8 client \
     | grep -q "HTTP" \
     || { echo "selftest: the corduit HTTP outbound skip lost its reason" >&2; failed=1; }
+  # A server that ignores SIGTERM must not hold the matrix open past the grace period.
+  bash -c 'trap "" TERM; sleep 60' & stubborn=$!
+  started=$SECONDS
+  { matrix_graceful_stop "$stubborn"; wait "$stubborn"; } 2>/dev/null || true
+  ((SECONDS - started <= 4)) || { echo "selftest: a SIGTERM-ignoring server held the stop past its grace period" >&2; failed=1; }
   ((failed == 0)) || return 1
-  echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact"
+  echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact, stop bounded"
 }
 
 if ((selftest)); then
@@ -705,7 +723,7 @@ PY
 server_pid=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
-  kill "$server_pid" 2>/dev/null || true
+  matrix_graceful_stop "$server_pid"
   wait "$server_pid" 2>/dev/null || true
   server_pid=""
 }
