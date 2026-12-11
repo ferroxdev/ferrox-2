@@ -237,7 +237,11 @@ pub(crate) mod android {
 
     /// The raw errno without constructing an `io::Error` (allocation): the vfork child must only call async-signal-safe operations until exec, and after a failed exec it may not unwind either.
     fn errno_raw() -> i32 {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(target_os = "android")]
+        {
+            unsafe { *__errno() }
+        }
+        #[cfg(target_os = "linux")]
         {
             unsafe { *__errno_location() }
         }

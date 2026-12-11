@@ -228,7 +228,7 @@ pub fn start(
         }
         if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
             // (checked again below once the ready latch is folded in)
-            if !tun_seen && !(tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent)) {
+            if !(tun_seen || tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent)) {
                 terminate(&mut child);
                 kill_group(&mut child);
                 let _ = child.wait();
@@ -507,7 +507,7 @@ fn spawn_pumps(
 }
 
 /// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
-fn note_tun_line(text: &str, ready: &Option<Arc<AtomicBool>>, failed: &Option<Arc<AtomicBool>>) {
+fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Arc<AtomicBool>>) {
     if text.starts_with("tun inbound: interface ")
         && text.contains(" up (stack ")
         && let Some(flag) = ready
@@ -552,7 +552,7 @@ fn pump<R: std::io::Read + Send + 'static>(
                         if text.is_empty() {
                             continue;
                         }
-                        note_tun_line(&text, &ready, &failed);
+                        note_tun_line(&text, ready.as_ref(), failed.as_ref());
                         if let Ok(mut lines) = recent.lock() {
                             if lines.len() >= 64 {
                                 lines.remove(0);
@@ -845,8 +845,8 @@ mod tests {
         let failed = Some(Arc::new(AtomicBool::new(false)));
         note_tun_line(
             "tun inbound: the hybrid stack is unavailable (x), using the userspace stack",
-            &ready,
-            &failed,
+            ready.as_ref(),
+            failed.as_ref(),
         );
         assert!(
             failed
@@ -857,8 +857,8 @@ mod tests {
         );
         note_tun_line(
             "tun inbound: interface ferrox0 up (stack loopback)",
-            &ready,
-            &failed,
+            ready.as_ref(),
+            failed.as_ref(),
         );
         assert!(
             ready.as_ref().expect("ready flag").load(Ordering::Relaxed),
