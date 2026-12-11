@@ -626,12 +626,24 @@ impl<'a> DataBatch<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct H2StreamOut {
     conn: Arc<H2Conn>,
     stream: u32,
+    /// The stream cell, so a hot offer finds its window without taking the table lock.
+    state: Option<Arc<H2Stream>>,
     _owner: Option<Arc<ClientOwner>>,
     client: bool,
+}
+
+impl std::fmt::Debug for H2StreamOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2StreamOut")
+            .field("conn", &self.conn)
+            .field("stream", &self.stream)
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The last writer clone out closes the dialed connection: a clone dropped by the relay must not.
@@ -684,16 +696,18 @@ impl H2StreamOut {
     }
 
     pub(crate) fn room(&self) -> u64 {
-        self.conn.room(self.stream)
+        self.conn.room(self.stream, self.state.as_deref())
     }
 
     pub(crate) fn wait_room(&self, turn: std::time::Duration) {
-        self.conn.wait_room(self.stream, turn);
+        self.conn
+            .wait_room(self.stream, self.state.as_deref(), turn);
     }
 
     /// Wait when the transport refused an offer despite both windows having room.
     pub(crate) fn wait_transport(&self, turn: std::time::Duration) {
-        self.conn.wait_transport(self.stream, turn);
+        self.conn
+            .wait_transport(self.stream, self.state.as_deref(), turn);
     }
 
     pub(crate) fn settle(&self) -> crate::proxy::Settle {
@@ -740,6 +754,9 @@ pub(crate) struct H2Stream {
     send_window: Mutex<i64>,
     responded: AtomicBool,
     cancelled: AtomicBool,
+    /// The stream left the table: a cached offer must stop even on the completion path that removes
+    /// it without a reset.
+    retired: AtomicBool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1974,20 +1991,26 @@ impl H2Conn {
         write.settle()
     }
 
-    fn room(&self, stream: u32) -> u64 {
+    fn room(&self, stream: u32, cached: Option<&H2Stream>) -> u64 {
         let conn = *self
             .send_conn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let state = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned();
-        let Some(state) = state else {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return 0;
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return 0;
+        }
         let window = *state
             .send_window
             .lock()
@@ -1998,8 +2021,8 @@ impl H2Conn {
     /// The caller already knows its batch does not fit, so any wait here is the poll it would pay
     /// anyway; holding the connection window across the recheck is what keeps a grant that landed
     /// between the caller's look and this wait from being slept out as a whole poll.
-    fn wait_room(&self, stream: u32, turn: std::time::Duration) {
-        if self.client_read.is_some() && self.room(stream) == 0 {
+    fn wait_room(&self, stream: u32, cached: Option<&H2Stream>, turn: std::time::Duration) {
+        if self.client_read.is_some() && self.room(stream, cached) == 0 {
             // A client shares its transport with the frame reader: a lane waiting for credit reads the grant itself.
             let _ = self.pump_read(|| false, true, None);
         }
@@ -2007,15 +2030,21 @@ impl H2Conn {
             .send_conn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let state = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned();
-        let Some(state) = state else {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return;
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return;
+        }
         {
             let window = *state
                 .send_window
@@ -2030,7 +2059,7 @@ impl H2Conn {
 
     /// The transport refused an offer while both windows had room: drain any paced tail, then wait a
     /// bounded turn so the lane parks instead of retrying in place.
-    fn wait_transport(&self, stream: u32, turn: std::time::Duration) {
+    fn wait_transport(&self, stream: u32, cached: Option<&H2Stream>, turn: std::time::Duration) {
         if matches!(
             self.settle(),
             crate::proxy::Settle::Advanced | crate::proxy::Settle::Lost
@@ -2041,15 +2070,21 @@ impl H2Conn {
             .send_conn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let state = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned();
-        let Some(state) = state else {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return;
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return;
+        }
         {
             let window = *state
                 .send_window
@@ -2393,6 +2428,7 @@ impl H2Conn {
             .cloned()
         {
             state.cancelled.store(true, Ordering::SeqCst);
+            state.retired.store(true, Ordering::SeqCst);
         }
         // The credit lock orders the death with a writer's check-then-wait, so the wake cannot be lost.
         let credit = self
@@ -2468,6 +2504,7 @@ impl H2Conn {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&stream);
         if let Some(state) = removed {
+            state.retired.store(true, Ordering::SeqCst);
             let pending = {
                 let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
                 take_unread_credit(&mut st)
@@ -2524,6 +2561,7 @@ impl H2Conn {
             .cloned()
         {
             state.cancelled.store(true, Ordering::SeqCst);
+            state.retired.store(true, Ordering::SeqCst);
         }
         self.reset_session(stream);
         // The credit lock orders the death with a writer's check-then-wait, so the wake cannot be lost.
@@ -2868,6 +2906,7 @@ impl H2Conn {
             send_window: Mutex::new(i64::try_from(initial).unwrap_or(i64::MAX)),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         streams.insert(sid, Arc::clone(&state));
         Some(state)
@@ -3584,6 +3623,7 @@ impl H2Client {
         let out = H2StreamOut {
             conn: Arc::clone(&self.conn),
             stream: sid,
+            state: Some(Arc::clone(&state)),
             _owner: owner,
             client: true,
         };
@@ -3816,6 +3856,7 @@ impl H2Conn {
             H2StreamOut {
                 conn: Arc::clone(self),
                 stream: sid,
+                state: Some(Arc::clone(&state)),
                 _owner: None,
                 client: false,
             },
@@ -4115,6 +4156,7 @@ fn open_stream(
     let h2out = H2StreamOut {
         conn: Arc::clone(conn),
         stream: sid,
+        state: Some(Arc::clone(&state)),
         _owner: None,
         client: false,
     };
@@ -5660,6 +5702,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -5756,6 +5799,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -5827,6 +5871,7 @@ mod tests {
             send_window: Mutex::new(-1),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -5874,6 +5919,7 @@ mod tests {
             send_window: Mutex::new(-8_192),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -5949,6 +5995,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -6829,6 +6876,7 @@ mod tests {
         let out = H2StreamOut {
             conn,
             stream: 1,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -6950,6 +6998,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -6958,6 +7007,7 @@ mod tests {
         let out = H2StreamOut {
             conn: Arc::clone(&conn),
             stream: 1,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -7004,6 +7054,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -7012,6 +7063,7 @@ mod tests {
         let downlink = H2StreamOut {
             conn: Arc::clone(&conn),
             stream: 1,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -7019,6 +7071,7 @@ mod tests {
         let upload = H2StreamOut {
             conn: Arc::clone(&conn),
             stream: 2,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -7084,6 +7137,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -7092,6 +7146,7 @@ mod tests {
         let downlink = H2StreamOut {
             conn: Arc::clone(&conn),
             stream: 1,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -7099,6 +7154,7 @@ mod tests {
         let upload = H2StreamOut {
             conn: Arc::clone(&conn),
             stream: 2,
+            state: None,
             _owner: None,
             client: false,
         };
@@ -7443,6 +7499,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -7695,6 +7752,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -7753,6 +7811,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9087,6 +9146,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9155,6 +9215,7 @@ mod tests {
             send_window: Mutex::new(i64::try_from(total).unwrap_or(i64::MAX)),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9362,6 +9423,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9422,6 +9484,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9487,6 +9550,7 @@ mod tests {
             send_window: Mutex::new(4),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9497,7 +9561,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = 4;
         let began = std::time::Instant::now();
-        conn.wait_room(1, Duration::from_millis(250));
+        conn.wait_room(1, None, Duration::from_millis(250));
         assert!(
             began.elapsed() < Duration::from_millis(100),
             "the paid window was slept out"
@@ -9528,6 +9592,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9551,7 +9616,7 @@ mod tests {
         }
         conn.wake.notify_all();
         let began = std::time::Instant::now();
-        conn.wait_transport(1, Duration::from_millis(250));
+        conn.wait_transport(1, None, Duration::from_millis(250));
         assert!(
             began.elapsed() < Duration::from_millis(100),
             "the paid transport window was slept out"
@@ -9581,6 +9646,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -9791,6 +9857,7 @@ mod tests {
             send_window: Mutex::new(65_535),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
@@ -10099,6 +10166,7 @@ mod tests {
             send_window: Mutex::new(0),
             responded: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         conn.streams
             .lock()
