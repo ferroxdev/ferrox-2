@@ -5727,8 +5727,7 @@ impl UploadQueue {
     fn has(&self, id: u64) -> bool {
         self.frames
             .lock()
-            .map(|frames| frames.iter().any(|frame| frame.id == id))
-            .unwrap_or(false)
+            .is_ok_and(|frames| frames.iter().any(|frame| frame.id == id))
     }
 
     /// Send every ready frame in order, stopping a stream at its first flow-control block so its
