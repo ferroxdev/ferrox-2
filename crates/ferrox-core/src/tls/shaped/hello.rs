@@ -35,7 +35,7 @@ pub(crate) struct Hello {
     groups: Option<Vec<u16>>,
     /// The versions a config's `minVersion`/`maxVersion` leave: `None` keeps the profile's list.
     versions: Option<Vec<u16>>,
-    grease: [u16; 7],
+    grease: [u16; 8],
     alpn: Option<&'static [&'static [u8]]>,
     /// A stock hello's config-named ALPN list, which Go puts where the preset's table would.
     stock_alpn: Option<Vec<Vec<u8>>>,
@@ -129,12 +129,12 @@ impl Hello {
             ));
         }
         let curves = &curves[..curves.len().min(64)];
-        // One draw for the whole hello: its random, its session id, seven GREASE pairs.
-        let mut seed = [0u8; 78];
+        // One draw for the whole hello: its random, its session id, eight GREASE pairs.
+        let mut seed = [0u8; 80];
         getrandom::fill(&mut seed).map_err(entropy)?;
         let (blocks, draws) = seed.as_chunks::<32>();
         let (random, session_id) = (client_random.unwrap_or(blocks[0]), blocks[1]);
-        let mut grease = [0u16; 7];
+        let mut grease = [0u16; 8];
         for (slot, pair) in grease.iter_mut().zip(draws.as_chunks::<2>().0) {
             *slot = u16::from_le_bytes(*pair);
         }
@@ -1095,7 +1095,7 @@ impl Hello {
             Source::Groups(groups) => {
                 uint16_list(out, groups, |g| grease_or(g, &self.grease, 1));
             }
-            Source::Sigalgs(values) => uint16_list(out, values, |v| v),
+            Source::Sigalgs(values) => uint16_list(out, values, |v| grease_or(v, &self.grease, 7)),
             Source::Versions(values) => {
                 uint8_list(out, values, |v| grease_or(v, &self.grease, 4));
             }
@@ -1192,7 +1192,7 @@ impl Hello {
             ciphers: None,
             groups: None,
             versions: None,
-            grease: distinct_grease([0; 7]),
+            grease: distinct_grease([0; 8]),
             alpn: None,
             stock_alpn: None,
             sni: sni_name(server_name).map(str::to_owned),
@@ -1301,14 +1301,13 @@ fn share_spec(profile: &Profile) -> (&'static [u16], bool) {
     (&[], false)
 }
 
-/// uTLS moves the second extension off the first when the two draws collide, so a hello's greases never repeat.
-fn distinct_grease(mut grease: [u16; 7]) -> [u16; 7] {
-    for slot in [3usize, 5, 6] {
-        let earlier: &[usize] = match slot {
-            3 => &[2],
-            5 => &[2, 3],
-            _ => &[2, 3, 5],
-        };
+/// uTLS moves the second grease extension off the first when the two draws collide, so the two never repeat.
+fn distinct_grease(mut grease: [u16; 8]) -> [u16; 8] {
+    if grease_value(&grease, 2) == grease_value(&grease, 3) {
+        grease[3] ^= 0x1010;
+    }
+    for slot in [5usize, 6] {
+        let earlier: &[usize] = if slot == 5 { &[2, 3] } else { &[2, 3, 5] };
         while earlier
             .iter()
             .any(|other| grease_value(&grease, *other) == grease_value(&grease, slot))
@@ -1319,7 +1318,7 @@ fn distinct_grease(mut grease: [u16; 7]) -> [u16; 7] {
     grease
 }
 
-fn grease_or(value: u16, grease: &[u16; 7], slot: usize) -> u16 {
+fn grease_or(value: u16, grease: &[u16; 8], slot: usize) -> u16 {
     if value == GREASE {
         grease_value(grease, slot)
     } else {
@@ -1327,7 +1326,7 @@ fn grease_or(value: u16, grease: &[u16; 7], slot: usize) -> u16 {
     }
 }
 
-fn grease_value(grease: &[u16; 7], slot: usize) -> u16 {
+fn grease_value(grease: &[u16; 8], slot: usize) -> u16 {
     // The masked nibble carries through and the fixed low nibble keeps the value nonzero.
     let value = u16::from((grease[slot] & 0x00f0) as u8 | 0x0a);
     value | (value << 8)
@@ -1347,7 +1346,7 @@ fn uint8_list<W: Sink>(out: &mut W, values: &[u16], each: impl Fn(u16) -> u16) {
     }
 }
 
-fn key_share_body<W: Sink>(out: &mut W, shares: &[Share], grease: &[u16; 7]) {
+fn key_share_body<W: Sink>(out: &mut W, shares: &[Share], grease: &[u16; 8]) {
     // The reference's one GREASE draw serves the groups list and the key share alike.
     let total: usize = shares.iter().map(|share| 4 + share.data.len()).sum();
     out.put(&(total as u16).to_be_bytes());
@@ -1580,6 +1579,27 @@ mod tests {
             .expect("a shaped dial hello");
         assert_eq!(hello.random, random);
         assert_eq!(&hello.msg[6..38], &random);
+    }
+
+    #[test]
+    fn chrome_signature_algorithms_take_the_reference_grease_draw() {
+        let profile = Fingerprint::resolve("chrome")
+            .expect("a preset name resolves")
+            .profile()
+            .expect("a shaped profile");
+        let mut hello = Hello::build(profile, "example.com", &[], false, &[], None)
+            .expect("a shaped dial hello");
+        hello.grease = distinct_grease([
+            0x0120, 0x0230, 0x0340, 0x0450, 0x0560, 0x0670, 0x0780, 0x0890,
+        ]);
+        hello.msg = hello.encode(None);
+        let sigalgs = extensions(&hello.msg[4..])
+            .into_iter()
+            .find(|ext| kind(ext) == 0x000d)
+            .expect("the chrome hello carries signature algorithms");
+        let first = u16::from_be_bytes([sigalgs[6], sigalgs[7]]);
+        assert_eq!(first, grease_value(&hello.grease, 7));
+        assert_ne!(first, GREASE);
     }
 
     #[test]
@@ -2080,8 +2100,8 @@ mod tests {
                 assert_eq!(hex(&joined), fields[2], "{name} ({id}) extension multiset");
             }
         }
-        assert_eq!(cases.len(), 50, "every xray name is covered");
-        assert_eq!(seen.len(), 32, "the names resolve to 32 distinct presets");
+        assert_eq!(cases.len(), 52, "every xray name is covered");
+        assert_eq!(seen.len(), 33, "the names resolve to 33 distinct presets");
     }
 
     /// The hello's own bytes cost one heap buffer, reserved to their exact length before the first
@@ -2561,14 +2581,18 @@ mod tests {
     }
 
     #[test]
-    fn a_grease_collision_at_the_mask_edge_does_not_overflow() {
-        let grease = distinct_grease([0xffff; 7]);
-        for slot in [3usize, 5, 6] {
-            let earlier: &[usize] = match slot {
-                3 => &[2],
-                5 => &[2, 3],
-                _ => &[2, 3, 5],
-            };
+    fn a_grease_collision_moves_the_second_extension_by_the_reference_xor() {
+        let mut seeded = [0u16; 8];
+        seeded[2] = 0x0010;
+        seeded[3] = 0x0010;
+        let grease = distinct_grease(seeded);
+        assert_eq!(grease[3], 0x0010 ^ 0x1010);
+        assert_eq!(grease_value(&grease, 3), 0x0a0a);
+        assert_ne!(grease_value(&grease, 2), grease_value(&grease, 3));
+
+        let grease = distinct_grease([0xffff; 8]);
+        for slot in [5usize, 6] {
+            let earlier: &[usize] = if slot == 5 { &[2, 3] } else { &[2, 3, 5] };
             for other in earlier {
                 assert_ne!(
                     grease_value(&grease, *other),

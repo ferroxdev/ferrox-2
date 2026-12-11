@@ -213,7 +213,7 @@ fn stream_run(
     bytes: &AtomicU64,
     failed: &AtomicU64,
 ) {
-    let Ok(mut stream) = TcpStream::connect(endpoint) else {
+    let Some(mut stream) = connect_until(endpoint, deadline) else {
         failed.fetch_add(1, Ordering::SeqCst);
         return;
     };
@@ -294,7 +294,7 @@ fn rr_client(args: &Args) {
 
 fn round_trips(endpoint: SocketAddr, size: u16, deadline: Instant) -> (Vec<u64>, u64) {
     let size = size as usize;
-    let Ok(mut stream) = TcpStream::connect(endpoint) else {
+    let Some(mut stream) = connect_until(endpoint, deadline) else {
         return (Vec::new(), 1);
     };
     let _ = stream.set_nodelay(true);
@@ -347,6 +347,16 @@ fn fill_all(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> bool {
         }
     }
     true
+}
+
+/// The slice of `deadline` a dial may still spend, or `None` once the window has closed.
+fn connect_budget(now: Instant, deadline: Instant) -> Option<Duration> {
+    let left = deadline.checked_duration_since(now)?;
+    (!left.is_zero()).then_some(left)
+}
+
+fn connect_until(endpoint: SocketAddr, deadline: Instant) -> Option<TcpStream> {
+    TcpStream::connect_timeout(&endpoint, connect_budget(Instant::now(), deadline)?).ok()
 }
 
 fn lease(error: &std::io::Error) -> bool {
@@ -418,6 +428,16 @@ fn intact(buf: &[u8]) -> bool {
     })
 }
 
+/// The catch-up offer stops at the clock even while the pacer still owes datagrams.
+fn offering(now: Instant, deadline: Instant, want: u64, sent: u64, total: u64) -> bool {
+    now < deadline && want > 0 && sent < total
+}
+
+/// One GSO send carries the socket's segment cap, the pacer's backlog and what is left of `total`.
+fn gso_batch(segments: usize, want: u64, sent: u64, total: u64) -> usize {
+    (segments as u64).min(want).min(total.saturating_sub(sent)) as usize
+}
+
 fn udp_client(args: &Args) {
     let endpoint = args.endpoint("--connect");
     let seconds: u64 = args.number("--seconds", 5);
@@ -461,18 +481,21 @@ fn udp_client(args: &Args) {
         } else {
             (BATCH * 8) as u64
         };
-        while want > 0 && sent < total {
+        while offering(Instant::now(), deadline, want, sent, total) {
             if segments > 1 {
-                for index in 0..segments {
+                let batch = gso_batch(segments, want, sent, total);
+                if batch == 0 {
+                    break;
+                }
+                for index in 0..batch {
                     let start = index * size;
                     stamp(&mut payload[start..start + size], sequence + index as u64);
                 }
-                match socket.send(&payload[..size * segments]) {
+                match socket.send(&payload[..size * batch]) {
                     Ok(_) => {
-                        let sent_now = segments as u64;
-                        sent += sent_now;
-                        sequence += sent_now;
-                        want = want.saturating_sub(sent_now);
+                        sent += batch as u64;
+                        sequence += batch as u64;
+                        want -= batch as u64;
                     }
                     // The batch went nowhere, so drop back to single datagrams.
                     Err(_) => segments = 1,
@@ -630,7 +653,7 @@ fn monitor(args: &Args) {
         exit(2);
     };
     while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(interval.min(1000).max(50)));
+        thread::sleep(Duration::from_millis(interval.clamp(50, 1000)));
         let Some(ticks) = cpu_ticks(pid) else { break };
         cpu += ticks.saturating_sub(last_cpu);
         last_cpu = ticks;
@@ -696,4 +719,51 @@ fn pss_kb(pid: u32) -> Option<u64> {
         }
     }
     Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_dial_window_never_opens_a_socket() {
+        let now = Instant::now();
+        let endpoint: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(connect_budget(now, now), None);
+        assert_eq!(connect_budget(now, now - Duration::from_millis(1)), None);
+        assert!(connect_until(endpoint, now).is_none());
+    }
+
+    #[test]
+    fn a_dial_spends_only_the_time_left_before_the_window() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(40);
+        assert_eq!(
+            connect_budget(now, deadline),
+            Some(Duration::from_millis(40))
+        );
+        assert_eq!(
+            connect_budget(now + Duration::from_millis(15), deadline),
+            Some(Duration::from_millis(25))
+        );
+    }
+
+    #[test]
+    fn the_catch_up_offer_stops_at_the_clock_max() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        assert!(offering(now, deadline, 64, 0, u64::MAX));
+        assert!(!offering(deadline, deadline, 64, 0, u64::MAX));
+        assert!(!offering(now, deadline, 0, 0, u64::MAX));
+        assert!(!offering(now, deadline, 64, 8, 8));
+    }
+
+    #[test]
+    fn a_gso_send_never_carries_more_than_it_owed() {
+        assert_eq!(gso_batch(53, 10, 0, u64::MAX), 10);
+        assert_eq!(gso_batch(53, 1_000, 0, 100), 53);
+        assert_eq!(gso_batch(53, 1_000, 80, 100), 20);
+        assert_eq!(gso_batch(53, 1_000, 100, 100), 0);
+        assert_eq!(gso_batch(1, 0, 0, u64::MAX), 0);
+    }
 }

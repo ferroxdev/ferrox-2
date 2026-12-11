@@ -12,7 +12,7 @@
 
 360 Hello360_7_5
 android HelloAndroid_11_OkHttp
-chrome HelloChrome_133
+chrome HelloChrome_155
 edge HelloEdge_85
 firefox HelloFirefox_148
 hello360_11_0 Hello360_11_0
@@ -26,6 +26,8 @@ hellochrome_115_pq_psk HelloChrome_115_PQ_PSK
 hellochrome_120 HelloChrome_120
 hellochrome_120_pq HelloChrome_120_PQ
 hellochrome_131 HelloChrome_131
+hellochrome_133 HelloChrome_133
+hellochrome_155 HelloChrome_155
 hellochrome_58 HelloChrome_58
 hellochrome_70 HelloChrome_70
 hellochrome_72 HelloChrome_72
@@ -53,7 +55,7 @@ helloqq_11_1 HelloQQ_11_1
 hellofirefox_auto HelloFirefox_148
 hellofirefox_56 HelloFirefox_55
 hellofirefox_65 HelloFirefox_63
-hellochrome_auto HelloChrome_133
+hellochrome_auto HelloChrome_155
 hellochrome_62 HelloChrome_58
 hellochrome_83 HelloEdge_85
 hellochrome_87 HelloEdge_85
