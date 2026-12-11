@@ -212,18 +212,14 @@ impl<R: Read> Read for Prefixed<R> {
     }
 }
 
-impl Prefixed<Connection> {
-    /// One relay read that never waits: the prefix answers first, so a lane step parks on the
-    /// socket descriptor it names instead of spending its poll quantum in a worker.
-    fn read_ready(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.at < self.prefix.len() {
-            let take = buf.len().min(self.prefix.len() - self.at);
-            buf[..take].copy_from_slice(&self.prefix[self.at..self.at + take]);
-            self.at += take;
-            return Ok(take);
-        }
-        self.inner.read_ready(buf)
+/// Names the socket a timed-out read would park on, so a lane waiting for the next record is woken by the peer's write rather than the clock.
+fn note_wait(inner: &Connection, error: &io::Error) {
+    #[cfg(unix)]
+    if is_timeout(error) {
+        crate::proxy::note_wait_fd(crate::proxy::wait_key(inner));
     }
+    #[cfg(not(unix))]
+    let _ = (inner, error);
 }
 
 impl<R: Read + Write> Write for Prefixed<R> {
@@ -692,11 +688,14 @@ impl Reader {
             self.frame.clear();
         }
         while self.head_at < 5 {
-            match self.io.read_ready(&mut self.head[self.head_at..]) {
+            match self.io.read(&mut self.head[self.head_at..]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => self.head_at += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Err(error);
+                }
             }
         }
         if !self.filling {
@@ -706,11 +705,14 @@ impl Reader {
         let total = 5 + usize::from(u16::from_be_bytes([self.frame[3], self.frame[4]]));
         self.frame.resize(total, 0);
         while 5 + self.body_at < total {
-            match self.io.read_ready(&mut self.frame[5 + self.body_at..total]) {
+            match self.io.read(&mut self.frame[5 + self.body_at..total]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => self.body_at += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Err(error);
+                }
             }
         }
         self.head_at = 0;
@@ -758,18 +760,22 @@ impl Reader {
         Verified::Payload
     }
 
-    /// One decode lane step: read the next record without waiting and offer its payload straight to
-    /// `to`, so a full socket parks the lane rather than blocking a flow thread.
+    /// One decode lane step: read the next record over a short socket poll and offer its payload
+    /// straight to `to`, so a full socket parks the lane only after the poll finds it quiet.
     #[cfg(any(unix, windows))]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
         loop {
             if self.at < self.pending_end {
                 let payload = &self.frame[self.at..self.pending_end];
-                match to.write_ready(&[payload]) {
+                match to.write(payload) {
                     Ok(0) => return Next::Idle,
                     Ok(n) => self.at += n,
-                    Err(error) if is_timeout(&error) => return Next::Idle,
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
                     Err(_) => return Next::Done,
                 }
                 if self.at < self.pending_end {

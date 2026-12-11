@@ -11,6 +11,9 @@ pub(crate) const HANDSHAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const RELAY_POLL: Duration = Duration::from_millis(1);
 
+/// A codec lane's socket wait: long enough for the kernel to hand a stream's short gap straight to the worker, short enough that a flow going quiet returns the worker before another lane needs it.
+pub(crate) const CODEC_POLL: Duration = Duration::from_micros(250);
+
 /// An idle inbound TLS read: teardown shuts the socket, so this only bounds a peer that vanishes without one, and the driven path holds no session lock across the wait.
 pub(crate) const SESSION_IDLE_POLL: Duration = Duration::from_secs(1);
 
