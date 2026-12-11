@@ -225,6 +225,7 @@ impl PooledStream {
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         }
     }
@@ -5720,6 +5721,95 @@ fn build_pooled_peers_within(
     None
 }
 
+/// How many unread bytes the pump lets one stream buffer before it stops draining that stream and lets QUIC flow control push back on the peer.
+const LANE_DOWN_CAP: usize = 1024 * 1024;
+
+/// The downstream half of a client lane's fused I/O: the pump demultiplexes a readable bi-stream's bytes here, and the relay leg copies them out without taking the connection lock the other fifteen legs contend for.
+pub(crate) struct LaneIo {
+    down: Mutex<HashMap<u64, DownBuf>>,
+}
+
+#[derive(Default)]
+struct DownBuf {
+    buf: Vec<u8>,
+    at: usize,
+    fin: bool,
+    reset: bool,
+}
+
+impl DownBuf {
+    fn unread(&self) -> usize {
+        self.buf.len() - self.at
+    }
+}
+
+impl LaneIo {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            down: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Room left before the pump stops draining this stream: zero applies backpressure.
+    pub(crate) fn down_room(&self, id: u64) -> usize {
+        self.down
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&id).map(|buf| LANE_DOWN_CAP.saturating_sub(buf.unread())))
+            .unwrap_or(LANE_DOWN_CAP)
+    }
+
+    /// The pump appends one read's bytes and its FIN for a stream.
+    pub(crate) fn fill(&self, id: u64, data: &[u8], fin: bool) {
+        let Ok(mut map) = self.down.lock() else {
+            return;
+        };
+        let entry = map.entry(id).or_default();
+        if entry.at == entry.buf.len() {
+            entry.buf.clear();
+            entry.at = 0;
+        } else if entry.at >= LANE_DOWN_CAP {
+            let _ = entry.buf.drain(..entry.at);
+            entry.at = 0;
+        }
+        entry.buf.extend_from_slice(data);
+        entry.fin |= fin;
+    }
+
+    /// The pump saw the peer reset the stream: the leg's next read is the reset, not a park.
+    pub(crate) fn reset(&self, id: u64) {
+        if let Ok(mut map) = self.down.lock() {
+            map.entry(id).or_default().reset = true;
+        }
+    }
+
+    /// A finished or reset stream is forgotten so a long-lived multiplexed lane holds no entry per closed flow.
+    fn forget(&self, id: u64) {
+        if let Ok(mut map) = self.down.lock() {
+            map.remove(&id);
+        }
+    }
+
+    fn take(&self, id: u64, out: &mut [u8]) -> (usize, bool, bool) {
+        let Ok(mut map) = self.down.lock() else {
+            return (0, false, false);
+        };
+        let Some(entry) = map.get_mut(&id) else {
+            return (0, false, false);
+        };
+        let n = entry.unread().min(out.len());
+        out[..n].copy_from_slice(&entry.buf[entry.at..entry.at + n]);
+        entry.at += n;
+        let empty = entry.unread() == 0;
+        let fin = empty && entry.fin;
+        let reset = empty && entry.reset;
+        if empty && (fin || reset) {
+            map.remove(&id);
+        }
+        (n, fin, reset)
+    }
+}
+
 /// One VLESS session on a serving connection: stream bytes through the shared connection lock.
 #[derive(Clone)]
 pub(crate) struct QuicStream {
@@ -5746,6 +5836,8 @@ pub(crate) struct QuicStream {
     window_poll: Duration,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
+    /// A fused client lane: the pump fills this and the read copies from it, so no leg takes the connection lock.
+    io: Option<Arc<LaneIo>>,
 }
 
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
@@ -5757,6 +5849,17 @@ const SEND_POLL: Duration = Duration::from_micros(250);
 /// Between polls of quiche state, so a waiting read never holds the connection lock.
 const STREAM_POLL: Duration = Duration::from_millis(5);
 
+/// A fused read with no buffered bytes yet: park on the reactor wait this lane shares with the pump, so the datagram batch that fills the stream wakes it. The pump calls `drained_lanes` after filling, which hands this lane back.
+fn fused_park(stream: &QuicStream) -> std::io::Result<usize> {
+    if crate::proxy::relay_step_owns_poll() {
+        stream.note_datagram_wait();
+        crate::proxy::note_carrier_idle(STREAM_QUANTUM);
+        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    }
+    std::thread::sleep(STREAM_POLL);
+    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
 impl Read for QuicStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
@@ -5767,6 +5870,25 @@ impl Read for QuicStream {
         }
         if self.stop.load(Ordering::Relaxed) {
             return Ok(0);
+        }
+        if let Some(io) = self.io.clone() {
+            let (n, fin, reset) = io.take(self.id, buf);
+            if reset {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+            }
+            if n > 0 {
+                self.activity.touch();
+                self.meter.read(n);
+                if fin {
+                    self.peer_fin.store(true, Ordering::Relaxed);
+                }
+                return Ok(n);
+            }
+            if fin {
+                self.peer_fin.store(true, Ordering::Relaxed);
+                return Ok(0);
+            }
+            return fused_park(&*self);
         }
         // An empty read in a lane step hands the lane back to the pool's readiness wait; sleeping a grain here holds a worker that the datagram filling this stream cannot wake.
         let relayed = crate::proxy::relay_step_owns_poll();
@@ -5940,6 +6062,7 @@ impl QuicStream {
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         }
     }
@@ -5964,6 +6087,12 @@ impl QuicStream {
         if lone {
             self.window_poll = SEND_POLL;
         }
+        self
+    }
+
+    /// A client lane stream whose downstream bytes the pump buffers: this handle reads them without taking the connection lock.
+    pub(crate) fn with_io(mut self, io: Arc<LaneIo>) -> Self {
+        self.io = Some(io);
         self
     }
 
@@ -6100,6 +6229,9 @@ impl QuicStream {
 
     /// Stop the stream in both directions; the connection itself is untouched.
     pub(crate) fn close(&self) {
+        if let Some(io) = &self.io {
+            io.forget(self.id);
+        }
         stop_stream(&self.conn, &self.sock, self.id);
     }
     /// Close the whole connection with an HTTP/3 application error: a frame a request stream may not carry is a connection error, not a stream reset.
@@ -6668,6 +6800,7 @@ fn reap(
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: Some(owner),
         };
         let serve = Arc::clone(serve);
@@ -9393,6 +9526,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let error = stream
@@ -9420,6 +9554,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let payload = [0x5au8; 8192];
@@ -9460,6 +9595,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let _step = crate::proxy::RelayStep::enter();
@@ -9508,6 +9644,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9560,6 +9697,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9593,6 +9731,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
@@ -10683,6 +10822,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            io: None,
             owner: None,
         };
         assert!(!stream.preface_h3(), "the first call found no lock");

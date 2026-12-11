@@ -133,6 +133,8 @@ struct Lane {
     stop: Arc<AtomicBool>,
     sinks: Mutex<HashMap<u16, Arc<UdpSink>>>,
     pending: Mutex<Vec<Pending>>,
+    /// The pump buffers each readable bi-stream's bytes here so a download leg reads without the connection lock the upload legs and the pump contend for.
+    io: Arc<quic::LaneIo>,
     session: Arc<Mutex<Option<Vec<u8>>>>,
     zero_rtt: bool,
     heartbeat: thread::Thread,
@@ -511,6 +513,7 @@ impl TuicOut {
             stop,
             sinks: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
+            io: quic::LaneIo::new(),
             session: Arc::clone(&self.session),
             zero_rtt: self.zero_rtt,
             heartbeat,
@@ -601,6 +604,7 @@ impl TuicOut {
         )
         .with_stop(Arc::clone(&lane.stop))
         .with_blocking_send()
+        .with_io(Arc::clone(&lane.io))
         .with_lone_lane(single);
         if stream.write_all(&header).is_err() {
             stream.close();
@@ -1104,6 +1108,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
     let mut ids = Vec::new();
     let mut uni: HashMap<u64, Vec<u8>> = HashMap::new();
     let mut out: Vec<Reply> = Vec::new();
+    let mut scratch = vec![0u8; 256 * 1024];
     let mut batch = quic::Batch::new();
     while let Some(lane) = weak.upgrade() {
         if lane.stop.load(Ordering::Relaxed) {
@@ -1133,7 +1138,10 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                 lane.finish_handshake() && {
                     let turned = match lane.conn.lock() {
                         Ok(mut conn) => {
-                            client_turn(&mut conn, &lane, &replies, &mut out, &mut uni, &mut ids)
+                            client_turn(
+                                &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids,
+                                &mut scratch,
+                            )
                         }
                         Err(_) => false,
                     };
@@ -1147,7 +1155,10 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                 let Ok(mut conn) = lane.conn.lock() else {
                     break;
                 };
-                service(&mut conn, &lane)
+                // No datagram this arm, but a leg may have just freed room in a buffer the last turn filled to its cap: drain what quiche still holds rather than wait for the peer to send again.
+                client_turn(
+                    &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids, &mut scratch,
+                ) && hand_off(&mut out, &replies)
             }
             quic::Drain::Unbatchable => match lane.sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
@@ -1167,6 +1178,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                         let turned = match lane.conn.lock() {
                             Ok(mut conn) => client_turn(
                                 &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids,
+                                &mut scratch,
                             ),
                             Err(_) => false,
                         };
@@ -1180,7 +1192,9 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                     let Ok(mut conn) = lane.conn.lock() else {
                         break;
                     };
-                    service(&mut conn, &lane)
+                    client_turn(
+                        &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids, &mut scratch,
+                    ) && hand_off(&mut out, &replies)
                 }
                 Err(_) => break,
             },
@@ -1266,6 +1280,7 @@ fn client_turn(
     out: &mut Vec<Reply>,
     uni: &mut HashMap<u64, Vec<u8>>,
     ids: &mut Vec<u64>,
+    scratch: &mut [u8],
 ) -> bool {
     if lane.zero_rtt {
         remember_session(conn, &lane.session);
@@ -1305,6 +1320,44 @@ fn client_turn(
         if !conn.stream_finished(id) && !data.is_empty() {
             uni.insert(id, data);
         }
+    }
+    let mut filled = false;
+    for &id in ids.iter() {
+        if id % 4 != 0 {
+            continue;
+        }
+        loop {
+            let room = lane.io.down_room(id);
+            if room == 0 {
+                break;
+            }
+            let want = room.min(scratch.len());
+            match conn.stream_recv(id, &mut scratch[..want]) {
+                Ok((0, fin)) => {
+                    if fin {
+                        lane.io.fill(id, &[], true);
+                        filled = true;
+                    }
+                    break;
+                }
+                Ok((n, fin)) => {
+                    lane.io.fill(id, &scratch[..n], fin);
+                    filled = true;
+                    if fin {
+                        break;
+                    }
+                }
+                Err(quiche::Error::Done) => break,
+                Err(_) => {
+                    lane.io.reset(id);
+                    filled = true;
+                    break;
+                }
+            }
+        }
+    }
+    if filled {
+        quic::drained_lanes(&lane.sock);
     }
     service(conn, lane)
 }
