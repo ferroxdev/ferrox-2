@@ -460,12 +460,19 @@ mod tests {
     fn pem(body: &[u8]) -> String {
         let encoded = base64::engine::general_purpose::STANDARD.encode(body);
         let dashes = "-----";
-        let mut out = format!("{dashes}BEGIN OPENSSH PRIVATE KEY{dashes}\n");
+        let mut out = String::new();
+        out.push_str(dashes);
+        out.push_str("BEGIN OPENSSH PRIVATE KEY");
+        out.push_str(dashes);
+        out.push('\n');
         for chunk in encoded.as_bytes().chunks(64) {
             out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
             out.push('\n');
         }
-        out.push_str(&format!("{dashes}END OPENSSH PRIVATE KEY{dashes}\n"));
+        out.push_str(dashes);
+        out.push_str("END OPENSSH PRIVATE KEY");
+        out.push_str(dashes);
+        out.push('\n');
         out
     }
 
