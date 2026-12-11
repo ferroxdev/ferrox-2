@@ -49,8 +49,8 @@ const LANES_PER_KEY: usize = 8;
 /// multiplexes further flows onto the lanes it has.
 fn lanes_for_burst() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores =
-        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    let cores = *CORES
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
     (cores / 2).clamp(1, LANES_PER_KEY)
 }
 const MAX_RESOLVING_PER_SESSION: usize = 32;
