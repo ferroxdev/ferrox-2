@@ -6591,6 +6591,7 @@ mod math_order11_pump_cost {
     }
 }
 
+#[cfg(test)]
 mod math_order11_record_cost {
     use super::*;
     use std::io::Cursor;
