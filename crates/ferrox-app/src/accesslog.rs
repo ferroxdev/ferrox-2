@@ -72,11 +72,10 @@ pub(crate) fn reidentify(email: &str, level: u32) {
 
 /// One accepted line for the flow the current front is serving, at the destination its request named.
 pub(crate) fn record_current(destination: &dyn std::fmt::Display) {
-    let (source, email) = FLOW.with(|flow| {
+    FLOW.with(|flow| {
         let flow = flow.borrow();
-        (flow.source, flow.email.clone())
+        record(flow.source, true, destination, None, "", &flow.email);
     });
-    record(source, true, destination, None, "", &email);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,31 +621,27 @@ fn open_access(
     }
 }
 
-/// Format a destination into at most 256 bytes (whole chars only), so a peer-sized authority cannot force an unbounded allocation or crowd the trailer fields out of the line.
-fn capped_destination(destination: &dyn std::fmt::Display) -> String {
-    struct CappedWriter {
-        out: String,
-        left: usize,
+/// Format a destination into at most 256 bytes (whole chars only) in the caller's stack buffer, so a peer-sized authority cannot force an unbounded allocation or crowd the trailer fields out of the line.
+fn capped_destination(destination: &dyn std::fmt::Display, out: &mut [u8]) -> usize {
+    struct CappedWriter<'a> {
+        out: &'a mut [u8],
+        len: usize,
     }
-    impl std::fmt::Write for CappedWriter {
+    impl std::fmt::Write for CappedWriter<'_> {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            for ch in text.chars() {
-                let len = ch.len_utf8();
-                if len > self.left {
-                    break;
-                }
-                self.out.push(ch);
-                self.left -= len;
+            let room = self.out.len() - self.len;
+            let mut take = text.len().min(room);
+            while !text.is_char_boundary(take) {
+                take -= 1;
             }
+            self.out[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+            self.len += take;
             Ok(())
         }
     }
-    let mut writer = CappedWriter {
-        out: String::with_capacity(64),
-        left: 256,
-    };
+    let mut writer = CappedWriter { out, len: 0 };
     let _ = std::fmt::write(&mut writer, format_args!("{destination}"));
-    writer.out
+    writer.len
 }
 
 /// Cap a caller field at 256 bytes on a char boundary (no allocation), so no single field can crowd the trailer out of the bounded line.
@@ -676,7 +671,9 @@ pub(crate) fn record(
     if sink_slot().is_none() {
         return;
     }
-    let capped = capped_destination(destination);
+    let mut capped_buf = [0u8; 256];
+    let capped_len = capped_destination(destination, &mut capped_buf);
+    let capped = std::str::from_utf8(&capped_buf[..capped_len]).unwrap_or("");
     let masked_destination = if mask4 < 32 || mask6 != 128 {
         capped
             .parse::<SocketAddr>()
@@ -693,7 +690,7 @@ pub(crate) fn record(
     if let Some(destination) = masked_destination {
         line.push_str(&destination);
     } else {
-        push_escaped(&mut line, &capped);
+        push_escaped(&mut line, capped);
     }
     if let Some(detour) = detour.filter(|detour| !detour.is_empty()) {
         line.push_str(" [");
@@ -3072,5 +3069,74 @@ mod math_order10_flow_cost {
         drop(first_guard);
         assert_eq!(identity(), (String::new(), 0));
         assert_eq!(fast_probe(32), old_probe(32));
+    }
+}
+
+#[cfg(test)]
+mod math_order11_destination_cost {
+    fn old_capped_destination(destination: &dyn std::fmt::Display) -> String {
+        struct CappedWriter {
+            out: String,
+            left: usize,
+        }
+        impl std::fmt::Write for CappedWriter {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                for ch in text.chars() {
+                    let len = ch.len_utf8();
+                    if len > self.left {
+                        break;
+                    }
+                    self.out.push(ch);
+                    self.left -= len;
+                }
+                Ok(())
+            }
+        }
+        let mut writer = CappedWriter {
+            out: String::with_capacity(64),
+            left: 256,
+        };
+        let _ = std::fmt::write(&mut writer, format_args!("{destination}"));
+        writer.out
+    }
+
+    #[inline(never)]
+    fn capped_fast(destination: &dyn std::fmt::Display, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut buf = [0u8; 256];
+            total = total.wrapping_add(super::capped_destination(destination, &mut buf));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn capped_old(destination: &dyn std::fmt::Display, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_capped_destination(destination).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_capped_destination_stays_on_the_stack() {
+        let long = "authority.example:443".to_owned();
+        let exact = "é".repeat(128);
+        let overflow = "é".repeat(200);
+        let ascii = "a".repeat(300);
+        for destination in [&long as &dyn std::fmt::Display, &exact, &overflow, &ascii] {
+            let mut buf = [0u8; 256];
+            let len = super::capped_destination(destination, &mut buf);
+            assert_eq!(&buf[..len], old_capped_destination(destination).as_bytes());
+        }
+        let (text, counts) = ferrox_core::alloc_count::measure(|| {
+            let mut buf = [0u8; 256];
+            let len = super::capped_destination(&long, &mut buf);
+            String::from_utf8(buf[..len].to_vec()).expect("utf8")
+        });
+        assert_eq!(text, long);
+        assert_eq!(counts.allocs, 1, "only the test's copy allocates");
+        assert_eq!(capped_fast(&long, 64), capped_old(&long, 64));
     }
 }

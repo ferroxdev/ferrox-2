@@ -131,8 +131,32 @@ fn tag(context: &Hmac) -> [u8; 20] {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_avx2(data: &mut [u8], mask: &[u8; 32]) -> usize {
+    use core::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_xor_si256};
+    let key = unsafe { _mm256_loadu_si256(mask.as_ptr().cast()) };
+    let mut at = 0;
+    while at + 32 <= data.len() {
+        let ptr = unsafe { data.as_mut_ptr().add(at).cast() };
+        unsafe {
+            _mm256_storeu_si256(ptr, _mm256_xor_si256(_mm256_loadu_si256(ptr), key));
+        }
+        at += 32;
+    }
+    at
+}
+
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
-    let mut chunks = data.chunks_exact_mut(mask.len());
+    #[cfg(target_arch = "x86_64")]
+    let at = if data.len() >= 32 && is_x86_feature_detected!("avx2") {
+        unsafe { xor_avx2(data, mask) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let at = 0;
+    let mut chunks = data[at..].chunks_exact_mut(mask.len());
     for chunk in &mut chunks {
         for (byte, key) in chunk.iter_mut().zip(mask) {
             *byte ^= *key;
@@ -1937,15 +1961,20 @@ impl ShadowTlsOut {
     }
 }
 
+fn relay_window() -> crate::proxy::RelayBuf {
+    crate::proxy::RelayBuf::with_window(crate::proxy::RELAY_BUFFER)
+}
+
 fn pump(from: &mut impl Read, to: &mut impl Write) -> usize {
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut relay = relay_window();
     let mut moved = 0usize;
     loop {
-        match from.read(&mut buffer) {
+        let window = relay.as_mut();
+        match from.read(window) {
             Ok(0) => break,
             Ok(read) => {
                 moved += read;
-                if to.write_all(&buffer[..read]).is_err() {
+                if to.write_all(&window[..read]).is_err() {
                     break;
                 }
             }
@@ -2021,7 +2050,7 @@ pub(crate) fn serve_inbound(
                 .spawn(move || {
                     let _guard = ActiveGuard(active);
                     if let Err(error) =
-                        handle_client(&client, &config, &halted, route.as_ref(), &detours)
+                        handle_client(client, &config, &halted, route.as_ref(), &detours)
                     {
                         eprintln!("shadowtls inbound: {error}");
                     }
@@ -2200,14 +2229,14 @@ fn dial_handshake(
 }
 
 fn handle_client(
-    client: &Connection,
+    client: Connection,
     config: &ServerConfig,
     halted: &Arc<AtomicBool>,
     route: Option<&Arc<proxy::RouteShared>>,
     detours: &Arc<proxy::Detours>,
 ) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(crate::budgets::handshake()));
-    let first = read_frame(&mut client.try_clone()?)?;
+    let first = read_frame(&mut &client)?;
     let version = config.version;
     let sni = client_hello_sni(&first);
     if version != Version::V3 {
@@ -2224,10 +2253,10 @@ fn handle_client(
         let handshake = handshake
             .ok_or_else(|| io::Error::other("shadowtls inbound has no handshake server"))?;
         let upstream = dial_handshake(handshake, None, None, route)?;
-        write_all(&mut upstream.try_clone()?, &first)?;
+        write_all(&mut &upstream, &first)?;
         return match version {
             Version::V1 => {
-                relay_v1(client, &upstream, halted)?;
+                relay_v1(&client, &upstream, halted)?;
                 serve_inner(
                     client,
                     &upstream,
@@ -2237,7 +2266,7 @@ fn handle_client(
                     detours,
                 )
             }
-            Version::V2 => match relay_v2(client, &upstream, halted, &config.password)? {
+            Version::V2 => match relay_v2(&client, &upstream, halted, &config.password)? {
                 Some(done) => serve_inner(
                     client,
                     &upstream,
@@ -2278,7 +2307,7 @@ fn handle_client(
         let port = wildcard.map(|_| 443);
         let mut fallback = dial_handshake(handshake, wildcard, port, route)?;
         fallback.write_all(&first)?;
-        relay_raw(client, &fallback, halted)?;
+        relay_raw(&client, &fallback, halted)?;
         return Ok(());
     };
     let wildcard = (custom.is_none() && config.wildcard != WildcardSni::Off)
@@ -2286,18 +2315,18 @@ fn handle_client(
         .flatten();
     let handshake = custom.unwrap_or(default);
     let upstream = dial_handshake(handshake, wildcard, wildcard.map(|_| 443), route)?;
-    write_all(&mut upstream.try_clone()?, &first)?;
-    let sh = read_frame(&mut upstream.try_clone()?)?;
-    write_all(&mut client.try_clone()?, &sh)?;
+    write_all(&mut &upstream, &first)?;
+    let sh = read_frame(&mut &upstream)?;
+    write_all(&mut &client, &sh)?;
     let Some((random, tls13)) = server_hello_info(&sh) else {
-        relay_raw_after(client, &upstream, halted)?;
+        relay_raw_after(&client, &upstream, halted)?;
         return Ok(());
     };
     if config.strict && !tls13 {
-        relay_raw_after(client, &upstream, halted)?;
+        relay_raw_after(&client, &upstream, halted)?;
         return Ok(());
     }
-    let (done, authorized) = relay_v3(client, &upstream, halted, &user.password, random)?;
+    let (done, authorized) = relay_v3(&client, &upstream, halted, &user.password, random)?;
     serve_inner(client, &upstream, config, Some(done), &authorized, detours)
 }
 
@@ -2438,13 +2467,14 @@ fn relay_v2(
             return Err(error);
         }
         if app > 2 {
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut relay = relay_window();
             let mut failure = None;
             loop {
                 if halted.load(Ordering::SeqCst) {
                     break;
                 }
-                match reader.read(&mut buffer) {
+                let buffer = relay.as_mut();
+                match reader.read(buffer) {
                     Ok(0) => break,
                     Ok(read) => {
                         if let Err(error) = writer.write_all(&buffer[..read]) {
@@ -2678,13 +2708,14 @@ fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) ->
         });
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut relay = relay_window();
     let mut failure = None;
     loop {
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let read = match client_read.read(&mut buffer) {
+        let buffer = relay.as_mut();
+        let read = match client_read.read(buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if is_timeout(&error) => continue,
@@ -2716,7 +2747,7 @@ fn relay_raw_after(
 
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn serve_inner(
-    client: &Connection,
+    client: Connection,
     upstream: &Connection,
     config: &ServerConfig,
     leftover: Option<Vec<u8>>,
@@ -2741,7 +2772,7 @@ fn serve_inner(
     let version = config.version;
     let first = leftover.unwrap_or_default();
     if version == Version::V1 {
-        let Some(detour) = dial_detour(&target, client, upstream)? else {
+        let Some(detour) = dial_detour(&target, &client, upstream)? else {
             return Ok(());
         };
         if !first.is_empty() {
@@ -2749,7 +2780,7 @@ fn serve_inner(
             sink.write_all(&first)?;
         }
         let _ = upstream.shutdown(std::net::Shutdown::Both);
-        crate::proxy::relay_handoff(client, &detour);
+        crate::proxy::relay_handoff(&client, &detour);
         return Ok(());
     }
     let password = authorized
@@ -2782,9 +2813,9 @@ fn serve_inner(
         && let Some(tag) = config.detour.as_deref()
         && detours.has(tag)
     {
-        let inner = client.try_clone()?;
-        let client_read = client.try_clone()?;
-        let client_write = client.try_clone()?;
+        let inner = client;
+        let client_read = inner.try_clone()?;
+        let client_write = inner.try_clone()?;
         let pending = first.len();
         let reader = Reader {
             io: Prefixed {
@@ -2826,21 +2857,17 @@ fn serve_inner(
         detours.serve(tag, stream);
         return Ok(());
     }
-    let Some(detour) = dial_detour(&target, client, upstream)? else {
+    let Some(detour) = dial_detour(&target, &client, upstream)? else {
         return Ok(());
     };
-    let duplicated = (
-        detour.try_clone(),
-        detour.try_clone(),
-        client.try_clone(),
-        client.try_clone(),
-    );
-    let (Ok(detour_read), Ok(detour_write), Ok(client_read), Ok(client_write)) = duplicated else {
+    let duplicated = (detour.try_clone(), detour.try_clone(), client.try_clone());
+    let (Ok(detour_read), Ok(detour_write), Ok(client_read)) = duplicated else {
         eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
         let _ = client.shutdown(std::net::Shutdown::Both);
         let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
+    let client_write = client;
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
@@ -2890,7 +2917,6 @@ fn serve_inner(
         });
     if spawned.is_err() || spawned_read.is_err() {
         eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
-        let _ = client.shutdown(std::net::Shutdown::Both);
         let _ = detour.shutdown(std::net::Shutdown::Both);
     }
     Ok(())
@@ -3843,5 +3869,56 @@ mod math_order3_cost {
         let mut old = fast.clone();
         assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
         assert_eq!(fast, old);
+    }
+}
+
+#[cfg(test)]
+mod math_order11_frame_cost {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    struct Sink(usize);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.wrapping_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_relay_pump_reuses_its_thread_buffer() {
+        let data = vec![0x5au8; 100_000];
+        let mut sink = Sink(0);
+        let _ = super::pump(&mut Cursor::new(&data[..]), &mut sink);
+        let (moved, counts) = ferrox_core::alloc_count::measure(|| {
+            let mut sink = Sink(0);
+            let moved = super::pump(&mut Cursor::new(&data[..]), &mut sink);
+            (moved, sink.0)
+        });
+        assert_eq!(moved.0, data.len());
+        assert_eq!(moved.1, data.len());
+        assert_eq!(counts.allocs, 0, "the second pump takes the pooled window");
+        assert_eq!(counts.bytes, 0);
+    }
+
+    #[test]
+    fn the_raw_relay_takes_the_pooled_window() {
+        let mut first = relay_window();
+        let ptr = first.as_mut().as_ptr();
+        drop(first);
+        let ((len, second_ptr), counts) = ferrox_core::alloc_count::measure(|| {
+            let mut relay = relay_window();
+            let window = relay.as_mut();
+            (window.len(), window.as_ptr())
+        });
+        assert_eq!(len, crate::proxy::RELAY_BUFFER);
+        assert_eq!(second_ptr, ptr);
+        assert_eq!(counts.allocs, 0, "the second raw relay allocates nothing");
+        assert_eq!(counts.bytes, 0);
     }
 }
