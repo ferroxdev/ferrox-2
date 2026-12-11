@@ -135,11 +135,13 @@ fn tag(context: &Hmac) -> [u8; 20] {
 #[target_feature(enable = "avx2")]
 unsafe fn xor_avx2(data: &mut [u8], mask: &[u8; 32]) -> usize {
     use core::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_xor_si256};
-    let key = _mm256_loadu_si256(mask.as_ptr().cast());
+    let key = unsafe { _mm256_loadu_si256(mask.as_ptr().cast()) };
     let mut at = 0;
     while at + 32 <= data.len() {
-        let ptr = data.as_mut_ptr().add(at).cast();
-        _mm256_storeu_si256(ptr, _mm256_xor_si256(_mm256_loadu_si256(ptr), key));
+        let ptr = unsafe { data.as_mut_ptr().add(at).cast() };
+        unsafe {
+            _mm256_storeu_si256(ptr, _mm256_xor_si256(_mm256_loadu_si256(ptr), key));
+        }
         at += 32;
     }
     at

@@ -2979,8 +2979,6 @@ mod math_order10_flow_cost {
 
 #[cfg(test)]
 mod math_order11_destination_cost {
-    use super::*;
-
     fn old_capped_destination(destination: &dyn std::fmt::Display) -> String {
         struct CappedWriter {
             out: String,

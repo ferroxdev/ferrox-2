@@ -1177,7 +1177,7 @@ unsafe fn swap_interleave_avx2(padding: &mut [u8], cipher: &mut [u8], limit: usi
     at
 }
 
-fn swap_interleave_swar(left: &mut [u8], right: &mut [u8]) {
+fn swap_interleave_swar(mut left: &mut [u8], mut right: &mut [u8]) {
     const EVEN: u64 = u64::from_ne_bytes([0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0]);
     while left.len() >= 8 {
         let (a_bytes, a_rest) = left.split_at_mut(8);
@@ -6595,14 +6595,32 @@ mod math_order11_record_cost {
     use super::*;
     use std::io::Cursor;
 
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn wire(records: usize, payload: &[u8]) -> Vec<u8> {
-        let (sink_writer, sink) = vec_writer();
-        let mut writer = RecordWriter::v4(sink_writer, b"probe-psk").expect("writer");
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer =
+            RecordWriter::v4(Box::new(Sink(std::sync::Arc::clone(&sink))), b"probe-psk")
+                .expect("writer");
         for _ in 0..records {
             writer.write(payload).expect("record");
         }
-        let wire = sink.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        wire
+        sink.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     #[inline(never)]
