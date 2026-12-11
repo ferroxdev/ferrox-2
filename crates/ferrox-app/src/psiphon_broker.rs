@@ -2291,7 +2291,7 @@ mod tests {
                 return self.reply(&packet.session_id, &buffer[..length]);
             }
             let length = match self.noise.take() {
-                Some(noise) => {
+                Some(mut noise) => {
                     let length = noise.read_message(&packet.payload, &mut buffer).unwrap();
                     self.transport = Some(noise.into_transport_mode().unwrap());
                     length
