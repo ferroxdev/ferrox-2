@@ -2230,9 +2230,15 @@ mod tests {
             }
         }
 
-        fn reply(&self, session_id: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+        fn reply(
+            &self,
+            session_id: &[u8; 32],
+            payload: &[u8],
+            nonce: u64,
+        ) -> Result<Vec<u8>, String> {
             let packet = Value::Map(vec![
                 (Value::UInt(1), Value::Bytes(session_id.to_vec())),
+                (Value::UInt(2), Value::UInt(nonce)),
                 (Value::UInt(3), Value::Bytes(payload.to_vec())),
             ]);
             let record = record(SESSION_PACKET, &packet)?;
@@ -2288,7 +2294,7 @@ mod tests {
                 let length = noise.write_message(&[], &mut buffer).unwrap();
                 self.session_id = Some(packet.session_id);
                 self.noise = Some(noise);
-                return self.reply(&packet.session_id, &buffer[..length]);
+                return self.reply(&packet.session_id, &buffer[..length], 0);
             }
             let length = match self.noise.take() {
                 Some(mut noise) => {
@@ -2328,13 +2334,14 @@ mod tests {
                     (Value::UInt(2), Value::Bytes(response)),
                 ]),
             )?;
+            let sending = self.transport.as_mut().unwrap().sending_nonce();
             let length = self
                 .transport
                 .as_mut()
                 .unwrap()
                 .write_message(&round_trip, &mut buffer)
                 .unwrap();
-            let mut reply = self.reply(&packet.session_id, &buffer[..length])?;
+            let mut reply = self.reply(&packet.session_id, &buffer[..length], sending)?;
             if self.corrupt_next.swap(false, Ordering::SeqCst)
                 && let Some(last) = reply.last_mut()
             {
