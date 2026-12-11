@@ -33,10 +33,15 @@ pub(crate) const IDX: [[[i32; 16]; 2]; 4] = [
 
 /// The sixteen-lane operations one pass needs: lane `b` of the register answering to word `w` is word `w` of block `b`, so a diagonal quarter round renames registers and never touches a lane.
 pub(crate) trait Wide16: Copy {
-    fn broadcast(word: u32) -> Self;
+    /// # Safety
+    /// The CPU must support every target feature the implementation uses.
+    unsafe fn broadcast(word: u32) -> Self;
 
     /// `[0, 1, …, 15]` — the block counter of each lane.
-    fn lanes() -> Self;
+    ///
+    /// # Safety
+    /// The CPU must support every target feature the implementation uses.
+    unsafe fn lanes() -> Self;
 
     fn add(self, o: Self) -> Self;
     fn bitxor(self, o: Self) -> Self;
@@ -50,13 +55,13 @@ pub(crate) trait Wide16: Copy {
     fn gather(self, high: Self, stage: usize, upper: usize) -> Self;
 
     /// Xor thirty-two bytes, the pass's first block's first two rows, into the caller's one-time key.
-    fn xor_lo32(self, dst: &mut [u8]);
+    fn xor_lo32(self, dst: &mut [u8; 32]);
 
     /// Xor sixty-four bytes: one whole block.
-    fn xor_store(self, dst: &mut [u8]);
+    fn xor_store(self, dst: &mut [u8; 64]);
 
     /// Xor a whole block's keystream with the source and write the destination.
-    fn xor_store_from(self, src: &[u8], dst: &mut [u8]);
+    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]);
 }
 
 #[inline(always)]
@@ -110,13 +115,13 @@ fn transpose<V: Wide16>(m: &mut [V; 16]) {
     clippy::too_many_lines,
     reason = "the round's sixteen quarter rounds are written out because their register names are the diagonal, and the transpose and the store follow those same names"
 )]
-pub(crate) fn pass<V: Wide16>(
+pub(crate) unsafe fn pass<V: Wide16>(
     state: &[u32; 16],
     ctr: u32,
     head: Option<&mut [u8; 32]>,
     out: &mut [u8],
 ) {
-    pass_impl::<V, false>(state, ctr, head, &[], out);
+    unsafe { pass_impl::<V, false>(state, ctr, head, &[], out) };
 }
 
 #[inline(always)]
@@ -124,97 +129,99 @@ pub(crate) fn pass<V: Wide16>(
     clippy::too_many_lines,
     reason = "the round's sixteen quarter rounds are written out because their register names are the diagonal, and the transpose and the store follow those same names"
 )]
-pub(crate) fn pass_impl<V: Wide16, const FROM: bool>(
+pub(crate) unsafe fn pass_impl<V: Wide16, const FROM: bool>(
     state: &[u32; 16],
     ctr: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
     out: &mut [u8],
 ) {
-    debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
-    debug_assert_eq!(
-        out.len(),
-        if head.is_some() {
-            PASS_BYTES - 64
-        } else {
-            PASS_BYTES
-        },
-        "a pass writes sixteen blocks, or fifteen beside a head"
-    );
-
-    let lanes = V::lanes();
-
-    // Every register starts from the same broadcast state: only the counter differs, and it is what makes one block another.
-    let mut v0 = V::broadcast(state[0]);
-    let mut v1 = V::broadcast(state[1]);
-    let mut v2 = V::broadcast(state[2]);
-    let mut v3 = V::broadcast(state[3]);
-    let mut v4 = V::broadcast(state[4]);
-    let mut v5 = V::broadcast(state[5]);
-    let mut v6 = V::broadcast(state[6]);
-    let mut v7 = V::broadcast(state[7]);
-    let mut v8 = V::broadcast(state[8]);
-    let mut v9 = V::broadcast(state[9]);
-    let mut v10 = V::broadcast(state[10]);
-    let mut v11 = V::broadcast(state[11]);
-    let mut v12 = V::add(V::broadcast(ctr), lanes);
-    let mut v13 = V::broadcast(state[13]);
-    let mut v14 = V::broadcast(state[14]);
-    let mut v15 = V::broadcast(state[15]);
-
-    for _ in 0..10 {
-        double_round!(
-            v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15
+    unsafe {
+        debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
+        debug_assert_eq!(
+            out.len(),
+            if head.is_some() {
+                PASS_BYTES - 64
+            } else {
+                PASS_BYTES
+            },
+            "a pass writes sixteen blocks, or fifteen beside a head"
         );
-    }
 
-    // The initial state reloads from memory instead of sixteen more registers: a broadcast load is a cycle, and `state[12]` is zero.
-    v0 = V::add(v0, V::broadcast(state[0]));
-    v1 = V::add(v1, V::broadcast(state[1]));
-    v2 = V::add(v2, V::broadcast(state[2]));
-    v3 = V::add(v3, V::broadcast(state[3]));
-    v4 = V::add(v4, V::broadcast(state[4]));
-    v5 = V::add(v5, V::broadcast(state[5]));
-    v6 = V::add(v6, V::broadcast(state[6]));
-    v7 = V::add(v7, V::broadcast(state[7]));
-    v8 = V::add(v8, V::broadcast(state[8]));
-    v9 = V::add(v9, V::broadcast(state[9]));
-    v10 = V::add(v10, V::broadcast(state[10]));
-    v11 = V::add(v11, V::broadcast(state[11]));
-    v12 = V::add(v12, V::add(V::broadcast(ctr), lanes));
-    v13 = V::add(v13, V::broadcast(state[13]));
-    v14 = V::add(v14, V::broadcast(state[14]));
-    v15 = V::add(v15, V::broadcast(state[15]));
+        let lanes = V::lanes();
 
-    let mut m = [
-        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
-    ];
-    transpose(&mut m);
+        // Every register starts from the same broadcast state: only the counter differs, and it is what makes one block another.
+        let mut v0 = V::broadcast(state[0]);
+        let mut v1 = V::broadcast(state[1]);
+        let mut v2 = V::broadcast(state[2]);
+        let mut v3 = V::broadcast(state[3]);
+        let mut v4 = V::broadcast(state[4]);
+        let mut v5 = V::broadcast(state[5]);
+        let mut v6 = V::broadcast(state[6]);
+        let mut v7 = V::broadcast(state[7]);
+        let mut v8 = V::broadcast(state[8]);
+        let mut v9 = V::broadcast(state[9]);
+        let mut v10 = V::broadcast(state[10]);
+        let mut v11 = V::broadcast(state[11]);
+        let mut v12 = V::add(V::broadcast(ctr), lanes);
+        let mut v13 = V::broadcast(state[13]);
+        let mut v14 = V::broadcast(state[14]);
+        let mut v15 = V::broadcast(state[15]);
 
-    // The pass's first block is block zero: its first two rows are the one-time key, its last two are dropped, so the buffer starts at block one.
-    let mut skip = 0usize;
-    if let Some(one_time) = head {
-        m[0].xor_lo32(one_time);
-        skip = 1;
-    }
-    for (i, (block, word)) in out
-        .as_chunks_mut::<64>()
-        .0
-        .iter_mut()
-        .zip(m.into_iter().skip(skip))
-        .enumerate()
-    {
-        if FROM {
-            word.xor_store_from(&src[i * 64..i * 64 + 64], block);
-        } else {
-            word.xor_store(block);
+        for _ in 0..10 {
+            double_round!(
+                v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15
+            );
+        }
+
+        // The initial state reloads from memory instead of sixteen more registers: a broadcast load is a cycle, and `state[12]` is zero.
+        v0 = V::add(v0, V::broadcast(state[0]));
+        v1 = V::add(v1, V::broadcast(state[1]));
+        v2 = V::add(v2, V::broadcast(state[2]));
+        v3 = V::add(v3, V::broadcast(state[3]));
+        v4 = V::add(v4, V::broadcast(state[4]));
+        v5 = V::add(v5, V::broadcast(state[5]));
+        v6 = V::add(v6, V::broadcast(state[6]));
+        v7 = V::add(v7, V::broadcast(state[7]));
+        v8 = V::add(v8, V::broadcast(state[8]));
+        v9 = V::add(v9, V::broadcast(state[9]));
+        v10 = V::add(v10, V::broadcast(state[10]));
+        v11 = V::add(v11, V::broadcast(state[11]));
+        v12 = V::add(v12, V::add(V::broadcast(ctr), lanes));
+        v13 = V::add(v13, V::broadcast(state[13]));
+        v14 = V::add(v14, V::broadcast(state[14]));
+        v15 = V::add(v15, V::broadcast(state[15]));
+
+        let mut m = [
+            v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        ];
+        transpose(&mut m);
+
+        // The pass's first block is block zero: its first two rows are the one-time key, its last two are dropped, so the buffer starts at block one.
+        let mut skip = 0usize;
+        if let Some(one_time) = head {
+            m[0].xor_lo32(one_time);
+            skip = 1;
+        }
+        for (i, (block, word)) in out
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(m.into_iter().skip(skip))
+            .enumerate()
+        {
+            if FROM {
+                word.xor_store_from(&src.as_chunks::<64>().0[i], block);
+            } else {
+                word.xor_store(block);
+            }
         }
     }
 }
 
 /// Whole passes take the pass, the rest the caller's remainder handler: as in `chacha::xor_blocks` the head is block `start`'s keystream while the buffer's first byte encrypts under block `start + 1`.
 #[inline(always)]
-pub(crate) fn wide_blocks<V: Wide16>(
+pub(crate) unsafe fn wide_blocks<V: Wide16>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
@@ -238,7 +245,7 @@ pub(crate) fn wide_blocks<V: Wide16>(
             break;
         }
         let (chunk, tail) = left.split_at_mut(take);
-        pass::<V>(&state, ctr, head.take(), chunk);
+        unsafe { pass::<V>(&state, ctr, head.take(), chunk) };
         blocks += PASS_BLOCKS;
         ctr = ctr.wrapping_add(PASS_BLOCKS);
         left = tail;
@@ -256,7 +263,7 @@ pub(crate) fn wide_blocks<V: Wide16>(
     )
 )]
 #[inline(always)]
-pub(crate) fn wide_blocks_from<V: Wide16>(
+pub(crate) unsafe fn wide_blocks_from<V: Wide16>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
@@ -282,7 +289,7 @@ pub(crate) fn wide_blocks_from<V: Wide16>(
         }
         let (chunk, tail) = left.split_at_mut(take);
         let (chunk_src, tail_src) = src.split_at(take);
-        pass_impl::<V, true>(&state, ctr, head.take(), chunk_src, chunk);
+        unsafe { pass_impl::<V, true>(&state, ctr, head.take(), chunk_src, chunk) };
         blocks += PASS_BLOCKS;
         ctr = ctr.wrapping_add(PASS_BLOCKS);
         left = tail;
@@ -300,12 +307,12 @@ pub(crate) struct P16(pub(crate) [u32; 16]);
 #[cfg(test)]
 impl Wide16 for P16 {
     #[inline]
-    fn broadcast(word: u32) -> Self {
+    unsafe fn broadcast(word: u32) -> Self {
         Self([word; 16])
     }
 
     #[inline]
-    fn lanes() -> Self {
+    unsafe fn lanes() -> Self {
         Self(core::array::from_fn(|i| i as u32))
     }
 
@@ -350,21 +357,17 @@ impl Wide16 for P16 {
     }
 
     #[inline]
-    fn xor_lo32(self, dst: &mut [u8]) {
-        debug_assert_eq!(dst.len(), 32, "the one-time key is two rows");
+    fn xor_lo32(self, dst: &mut [u8; 32]) {
         xor_words(&self.0, dst);
     }
 
     #[inline]
-    fn xor_store(self, dst: &mut [u8]) {
-        debug_assert_eq!(dst.len(), 64, "a block is sixteen words");
+    fn xor_store(self, dst: &mut [u8; 64]) {
         xor_words(&self.0, dst);
     }
 
     #[inline]
-    fn xor_store_from(self, src: &[u8], dst: &mut [u8]) {
-        debug_assert_eq!(src.len(), 64, "a block is sixteen words");
-        debug_assert_eq!(dst.len(), 64, "a block is sixteen words");
+    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]) {
         for (word, (src, dst)) in self.0.iter().zip(
             src.as_chunks::<4>()
                 .0
@@ -465,16 +468,19 @@ mod tests {
                 let mut our_key = [0u8; 32];
                 let mut their_key = [0u8; 32];
 
-                let our_blocks = wide_blocks::<P16>(
-                    &key,
-                    &nonce,
-                    start,
-                    Some(&mut our_key),
-                    &mut ours,
-                    xor_ladder::<U4>,
-                );
-                let their_blocks =
-                    xor_ladder::<U4>(&key, &nonce, start, Some(&mut their_key), &mut theirs);
+                let our_blocks = unsafe {
+                    wide_blocks::<P16>(
+                        &key,
+                        &nonce,
+                        start,
+                        Some(&mut our_key),
+                        &mut ours,
+                        |k, n, c, h, b| xor_ladder::<U4>(k, n, c, h, b),
+                    )
+                };
+                let their_blocks = unsafe {
+                    xor_ladder::<U4>(&key, &nonce, start, Some(&mut their_key), &mut theirs)
+                };
 
                 assert_eq!(ours, theirs, "ciphertext at {len} bytes from {start}");
                 assert_eq!(
@@ -510,8 +516,12 @@ mod tests {
             let plain: Vec<u8> = (0..len).map(|i| i as u8).collect();
             let mut ours = plain.clone();
             let mut theirs = plain;
-            let our_blocks = wide_blocks::<P16>(&key, &nonce, 0, None, &mut ours, xor_ladder::<U4>);
-            let their_blocks = xor_ladder::<U4>(&key, &nonce, 0, None, &mut theirs);
+            let our_blocks = unsafe {
+                wide_blocks::<P16>(&key, &nonce, 0, None, &mut ours, |k, n, c, h, b| {
+                    xor_ladder::<U4>(k, n, c, h, b)
+                })
+            };
+            let their_blocks = unsafe { xor_ladder::<U4>(&key, &nonce, 0, None, &mut theirs) };
             assert_eq!(ours, theirs, "ciphertext at {len} bytes");
             assert_eq!(our_blocks, their_blocks, "blocks at {len} bytes");
         }
@@ -522,27 +532,31 @@ mod tests {
     fn a_headed_pass_consumes_its_own_first_block() {
         let mut head = [0u8; 32];
         let mut buf = vec![0u8; PASS_BYTES - 64];
-        let blocks = wide_blocks::<P16>(
-            &[7u8; 32],
-            &[9u8; 12],
-            0,
-            Some(&mut head),
-            &mut buf,
-            |_, _, _, _, _| 0,
-        );
+        let blocks = unsafe {
+            wide_blocks::<P16>(
+                &[7u8; 32],
+                &[9u8; 12],
+                0,
+                Some(&mut head),
+                &mut buf,
+                |_, _, _, _, _| 0,
+            )
+        };
         assert_eq!(blocks, PASS_BLOCKS, "a headed pass is sixteen blocks");
         assert_ne!(head, [0u8; 32], "the head is written");
 
         let mut head = [0u8; 32];
         let mut buf = vec![0u8; PASS_BYTES - 65];
-        let blocks = wide_blocks::<P16>(
-            &[7u8; 32],
-            &[9u8; 12],
-            0,
-            Some(&mut head),
-            &mut buf,
-            |_, _, _, head, buf| u32::from(head.is_some() || !buf.is_empty()),
-        );
+        let blocks = unsafe {
+            wide_blocks::<P16>(
+                &[7u8; 32],
+                &[9u8; 12],
+                0,
+                Some(&mut head),
+                &mut buf,
+                |_, _, _, head, buf| u32::from(head.is_some() || !buf.is_empty()),
+            )
+        };
         assert_eq!(
             blocks, 1,
             "one byte short of a pass is no pass at all, and the head is left to the caller"
@@ -557,10 +571,11 @@ mod tests {
         let nonce = [0x44u8; 12];
         let mut buf = vec![0u8; 2 * PASS_BYTES];
         let mut want = vec![0u8; 2 * PASS_BYTES];
-        let blocks = wide_blocks::<P16>(&key, &nonce, 0, None, &mut buf, |_, _, _, _, _| 0);
+        let blocks =
+            unsafe { wide_blocks::<P16>(&key, &nonce, 0, None, &mut buf, |_, _, _, _, _| 0) };
         assert_eq!(blocks, 2 * PASS_BLOCKS, "two whole passes");
-        xor_ladder::<U4>(&key, &nonce, 0, None, &mut want[..PASS_BYTES]);
-        xor_ladder::<U4>(&key, &nonce, PASS_BLOCKS, None, &mut want[PASS_BYTES..]);
+        unsafe { xor_ladder::<U4>(&key, &nonce, 0, None, &mut want[..PASS_BYTES]) };
+        unsafe { xor_ladder::<U4>(&key, &nonce, PASS_BLOCKS, None, &mut want[PASS_BYTES..]) };
         assert_eq!(buf, want, "the counter the second pass starts from");
     }
     #[test]
@@ -584,16 +599,22 @@ mod tests {
             let original = plain.clone();
             let mut in_place = plain.clone();
             let mut dst = vec![0u8; len];
-            let want = wide_blocks::<P16>(&key, &nonce, 3, None, &mut in_place, xor_ladder::<U4>);
-            let got = wide_blocks_from::<P16>(
-                &key,
-                &nonce,
-                3,
-                None,
-                &plain,
-                &mut dst,
-                xor_ladder_from::<U4>,
-            );
+            let want = unsafe {
+                wide_blocks::<P16>(&key, &nonce, 3, None, &mut in_place, |k, n, c, h, b| {
+                    xor_ladder::<U4>(k, n, c, h, b)
+                })
+            };
+            let got = unsafe {
+                wide_blocks_from::<P16>(
+                    &key,
+                    &nonce,
+                    3,
+                    None,
+                    &plain,
+                    &mut dst,
+                    |k, n, c, h, s, d| xor_ladder_from::<U4>(k, n, c, h, s, d),
+                )
+            };
             assert_eq!(got, want, "len {len}: block count");
             assert_eq!(dst, in_place, "len {len}: bytes");
             assert_eq!(plain, original, "len {len}: source moved");
