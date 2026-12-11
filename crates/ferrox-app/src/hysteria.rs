@@ -4270,10 +4270,11 @@ mod tests {
         );
         let mut fast = Pacer::new(100_000_000);
         fast.commit(262_144);
-        assert_eq!(
-            fast.wait_for(start + Duration::from_millis(100), 10_000_000),
-            None,
-            "100 ms at 100 MB/s refills 10 MB of tokens, past any absolute cap"
+        // Elapsed measured from the bucket's own construction instant, so the refill lands a hair under 10 MB; the old absolute cap waited ~97 ms here.
+        let wait = fast.wait_for(start + Duration::from_millis(100), 10_000_000);
+        assert!(
+            wait.is_none_or(|wait| wait < Duration::from_millis(1)),
+            "100 ms at 100 MB/s refills ~10 MB of tokens, past any absolute cap: {wait:?}"
         );
     }
 

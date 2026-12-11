@@ -2290,15 +2290,25 @@ mod tests {
                 self.noise = Some(noise);
                 return self.reply(&packet.session_id, &buffer[..length]);
             }
-            let mut noise = self.noise.take().unwrap();
-            let length = noise.read_message(&packet.payload, &mut buffer).unwrap();
+            let length = match self.noise.take() {
+                Some(noise) => {
+                    let length = noise.read_message(&packet.payload, &mut buffer).unwrap();
+                    self.transport = Some(noise.into_transport_mode().unwrap());
+                    length
+                }
+                None => self
+                    .transport
+                    .as_mut()
+                    .unwrap()
+                    .read_message(&packet.payload, &mut buffer)
+                    .unwrap(),
+            };
             let request = decode_record(&buffer[..length])?;
             let round_trip_id = request
                 .value
                 .get(1)
                 .and_then(Value::bytes)
                 .ok_or_else(|| "missing round trip ID".to_owned())?;
-            self.transport = Some(noise.into_transport_mode().unwrap());
             let response = record(
                 CLIENT_OFFER_RESPONSE,
                 &Value::Map(vec![
