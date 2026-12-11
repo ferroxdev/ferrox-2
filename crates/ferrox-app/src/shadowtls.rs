@@ -779,6 +779,307 @@ impl Write for Writer {
     }
 }
 
+/// What one decode step yielded: a plaintext chunk to send, an ignored record, a need to park the
+/// lane until the socket is readable, or the end of the leg.
+enum Decoded {
+    Plain,
+    Skip,
+    Park,
+    End,
+}
+
+/// Whether a whole record is buffered yet.
+enum Fetch {
+    Ready,
+    Park,
+    End,
+}
+
+/// Frames a server's plaintext into v3 records and offers each with `write_ready`, so a full socket
+/// parks the lane instead of blocking the flow's thread.
+struct Encoder {
+    write: Option<Hmac>,
+    head: [u8; 5 + V2_TAG],
+    head_len: usize,
+    head_at: usize,
+    body_len: usize,
+}
+
+impl Encoder {
+    fn new(write: Option<Hmac>) -> Self {
+        Self {
+            write,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
+        }
+    }
+
+    fn framed(&self) -> bool {
+        self.head_len > 0
+    }
+
+    /// Offer the next record of `data` without waiting. The count returned is the body bytes this
+    /// call took, which the caller advances `data` by, so a partial record resumes where it stopped.
+    fn push(&mut self, io: &mut Connection, data: &[u8]) -> proxy::Push {
+        if data.is_empty() {
+            return proxy::Push::Took(0);
+        }
+        if !self.framed() {
+            let take = data.len().min(MAX_PLAIN);
+            let mut v2_sum = None;
+            let Ok(Some(framing)) =
+                encode_record(Version::V3, &mut self.write, &mut v2_sum, &data[..take])
+            else {
+                return proxy::Push::Lost;
+            };
+            self.head[..5].copy_from_slice(&framing.header);
+            self.head[5..5 + framing.tag_len].copy_from_slice(&framing.tag[..framing.tag_len]);
+            self.head_len = 5 + framing.tag_len;
+            self.head_at = 0;
+            self.body_len = take;
+        }
+        let header = &self.head[self.head_at..self.head_len];
+        let body = &data[..self.body_len];
+        match io.write_ready(&[header, body]) {
+            Ok(written) => {
+                let header_bytes = written.min(header.len());
+                self.head_at += header_bytes;
+                let body_bytes = written - header_bytes;
+                if self.head_at < self.head_len {
+                    return proxy::Push::Parked;
+                }
+                if body_bytes < self.body_len {
+                    self.body_len -= body_bytes;
+                    return if body_bytes > 0 {
+                        proxy::Push::Took(body_bytes)
+                    } else {
+                        proxy::Push::Parked
+                    };
+                }
+                let sent = self.body_len;
+                self.head_len = 0;
+                self.body_len = 0;
+                proxy::Push::Took(sent)
+            }
+            Err(error) if is_timeout(&error) => proxy::Push::Parked,
+            Err(_) => proxy::Push::Lost,
+        }
+    }
+}
+
+/// Decodes a server's v3 records from a socket, keeping a partial frame across a timed-out read so
+/// the lane parks without losing its place.
+struct Decoder {
+    read: Option<Hmac>,
+    ignore: Option<Hmac>,
+    cipher: Vec<u8>,
+    seen: usize,
+    tmp: Vec<u8>,
+}
+
+impl Decoder {
+    fn new(read: Option<Hmac>, ignore: Option<Hmac>) -> Self {
+        Self {
+            read,
+            ignore,
+            cipher: Vec::new(),
+            seen: 0,
+            tmp: vec![0u8; 64 * 1024],
+        }
+    }
+
+    fn produce(&mut self, source: &mut Connection, out: &mut Vec<u8>) -> Decoded {
+        self.compact();
+        match self.ensure_frame(source) {
+            Fetch::Ready => {}
+            Fetch::Park => return Decoded::Park,
+            Fetch::End => return Decoded::End,
+        }
+        self.decode(source, out)
+    }
+
+    fn compact(&mut self) {
+        if self.seen == self.cipher.len() {
+            self.cipher.clear();
+            self.seen = 0;
+        } else if self.seen > 64 * 1024 {
+            self.cipher.drain(..self.seen);
+            self.seen = 0;
+        }
+    }
+
+    fn ensure_frame(&mut self, source: &mut Connection) -> Fetch {
+        loop {
+            let avail = self.cipher.len() - self.seen;
+            if avail >= 5 {
+                let length = usize::from(u16::from_be_bytes([
+                    self.cipher[self.seen + 3],
+                    self.cipher[self.seen + 4],
+                ]));
+                if avail >= 5 + length {
+                    return Fetch::Ready;
+                }
+            }
+            match source.read_ready(&mut self.tmp) {
+                Ok(0) => {
+                    send_alert(source);
+                    return Fetch::End;
+                }
+                Ok(n) => self.cipher.extend_from_slice(&self.tmp[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => return Fetch::Park,
+                Err(_) => {
+                    send_alert(source);
+                    return Fetch::End;
+                }
+            }
+        }
+    }
+
+    fn decode(&mut self, source: &mut Connection, out: &mut Vec<u8>) -> Decoded {
+        let start = self.seen;
+        let length = usize::from(u16::from_be_bytes([
+            self.cipher[start + 3],
+            self.cipher[start + 4],
+        ]));
+        let end = start + 5 + length;
+        let kind = self.cipher[start];
+        if kind == 21 {
+            self.seen = end;
+            return Decoded::End;
+        }
+        let version = [self.cipher[start + 1], self.cipher[start + 2]];
+        if kind != 23 || length < 4 || version != [3, 3] {
+            send_alert(source);
+            return Decoded::End;
+        }
+        let tag_bytes = [
+            self.cipher[start + 5],
+            self.cipher[start + 6],
+            self.cipher[start + 7],
+            self.cipher[start + 8],
+        ];
+        if let Some(ignore) = self.ignore.as_mut() {
+            ignore.update(&self.cipher[start + 9..end]);
+            if proxy::constant_time_eq(&tag(ignore)[..TAG], &tag_bytes) {
+                self.seen = end;
+                return Decoded::Skip;
+            }
+        }
+        self.ignore = None;
+        let Some(hash) = self.read.as_mut() else {
+            send_alert(source);
+            return Decoded::End;
+        };
+        hash.update(&self.cipher[start + 9..end]);
+        let sum = tag(hash);
+        if !proxy::constant_time_eq(&sum[..TAG], &tag_bytes) {
+            send_alert(source);
+            return Decoded::End;
+        }
+        hash.update(&sum[..TAG]);
+        self.seen = end;
+        out.clear();
+        out.extend_from_slice(&self.cipher[start + 9..end]);
+        Decoded::Plain
+    }
+}
+
+/// Download leg: detour plaintext read without waiting, framed and offered to the client.
+struct DownloadLane {
+    source: Connection,
+    sink: Connection,
+    encoder: Encoder,
+    buf: Vec<u8>,
+    len: usize,
+    pos: usize,
+}
+
+impl DownloadLane {
+    fn step(&mut self) -> proxy::lane_pool::Next {
+        use proxy::lane_pool::Next;
+        if self.len == 0 {
+            match self.source.read_ready(&mut self.buf) {
+                Ok(0) => return self.finish(),
+                Ok(n) => {
+                    self.len = n;
+                    self.pos = 0;
+                }
+                Err(error) if is_timeout(&error) => return Next::Idle,
+                Err(_) => return self.finish(),
+            }
+        }
+        loop {
+            match self
+                .encoder
+                .push(&mut self.sink, &self.buf[self.pos..self.len])
+            {
+                proxy::Push::Took(n) => {
+                    self.pos += n;
+                    if self.pos >= self.len {
+                        self.len = 0;
+                        self.pos = 0;
+                        return Next::More;
+                    }
+                }
+                proxy::Push::Parked => return Next::Idle,
+                proxy::Push::Lost => return self.finish(),
+            }
+        }
+    }
+
+    fn finish(&self) -> proxy::lane_pool::Next {
+        let _ = self.sink.shutdown(std::net::Shutdown::Write);
+        proxy::lane_pool::Next::Done
+    }
+}
+
+/// Upload leg: client records read without waiting, decoded and offered to the detour.
+struct UploadLane {
+    source: Connection,
+    sink: Connection,
+    decoder: Decoder,
+    out: Vec<u8>,
+    out_pos: usize,
+}
+
+impl UploadLane {
+    fn step(&mut self) -> proxy::lane_pool::Next {
+        use proxy::lane_pool::Next;
+        loop {
+            if self.out_pos < self.out.len() {
+                match self.sink.write_ready(&[&self.out[self.out_pos..]]) {
+                    Ok(n) if n > 0 => {
+                        self.out_pos += n;
+                        if self.out_pos < self.out.len() {
+                            return Next::Idle;
+                        }
+                        self.out.clear();
+                        self.out_pos = 0;
+                        return Next::More;
+                    }
+                    Ok(_) => return Next::Idle,
+                    Err(error) if is_timeout(&error) => return Next::Idle,
+                    Err(_) => return self.finish(),
+                }
+            }
+            match self.decoder.produce(&mut self.source, &mut self.out) {
+                Decoded::Plain => self.out_pos = 0,
+                Decoded::Skip => {}
+                Decoded::Park => return Next::Idle,
+                Decoded::End => return self.finish(),
+            }
+        }
+    }
+
+    fn finish(&self) -> proxy::lane_pool::Next {
+        let _ = self.sink.shutdown(std::net::Shutdown::Write);
+        proxy::lane_pool::Next::Done
+    }
+}
+
 fn server_hello_info(frame: &[u8]) -> Option<([u8; 32], bool)> {
     if frame.first() != Some(&22) {
         return None;
@@ -2409,6 +2710,34 @@ fn serve_inner(
     };
     let first = leftover.unwrap_or_default();
     let _ = upstream.shutdown(std::net::Shutdown::Both);
+    if version == Version::V3 {
+        if !first.is_empty() {
+            let mut sink = detour_write.try_clone()?;
+            if sink.write_all(&first).is_err() {
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                let _ = detour.shutdown(std::net::Shutdown::Both);
+                return Ok(());
+            }
+        }
+        let mut download = DownloadLane {
+            source: detour_read,
+            sink: client_write,
+            encoder: Encoder::new(write_hash),
+            buf: vec![0u8; 64 * 1024],
+            len: 0,
+            pos: 0,
+        };
+        let mut upload = UploadLane {
+            source: client_read,
+            sink: detour_write,
+            decoder: Decoder::new(read_hash, ignore),
+            out: Vec::with_capacity(MAX_PLAIN),
+            out_pos: 0,
+        };
+        proxy::lane_pool::submit(Box::new(move || download.step()), Box::new(|| {}));
+        proxy::lane_pool::submit(Box::new(move || upload.step()), Box::new(|| {}));
+        return Ok(());
+    }
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
@@ -2517,6 +2846,141 @@ mod tests {
         let frame = record(23, [3, 3], b"payload");
         let mut cursor = Cursor::new(frame.clone());
         assert_eq!(read_frame(&mut cursor).unwrap(), frame);
+    }
+
+    fn v3_key() -> Hmac {
+        let mut key = context("secret");
+        key.update(&[7u8; 32]);
+        key.update(b"S");
+        key
+    }
+
+    fn drain(mut conn: Connection) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn writer_v3(plain: &[u8]) -> Vec<u8> {
+        let (client, peer) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(v3_key()),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        writer.write_all(plain).unwrap();
+        let _ = writer.io.shutdown(std::net::Shutdown::Write);
+        drop(writer);
+        drain(peer)
+    }
+
+    fn frame_v3(plain: &[u8]) -> Vec<u8> {
+        let (mut sink, peer) = tcp_pair();
+        let mut encoder = Encoder::new(Some(v3_key()));
+        let mut pos = 0;
+        while pos < plain.len() {
+            match encoder.push(&mut sink, &plain[pos..]) {
+                proxy::Push::Took(n) => {
+                    assert!(n > 0, "encoder made no progress");
+                    pos += n;
+                }
+                proxy::Push::Parked => panic!("encoder parked on a buffered socket"),
+                proxy::Push::Lost => panic!("encoder lost the socket"),
+            }
+        }
+        let _ = sink.shutdown(std::net::Shutdown::Write);
+        drop(sink);
+        drain(peer)
+    }
+
+    fn payload(len: u32, modulus: u32) -> Vec<u8> {
+        (0..len).map(|i| (i % modulus) as u8).collect()
+    }
+
+    #[test]
+    fn v3_lane_encoder_frames_like_the_writer() {
+        let plain = payload(40_000, 251);
+        assert_eq!(frame_v3(&plain), writer_v3(&plain));
+    }
+
+    #[test]
+    fn v3_lane_decoder_round_trips_what_the_writer_framed() {
+        let plain = payload(20_000, 97);
+        let framed = writer_v3(&plain);
+        let (mut feeder, mut source) = tcp_pair();
+        feeder.write_all(&framed).unwrap();
+        let _ = feeder.shutdown(std::net::Shutdown::Write);
+        let mut decoder = Decoder::new(Some(v3_key()), None);
+        let mut out = Vec::new();
+        let mut got = Vec::new();
+        loop {
+            match decoder.produce(&mut source, &mut out) {
+                Decoded::Plain => got.extend_from_slice(&out),
+                Decoded::Skip => {}
+                Decoded::Park => panic!("decoder parked on buffered input"),
+                Decoded::End => break,
+            }
+        }
+        assert_eq!(got, plain);
+    }
+
+    #[test]
+    fn v3_download_lane_frames_like_the_writer() {
+        let plain = payload(40_000, 251);
+        let (mut feed, detour_read) = tcp_pair();
+        feed.write_all(&plain).unwrap();
+        let _ = feed.shutdown(std::net::Shutdown::Write);
+        let (client_write, client_peer) = tcp_pair();
+        let mut lane = DownloadLane {
+            source: detour_read,
+            sink: client_write,
+            encoder: Encoder::new(Some(v3_key())),
+            buf: vec![0u8; 64 * 1024],
+            len: 0,
+            pos: 0,
+        };
+        for _ in 0..1000 {
+            match lane.step() {
+                proxy::lane_pool::Next::Done => break,
+                proxy::lane_pool::Next::Idle => panic!("download parked on buffered input"),
+                _ => {}
+            }
+        }
+        assert_eq!(drain(client_peer), writer_v3(&plain));
+    }
+
+    #[test]
+    fn v3_upload_lane_decodes_what_the_writer_framed() {
+        let plain = payload(20_000, 97);
+        let (mut feeder, client_read) = tcp_pair();
+        feeder.write_all(&writer_v3(&plain)).unwrap();
+        let _ = feeder.shutdown(std::net::Shutdown::Write);
+        let (detour_write, detour_peer) = tcp_pair();
+        let mut lane = UploadLane {
+            source: client_read,
+            sink: detour_write,
+            decoder: Decoder::new(Some(v3_key()), None),
+            out: Vec::with_capacity(MAX_PLAIN),
+            out_pos: 0,
+        };
+        for _ in 0..1000 {
+            match lane.step() {
+                proxy::lane_pool::Next::Done => break,
+                proxy::lane_pool::Next::Idle => panic!("upload parked on buffered input"),
+                _ => {}
+            }
+        }
+        assert_eq!(drain(detour_peer), plain);
     }
 
     #[test]
