@@ -51,6 +51,7 @@ anytls padded-write-allocations 0 ferrox-app-anytls::tests::a_padded_write_does_
 anytls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 anytls payload-copies-per-frame UNBLESSED scripts/count-ops.sh
 anytls frame-buffer-allocations-per-frame 0 ferrox-app-anytls::tests::a_recycled_frame_room_allocates_nothing
+anytls upload-frame-allocations-per-frame 0 ferrox-app-anytls::math_order11_server_frame_cost::the_server_frame_read_returns_the_pooled_room
 anytls frame-scheme-copies 0 ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme
 anytls step-list-walk-allocations 0 ferrox-app-anytls::tests::a_step_list_is_walked_not_collected
 anytls nanoseconds-per-frame UNBLESSED .github/workflows/bench.yml
@@ -1458,8 +1459,10 @@ foxy-relay seconds-per-relayed-call UNBLESSED CI bench.yml (gate 3)
 snell ops-retired-instructions UNBLESSED scripts/count-ops.sh
 snell syscalls-per-connect UNBLESSED scripts/count-ops.sh
 snell payload-copies-per-record UNBLESSED scripts/count-ops.sh
+snell relay-window-allocations-per-pump 0 ferrox-app-snell::math_order11_pump_cost::the_relay_window_is_pooled
 snell nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
 shadowtls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowtls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 shadowtls payload-copies-per-record UNBLESSED scripts/count-ops.sh
+shadowtls relay-buffer-allocations-per-pump 0 ferrox-app-shadowtls::math_order11_frame_cost::the_relay_pump_reuses_its_thread_buffer
 shadowtls nanoseconds-per-record UNBLESSED .github/workflows/bench.yml

@@ -875,3 +875,12 @@ carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_ma
 carrier-hysteria  hysteria_realm::math_order10_connect_cost::the_connect_body_matches_the_format  ferrox_app::hysteria_realm::math_order10_connect_cost::old_connect_probe
 carrier-psiphon  psiphon_meek::math_order10_hop_cost::the_hop_match_costs_one_length_switch  ferrox_app::psiphon_meek::math_order10_hop_cost::fast_probe
 carrier-psiphon  psiphon_meek::math_order10_hop_cost::the_hop_match_costs_one_length_switch  ferrox_app::psiphon_meek::math_order10_hop_cost::old_probe
+# math-order11: one-pass frame reads, pooled server frames, stack destinations, and reused record plaintext.
+shadowtls  shadowtls::math_order11_frame_cost::the_frame_read_matches_the_take_walk  ferrox_app::shadowtls::math_order11_frame_cost::frame_fast
+shadowtls  shadowtls::math_order11_frame_cost::the_frame_read_matches_the_take_walk  ferrox_app::shadowtls::math_order11_frame_cost::frame_old
+anytls  anytls::math_order11_server_frame_cost::the_server_frame_read_returns_the_pooled_room  ferrox_app::anytls::math_order11_server_frame_cost::fast_probe
+anytls  anytls::math_order11_server_frame_cost::the_server_frame_read_returns_the_pooled_room  ferrox_app::anytls::math_order11_server_frame_cost::old_probe
+engine-api  accesslog::math_order11_destination_cost::the_capped_destination_stays_on_the_stack  ferrox_app::accesslog::math_order11_destination_cost::capped_fast
+engine-api  accesslog::math_order11_destination_cost::the_capped_destination_stays_on_the_stack  ferrox_app::accesslog::math_order11_destination_cost::capped_old
+snell  snell::math_order11_record_cost::the_record_buffer_keeps_its_filled_tail  ferrox_app::snell::math_order11_record_cost::fast_probe
+snell  snell::math_order11_record_cost::the_record_buffer_keeps_its_filled_tail  ferrox_app::snell::math_order11_record_cost::old_probe

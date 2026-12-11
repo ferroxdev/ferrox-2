@@ -1140,10 +1140,42 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
 }
 
 fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
-    const EVEN: u64 = u64::from_ne_bytes([0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0]);
     let limit = padding.len().min(cipher.len());
-    let mut left = &mut padding[..limit];
-    let mut right = &mut cipher[..limit];
+    let mut at = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if limit >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature was detected, and both slices hold at least `limit` bytes.
+        at = unsafe { swap_interleave_avx2(padding, cipher, limit) };
+    }
+    swap_interleave_swar(&mut padding[at..limit], &mut cipher[at..limit]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swap_interleave_avx2(padding: &mut [u8], cipher: &mut [u8], limit: usize) -> usize {
+    use std::arch::x86_64::{
+        _mm256_blendv_epi8, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_storeu_si256,
+    };
+    let even = _mm256_set1_epi16(0x00ff);
+    let mut at = 0usize;
+    while at + 32 <= limit {
+        // SAFETY: both pointers address 32 initialised bytes below `limit`.
+        let a = unsafe { _mm256_loadu_si256(padding.as_ptr().add(at).cast()) };
+        let b = unsafe { _mm256_loadu_si256(cipher.as_ptr().add(at).cast()) };
+        let a_out = _mm256_blendv_epi8(a, b, even);
+        let b_out = _mm256_blendv_epi8(b, a, even);
+        // SAFETY: the same 32-byte windows are still in bounds and disjoint.
+        unsafe {
+            _mm256_storeu_si256(padding.as_mut_ptr().add(at).cast(), a_out);
+            _mm256_storeu_si256(cipher.as_mut_ptr().add(at).cast(), b_out);
+        }
+        at += 32;
+    }
+    at
+}
+
+fn swap_interleave_swar(left: &mut [u8], right: &mut [u8]) {
+    const EVEN: u64 = u64::from_ne_bytes([0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0]);
     while left.len() >= 8 {
         let (a_bytes, a_rest) = left.split_at_mut(8);
         let (b_bytes, b_rest) = right.split_at_mut(8);
@@ -1327,14 +1359,18 @@ impl RecordReader {
     }
 
     fn read_record_into(&mut self, out: &mut Vec<u8>) -> io::Result<RecordEnd> {
-        out.clear();
         self.ensure_cipher()?;
-        match self.kind {
+        let end = match self.kind {
             ReaderKind::Raw => self.read_raw(out),
             ReaderKind::Shaped => self.read_shaped(out),
             ReaderKind::Unshaped => self.read_unshaped(out),
             ReaderKind::V45 => self.read_v45(out),
+        };
+        // A data record leaves its plaintext in `out`; every other end (or a torn read) leaves the caller's bytes as the empty cache it had before.
+        if !matches!(end, Ok(RecordEnd::Data)) {
+            out.clear();
         }
+        end
     }
 
     fn open_at(
@@ -1378,7 +1414,6 @@ impl RecordReader {
         dst: &mut [u8],
     ) -> io::Result<()> {
         if padding_len > 0 {
-            self.padding.clear();
             self.padding.resize(padding_len, 0);
             let mut padding = std::mem::take(&mut self.padding);
             if !self.read_exact_eof(&mut padding)? {
@@ -1483,7 +1518,6 @@ impl RecordReader {
     fn read_shaped(&mut self, out: &mut Vec<u8>) -> io::Result<RecordEnd> {
         let profile = self.profile.clone().expect("shaped profile");
         let prefix_len = profile.record_prefix_len(self.seq);
-        self.head.clear();
         self.head.resize(prefix_len + HEADER_CIPHER, 0);
         let mut head = std::mem::take(&mut self.head);
         if !self.read_exact_eof(&mut head)? {
@@ -1514,7 +1548,6 @@ impl RecordReader {
         self.head = head;
         if payload_len == 0 {
             if padding_len > 0 {
-                self.padding.clear();
                 self.padding.resize(padding_len, 0);
                 let mut discard = std::mem::take(&mut self.padding);
                 let read = self.read_exact_eof(&mut discard);
@@ -1523,7 +1556,6 @@ impl RecordReader {
             }
             return Ok(RecordEnd::ZeroChunk);
         }
-        self.padding.clear();
         self.padding.resize(padding_len, 0);
         let mut padding = std::mem::take(&mut self.padding);
         if !padding.is_empty() && !self.read_exact_eof(&mut padding)? {
@@ -1637,7 +1669,6 @@ impl RecordReader {
                 return Ok(Some(payload_len));
             }
             let mut record = std::mem::take(&mut self.cache);
-            record.clear();
             record.resize(payload_len, 0);
             let result = self.read_exact_eof(&mut record[..payload_len]);
             match result {
@@ -1671,7 +1702,6 @@ impl RecordReader {
             return Ok(Some(payload_len));
         }
         let mut record = std::mem::take(&mut self.cache);
-        record.clear();
         record.resize(need, 0);
         match self.read_body(padding_len, payload_len, &mut record[..need]) {
             Ok(()) => {
@@ -1690,7 +1720,6 @@ impl RecordReader {
 
     fn fill_cache(&mut self) -> io::Result<()> {
         let mut record = std::mem::take(&mut self.cache);
-        record.clear();
         self.at = 0;
         match self.read_record_into(&mut record) {
             Ok(RecordEnd::Data) => {
@@ -4123,9 +4152,10 @@ impl SnellOut {
             let leftover = parse_reply(&record)?;
             reader.set_cache(leftover);
             let mut client_write = client.try_clone().map_err(io::Error::other)?;
-            let mut buf = vec![0u8; PUMP_BUFFER];
+            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
             loop {
-                let n = reader.read(&mut buf)?;
+                let buf = relay.as_mut();
+                let n = reader.read(buf)?;
                 if n == 0 {
                     break;
                 }
@@ -4924,9 +4954,10 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
     let Ok(pump) = std::thread::Builder::new()
         .name("ferrox-snell-plain-write".to_owned())
         .spawn(move || {
-            let mut buf = vec![0u8; PUMP_BUFFER];
+            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
             loop {
-                match target_read.read(&mut buf) {
+                let buf = relay.as_mut();
+                match target_read.read(buf) {
                     Ok(0) => {
                         if !pump_written.load(Ordering::SeqCst) {
                             let _ = pump_session.write_error(0xff, "end of file");
@@ -4958,14 +4989,15 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
         session.close();
         return;
     };
-    let mut buf = vec![0u8; PUMP_BUFFER];
+    let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
     {
         let mut reader = session
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         loop {
-            match reader.read(&mut buf) {
+            let buf = relay.as_mut();
+            match reader.read(buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if target.write_all(&buf[..n]).is_err() {
@@ -5081,9 +5113,10 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
     let Ok(pump) = std::thread::Builder::new()
         .name("ferrox-snell-reuse-write".to_owned())
         .spawn(move || {
-            let mut buf = vec![0u8; PUMP_BUFFER];
+            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
             loop {
-                match target_read.read(&mut buf) {
+                let buf = relay.as_mut();
+                match target_read.read(buf) {
                     Ok(0) => {
                         if !pump_written.load(Ordering::SeqCst) {
                             let _ = pump_session.write_error(0x65, "Remote EOF");
@@ -5126,7 +5159,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
     };
     let mut discarded = 0usize;
     let mut unexpected = false;
-    let mut buf = vec![0u8; PUMP_BUFFER];
+    let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
     {
         let mut reader = session
             .reader
@@ -5136,7 +5169,8 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
             if session.aborted.load(Ordering::SeqCst) {
                 break;
             }
-            match reader.read(&mut buf) {
+            let buf = relay.as_mut();
+            match reader.read(buf) {
                 Ok(0) => {
                     if !reader.flag(FLAG_ZERO_CHUNK) || reader.flag(FLAG_TRANSPORT_EOF) {
                         unexpected = true;
@@ -6530,5 +6564,105 @@ mod math_order9_request_cost {
             old_request_bytes(CMD_UDP, b"userkey", None).unwrap()
         );
         assert_eq!(request_new_probe(64), request_old_probe(64));
+    }
+}
+
+#[cfg(test)]
+mod math_order11_pump_cost {
+    use super::*;
+
+    #[test]
+    fn the_relay_window_is_pooled() {
+        let mut first = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+        let first_ptr = first.as_mut().as_ptr();
+        drop(first);
+        let ((len, ptr), counts) = ferrox_core::alloc_count::measure(|| {
+            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+            let window = relay.as_mut();
+            (window.len(), window.as_ptr())
+        });
+        assert_eq!(len, PUMP_BUFFER);
+        assert_eq!(ptr, first_ptr, "the pooled window comes back whole");
+        assert_eq!(counts.allocs, 0, "the second take allocates nothing");
+        assert_eq!(counts.bytes, 0);
+    }
+}
+
+mod math_order11_record_cost {
+    use super::*;
+    use std::io::Cursor;
+
+    fn wire(records: usize, payload: &[u8]) -> Vec<u8> {
+        let (sink_writer, sink) = vec_writer();
+        let mut writer = RecordWriter::v4(sink_writer, b"probe-psk").expect("writer");
+        for _ in 0..records {
+            writer.write(payload).expect("record");
+        }
+        let wire = sink.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        wire
+    }
+
+    #[inline(never)]
+    fn read_probe(wire: &[u8], records: usize, rounds: usize, clear: bool) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut reader = RecordReader::v45(
+                Box::new(Cursor::new(wire.to_vec())),
+                b"probe-psk".to_vec(),
+                true,
+            );
+            let mut out = Vec::new();
+            for _ in 0..records {
+                if clear {
+                    out.clear();
+                }
+                let end = reader.read_record_into(&mut out).expect("record");
+                assert_eq!(end, RecordEnd::Data);
+                total = total.wrapping_add(out.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(wire: &[u8], records: usize, rounds: usize) -> usize {
+        read_probe(wire, records, rounds, false)
+    }
+
+    #[inline(never)]
+    fn old_probe(wire: &[u8], records: usize, rounds: usize) -> usize {
+        read_probe(wire, records, rounds, true)
+    }
+
+    #[test]
+    fn the_record_buffer_keeps_its_filled_tail() {
+        let payload = vec![0x5au8; 1200];
+        let wire = wire(6, &payload);
+        let mut reader = RecordReader::v45(
+            Box::new(Cursor::new(wire.clone())),
+            b"probe-psk".to_vec(),
+            true,
+        );
+        let mut out = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(
+                reader.read_record_into(&mut out).expect("record"),
+                RecordEnd::Data
+            );
+            expected.push(out.clone());
+        }
+        let ptr = out.as_ptr();
+        let cap = out.capacity();
+        for want in expected.iter().take(2) {
+            assert_eq!(
+                reader.read_record_into(&mut out).expect("record"),
+                RecordEnd::Data
+            );
+            assert_eq!(&out, want);
+            assert_eq!(out.as_ptr(), ptr, "the plaintext stays in its buffer");
+            assert_eq!(out.capacity(), cap, "the buffer does not regrow");
+        }
+        assert_eq!(fast_probe(&wire, 3, 32), old_probe(&wire, 3, 32));
     }
 }

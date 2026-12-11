@@ -1654,7 +1654,7 @@ fn read_server(
     stream_live: &Arc<AtomicUsize>,
 ) {
     let shared = Arc::clone(&session.shared);
-    while let Ok(Some(mut frame)) = read_frame(reader, &shared.alive, false) {
+    while let Ok(Some(mut frame)) = read_frame(reader, &shared.alive, true) {
         if !shared.alive() {
             break;
         }
@@ -1667,7 +1667,7 @@ fn read_server(
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(std::mem::take(&mut frame.payload), false, &shared.alive);
+                    state.push(std::mem::take(&mut frame.payload), true, &shared.alive);
                 }
             }
             SYN => {
@@ -1975,8 +1975,8 @@ const FRAME_POOL_MAX: usize = 32;
 const FRAME_BUF_CAP: usize = MAX_FRAME + 4096;
 static FRAME_POOL: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
 
-/// Only a frame the client received owns a pooled buffer; a server's upload reader keeps the fresh
-/// allocation it read into, so its drain never touches the pool.
+/// A frame read from either direction may own a pooled buffer; the stream that drains it hands the
+/// room back, so a server upload record skips the allocation and zero pass as well.
 fn recycle_frame(recycled: bool, buf: Vec<u8>) {
     if recycled {
         give_frame_room(buf);
@@ -3933,5 +3933,90 @@ mod math_order10_frame_cost {
             assert_eq!(packet.as_ptr(), base, "len {len}");
             assert_eq!(packet.len(), len + HEADER * chunks, "len {len}");
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order11_server_frame_cost {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    fn wire(frames: &[(u8, u32, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (command, stream, length) in frames {
+            out.push(*command);
+            out.extend_from_slice(&stream.to_be_bytes());
+            out.extend_from_slice(&(*length as u16).to_be_bytes());
+            out.extend((0..*length).map(|at| (at * 17) as u8));
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn read_probe(data: &[u8], frames: usize, rounds: usize, recycled: bool) -> usize {
+        let alive = AtomicBool::new(true);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut reader = Cursor::new(data);
+            for _ in 0..frames {
+                let frame = read_frame(&mut reader, &alive, recycled)
+                    .expect("frame")
+                    .expect("some");
+                total = total
+                    .wrapping_add(frame.command as usize)
+                    .wrapping_add(frame.payload.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(data: &[u8], frames: usize, rounds: usize) -> usize {
+        read_probe(data, frames, rounds, true)
+    }
+
+    #[inline(never)]
+    fn old_probe(data: &[u8], frames: usize, rounds: usize) -> usize {
+        read_probe(data, frames, rounds, false)
+    }
+
+    #[test]
+    fn the_server_frame_read_returns_the_pooled_room() {
+        let data = wire(&[(PSH, 7, 1), (PSH, 7, 1500), (PSH, 9, 4096)]);
+        let alive = AtomicBool::new(true);
+        let mut reader = Cursor::new(&data[..]);
+        for _ in 0..3 {
+            let mut frame = read_frame(&mut reader, &alive, true)
+                .expect("frame")
+                .expect("some");
+            assert_eq!(frame.command, PSH);
+            let payload = std::mem::take(&mut frame.payload);
+            give_frame_room(payload);
+        }
+        let probe = wire(&[(PSH, 7, 1500)]);
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            let mut frame = read_frame(&mut Cursor::new(&probe[..]), &alive, true)
+                .expect("frame")
+                .expect("some");
+            give_frame_room(std::mem::take(&mut frame.payload));
+        });
+        assert_eq!(counts.allocs, 0, "the upload read takes the pooled room");
+        let mut fast = Cursor::new(&data[..]);
+        let mut old = Cursor::new(&data[..]);
+        let mut fast_frames = Vec::new();
+        let mut old_frames = Vec::new();
+        for _ in 0..3 {
+            let frame = read_frame(&mut fast, &alive, true)
+                .expect("frame")
+                .expect("some");
+            fast_frames.push((frame.command, frame.stream, frame.payload.clone()));
+            let frame = read_frame(&mut old, &alive, false)
+                .expect("frame")
+                .expect("some");
+            old_frames.push((frame.command, frame.stream, frame.payload.clone()));
+        }
+        assert_eq!(fast_frames, old_frames);
+        assert_eq!(fast_probe(&data, 3, 64), old_probe(&data, 3, 64));
     }
 }
