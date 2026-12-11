@@ -124,6 +124,9 @@ jobs:
       - name: build the traffic client
         run: cargo build --release --manifest-path scripts/tun-bench/Cargo.toml
 
+      - name: test the traffic client
+        run: cargo test --locked --manifest-path scripts/tun-bench/Cargo.toml
+
       - name: build the hev peers
         run: |
           for spec in "hev-socks5-tunnel $HEV_TUNNEL_REV" "hev-socks5-server $HEV_SERVER_REV"; do

@@ -160,8 +160,11 @@ jobs:
           shared-key: ci
           cache-on-failure: true
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path scripts/tun-bench/Cargo.toml -- --check
       - name: lint the workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: lint the traffic client
+        run: cargo clippy --manifest-path scripts/tun-bench/Cargo.toml --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
       - run: cargo doc --workspace --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -224,6 +227,9 @@ jobs:
           if [[ -z "$RUST_TEST_THREADS" ]]; then unset RUST_TEST_THREADS; fi
           ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.os }}.log" -- \
             cargo test --workspace --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: test the traffic client
+        shell: bash
+        run: cargo test --locked --manifest-path scripts/tun-bench/Cargo.toml
       - name: open the privileged device and the route table
         id: privileged
         if: runner.os != 'Windows'

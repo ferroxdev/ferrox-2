@@ -49,9 +49,11 @@ step "worktree target"
 
 step "fmt"
 cargo fmt --all -- --check
+cargo fmt --manifest-path scripts/tun-bench/Cargo.toml -- --check
 
 step "clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+cargo clippy --manifest-path scripts/tun-bench/Cargo.toml --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
 
 if [[ $fast == 0 ]]; then
   step "doc"
@@ -119,6 +121,9 @@ fi
 step "tests"
 tests=0
 ./scripts/watch-test.sh -- cargo test --workspace --locked || tests=$?
+
+step "tun-bench tests"
+cargo test --manifest-path scripts/tun-bench/Cargo.toml --locked
 
 if [[ $fast == 0 ]]; then
   selftest_rc=0
