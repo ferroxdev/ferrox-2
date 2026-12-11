@@ -2958,8 +2958,6 @@ struct Leg {
     stop: Arc<AtomicBool>,
     /// The last outbound datagram on this leg: a one-way flow's leg lives while it keeps sending.
     heard: Arc<Mutex<Instant>>,
-    /// Every destination this endpoint-independent leg has sent to (pinned legs record nothing): a reply renders only from one of these, never from an invented source.
-    sent: Option<Arc<Mutex<Sent>>>,
     relay: Option<SocketAddr>,
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     association: Option<SocketAddr>,
@@ -3417,19 +3415,14 @@ impl Handler {
                     };
                     let stop = Arc::new(AtomicBool::new(false));
                     let heard = Arc::new(Mutex::new(Instant::now()));
-                    let sent = expected
-                        .is_none()
-                        .then(|| Arc::new(Mutex::new(Sent::default())));
                     let socket = Arc::new(leg_socket(relay, self.udp_idle)?);
                     self.legs.watch(&stop);
-                    let sent_for_reader = sent.clone();
                     let heard_for_reader = Arc::clone(&heard);
                     vacant.insert(Leg {
                         id,
                         socket: Arc::clone(&socket),
                         stop: Arc::clone(&stop),
                         heard: Arc::clone(&heard),
-                        sent,
                         relay: direct,
                         association,
                     });
@@ -3448,7 +3441,6 @@ impl Handler {
                         control,
                         &stop,
                         heard_for_reader,
-                        sent_for_reader,
                     ) {
                         stop.store(true, Relaxed);
                         if table.get(&key).is_some_and(|leg| leg.id == id) {
@@ -3468,32 +3460,15 @@ impl Handler {
                 *heard = Instant::now();
             }
         }
-        // Record before sending: a fast loopback reply can be checked by the reader before a post-send insert lands, and would be dropped as invented.
-        let mut recorded_new = false;
-        {
-            let table = self.legs.table();
-            if let Some(entry) = table.get(&key)
-                && let Some(sent_arc) = &entry.sent
-                && let Ok(mut sent_set) = sent_arc.lock()
-            {
-                recorded_new = record_sent(&mut sent_set, target);
-            }
-        }
         let mut frame = std::mem::take(&mut self.frame);
         let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
         let sent = crate::proxy::send_two(&leg, front, tail);
         self.frame = frame;
         if sent.is_err() {
             let mut table = self.legs.table();
-            let drop_leg = table.get(&key).is_some_and(|leg| leg.id == id);
-            if recorded_new
-                && let Some(entry) = table.get(&key)
-                && let Some(sent_arc) = &entry.sent
-                && let Ok(mut sent_set) = sent_arc.lock()
+            if table.get(&key).is_some_and(|leg| leg.id == id)
+                && let Some(leg) = table.remove(&key)
             {
-                sent_set.remove(&target);
-            }
-            if drop_leg && let Some(leg) = table.remove(&key) {
                 leg.stop.store(true, Relaxed);
             }
         }
@@ -4389,7 +4364,6 @@ fn spawn_leg_reader(
     control: Option<Connection>,
     stop: &Arc<AtomicBool>,
     heard: Arc<Mutex<Instant>>,
-    sent: Option<Arc<Mutex<Sent>>>,
 ) -> io::Result<()> {
     let reader = leg.try_clone()?;
     let mut dev_writer = device.clone_writer_stopping(Some(Arc::clone(stop)))?;
@@ -4450,17 +4424,7 @@ fn spawn_leg_reader(
             if expected.is_some_and(|expected| source != Some(expected)) {
                 continue;
             }
-            // Endpoint-independent legs render only replies from a destination this leg sent to; anything else is invented by the relay path.
-            if expected.is_none()
-                && !sent.as_ref().is_some_and(|sent| {
-                    eim_accepts(
-                        &sent
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        source,
-                    )
-                })
-            {
+            if expected.is_none() && !eim_accepts(source) {
                 continue;
             }
             let Some((endpoint, source_port)) =
@@ -4497,47 +4461,9 @@ fn spawn_leg_reader(
     Ok(())
 }
 
-/// Whether an endpoint-independent leg renders a reply claiming `source`: only destinations the leg itself sent to, never an invented address.
-fn eim_accepts(sent: &Sent, source: Option<SocketAddr>) -> bool {
-    source.is_some_and(|source| sent.contains(&source))
-}
-
-/// The most destinations one leg remembers: past the cap the oldest is evicted, so a spray of
-/// new destinations cannot grow the set for the leg's whole idle life without also dropping
-/// every live reply the way clearing the whole set did.
-const SENT_CAP: usize = 256;
-
-/// The destinations one leg sent to, most recent last, bounded at `SENT_CAP`.
-#[derive(Default)]
-struct Sent {
-    set: std::collections::HashSet<SocketAddr>,
-    order: std::collections::VecDeque<SocketAddr>,
-}
-
-impl Sent {
-    fn contains(&self, dest: &SocketAddr) -> bool {
-        self.set.contains(dest)
-    }
-
-    fn remove(&mut self, dest: &SocketAddr) {
-        if self.set.remove(dest) {
-            self.order.retain(|held| held != dest);
-        }
-    }
-}
-
-/// Record `dest` as sent-to, returning whether this call newly inserted it (a failed send only unrecords its own insertion, never an earlier successful one).
-fn record_sent(sent: &mut Sent, dest: SocketAddr) -> bool {
-    if !sent.set.insert(dest) {
-        return false;
-    }
-    sent.order.push_back(dest);
-    while sent.set.len() > SENT_CAP {
-        if let Some(oldest) = sent.order.pop_front() {
-            sent.set.remove(&oldest);
-        }
-    }
-    true
+/// An endpoint-independent mapping is full-cone: any source may answer the leg's single association, not only a destination it sent to.
+fn eim_accepts(source: Option<SocketAddr>) -> bool {
+    source.is_some()
 }
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
@@ -7058,50 +6984,10 @@ mod tests {
         assert_eq!(got, expected, "the dial set is the reference's own");
     }
 
-    /// An endpoint-independent leg renders a reply only from a destination it sent to.
-    /// The sent-to set is bounded by evicting the oldest, not by clearing every live entry.
     #[test]
-    fn record_sent_bounds_the_set() {
-        let mut sent = Sent::default();
-        for port in 0..300u16 {
-            record_sent(
-                &mut sent,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000 + port),
-            );
-        }
-        assert_eq!(sent.set.len(), 256, "bounded at the cap, not cleared");
-        assert!(
-            sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299))),
-            "the newest destination is kept"
-        );
-        assert!(
-            !sent.contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000))),
-            "the oldest destination is the one evicted"
-        );
-        let dup = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_299));
-        assert!(
-            !record_sent(&mut sent, dup),
-            "a repeat destination was already recorded"
-        );
-    }
-
-    #[test]
-    fn an_endpoint_independent_leg_accepts_only_sent_to_sources() {
-        let mut sent = Sent::default();
-        record_sent(&mut sent, "192.0.2.8:53".parse().expect("addr"));
-        assert!(eim_accepts(
-            &sent,
-            Some("192.0.2.8:53".parse().expect("addr"))
-        ));
-        assert!(!eim_accepts(
-            &sent,
-            Some("203.0.113.99:53".parse().expect("addr"))
-        ));
-        assert!(!eim_accepts(
-            &sent,
-            Some("192.0.2.8:5353".parse().expect("addr"))
-        ));
-        assert!(!eim_accepts(&sent, None));
+    fn an_endpoint_independent_leg_accepts_an_unsolicited_source() {
+        assert!(eim_accepts(Some("203.0.113.99:53".parse().expect("addr"))));
+        assert!(!eim_accepts(None));
     }
 
     /// A name-carrying UDP reply source comes from the configured resolver in the leg's family, never the host system resolver.
@@ -8997,7 +8883,6 @@ mod tests {
                 socket,
                 stop: Arc::clone(&stop),
                 heard: Arc::new(Mutex::new(Instant::now())),
-                sent: None,
                 relay: None,
                 association: None,
             },

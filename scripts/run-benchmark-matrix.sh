@@ -16,6 +16,7 @@ gaps=0
 probe_only=0
 build_only=0
 no_build=0
+ab=0
 selftest=0
 gool_shards=1
 cpu_class="any"
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --probe-only) probe_only=1; shift ;;
     --build-only) build_only=1; shift ;;
     --no-build) no_build=1; shift ;;
+    --ab) ab=1; shift ;;
     --selftest) selftest=1; shift ;;
     *) echo "::error::unknown argument $1" >&2; exit 2 ;;
   esac
@@ -57,6 +59,15 @@ gap_bases=()
 # The tier's scenario ids, once, so --gaps can name a filed gap it cannot reach.
 tier_ids() {
   scenarios "$tier" | awk '{print $1}'
+}
+
+cell_iterations() {
+  local iterations="$1"
+  if ((iterations > 4)); then
+    echo $((iterations / 4))
+  else
+    echo 1
+  fi
 }
 
 scenario_kept() {
@@ -346,6 +357,9 @@ selftest_gaps() {
   started=$SECONDS
   { matrix_graceful_stop "$stubborn"; wait "$stubborn"; } 2>/dev/null || true
   ((SECONDS - started <= 4)) || { echo "selftest: a SIGTERM-ignoring server held the stop past its grace period" >&2; failed=1; }
+  [[ "$(cell_iterations 2048)" == 512 && "$(cell_iterations 8)" == 2 \
+    && "$(cell_iterations 1)" == 1 ]] \
+    || { echo "selftest: the A/B byte divisor is not a quarter with a floor of one" >&2; failed=1; }
   ((failed == 0)) || return 1
   echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact, stop bounded"
 }
@@ -486,6 +500,7 @@ manifest() {
     ((${#exclude[@]})) && echo "exclude: ${exclude[*]}"
     ((probe_only)) && echo "probe-only: true"
     ((build_only)) && echo "build-only: true"
+    ((ab)) && echo "ab: quarter-bytes"
     ((gaps)) && echo "gaps: ${gap_bases[*]}"
     echo "commit: $(git rev-parse HEAD 2>/dev/null || echo 'no git metadata')"
     echo "run: ${GITHUB_RUN_ID:-local}"
@@ -739,6 +754,9 @@ echo "servers: ${servers[*]}" >>"$out/commands.sh"
 
 while read -r id traffic connections iterations payload duration_ms; do
   [[ -n "$id" ]] || continue
+  if ((ab)); then
+    iterations="$(cell_iterations "$iterations")"
+  fi
   if ! scenario_kept "$id"; then
     echo "# $id: skipped by --only/--exclude" >>"$out/commands.sh"
     continue

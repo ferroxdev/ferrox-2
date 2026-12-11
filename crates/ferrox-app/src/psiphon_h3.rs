@@ -448,7 +448,7 @@ impl H3 {
         self.conn.is_closed()
     }
 
-    /// Send one request, streaming a 200 response's body into `sink` as it arrives (bounded by `max_wire` wire bytes); a non-200 body is counted and discarded.
+    /// Send one request, streaming a 200 or resumed 206 response's body into `sink` as it arrives (bounded by `max_wire` wire bytes); any other body is counted and discarded.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn round_trip_to(
         &mut self,
@@ -691,7 +691,7 @@ impl H3 {
                                 if *wire > max_wire {
                                     return Err("psiphon h3 response is too large".to_owned());
                                 }
-                                if !streaming || self.response.status == 200 {
+                                if !streaming || matches!(self.response.status, 200 | 206) {
                                     sink.write_all(&slice[..read]).map_err(|error| {
                                         format!("psiphon h3 response body: {error}")
                                     })?;

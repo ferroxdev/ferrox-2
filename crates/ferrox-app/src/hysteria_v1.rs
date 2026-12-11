@@ -619,58 +619,58 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         if stop.load(Ordering::Relaxed) || !crate::hysteria::drive_once(session, UDP_POLL) {
             break;
         }
-        // One datagram per lock turn, as the v2 reader does: pacing sleeps below hold no lock.
-        let Some(data) =
+        // Drain every datagram the turn queued, as the v2 reader does: pacing sleeps below hold no lock.
+        while let Some(data) =
             crate::hysteria::recv_one(session.shared.as_ref(), |conn| conn.dgram_recv_buf().ok())
-        else {
-            continue;
-        };
-        let Ok(message) = wire::decode_udp(&data) else {
-            // Undecodable garbage is charged its wire size before the drop (as v2): a garbage flood must pace the discard loop, not run at line rate.
-            let _ = crate::hysteria::pace_datagram(session, data.len(), stop);
-            continue;
-        };
-        // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly and before the session gate: wrong-session datagrams are retained like the bad-host arm below, or the gate itself is a free flood path.
-        if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
-            continue;
-        }
-        if known == 0 {
-            known = lane.session.load(Ordering::Relaxed);
-        }
-        if known == 0 || u64::from(message.session) + 1 != known {
-            continue;
-        }
-        let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
-            // Retained (no refund): a flood of complete datagrams naming no IP still spends the bucket, or the flood pacing above never engages. The incomplete-fragment arm retains for the same reason; only local routing misses below refund.
-            continue;
-        };
-        let destination = SocketAddr::new(ip, message.port);
-        let Some(payload) = lane.defrag.lock().ok().and_then(|mut reassembly| {
-            reassembly
-                .feed(&message, &mut assembled)
-                .ok()
-                .flatten()
-                .map(|message| message.payload)
-        }) else {
-            continue;
-        };
-        let Some(src) = lane.client.get().copied() else {
-            if let Some(pacer) = &session.rx_pacer {
+        {
+            let Ok(message) = wire::decode_udp(&data) else {
+                // Undecodable garbage is charged its wire size before the drop (as v2): a garbage flood must pace the discard loop, not run at line rate.
+                let _ = crate::hysteria::pace_datagram(session, data.len(), stop);
+                continue;
+            };
+            // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly and before the session gate: wrong-session datagrams are retained like the bad-host arm below, or the gate itself is a free flood path.
+            if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
+                continue;
+            }
+            if known == 0 {
+                known = lane.session.load(Ordering::Relaxed);
+            }
+            if known == 0 || u64::from(message.session) + 1 != known {
+                continue;
+            }
+            let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
+                // Retained (no refund): a flood of complete datagrams naming no IP still spends the bucket, or the flood pacing above never engages. The incomplete-fragment arm retains for the same reason; only local routing misses below refund.
+                continue;
+            };
+            let destination = SocketAddr::new(ip, message.port);
+            let Some(payload) = lane.defrag.lock().ok().and_then(|mut reassembly| {
+                reassembly
+                    .feed(&message, &mut assembled)
+                    .ok()
+                    .flatten()
+                    .map(|message| message.payload)
+            }) else {
+                continue;
+            };
+            let Some(src) = lane.client.get().copied() else {
+                if let Some(pacer) = &session.rx_pacer {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(message.payload.len().max(1));
+                }
+                continue;
+            };
+            let (front, tail) =
+                crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
+            if crate::proxy::send_to_two(relay, front, tail, src).is_err()
+                && let Some(pacer) = &session.rx_pacer
+            {
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(message.payload.len().max(1));
+                    .refund(payload.len());
             }
-            continue;
-        };
-        let (front, tail) = crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-        if crate::proxy::send_to_two(relay, front, tail, src).is_err()
-            && let Some(pacer) = &session.rx_pacer
-        {
-            pacer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refund(payload.len());
         }
     }
 }

@@ -2794,6 +2794,28 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
     None
 }
 
+/// Resolve a new association's name before opening it, so the client's first datagram is not spent teaching the cache its answer.
+fn target_peer_blocking(address: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let (host, port) = address.rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port.parse().ok()?;
+    if let Some(addrs) = crate::proxy::cached_lookup(host, port) {
+        return addrs.first().copied();
+    }
+    let addrs = crate::proxy::resolve_name_all_watching(host, port, false, None)?;
+    if addrs.is_empty() {
+        return None;
+    }
+    crate::proxy::remember_lookup(host, port, &addrs);
+    addrs.first().copied()
+}
+
 /// Bring one datagram association up over a target socket of either family, and hand a reader thread the same socket so its replies return over the lane. `None` when no socket can be raised, and the datagram is then dropped.
 fn open_udp(
     shared: &Arc<Mutex<QuicheConnection>>,
@@ -3370,7 +3392,7 @@ fn relay_datagrams(
                     }
                     continue;
                 }
-                let Some(peer) = target_peer(message.address) else {
+                let Some(peer) = target_peer_blocking(message.address) else {
                     if let Some(pacer) = &inbound.rx_pacer {
                         pacer
                             .lock()
@@ -4331,6 +4353,18 @@ mod tests {
             target_peer("nonexistent.invalid:443"),
             None,
             "an in-flight name stays a miss, spawned once"
+        );
+    }
+
+    #[test]
+    fn a_new_association_uses_a_remembered_answer() {
+        let host = "first-datagram.ferrox.invalid";
+        let addr: SocketAddr = "192.0.2.44:443".parse().expect("addr");
+        crate::proxy::remember_lookup(host, 443, &[addr]);
+        assert_eq!(
+            target_peer_blocking(&format!("{host}:443")),
+            Some(addr),
+            "the first datagram spends the cache, not a miss"
         );
     }
 

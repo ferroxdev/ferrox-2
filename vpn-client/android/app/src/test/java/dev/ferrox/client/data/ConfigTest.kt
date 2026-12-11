@@ -93,6 +93,7 @@ class ConfigTest {
         val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("tun-in", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
     }
 
     @Test
@@ -374,6 +375,17 @@ class ConfigTest {
             "tun",
             root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject["inboundTag"]!!.jsonArray[0].jsonPrimitive.content,
         )
+    }
+
+    @Test
+    fun rawConfigScopesDnsToItsTunNotTheFront() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}},{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}],"dns":{"servers":["192.0.2.53"]}}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val config = build(profile, Settings(tun = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("tun", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
     }
 
     @Test

@@ -4,10 +4,6 @@ on:
   pull_request:
     paths:
       - "vpn-client/**"
-      - "crates/ferrox-app/**"
-      - "crates/ferrox-core/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - ".github/workflows/client.yml"
   push:
     branches: [main]
@@ -19,6 +15,12 @@ on:
       - "Cargo.lock"
       - ".github/workflows/client.yml"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Run the macOS frontend job (hosted macOS capacity is often unavailable)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: client-${{ github.ref }}
@@ -120,6 +122,7 @@ jobs:
 
   native:
     name: native macos
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
     runs-on: macos-15
     timeout-minutes: 60
     steps:

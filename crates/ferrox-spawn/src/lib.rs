@@ -775,11 +775,11 @@ pub(crate) mod android {
         _this: JClass,
         pid: jint,
     ) -> jint {
-        // Peek, do not remove: the entry stays owned by the map until `nativeCloseFd` (adopt failure) or `stop`/`sweep` retires it, so `nativeCloseFd` can tell handed-out fds from arbitrary caller-supplied numbers.
-        std::panic::catch_unwind(|| log_fds().get(&pid).copied().unwrap_or(-1)).unwrap_or(-1)
+        // Take, do not peek: the returned fd is now the caller's (adopted into `ParcelFileDescriptor`), so `stop`/`sweep` must not close it behind the stream reading it.
+        std::panic::catch_unwind(|| log_fds().remove(&pid).unwrap_or(-1)).unwrap_or(-1)
     }
 
-    /// Close a raw fd this shim handed out (for the adopt-failure path, where no `FileDescriptor` wrapper exists). Fds the map does not currently own are ignored, never closed.
+    /// Close a raw fd `nativeTakeLogFd` handed out but the caller could not adopt. The take already removed it from the map, so this is the only owner.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeCloseFd(
         _env: JNIEnv,
@@ -790,23 +790,8 @@ pub(crate) mod android {
             if fd < 0 {
                 return;
             }
-            let owned = {
-                let mut map = log_fds();
-                match map
-                    .iter()
-                    .find(|(_, held)| **held == fd)
-                    .map(|(pid, _)| *pid)
-                {
-                    Some(pid) => {
-                        map.remove(&pid);
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if owned {
-                unsafe { libc::close(fd) };
-            }
+            log_fds().retain(|_, held| *held != fd);
+            unsafe { libc::close(fd) };
         });
     }
 
