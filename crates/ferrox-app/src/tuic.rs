@@ -505,7 +505,13 @@ impl TuicOut {
         if !self.verify_names.is_empty() {
             let leaf = conn.peer_cert();
             if !leaf.as_ref().is_some_and(|cert| {
-                ferrox_core::tls::cert_matches_names(cert.as_slice(), &self.verify_names)
+                ferrox_core::tls::cert_matches_names(
+                    {
+                        let leaf: &[u8] = &cert;
+                        leaf
+                    },
+                    &self.verify_names,
+                )
             }) {
                 return None;
             }

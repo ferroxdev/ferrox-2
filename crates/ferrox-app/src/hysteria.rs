@@ -802,7 +802,13 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
     if !dial.verify_names.is_empty()
         && !conn.peer_cert().is_some_and(|cert| {
-            ferrox_core::tls::cert_matches_names(cert.as_slice(), &dial.verify_names)
+            ferrox_core::tls::cert_matches_names(
+                {
+                    let leaf: &[u8] = &cert;
+                    leaf
+                },
+                &dial.verify_names,
+            )
         })
     {
         return None;

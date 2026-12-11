@@ -1685,7 +1685,13 @@ impl H3Client {
         }
         if !tls.verify_names.is_empty()
             && !conn.peer_cert().is_some_and(|cert| {
-                ferrox_core::tls::cert_matches_names(cert.as_slice(), &tls.verify_names)
+                ferrox_core::tls::cert_matches_names(
+                    {
+                        let leaf: &[u8] = &cert;
+                        leaf
+                    },
+                    &tls.verify_names,
+                )
             })
         {
             return None;
