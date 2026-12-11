@@ -187,21 +187,6 @@ fn write_all(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_vectored_all<W: Write + ?Sized>(
-    writer: &mut W,
-    mut parts: &mut [IoSlice<'_>],
-) -> io::Result<()> {
-    while !parts.is_empty() {
-        match writer.write_vectored(parts) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(written) => IoSlice::advance_slices(&mut parts, written),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 fn is_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -225,6 +210,16 @@ impl<R: Read> Read for Prefixed<R> {
         }
         self.inner.read(buf)
     }
+}
+
+/// Names the socket a timed-out read would park on, so a lane waiting for the next record is woken by the peer's write rather than the clock.
+fn note_wait(inner: &Connection, error: &io::Error) {
+    #[cfg(unix)]
+    if is_timeout(error) {
+        crate::proxy::note_wait_fd(crate::proxy::wait_key(inner));
+    }
+    #[cfg(not(unix))]
+    let _ = (inner, error);
 }
 
 impl<R: Read + Write> Write for Prefixed<R> {
@@ -512,6 +507,27 @@ impl CodecStream {
             .unwrap_or_else(PoisonError::into_inner)
             .peek(buf)
     }
+
+    /// Whether this codec is v3 over unmasked sockets, whose records a lane can decode and relay
+    /// without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
+    pub(crate) fn can_lane(&self) -> bool {
+        let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.version != Version::V3 || reader.io.inner.has_mask() {
+            return false;
+        }
+        drop(reader);
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        !writer.io.has_mask()
+    }
+
+    /// One decode lane step: offer the next v3 record's plaintext straight to `to`.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn pump_step(&self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pump_step(to)
+    }
 }
 
 #[cfg(test)]
@@ -531,12 +547,20 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
         at: 0,
         pending_end: 0,
         remaining: 0,
+        head: [0; 5],
+        head_at: 0,
+        body_at: 0,
+        filling: false,
     };
     let writer = Writer {
         io: raw_write,
         version: Version::V2,
         write: None,
         v2_sum: Some([0; V2_TAG]),
+        head: [0; 5 + V2_TAG],
+        head_len: 0,
+        head_at: 0,
+        body_len: 0,
         scratch: Vec::new(),
     };
     Ok(Connection::Codec {
@@ -558,6 +582,12 @@ struct Reader {
     pending_end: usize,
     /// The payload bytes of a v2 record still to read straight into a caller buffer.
     remaining: usize,
+    /// A v3 record being read a lane step at a time: the fixed header, how much of it is in, and how
+    /// much of its body has landed in `frame`, so a timed-out read parks without losing its place.
+    head: [u8; 5],
+    head_at: usize,
+    body_at: usize,
+    filling: bool,
 }
 
 impl Read for Reader {
@@ -648,7 +678,136 @@ impl Read for Reader {
     }
 }
 
+/// What the frame buffer held after a v3 record was checked: a payload to relay, a record to drop
+/// (ignored or empty), or the end of the leg.
+enum Verified {
+    Payload,
+    Skip,
+    End,
+}
+
 impl Reader {
+    /// Read one whole v3 record into `frame` a lane step at a time. A header or body the socket has
+    /// not finished answers its timeout, leaving `head_at`/`body_at` where they stopped so the next
+    /// step resumes the same record instead of decoding a torn one.
+    fn fill_record(&mut self) -> io::Result<()> {
+        if self.head_at == 0 && !self.filling {
+            self.body_at = 0;
+            self.frame.clear();
+        }
+        while self.head_at < 5 {
+            match self.io.read(&mut self.head[self.head_at..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.head_at += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Err(error);
+                }
+            }
+        }
+        if !self.filling {
+            self.frame.extend_from_slice(&self.head);
+            self.filling = true;
+        }
+        let total = 5 + usize::from(u16::from_be_bytes([self.frame[3], self.frame[4]]));
+        self.frame.resize(total, 0);
+        while 5 + self.body_at < total {
+            match self.io.read(&mut self.frame[5 + self.body_at..total]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.body_at += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Err(error);
+                }
+            }
+        }
+        self.head_at = 0;
+        self.body_at = 0;
+        self.filling = false;
+        Ok(())
+    }
+
+    /// Check the record now in `frame` and leave its payload under `at`/`pending_end`, or say it is
+    /// dropped and the caller reads the next one.
+    fn verify_record(&mut self) -> Verified {
+        self.at = 0;
+        self.pending_end = 0;
+        let kind = self.frame[0];
+        if kind == 21 {
+            return Verified::End;
+        }
+        if !(kind == 23 && self.frame.len() >= 9 && self.frame[1] == 3 && self.frame[2] == 3) {
+            send_alert(&mut self.io);
+            return Verified::End;
+        }
+        if let Some(ignore) = self.ignore.as_mut() {
+            ignore.update(&self.frame[9..]);
+            if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &self.frame[5..9]) {
+                return Verified::Skip;
+            }
+            self.ignore = None;
+        }
+        let Some(hash) = self.read.as_mut() else {
+            send_alert(&mut self.io);
+            return Verified::End;
+        };
+        hash.update(&self.frame[9..]);
+        let sum = tag(hash);
+        if !crate::proxy::constant_time_eq(&sum[..TAG], &self.frame[5..9]) {
+            send_alert(&mut self.io);
+            return Verified::End;
+        }
+        hash.update(&sum[..TAG]);
+        if self.frame.len() == 9 {
+            return Verified::Skip;
+        }
+        self.at = 9;
+        self.pending_end = self.frame.len();
+        Verified::Payload
+    }
+
+    /// One decode lane step: read the next record over a short socket poll and offer its payload
+    /// straight to `to`, so a full socket parks the lane only after the poll finds it quiet.
+    #[cfg(any(unix, windows))]
+    fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        use crate::proxy::lane_pool::Next;
+        loop {
+            if self.at < self.pending_end {
+                let payload = &self.frame[self.at..self.pending_end];
+                match to.write(payload) {
+                    Ok(0) => return Next::Idle,
+                    Ok(n) => self.at += n,
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+                if self.at < self.pending_end {
+                    return Next::Idle;
+                }
+                self.at = 0;
+                self.pending_end = 0;
+                return Next::More;
+            }
+            match self.fill_record() {
+                Ok(()) => {}
+                Err(error) if is_timeout(&error) => return Next::Idle,
+                Err(_) => {
+                    send_alert(&mut self.io);
+                    return Next::Done;
+                }
+            }
+            match self.verify_record() {
+                Verified::Payload | Verified::Skip => {}
+                Verified::End => return Next::Done,
+            }
+        }
+    }
+
     /// Decode and verify a v3 record into the frame buffer without handing its bytes out, so the
     /// caller may peek again or read them; v1 and v2 peek the raw stream, as before.
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -776,6 +935,14 @@ struct Writer {
     version: Version,
     write: Option<Hmac>,
     v2_sum: Option<[u8; V2_TAG]>,
+    /// The current record's framed header and tag, how much is out, and the body bytes still owed,
+    /// so a write the socket took in part resumes the same record instead of re-framing it.
+    head: [u8; 5 + V2_TAG],
+    head_len: usize,
+    head_at: usize,
+    body_len: usize,
+    /// A masked stream's encoded length is not the caller's count, so its whole record is staged here
+    /// and written blocking, as before; an unmasked stream resumes straight from the caller's buffer.
     scratch: Vec<u8>,
 }
 
@@ -840,39 +1007,103 @@ fn encode_record(
 }
 
 impl Writer {
-    fn write_parts(&mut self, header: [u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
-        if self.io.has_mask() {
+    /// A masked stream encodes a length that is not the caller's, so a whole record is staged and
+    /// written blocking with `write_all`, never asked to report a plaintext partial.
+    fn write_masked(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for chunk in buf.chunks(MAX_PLAIN) {
+            let Some(framing) =
+                encode_record(self.version, &mut self.write, &mut self.v2_sum, chunk)?
+            else {
+                self.io.write_all(chunk)?;
+                continue;
+            };
             let mut out = std::mem::take(&mut self.scratch);
             out.clear();
-            out.reserve(header.len() + tag.len() + body.len());
-            out.extend_from_slice(&header);
-            out.extend_from_slice(tag);
-            out.extend_from_slice(body);
+            out.reserve(5 + framing.tag_len + chunk.len());
+            out.extend_from_slice(&framing.header);
+            out.extend_from_slice(&framing.tag[..framing.tag_len]);
+            out.extend_from_slice(chunk);
             let result = self.io.write_all(&out);
             self.scratch = out;
-            result
-        } else {
-            let mut parts = [IoSlice::new(&header), IoSlice::new(tag), IoSlice::new(body)];
-            write_vectored_all(&mut self.io, &mut parts)
+            result?;
         }
-    }
-
-    fn write_record(&mut self, chunks: &[u8]) -> io::Result<()> {
-        match encode_record(self.version, &mut self.write, &mut self.v2_sum, chunks)? {
-            Some(framing) => {
-                self.write_parts(framing.header, &framing.tag[..framing.tag_len], chunks)
-            }
-            None => self.io.write_all(chunks),
-        }
+        Ok(buf.len())
     }
 }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        for chunk in buf.chunks(MAX_PLAIN) {
-            self.write_record(chunk)?;
+        if buf.is_empty() {
+            return Ok(0);
         }
-        Ok(buf.len())
+        if self.version == Version::V1 {
+            for chunk in buf.chunks(MAX_PLAIN) {
+                self.io.write_all(chunk)?;
+            }
+            return Ok(buf.len());
+        }
+        if self.io.has_mask() {
+            return self.write_masked(buf);
+        }
+        let mut data = buf;
+        let mut committed = 0usize;
+        loop {
+            if self.head_len == 0 {
+                if data.is_empty() {
+                    break;
+                }
+                let take = data.len().min(MAX_PLAIN);
+                let Some(framing) = encode_record(
+                    self.version,
+                    &mut self.write,
+                    &mut self.v2_sum,
+                    &data[..take],
+                )?
+                else {
+                    break;
+                };
+                self.head[..5].copy_from_slice(&framing.header);
+                self.head[5..5 + framing.tag_len].copy_from_slice(&framing.tag[..framing.tag_len]);
+                self.head_len = 5 + framing.tag_len;
+                self.head_at = 0;
+                self.body_len = take;
+            }
+            let head = &self.head[self.head_at..self.head_len];
+            let body = &data[..self.body_len];
+            let slices = [IoSlice::new(head), IoSlice::new(body)];
+            let parts = match (head.is_empty(), body.is_empty()) {
+                (true, _) => &slices[1..],
+                (false, true) => &slices[..1],
+                (false, false) => &slices[..],
+            };
+            match self.io.write_vectored(parts) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    let mut left = n;
+                    let take = left.min(self.head_len - self.head_at);
+                    self.head_at += take;
+                    left -= take;
+                    let take = left.min(self.body_len);
+                    self.body_len -= take;
+                    committed += take;
+                    data = &data[take..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    return if committed > 0 {
+                        Ok(committed)
+                    } else {
+                        Err(error)
+                    };
+                }
+                Err(error) => return Err(error),
+            }
+            if self.head_at == self.head_len && self.body_len == 0 {
+                self.head_len = 0;
+                self.head_at = 0;
+            }
+        }
+        Ok(committed)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1523,6 +1754,10 @@ impl ShadowTlsOut {
                     at: 0,
                     pending_end: 0,
                     remaining: 0,
+                    head: [0u8; 5],
+                    head_at: 0,
+                    body_at: 0,
+                    filling: false,
                 };
                 let mut out = front_read;
                 reader.pump_to(&mut out);
@@ -1543,6 +1778,10 @@ impl ShadowTlsOut {
                     version,
                     write: write_hash,
                     v2_sum,
+                    head: [0u8; 5 + V2_TAG],
+                    head_len: 0,
+                    head_at: 0,
+                    body_len: 0,
                     scratch: Vec::new(),
                 };
                 pump(&mut input, &mut writer);
@@ -1620,12 +1859,20 @@ impl ShadowTlsOut {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let writer = Writer {
             io: raw_write,
             version,
             write: write_hash,
             v2_sum,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         Ok(Connection::Codec {
@@ -2525,12 +2772,20 @@ fn serve_inner(
             at: 0,
             pending_end: pending,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let writer = Writer {
             io: client_write,
             version,
             write: write_hash,
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         let codec = Arc::new(CodecStream {
@@ -2579,6 +2834,10 @@ fn serve_inner(
                 at: 0,
                 pending_end: 0,
                 remaining: 0,
+                head: [0u8; 5],
+                head_at: 0,
+                body_at: 0,
+                filling: false,
             };
             reader.pump_to(&mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
@@ -2592,6 +2851,10 @@ fn serve_inner(
                 version,
                 write: write_hash,
                 v2_sum: None,
+                head: [0u8; 5 + V2_TAG],
+                head_len: 0,
+                head_at: 0,
+                body_len: 0,
                 scratch: Vec::new(),
             };
             pump(&mut source, &mut writer);
@@ -2699,6 +2962,10 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: Some(sum),
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(b"hello").unwrap();
@@ -2754,6 +3021,10 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(b"world").unwrap();
@@ -2774,6 +3045,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2793,6 +3068,10 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(b"first").unwrap();
@@ -2815,6 +3094,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2845,6 +3128,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).unwrap();
@@ -2872,6 +3159,10 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer
@@ -2895,6 +3186,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).unwrap();
@@ -2938,6 +3233,10 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(payload).unwrap();
@@ -2959,6 +3258,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut sink = CapturingSink::default();
         let moved = reader.pump_to(&mut sink);
@@ -2990,6 +3293,10 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(payload).unwrap();
@@ -3010,6 +3317,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let capacity = reader.frame.capacity();
         let pointer = reader.frame.as_ptr();
@@ -3169,6 +3480,10 @@ mod tests {
             at: 0,
             pending_end: 0,
             remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
         };
         let mut got = [0u8; 1];
         reader.read_exact(&mut got).unwrap();
@@ -3252,12 +3567,16 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         let ((), counts) =
             ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
         assert_eq!(counts.allocs, 0, "a full record copies the payload");
-        assert_eq!(writer.scratch.capacity(), 0);
+        assert_eq!(writer.head_len, 0);
     }
 
     #[test]
@@ -3268,6 +3587,10 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
+            head: [0u8; 5 + V2_TAG],
+            head_len: 0,
+            head_at: 0,
+            body_len: 0,
             scratch: Vec::new(),
         };
         writer.write_all(&vec![0x5a; MAX_PLAIN + 1]).unwrap();
