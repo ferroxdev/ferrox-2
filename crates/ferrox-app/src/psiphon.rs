@@ -1854,14 +1854,12 @@ impl Inner {
         // A refused spawn must not abort the process (panic=abort in release) nor wedge the latch: hand it back so a later session retries the upgrade.
         let started_on_error = Arc::clone(&started);
         if crate::psiphon::dial_thread("psiphon-upgrade")
-            .spawn(move || {
-                match download_upgrade(&job, &version) {
-                    Ok(false) => started.store(false, Ordering::Release),
-                    Ok(true) => {}
-                    Err(why) => {
-                        eprintln!("psiphon: upgrade: {why}");
-                        started.store(false, Ordering::Release);
-                    }
+            .spawn(move || match download_upgrade(&job, &version) {
+                Ok(false) => started.store(false, Ordering::Release),
+                Ok(true) => {}
+                Err(why) => {
+                    eprintln!("psiphon: upgrade: {why}");
+                    started.store(false, Ordering::Release);
                 }
             })
             .is_err()

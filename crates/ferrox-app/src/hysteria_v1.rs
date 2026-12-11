@@ -2493,6 +2493,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let stale = server_of(&dial(65011));
         let target = server_of(&dial(65012));
@@ -2742,6 +2744,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         assert!(
             client_config(&dial(true), &[]).is_some(),
@@ -2767,6 +2771,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let bbr = ferrox_core::hysteria::QuicParams {
             bbr_profile: ferrox_core::hysteria::BbrProfile::Aggressive,
@@ -3059,6 +3065,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let session = connect(&dial).expect("connects");
         let (_flow, udp_session) =

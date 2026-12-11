@@ -352,30 +352,30 @@ fn accept_loop(
                                 .name("ferrox-front-flow".to_owned())
                                 .stack_size(512 * 1024)
                                 .spawn(move || {
-                                let _guard = AcceptGuard(accepts);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-                                let _ = match kind {
-                                    Kind::Socks => serve_socks(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                    Kind::Http => serve_http(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                    Kind::Mixed => serve_mixed(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                };
+                                    let _guard = AcceptGuard(accepts);
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_nodelay(true);
+                                    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+                                    let _ = match kind {
+                                        Kind::Socks => serve_socks(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                        Kind::Http => serve_http(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                        Kind::Mixed => serve_mixed(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                    };
                                 })
                         });
                     }
@@ -883,7 +883,11 @@ mod tests {
             }),
             "the failed spawn reports false"
         );
-        assert_eq!(accepts.load(Ordering::Relaxed), 0, "the increment was handed back");
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            0,
+            "the increment was handed back"
+        );
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let held = Arc::clone(&accepts);
         assert!(
@@ -895,13 +899,21 @@ mod tests {
             }),
             "the successful spawn reports true"
         );
-        assert_eq!(accepts.load(Ordering::Relaxed), 1, "the live flow holds its count");
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "the live flow holds its count"
+        );
         drop(tx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while accepts.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(accepts.load(Ordering::Relaxed), 0, "the guard hands it back on exit");
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            0,
+            "the guard hands it back on exit"
+        );
     }
 
     /// Bytes are metered only once the write accepts them: a failed write counts nothing.
@@ -912,13 +924,26 @@ mod tests {
         let (to_read, mut to_write) = std::os::unix::net::UnixStream::pair().expect("pair");
         drop(to_read);
         from_write.write_all(b"hello").expect("queues");
-        from_write.shutdown(std::net::Shutdown::Write).expect("half-close");
+        from_write
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
         let meter = Meter::default();
         let counters = Counters::default();
         let mut buffer = [0u8; 64];
-        let result = pump_loop(&mut from_read, &mut to_write, &counters, &meter, true, &mut buffer);
+        let result = pump_loop(
+            &mut from_read,
+            &mut to_write,
+            &counters,
+            &meter,
+            true,
+            &mut buffer,
+        );
         assert!(result.is_err(), "the write to the closed peer fails");
-        assert_eq!(meter.totals().0, 0, "nothing was delivered, nothing is metered");
+        assert_eq!(
+            meter.totals().0,
+            0,
+            "nothing was delivered, nothing is metered"
+        );
     }
 
     #[test]

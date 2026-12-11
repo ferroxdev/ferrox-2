@@ -6815,7 +6815,8 @@ mod tests {
     /// An unset `env:` port refuses the rule instead of building a never-matching set; an inverted range loads and simply never contains a port.
     #[test]
     fn port_env_and_inverted_ranges_follow_the_reference() {
-        std::env::remove_var("FERROX_TEST_PORTS_UNSET_XYZ");
+        // SAFETY: the name is unique to this test and removed only here.
+        unsafe { std::env::remove_var("FERROX_TEST_PORTS_UNSET_XYZ") };
         let mut set = PortSet::default();
         assert!(
             add_port_pieces(&mut set, "env:FERROX_TEST_PORTS_UNSET_XYZ", "port").is_err(),

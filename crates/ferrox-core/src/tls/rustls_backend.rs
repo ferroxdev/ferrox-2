@@ -4966,15 +4966,12 @@ mod tests {
 
         let mint = |ca: bool| {
             let x_key = rcgen::KeyPair::generate().expect("key");
-            let mut x_params =
-                rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+            let mut x_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
             if ca {
                 x_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             }
             let x_cert = x_params.self_signed(&x_key).expect("x cert");
-            let issuer =
-                rcgen::Issuer::from_ca_cert_pem(x_cert.pem().as_bytes(), x_key.clone())
-                    .expect("issuer");
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&x_cert.pem(), x_key).expect("issuer");
             let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
             let leaf_params =
                 rcgen::CertificateParams::new(vec!["tls.test".to_owned()]).expect("params");
@@ -4992,13 +4989,7 @@ mod tests {
             let leaf = rustls::pki_types::CertificateDer::from(leaf_der.as_slice());
             let x = rustls::pki_types::CertificateDer::from(x_der.as_slice());
             verifier
-                .verify_server_cert(
-                    &leaf,
-                    &[x],
-                    &name,
-                    &[],
-                    rustls::pki_types::UnixTime::now(),
-                )
+                .verify_server_cert(&leaf, &[x], &name, &[], rustls::pki_types::UnixTime::now())
                 .is_ok()
         };
         assert!(

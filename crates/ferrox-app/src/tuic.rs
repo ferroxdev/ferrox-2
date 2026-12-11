@@ -488,7 +488,7 @@ impl TuicOut {
         )
         .ok()?;
         if let Some(list) = self.ech.as_deref() {
-            conn.set_ech_config_list(list).ok()?;
+            conn.as_mut().set_ech_config_list(list).ok()?;
         }
         if self.zero_rtt
             && let Ok(session) = self.session.lock()

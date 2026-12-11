@@ -747,7 +747,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         return None;
     };
     if let Some(list) = dial.ech.as_deref() {
-        conn.set_ech_config_list(list).ok()?;
+        conn.as_mut().set_ech_config_list(list).ok()?;
     }
     let obfs = hysteria::Salamander::new(&dial.config.obfs_password);
     // A hop plan rotates the server port over a fresh socket per stay; salamander still seals each datagram, so only the destination and socket move, never a frame above. A gecko plan fragments and pads before the hop writes, so both ride one dial.
@@ -990,7 +990,7 @@ pub(crate) struct Flow {
     pub(crate) backlog: Vec<u8>,
     pub(crate) at: usize,
     /// Bytes at `backlog[at..]` a paced read already charged (header reads that restored their payload remainder): backlog delivery charges only the unpaid remainder, so a coalesced header+payload costs its wire bytes once, not twice.
-    backlog_paid: usize,
+    pub(crate) backlog_paid: usize,
     /// Whether `read` may drive the socket itself: a flow on the server's routed socket must not, because `serve_loop` reads every datagram and routes it, and a second reader steals packets the router must see.
     drive: bool,
     /// The latch the session's pump bumps when this stream has data; `None` when this flow drives.
@@ -1432,8 +1432,7 @@ pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String>
                 flow.at = prefix + used;
                 // The restored remainder's prepaid bytes: what the header reads charged for the payload now sitting behind `at`, minus what the request itself consumed.
                 flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
-                flow.backlog_paid =
-                    flow.backlog_paid.min(flow.backlog.len() - flow.at);
+                flow.backlog_paid = flow.backlog_paid.min(flow.backlog.len() - flow.at);
                 return Some(address);
             }
             Err(hysteria::RequestError::Invalid) => return None,
@@ -1469,8 +1468,7 @@ pub(crate) fn read_tcp_response(flow: &mut Flow, deadline: Instant) -> Option<(b
                 flow.backlog = head;
                 flow.at = used;
                 flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
-                flow.backlog_paid =
-                    flow.backlog_paid.min(flow.backlog.len() - flow.at);
+                flow.backlog_paid = flow.backlog_paid.min(flow.backlog.len() - flow.at);
                 return Some((ok, message));
             }
             Err(hysteria::RequestError::Invalid) => return None,
@@ -5665,6 +5663,8 @@ mod tests {
                 ..hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let plan = hysteria::Hop {
             ranges: vec![hysteria::PortRange {
@@ -5706,6 +5706,8 @@ mod tests {
                 ..hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let tuned = hysteria::QuicParams {
             max_idle: 10,
@@ -6089,6 +6091,8 @@ mod tests {
                 ..hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let stale = server_of(&dial(65001));
         let target = server_of(&dial(65002));
@@ -6255,7 +6259,7 @@ mod tests {
         let pacer = Arc::new(Mutex::new(Pacer::new(1_000_000)));
         pacer.lock().expect("bucket").tokens = 1_000.0;
         let mut head = Vec::new();
-        hysteria::encode_tcp_response(true, "", &[], &mut head);
+        hysteria::encode_tcp_response(true, b"", &[], &mut head);
         let header_len = head.len();
         head.extend_from_slice(b"hello-payload");
         let mut flow = Flow::from_parts(

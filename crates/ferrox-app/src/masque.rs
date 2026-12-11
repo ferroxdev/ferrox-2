@@ -2284,7 +2284,8 @@ fn attempt(
     )
     .map_err(|error| format!("masque: cannot open a connection: {error}"))?;
     if let Some(list) = tls.ech_config_list.as_deref() {
-        conn.set_ech_config_list(list)
+        conn.as_mut()
+            .set_ech_config_list(list)
             .map_err(|error| format!("masque: ECH config rejected: {error}"))?;
     }
     quic::drive_handshake_by(&mut conn, sock, local, ESTABLISH_TIMEOUT)
@@ -2429,7 +2430,9 @@ fn verify_edge(spec: &ClientSpec, conn: &QuicheConnection) -> Result<(), String>
     if !tls.verify_names.is_empty() {
         let leaf = chain.first().map_or(&[][..], Vec::as_slice);
         if !ferrox_core::tls::cert_matches_names(leaf, &tls.verify_names) {
-            return Err("masque: the edge certificate does not match the configured names".to_owned());
+            return Err(
+                "masque: the edge certificate does not match the configured names".to_owned(),
+            );
         }
     }
     Ok(())

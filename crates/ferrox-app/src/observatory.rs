@@ -372,49 +372,8 @@ fn spawn_legacy(
     if std::thread::Builder::new()
         .name("ferrox-observatory".to_owned())
         .spawn(move || {
-        let mut statuses: Vec<Observed> = Vec::new();
-        loop {
-            if observatory
-                .generation
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != generation
-            {
-                return;
-            }
-            if targets.is_empty() {
-                std::thread::sleep(config.interval);
-                continue;
-            }
-            if config.concurrency {
-                let shared = Arc::new(Mutex::new(std::mem::take(&mut statuses)));
-                let mut workers = Vec::with_capacity(targets.len());
-                for (tag, outbound) in &targets {
-                    let statuses = Arc::clone(&shared);
-                    let observatory = Arc::clone(&observatory);
-                    let url = config.url.clone();
-                    let tag = tag.clone();
-                    let outbound = outbound.clone();
-                    if let Ok(worker) = std::thread::Builder::new()
-                        .name("ferrox-probe".to_owned())
-                        .spawn(move || {
-                            let result = probe(&outbound, &url, "GET", Duration::from_secs(5), false);
-                            update_legacy(&statuses, &observatory, &tag, &result);
-                        })
-                    {
-                        workers.push(worker);
-                    }
-                }
-                for worker in workers {
-                    let _ = worker.join();
-                }
-                statuses = Arc::try_unwrap(shared)
-                    .ok()
-                    .and_then(|shared| shared.into_inner().ok())
-                    .unwrap_or_default();
-                std::thread::sleep(config.interval);
-                continue;
-            }
-            for (tag, outbound) in &targets {
+            let mut statuses: Vec<Observed> = Vec::new();
+            loop {
                 if observatory
                     .generation
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -422,11 +381,53 @@ fn spawn_legacy(
                 {
                     return;
                 }
-                let result = probe(outbound, &config.url, "GET", Duration::from_secs(5), false);
-                update_legacy_status(&mut statuses, &observatory, tag, &result);
-                std::thread::sleep(config.interval);
+                if targets.is_empty() {
+                    std::thread::sleep(config.interval);
+                    continue;
+                }
+                if config.concurrency {
+                    let shared = Arc::new(Mutex::new(std::mem::take(&mut statuses)));
+                    let mut workers = Vec::with_capacity(targets.len());
+                    for (tag, outbound) in &targets {
+                        let statuses = Arc::clone(&shared);
+                        let observatory = Arc::clone(&observatory);
+                        let url = config.url.clone();
+                        let tag = tag.clone();
+                        let outbound = outbound.clone();
+                        if let Ok(worker) = std::thread::Builder::new()
+                            .name("ferrox-probe".to_owned())
+                            .spawn(move || {
+                                let result =
+                                    probe(&outbound, &url, "GET", Duration::from_secs(5), false);
+                                update_legacy(&statuses, &observatory, &tag, &result);
+                            })
+                        {
+                            workers.push(worker);
+                        }
+                    }
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    statuses = Arc::try_unwrap(shared)
+                        .ok()
+                        .and_then(|shared| shared.into_inner().ok())
+                        .unwrap_or_default();
+                    std::thread::sleep(config.interval);
+                    continue;
+                }
+                for (tag, outbound) in &targets {
+                    if observatory
+                        .generation
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != generation
+                    {
+                        return;
+                    }
+                    let result = probe(outbound, &config.url, "GET", Duration::from_secs(5), false);
+                    update_legacy_status(&mut statuses, &observatory, tag, &result);
+                    std::thread::sleep(config.interval);
+                }
             }
-        }
         })
         .is_err()
     {

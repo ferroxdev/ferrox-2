@@ -759,35 +759,40 @@ fn accept_loop(
                 if let Ok(handle) = thread::Builder::new()
                     .name("ferrox-tun-flow".to_owned())
                     .spawn(move || {
-                    let conn = crate::conn::Connection::Tcp(stream);
-                    let destination = crate::proxy::Destination::Address(destination);
-                    let dial = match &destination {
-                        crate::proxy::Destination::Address(asked) if asked.port() == 53 => {
-                            let hijacked = match asked {
-                                SocketAddr::V4(_) => dns_hijack
-                                    .0
-                                    .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
-                                    .or_else(|| {
-                                        dns_hijack.1.map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
-                                    }),
-                                SocketAddr::V6(_) => dns_hijack
-                                    .1
-                                    .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
-                                    .or_else(|| {
-                                        dns_hijack.0.map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
-                                    }),
-                            };
-                            hijacked.map_or_else(
-                                || destination.clone(),
-                                crate::proxy::Destination::Address,
-                            )
+                        let conn = crate::conn::Connection::Tcp(stream);
+                        let destination = crate::proxy::Destination::Address(destination);
+                        let dial = match &destination {
+                            crate::proxy::Destination::Address(asked) if asked.port() == 53 => {
+                                let hijacked = match asked {
+                                    SocketAddr::V4(_) => dns_hijack
+                                        .0
+                                        .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                                        .or_else(|| {
+                                            dns_hijack
+                                                .1
+                                                .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                                        }),
+                                    SocketAddr::V6(_) => dns_hijack
+                                        .1
+                                        .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                                        .or_else(|| {
+                                            dns_hijack
+                                                .0
+                                                .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                                        }),
+                                };
+                                hijacked.map_or_else(
+                                    || destination.clone(),
+                                    crate::proxy::Destination::Address,
+                                )
+                            }
+                            _ => destination.clone(),
+                        };
+                        let _ =
+                            crate::proxy::serve_device_flow(conn, None, &out, &destination, &dial);
+                        if let Ok(mut nat) = nat.lock() {
+                            nat.closed(port, generation);
                         }
-                        _ => destination.clone(),
-                    };
-                    let _ = crate::proxy::serve_device_flow(conn, None, &out, &destination, &dial);
-                    if let Ok(mut nat) = nat.lock() {
-                        nat.closed(port, generation);
-                    }
                     })
                 {
                     flows.push(handle);

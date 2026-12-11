@@ -1591,7 +1591,9 @@ fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, 
                     .ok_or_else(|| format!("shadowtls {field} entries must be strings"))
             })
             .collect(),
-        Some(_) => Err(format!("shadowtls {field} is not a string or array of strings")),
+        Some(_) => Err(format!(
+            "shadowtls {field} is not a string or array of strings"
+        )),
     }
 }
 

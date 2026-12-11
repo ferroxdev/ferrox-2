@@ -515,7 +515,9 @@ fn rate_limit(node: &Json) -> Option<ferrox_core::tls::RateLimit> {
 
 fn as_uint(node: &Json) -> Option<u64> {
     // Exact i64 range only: a saturated float cast would silently inflate rate limits to i64::MAX.
-    node.as_i64().filter(|value| *value >= 0).map(|value| value as u64)
+    node.as_i64()
+        .filter(|value| *value >= 0)
+        .map(|value| value as u64)
 }
 
 /// Xray fills the eight bytes from the front and zero-pads the tail, so `a8` is `a8 00 ...`, never `00 ... a8`. An empty string is the all-zero short id.
@@ -698,7 +700,9 @@ pub(crate) fn reality_mldsa(node: &Json, server: bool) -> Result<bool, String> {
 
 fn as_whole(node: &Json) -> Option<u64> {
     // Exact i64 range only: `1e30 as u64` saturates to u64::MAX, which would turn a REALITY time-skew bound into forever.
-    node.as_i64().filter(|value| *value >= 0).map(|value| value as u64)
+    node.as_i64()
+        .filter(|value| *value >= 0)
+        .map(|value| value as u64)
 }
 
 pub(crate) fn inbound_tls_identity(
@@ -1777,7 +1781,8 @@ pub(crate) fn stream_reality(
     }
     // A present-but-malformed ML-DSA-65 verify key refuses the REALITY config instead of silently dropping the leaf binding (other carriers guard via `reality_mldsa`; this constructor is where xdrive's transport reality is built).
     let mldsa65_verify = match reality.get("mldsa65Verify") {
-        None | Some(Json::Str("")) => None,
+        None => None,
+        Some(Json::Str(text)) if text.is_empty() => None,
         Some(Json::Str(text)) => Some(key_n::<1952>(text)?),
         Some(_) => return None,
     };

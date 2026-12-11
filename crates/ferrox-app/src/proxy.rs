@@ -7602,8 +7602,6 @@ impl HysteriaOut {
             port: self.port,
             config: self.config.clone(),
             roots: self.roots.clone(),
-            ech: None,
-            verify_names: std::sync::Arc::default(),
             ech: self.ech.clone(),
             verify_names: self.verify_names.clone(),
         }
@@ -51736,12 +51734,12 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
                 mux: Mux::default(),
                 pool: Pools::default(),
                 tls: None,
-            reality: None,
-            hysteria_roots,
-            quic_ech,
-            headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
-            heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
-        });
+                reality: None,
+                hysteria_roots: None,
+                quic_ech: None,
+                headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
+                heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
+            });
         }
         if stream_security(outbound) == "reality" {
             let (carrier, host) = outbound_carrier(outbound, &address);
@@ -52439,20 +52437,20 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             };
             (tls_ca_roots(outbound), ech, None)
         }
-            Carrier::Hysteria(_) => {
-                let ech = if quic_tls {
-                    match crate::config::quic_ech_config(outbound, &address) {
-                        Ok(ech) => ech,
-                        Err(why) => {
-                            eprintln!("vmess: {why}; the quic dial will fail");
-                            return None;
-                        }
+        Carrier::Hysteria(_) => {
+            let ech = if quic_tls {
+                match crate::config::quic_ech_config(outbound, &address) {
+                    Ok(ech) => ech,
+                    Err(why) => {
+                        eprintln!("vmess: {why}; the quic dial will fail");
+                        return None;
                     }
-                } else {
-                    None
-                };
-                (None, ech, tls_ca_roots(outbound))
-            }
+                }
+            } else {
+                None
+            };
+            (None, ech, tls_ca_roots(outbound))
+        }
         _ => (None, None, None),
     };
     Some(VlessOut {
