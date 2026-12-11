@@ -1463,3 +1463,7 @@ shadowtls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowtls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 shadowtls payload-copies-per-record UNBLESSED scripts/count-ops.sh
 shadowtls nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
+ssh ops-retired-instructions UNBLESSED scripts/count-ops.sh
+ssh syscalls-per-connect UNBLESSED scripts/count-ops.sh
+ssh payload-copies-per-channel-record UNBLESSED scripts/count-ops.sh
+ssh nanoseconds-per-channel-record UNBLESSED .github/workflows/bench.yml

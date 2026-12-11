@@ -1,0 +1,9 @@
+//! The SSH outbound: one client session, `direct-tcpip` channels, and the userauth and
+//! transport code they need.
+
+mod keys;
+mod packet;
+mod session;
+mod wire;
+
+pub(crate) use session::{SshChannel, SshOut, outbound};

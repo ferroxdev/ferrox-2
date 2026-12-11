@@ -78,6 +78,7 @@ fn split(link: &str) -> Result<Share, String> {
                 "wg" | "wireguard" => 51820,
                 "socks" | "socks5" | "socks5h" => 1080,
                 "http" => 80,
+                "ssh" => 22,
                 _ => 443,
             },
         ),
@@ -156,13 +157,14 @@ pub fn outbound(link: &str) -> Result<Value, String> {
         "anytls" => anytls_outbound(&share),
         "shadowtls" => shadowtls_outbound(&share),
         "snell" => snell_outbound(&share),
+        "ssh" => ssh_outbound(&share)?,
         "naive" | "naive+https" | "naive+http" => naive_outbound(&share),
         "wireguard" | "wg" => wireguard_outbound(&share)?,
         "socks" | "socks5" | "socks5h" => server_outbound("socks", &share),
         "http" | "https" => server_outbound("http", &share),
         other => {
             return Err(format!(
-                "`{other}://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, anytls, shadowtls, snell, naive, wireguard, socks, http); nothing was started."
+                "`{other}://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, anytls, shadowtls, snell, ssh, naive, wireguard, socks, http); nothing was started."
             ));
         }
     };
@@ -667,6 +669,51 @@ fn snell_outbound(share: &Share) -> Value {
     json!({"protocol": "snell", "settings": settings})
 }
 
+fn ssh_outbound(share: &Share) -> Result<Value, String> {
+    let (user, password) = userinfo(share);
+    if user.is_empty() {
+        return Err("an ssh link needs a user; nothing was started.".to_owned());
+    }
+    if share.host.is_empty() {
+        return Err("an ssh link needs a host; nothing was started.".to_owned());
+    }
+    let mut settings = json!({
+        "address": &share.host,
+        "port": share.port,
+        "user": user,
+    });
+    if let Some(password) = password.filter(|value| !value.is_empty()) {
+        settings["password"] = Value::String(password.to_owned());
+    }
+    if let Some(key) = get(share, "private_key") {
+        settings["private_key"] = Value::String(key.to_owned());
+    }
+    if let Some(path) = get(share, "private_key_path") {
+        settings["private_key_path"] = Value::String(path.to_owned());
+    }
+    if let Some(passphrase) = get(share, "private_key_passphrase") {
+        settings["private_key_passphrase"] = Value::String(passphrase.to_owned());
+    }
+    if let Some(host_key) = get(share, "host_key") {
+        settings["host_key"] = json!([host_key]);
+    }
+    if let Some(algorithms) = get(share, "host_key_algorithms") {
+        settings["host_key_algorithms"] = json!(
+            algorithms
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        );
+    }
+    for name in ["client_version", "cipher", "mac", "kex_algorithm"] {
+        if let Some(value) = get(share, name) {
+            settings[name] = Value::String(value.to_owned());
+        }
+    }
+    Ok(json!({"protocol": "ssh", "settings": settings}))
+}
+
 fn naive_outbound(share: &Share) -> Value {
     let (username, password) = userinfo(share);
     let sni = get(share, "sni").unwrap_or(share.host.as_str());
@@ -967,5 +1014,32 @@ mod tests {
     fn an_unknown_scheme_is_refused_by_name() {
         let error = outbound("hiddify://whatever").expect_err("refused");
         assert!(error.contains("hiddify://"));
+    }
+}
+
+#[cfg(test)]
+mod ssh_tests {
+    use super::*;
+
+    #[test]
+    fn an_ssh_link_becomes_an_ssh_outbound() {
+        let value = outbound(
+            "ssh://root:pw@example.com?host_key=ssh-ed25519%20AAAA&host_key_algorithms=ssh-ed25519,rsa-sha2-256&client_version=SSH-2.0-Test",
+        )
+        .expect("parses");
+        assert_eq!(value["protocol"], "ssh");
+        assert_eq!(value["settings"]["address"], "example.com");
+        assert_eq!(value["settings"]["port"], 22);
+        assert_eq!(value["settings"]["user"], "root");
+        assert_eq!(value["settings"]["password"], "pw");
+        assert_eq!(value["settings"]["client_version"], "SSH-2.0-Test");
+        assert_eq!(value["settings"]["host_key"][0], "ssh-ed25519 AAAA");
+        assert_eq!(value["settings"]["host_key_algorithms"][1], "rsa-sha2-256");
+    }
+
+    #[test]
+    fn an_ssh_link_needs_a_user_and_a_host() {
+        assert!(outbound("ssh://example.com").is_err());
+        assert!(outbound("ssh://root@").is_err());
     }
 }

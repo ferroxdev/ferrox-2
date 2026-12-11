@@ -97,6 +97,7 @@ mod snell;
 mod sniff;
 mod sockopt;
 mod socks;
+mod ssh;
 mod stats;
 mod tls_tool;
 mod transparent;

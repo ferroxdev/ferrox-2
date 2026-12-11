@@ -900,6 +900,7 @@ dependencies = [
  "ml-dsa",
  "ml-kem",
  "mlua",
+ "num-bigint",
  "quiche",
  "rcgen",
  "regex",

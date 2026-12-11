@@ -2882,6 +2882,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         Outbound::Http(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
+        | Outbound::Ssh(_)
         | Outbound::Veepn(_)
         | Outbound::Route(_)
         | Outbound::Block(_)
@@ -3974,6 +3975,7 @@ pub(crate) enum Outbound {
     AnyTls(Arc<crate::anytls::AnyTlsOut>),
     ShadowTls(Arc<crate::shadowtls::ShadowTlsOut>),
     Snell(Arc<crate::snell::SnellOut>),
+    Ssh(Arc<crate::ssh::SshOut>),
     Naive(Arc<crate::naive::NaiveOut>),
     Socks(SocksOut),
     Foxy(Box<FoxyOut>),
@@ -4030,6 +4032,7 @@ impl Outbound {
             Self::AnyTls(anytls) => anytls.edge(),
             Self::ShadowTls(shadowtls) => shadowtls.edge(),
             Self::Snell(snell) => snell.edge(),
+            Self::Ssh(ssh) => ssh.edge(),
             Self::Naive(naive) => naive.edge(),
             Self::Socks(socks) => resolve_outbound(&socks.address, socks.port),
             Self::Http(http) => resolve_outbound(&http.address, http.port),
@@ -6041,7 +6044,8 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Masque(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
-        | Outbound::Snell(_) => true,
+        | Outbound::Snell(_)
+        | Outbound::Ssh(_) => true,
         Outbound::WireGuard(_)
         | Outbound::Warp(_)
         | Outbound::Hysteria(_)
@@ -28161,6 +28165,30 @@ pub(crate) fn relay_anytls_stream(
     });
 }
 
+pub(crate) fn relay_ssh_stream(
+    client: &Connection,
+    stream: crate::ssh::SshChannel,
+    finish: Option<Box<dyn FnOnce() + Send>>,
+) {
+    let Some(upstream) = client.try_clone().ok() else {
+        drop(stream);
+        if let Some(finish) = finish {
+            finish();
+        }
+        return;
+    };
+    let stall = Some(crate::budgets::relay_stall());
+    let _ = client.set_write_timeout(stall);
+    let _ = upstream.set_write_timeout(stall);
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    flow.then(move || {
+        if let Some(finish) = finish {
+            finish();
+        }
+    });
+}
+
 pub(crate) fn relay_naive_stream(client: &Connection, stream: crate::naive::NaiveStream) {
     let Some(upstream) = client.try_clone().ok() else {
         stream.abort();
@@ -34744,6 +34772,7 @@ fn dial_socks_outbound(
         Outbound::AnyTls(anytls) => anytls.dial(client, target),
         Outbound::ShadowTls(shadowtls) => shadowtls.dial(client, target),
         Outbound::Snell(snell) => snell.dial(client, target),
+        Outbound::Ssh(ssh) => ssh.dial(client, target),
         Outbound::Naive(naive) => naive.dial(client, target),
         Outbound::Http(http) => {
             dial_http_outbound(client, server, http, target, ladder);
@@ -48997,7 +49026,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
             None
         }
         // The chain's refusals carry their one line already; groups resolve before this.
-        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "selector"
+        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
         | "urltest" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
@@ -49149,6 +49178,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(snell) = crate::snell::outbound(root)? {
         return Ok(Some(Outbound::Snell(Arc::new(snell))));
+    }
+    if let Some(ssh) = crate::ssh::outbound(root)? {
+        return Ok(Some(Outbound::Ssh(Arc::new(ssh))));
     }
     if let Some(naive) = crate::naive::outbound(root)? {
         return Ok(Some(Outbound::Naive(Arc::new(naive))));

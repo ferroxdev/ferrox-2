@@ -910,7 +910,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                     &args,
                     index,
                     "link",
-                    "a vless://, vmess://, trojan://, ss://, tuic://, anytls://, shadowtls://, snell://, hysteria2://, naive:// or wireguard:// share link",
+                    "a vless://, vmess://, trojan://, ss://, tuic://, anytls://, shadowtls://, snell://, ssh://, hysteria2://, naive:// or wireguard:// share link",
                 )
                 .to_owned();
                 index += 2;
