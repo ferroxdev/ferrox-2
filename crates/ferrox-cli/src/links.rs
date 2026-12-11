@@ -74,10 +74,10 @@ fn split(link: &str) -> Result<Share, String> {
             match scheme.to_ascii_lowercase().as_str() {
                 "snell" | "ss2022" | "shadowsocks" if !userinfo.is_empty() => 8388,
                 "ss" if !userinfo.is_empty() => 8388,
-                "ss" | "ss2022" | "shadowsocks" => 0,
+                "ss" => 0,
                 "wg" | "wireguard" => 51820,
                 "socks" | "socks5" | "socks5h" => 1080,
-                "http" => 80,
+                "http" => 8080,
                 _ => 443,
             },
         ),
@@ -483,10 +483,6 @@ fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
             .unwrap_or_else(|| share.userinfo.clone());
         (decoded, share.host.clone(), share.port)
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(&host);
     let (method, password) = credentials.split_once(':').ok_or_else(|| {
         "an ss link is ss://method:password@host:port; nothing was started.".to_owned()
     })?;

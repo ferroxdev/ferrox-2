@@ -7,7 +7,7 @@
 
 use crate::model::{Profile, Protocol, SubscriptionFormat};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -37,10 +37,8 @@ impl From<&str> for ImportError {
 /// Decodes a base64 body in any of the spellings subscriptions use.
 pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let trimmed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    for engine in [&STANDARD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-        if let Ok(bytes) = engine.decode(trimmed.as_str()) {
-            return Some(bytes);
-        }
+    if let Ok(bytes) = STANDARD.decode(trimmed.as_str()) {
+        return Some(bytes);
     }
     // Some panels omit padding on the standard alphabet.
     let mut padded = trimmed;

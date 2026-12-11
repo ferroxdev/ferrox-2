@@ -1873,10 +1873,6 @@ fn shadowsocks_outbound(share: &Share) -> Value {
             share.port,
         )
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(&host);
     let (method, password) = userinfo.split_once(':').unwrap_or(("", ""));
     json!({
         "protocol": "shadowsocks",
