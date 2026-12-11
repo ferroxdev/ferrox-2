@@ -2521,7 +2521,7 @@ mod math_order10_flow_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             let guard = old_install(snapshot.clone());
-            total = total.wrapping_add(identity().0.len());
+            total = total.wrapping_add(FLOW.with(|flow| flow.borrow().level as usize));
             drop(guard);
         }
         total
@@ -2533,7 +2533,7 @@ mod math_order10_flow_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             let guard = install_snapshot(snapshot.clone());
-            total = total.wrapping_add(identity().0.len());
+            total = total.wrapping_add(FLOW.with(|flow| flow.borrow().level as usize));
             drop(guard);
         }
         total

@@ -10854,6 +10854,8 @@ mod math_order10_addr_cost {
 
     #[test]
     fn the_manual_address_matches_the_display() {
+        let manual = std::hint::black_box(manual_probe as fn(SocketAddr, usize) -> usize);
+        let format = std::hint::black_box(format_probe as fn(SocketAddr, usize) -> usize);
         for to in [
             "0.0.0.0:0".parse().expect("address"),
             "192.0.2.10:1234".parse().expect("address"),
@@ -10861,10 +10863,10 @@ mod math_order10_addr_cost {
             "[2001:db8::1]:443".parse().expect("address"),
             "[::1]:1".parse().expect("address"),
         ] {
-            let mut manual = String::new();
-            push_socket_addr(&mut manual, to);
-            assert_eq!(manual, to.to_string(), "{to}");
-            assert_eq!(manual_probe(to, 64), format_probe(to, 64), "{to}");
+            let mut rendered = String::new();
+            push_socket_addr(&mut rendered, to);
+            assert_eq!(rendered, to.to_string(), "{to}");
+            assert_eq!(manual(to, 64), format(to, 64), "{to}");
         }
     }
 }
