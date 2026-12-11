@@ -133,6 +133,7 @@ struct Lane {
     stop: Arc<AtomicBool>,
     sinks: Mutex<HashMap<u16, Arc<UdpSink>>>,
     pending: Mutex<Vec<Pending>>,
+    uploads: Arc<quic::UploadQueue>,
     session: Arc<Mutex<Option<Vec<u8>>>>,
     zero_rtt: bool,
     heartbeat: thread::Thread,
@@ -511,6 +512,7 @@ impl TuicOut {
             stop,
             sinks: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
+            uploads: Arc::new(quic::UploadQueue::new()),
             session: Arc::clone(&self.session),
             zero_rtt: self.zero_rtt,
             heartbeat,
@@ -601,7 +603,8 @@ impl TuicOut {
         )
         .with_stop(Arc::clone(&lane.stop))
         .with_blocking_send()
-        .with_lone_lane(single);
+        .with_lone_lane(single)
+        .with_upload(Arc::clone(&lane.uploads));
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
@@ -1315,6 +1318,7 @@ fn flush_lane(lane: &Lane, conn: &mut QuicheConnection) {
     } else {
         quic::flush_egress(conn, &lane.sock);
     }
+    lane.uploads.drain(conn, &lane.sock);
 }
 
 fn dispatch_client(

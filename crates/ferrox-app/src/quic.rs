@@ -226,6 +226,7 @@ impl PooledStream {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         }
     }
 }
@@ -5672,6 +5673,109 @@ fn build_pooled_peers_within(
     None
 }
 
+/// Client upload bytes a lane's pump carries, so an upload relay never takes the connection lock
+/// the download path and the pump contend on. One queue per lane, drained once per pump turn.
+pub(crate) struct UploadQueue {
+    frames: Mutex<VecDeque<UploadFrame>>,
+}
+
+struct UploadFrame {
+    id: u64,
+    data: bytes::Bytes,
+    at: usize,
+}
+
+impl Default for UploadQueue {
+    fn default() -> Self {
+        Self {
+            frames: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+/// One stream's queued upload bytes before its relay parks; the pump drains a turn far faster.
+const UPLOAD_BUDGET: usize = 256 * 1024;
+
+impl UploadQueue {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one write and return the bytes accepted: zero parks the relay until a pump turn.
+    fn push(&self, id: u64, data: &[u8]) -> usize {
+        let Ok(mut frames) = self.frames.lock() else {
+            return 0;
+        };
+        let backlog = frames
+            .iter()
+            .filter(|frame| frame.id == id)
+            .map(|frame| frame.data.len() - frame.at)
+            .sum::<usize>();
+        let room = UPLOAD_BUDGET.saturating_sub(backlog);
+        if room == 0 {
+            return 0;
+        }
+        let take = data.len().min(room);
+        frames.push_back(UploadFrame {
+            id,
+            data: bytes::Bytes::copy_from_slice(&data[..take]),
+            at: 0,
+        });
+        take
+    }
+
+    fn has(&self, id: u64) -> bool {
+        self.frames
+            .lock()
+            .map(|frames| frames.iter().any(|frame| frame.id == id))
+            .unwrap_or(false)
+    }
+
+    /// Send every ready frame in order, stopping a stream at its first flow-control block so its
+    /// bytes stay ordered; a turn pays one egress flush for all of them.
+    pub(crate) fn drain(&self, conn: &mut QuicheConnection, sock: &Datagram) {
+        let Ok(mut frames) = self.frames.lock() else {
+            return;
+        };
+        let mut blocked = HashSet::new();
+        let mut index = 0;
+        while index < frames.len() {
+            let id = frames[index].id;
+            if blocked.contains(&id) {
+                index += 1;
+                continue;
+            }
+            let mut stuck = false;
+            while frames[index].at < frames[index].data.len() {
+                let data = frames[index].data.clone();
+                let at = frames[index].at;
+                match conn.stream_send_zc(id, data.slice(at..), false) {
+                    Ok((n, _)) if n > 0 => frames[index].at += n,
+                    Ok(_) | Err(quiche::Error::Done | quiche::Error::StreamLimit) => {
+                        stuck = true;
+                        break;
+                    }
+                    Err(_) => {
+                        frames.remove(index);
+                        stuck = true;
+                        break;
+                    }
+                }
+            }
+            if stuck {
+                if frames.get(index).is_none_or(|frame| frame.id != id) {
+                    continue;
+                }
+                blocked.insert(id);
+                index += 1;
+                continue;
+            }
+            frames.remove(index);
+        }
+        flush_egress(conn, sock);
+    }
+}
+
 /// One VLESS session on a serving connection: stream bytes through the shared connection lock.
 #[derive(Clone)]
 pub(crate) struct QuicStream {
@@ -5698,6 +5802,8 @@ pub(crate) struct QuicStream {
     window_poll: Duration,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
+    /// A client lane's shared upload queue: bulk writes park here and the lane pump carries them.
+    upload: Option<Arc<UploadQueue>>,
 }
 
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
@@ -5893,6 +5999,7 @@ impl QuicStream {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         }
     }
 
@@ -5916,6 +6023,13 @@ impl QuicStream {
         if lone {
             self.window_poll = SEND_POLL;
         }
+        self
+    }
+
+    /// Route this handle's bulk writes through the lane pump instead of taking the connection
+    /// lock, so an upload never waits behind the pump or the download path.
+    pub(crate) fn with_upload(mut self, upload: Arc<UploadQueue>) -> Self {
+        self.upload = Some(upload);
         self
     }
 
@@ -5963,7 +6077,10 @@ impl QuicStream {
         if self.stalled.load(Ordering::Relaxed) {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
-        let n = self.send_once(buf, self.blocking_send)?;
+        let n = match self.upload.clone() {
+            Some(upload) => upload.push(self.id, buf),
+            None => self.send_once(buf, self.blocking_send)?,
+        };
         if n > 0 {
             self.meter.write(n);
             self.activity.touch();
@@ -6013,6 +6130,9 @@ impl QuicStream {
     /// poll at a time, so a lane finishing never parks every other stream behind it. `stream_finished`
     /// is the peer's FIN, not ours, so it cannot stand in for the FIN this call exists to send.
     pub(crate) fn fin(&self) -> bool {
+        if let Some(upload) = self.upload.clone() {
+            return self.fin_upload(&upload);
+        }
         let deadline = Instant::now() + SEND_WAIT;
         loop {
             let outcome = {
@@ -6030,6 +6150,47 @@ impl QuicStream {
                         Err(quiche::Error::Done) if conn.stream_finished(self.id) => Some(true),
                         Err(quiche::Error::Done) => None,
                         Err(_) => Some(false),
+                    }
+                }
+            };
+            match outcome {
+                Some(done) => {
+                    if done {
+                        self.fin_sent.store(true, Ordering::Relaxed);
+                    }
+                    return done;
+                }
+                None if Instant::now() >= deadline => return false,
+                None => std::thread::sleep(STREAM_POLL),
+            }
+        }
+    }
+
+    /// The queued FIN: drain this stream's uploads first, then half-close, so the peer reads the
+    /// tail before EOF and the relay's post-FIN `fin_sent` check sees the truth.
+    fn fin_upload(&self, upload: &UploadQueue) -> bool {
+        let deadline = Instant::now() + SEND_WAIT;
+        loop {
+            let outcome = {
+                let Ok(mut conn) = self.conn.lock() else {
+                    return false;
+                };
+                if conn.is_closed() || conn.is_draining() {
+                    Some(false)
+                } else {
+                    upload.drain(&mut conn, &self.sock);
+                    if upload.has(self.id) {
+                        None
+                    } else {
+                        match conn.stream_send(self.id, &[], true) {
+                            Ok(_) => {
+                                flush_egress(&mut conn, &self.sock);
+                                Some(true)
+                            }
+                            Err(quiche::Error::Done) if conn.stream_finished(self.id) => Some(true),
+                            Err(quiche::Error::Done) => None,
+                            Err(_) => Some(false),
+                        }
                     }
                 }
             };
@@ -6621,6 +6782,7 @@ fn reap(
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: Some(owner),
+            upload: None,
         };
         let serve = Arc::clone(serve);
         live.fetch_add(1, Ordering::SeqCst);
@@ -9304,6 +9466,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let error = stream
             .read(&mut [0u8; 8])
@@ -9331,6 +9494,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let payload = [0x5au8; 8192];
         // Fill the window: shut-window attempts allocate nothing inside quiche.
@@ -9371,6 +9535,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let _step = crate::proxy::RelayStep::enter();
         let error = stream.read(&mut [0u8; 64]).expect_err("nothing arrived");
@@ -9419,6 +9584,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let started = Instant::now();
         let error = stream
@@ -9471,6 +9637,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let started = Instant::now();
         let error = stream
@@ -9504,6 +9671,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
         let moved_addr = moved.local_addr().expect("addr");
@@ -10594,6 +10762,7 @@ mod tests {
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
+            upload: None,
         };
         assert!(!stream.preface_h3(), "the first call found no lock");
         assert!(
