@@ -805,7 +805,10 @@ pub fn validate(
 #[cfg(all(test, unix))]
 mod tests {
     use super::checked_binary;
+    use super::note_tun_line;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ferrox-engine-{name}-{}", std::process::id()));

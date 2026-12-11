@@ -239,15 +239,15 @@ pub(crate) mod android {
     fn errno_raw() -> i32 {
         #[cfg(target_os = "android")]
         {
-            unsafe { *__errno() }
+            unsafe { *libc::__errno() }
         }
         #[cfg(target_os = "linux")]
         {
-            unsafe { *__errno_location() }
+            unsafe { *libc::__errno_location() }
         }
         #[cfg(target_os = "macos")]
         {
-            unsafe { *__error() }
+            unsafe { *libc::__error() }
         }
         #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
         {
