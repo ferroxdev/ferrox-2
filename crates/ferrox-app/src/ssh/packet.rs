@@ -41,7 +41,7 @@ pub(super) const MSG_CHANNEL_REQUEST: u8 = 98;
 pub(super) const MSG_CHANNEL_FAILURE: u8 = 100;
 
 const MAX_PACKET: usize = 256 * 1024;
-const MAX_BANNER: usize = 8192;
+const MAX_BANNER: usize = 1024 * 256;
 const MAX_VERSION_LINE: usize = 255;
 
 /// The lists this client offers, in preference order.
@@ -58,7 +58,12 @@ impl Algorithms {
         settings: &Json,
         host_key_algorithms: Option<&[String]>,
     ) -> io::Result<Self> {
-        let field = |name: &str| server.get(name).or_else(|| settings.get(name));
+        let field = |name: &str| {
+            [server.get(name), settings.get(name)]
+                .into_iter()
+                .flatten()
+                .find(|value| !matches!(**value, Json::Null))
+        };
         let mut kex = supported_list(
             "kex_algorithm",
             field("kex_algorithm"),
@@ -155,7 +160,7 @@ fn default_host_keys() -> Vec<String> {
 }
 
 fn supported_list(name: &str, value: Option<&Json>, fallback: &[&str]) -> io::Result<Vec<String>> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|value| !matches!(**value, Json::Null)) else {
         return Ok(fallback.iter().map(|name| (*name).to_owned()).collect());
     };
     let listed: Vec<String> = match value {

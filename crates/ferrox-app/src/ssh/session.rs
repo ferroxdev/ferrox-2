@@ -348,6 +348,7 @@ struct ChannelInner {
     remote_id: u32,
     remote_window: u32,
     remote_max_packet: u32,
+    window_in: u32,
     data: VecDeque<Vec<u8>>,
     consumed: u32,
     eof: bool,
@@ -367,6 +368,7 @@ impl ChannelState {
                 remote_id: 0,
                 remote_window: 0,
                 remote_max_packet: 0,
+                window_in: LOCAL_WINDOW,
                 data: VecDeque::new(),
                 consumed: 0,
                 eof: false,
@@ -443,16 +445,18 @@ impl Read for SshChannel {
                 }
                 inner.consumed = inner.consumed.saturating_add(take as u32);
                 let remote = inner.remote_id;
-                let adjust = if inner.consumed >= LOCAL_WINDOW / 2 || inner.data.is_empty() {
+                let opened = inner.opened;
+                let adjust = if inner.consumed >= LOCAL_WINDOW / 2 {
                     let amount = inner.consumed;
                     inner.consumed = 0;
+                    inner.window_in = inner.window_in.saturating_add(amount);
                     amount
                 } else {
                     0
                 };
                 drop(inner);
                 if adjust > 0
-                    && remote != 0
+                    && opened
                     && let Some(transport) = self.state.transport.upgrade()
                 {
                     transport.window_adjust(remote, adjust);
@@ -525,7 +529,7 @@ impl LaneWrite for SshChannel {
                 .min(inner.remote_window as usize)
                 .min(inner.remote_max_packet as usize)
                 .min(MAX_SEND);
-            if take == 0 || inner.remote_id == 0 {
+            if take == 0 || !inner.opened {
                 return Push::Parked;
             }
             inner.remote_window -= u32::try_from(take).unwrap_or(0);
@@ -562,10 +566,9 @@ impl proxy::HalfShut for SshChannel {
         }
         inner.eof_sent = true;
         let remote = inner.remote_id;
+        let opened = inner.opened;
         drop(inner);
-        if remote != 0
-            && let Some(transport) = self.state.transport.upgrade()
-        {
+        if opened && let Some(transport) = self.state.transport.upgrade() {
             transport.channel_eof(remote);
         }
     }
@@ -590,7 +593,7 @@ impl Drop for SshChannel {
         };
         self.state.ready.notify_all();
         if let Some(transport) = self.state.transport.upgrade() {
-            if send && remote != 0 {
+            if send {
                 transport.channel_close(remote);
             }
             transport.remove_channel(self.state.id);
@@ -673,6 +676,8 @@ fn dispatch(transport: &Transport, packet: &Packet) -> bool {
                     inner.remote_max_packet = max_packet.max(1);
                 }
                 state.ready.notify_all();
+            } else {
+                transport.channel_close(remote);
             }
             true
         }
@@ -713,15 +718,31 @@ fn dispatch(transport: &Transport, packet: &Packet) -> bool {
             let (Ok(local), Ok(data)) = (take_u32(body, &mut at), take_str(body, &mut at)) else {
                 return true;
             };
+            let Ok(length) = u32::try_from(data.len()) else {
+                return false;
+            };
+            if length > LOCAL_MAX_PACKET {
+                return false;
+            }
             if let Some(state) = channel(transport, local) {
-                if let Ok(mut inner) = state.inner.lock()
-                    && !inner.closed
-                    && !inner.eof
-                    && !data.is_empty()
-                {
-                    inner.data.push_back(data.to_vec());
-                }
+                let overran = match state.inner.lock() {
+                    Ok(mut inner) => {
+                        if inner.closed || inner.eof || length == 0 {
+                            false
+                        } else if length > inner.window_in {
+                            true
+                        } else {
+                            inner.window_in -= length;
+                            inner.data.push_back(data.to_vec());
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
                 state.ready.notify_all();
+                if overran {
+                    return false;
+                }
             }
             true
         }
@@ -749,7 +770,7 @@ fn dispatch(transport: &Transport, packet: &Packet) -> bool {
                         inner.eof = true;
                         inner.closed = true;
                         let remote = inner.remote_id;
-                        let reply = inner.opened && !inner.close_sent && remote != 0;
+                        let reply = inner.opened && !inner.close_sent;
                         inner.close_sent = true;
                         (remote, reply)
                     }
@@ -769,11 +790,14 @@ fn dispatch(transport: &Transport, packet: &Packet) -> bool {
                 return true;
             };
             let want_reply = body.get(at).is_some_and(|byte| *byte != 0);
-            if want_reply && let Some(state) = channel(transport, local) {
-                let remote = state.inner.lock().map_or(0, |inner| inner.remote_id);
-                if remote != 0 {
-                    transport.channel_failure(remote);
-                }
+            if want_reply
+                && let Some(state) = channel(transport, local)
+                && let Ok(inner) = state.inner.lock()
+                && inner.opened
+            {
+                let remote = inner.remote_id;
+                drop(inner);
+                transport.channel_failure(remote);
             }
             true
         }
@@ -991,16 +1015,27 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
         .and_then(Json::as_arr)
         .and_then(|servers| servers.first())
         .unwrap_or(settings);
-    let field = |name: &str| server.get(name).or_else(|| settings.get(name));
+    let field = |name: &str| {
+        [server.get(name), settings.get(name)]
+            .into_iter()
+            .flatten()
+            .find(|value| !matches!(**value, Json::Null))
+    };
     let address = field("address")
         .or_else(|| field("server"))
         .and_then(Json::as_str)
         .filter(|value| !value.is_empty())
         .ok_or("ssh outbound has no server address")?;
-    let port = field("port")
+    let port = match field("port")
         .or_else(|| field("server_port"))
-        .and_then(Json::as_port)
-        .unwrap_or(22);
+        .filter(|value| !matches!(**value, Json::Null))
+    {
+        None => 22,
+        Some(value) => value
+            .as_port()
+            .map(|port| if port == 0 { 22 } else { port })
+            .ok_or("ssh outbound `port` is not a port")?,
+    };
     let user = field("user")
         .and_then(Json::as_str)
         .filter(|value| !value.is_empty())
@@ -1012,9 +1047,9 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
         .map(|value| value.as_bytes().to_vec());
     let mut key_texts = strings("private_key", field("private_key"), false)?;
     let key_path = match field("private_key_path") {
+        Some(Json::Null) | None => None,
         Some(Json::Str(text)) => Some(text.as_str()),
         Some(_) => return Err("ssh outbound private_key_path is not a string".to_owned()),
-        None => None,
     };
     if key_texts.is_empty()
         && let Some(path) = key_path.filter(|value| !value.is_empty())
@@ -1078,7 +1113,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
 
 fn strings(name: &str, value: Option<&Json>, split: bool) -> Result<Vec<String>, String> {
     match value {
-        None => Ok(Vec::new()),
+        None | Some(Json::Null) => Ok(Vec::new()),
         Some(Json::Str(text)) => {
             if split {
                 Ok(text
@@ -1096,6 +1131,9 @@ fn strings(name: &str, value: Option<&Json>, split: bool) -> Result<Vec<String>,
         Some(Json::Arr(items)) => {
             let mut out = Vec::new();
             for item in items {
+                if matches!(item, Json::Null) {
+                    continue;
+                }
                 let text = item
                     .as_str()
                     .ok_or_else(|| format!("ssh outbound {name} holds a non-string"))?;
@@ -1152,6 +1190,18 @@ mod tests {
         assert_eq!(out.config.user, "bob");
         assert!(
             matches!(out.config.methods[0], AuthMethod::Password(ref pw) if pw.as_slice() == b"pw")
+        );
+    }
+
+    #[test]
+    fn a_zero_port_takes_twenty_two_and_a_bad_port_is_refused() {
+        let out = parse(r#"{"outbounds":[{"type":"ssh","server":"host","port":0}]}"#)
+            .expect("config")
+            .expect("ssh");
+        assert_eq!(out.config.port, 22);
+        assert_eq!(
+            parse(r#"{"outbounds":[{"type":"ssh","server":"host","port":70000}]}"#).unwrap_err(),
+            "ssh outbound `port` is not a port"
         );
     }
 

@@ -695,7 +695,13 @@ fn ssh_outbound(share: &Share) -> Result<Value, String> {
         settings["private_key_passphrase"] = Value::String(passphrase.to_owned());
     }
     if let Some(host_key) = get(share, "host_key") {
-        settings["host_key"] = json!([host_key]);
+        settings["host_key"] = json!(
+            host_key
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        );
     }
     if let Some(algorithms) = get(share, "host_key_algorithms") {
         settings["host_key_algorithms"] = json!(
@@ -1035,6 +1041,14 @@ mod ssh_tests {
         assert_eq!(value["settings"]["client_version"], "SSH-2.0-Test");
         assert_eq!(value["settings"]["host_key"][0], "ssh-ed25519 AAAA");
         assert_eq!(value["settings"]["host_key_algorithms"][1], "rsa-sha2-256");
+    }
+
+    #[test]
+    fn an_ssh_link_splits_a_host_key_list() {
+        let value = outbound("ssh://root@example.com?host_key=ssh-ed25519%20AAAA,ssh-rsa%20BBBB")
+            .expect("parses");
+        assert_eq!(value["settings"]["host_key"][0], "ssh-ed25519 AAAA");
+        assert_eq!(value["settings"]["host_key"][1], "ssh-rsa BBBB");
     }
 
     #[test]

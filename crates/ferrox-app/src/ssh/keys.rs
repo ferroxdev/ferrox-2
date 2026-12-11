@@ -321,14 +321,14 @@ pub(super) fn authorized_keys(text: &str) -> Result<Vec<Vec<u8>>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut fields = line.split_ascii_whitespace();
+        let fields = authorized_key_fields(line);
         let mut encoded = None;
-        for token in fields.by_ref() {
-            if token.starts_with("ssh-") || token.starts_with("ecdsa-") || token.starts_with("sk-")
-            {
+        for (at, token) in fields.iter().enumerate() {
+            if is_key_type(token) {
                 encoded = Some(
                     fields
-                        .next()
+                        .get(at + 1)
+                        .copied()
                         .ok_or_else(|| format!("host key line names {token} with no key"))?,
                 );
                 break;
@@ -344,6 +344,37 @@ pub(super) fn authorized_keys(text: &str) -> Result<Vec<Vec<u8>>, String> {
         return Err("host_key carries no key".to_owned());
     }
     Ok(keys)
+}
+
+/// Split an `authorized_keys` line on whitespace outside double quotes, so a quoted option keeps its spaces.
+fn authorized_key_fields(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => index += 1,
+            b' ' | b'\t' if !quoted => {
+                if start < index {
+                    fields.push(&line[start..index]);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if start < line.len() {
+        fields.push(&line[start..]);
+    }
+    fields
+}
+
+fn is_key_type(token: &str) -> bool {
+    token.starts_with("ssh-") || token.starts_with("ecdsa-") || token.starts_with("sk-")
 }
 
 /// Check one server host key and its signature over the exchange hash.
@@ -519,6 +550,14 @@ mod tests {
         assert_eq!(authorized_keys(&text), Ok(vec![blob]));
         assert!(authorized_keys("ssh-ed25519\n").is_err());
         assert!(authorized_keys(&format!("{encoded}\n")).is_err());
+    }
+
+    #[test]
+    fn a_quoted_option_keeps_its_spaces_and_its_key_type_word() {
+        let (_, blob) = ed25519();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let text = format!("command=\"echo ssh-ed25519\",no-pty ssh-ed25519 {encoded} comment\n");
+        assert_eq!(authorized_keys(&text), Ok(vec![blob]));
     }
 
     #[test]
