@@ -2063,9 +2063,10 @@ impl Connection {
             Connection::Tcp(stream) => stream.peek(buf),
             Connection::Masked(masked) => masked.peek(buf),
             Connection::Metered(metered) => metered.inner.peek(buf),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.peek(buf),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.peek(buf)
+            }
+            Connection::Codec { codec, .. } => codec.peek(buf),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => unix_peek(stream, buf),
         }

@@ -503,6 +503,15 @@ impl CodecStream {
         }
         Some(reader.pump_to(&mut to))
     }
+
+    /// Report the decoded bytes a following read would return, so an inbound sniffing its first
+    /// byte sees the plaintext rather than the tunnel's framing.
+    pub(crate) fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(buf)
+    }
 }
 
 struct Reader {
@@ -606,6 +615,64 @@ impl Read for Reader {
 }
 
 impl Reader {
+    /// Decode and verify a v3 record into the frame buffer without handing its bytes out, so the
+    /// caller may peek again or read them; v1 and v2 peek the raw stream, as before.
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.version != Version::V3 {
+            return self.io.inner.peek(buf);
+        }
+        while self.at >= self.pending_end {
+            if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
+                send_alert(&mut self.io);
+                return Err(error);
+            }
+            self.at = 0;
+            self.pending_end = 0;
+            let frame = &self.frame;
+            match frame[0] {
+                21 => return Err(io::Error::other("shadowtls v3: remote alert")),
+                23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
+                    if let Some(ignore) = self.ignore.as_mut() {
+                        ignore.update(&frame[9..]);
+                        if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9]) {
+                            continue;
+                        }
+                        self.ignore = None;
+                    }
+                    let Some(hash) = self.read.as_mut() else {
+                        send_alert(&mut self.io);
+                        return Err(io::Error::other("shadowtls v3: no record key"));
+                    };
+                    hash.update(&frame[9..]);
+                    let sum = tag(hash);
+                    if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
+                        send_alert(&mut self.io);
+                        return Err(io::Error::other("shadowtls v3: application HMAC mismatch"));
+                    }
+                    hash.update(&sum[..TAG]);
+                    if frame.len() == 9 {
+                        continue;
+                    }
+                    self.at = 9;
+                    self.pending_end = frame.len();
+                }
+                _ => {
+                    send_alert(&mut self.io);
+                    return Err(io::Error::other(format!(
+                        "shadowtls v3: unexpected record type {}",
+                        frame[0]
+                    )));
+                }
+            }
+        }
+        let take = buf.len().min(self.pending_end - self.at);
+        buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
+        Ok(take)
+    }
+
     /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
     /// a second buffer; v1 and v2 keep the generic pump.
     fn pump_to(&mut self, to: &mut impl Write) -> usize {
@@ -1597,6 +1664,7 @@ pub(crate) fn serve_inbound(
     path: &str,
     route: Option<&Arc<proxy::RouteShared>>,
     stop: Option<&Arc<proxy::Stop>>,
+    detours: Arc<proxy::Detours>,
 ) -> bool {
     let config = match server_config(inbound, root, path) {
         Ok(config) => config,
@@ -1639,11 +1707,14 @@ pub(crate) fn serve_inbound(
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let active = Arc::clone(&active);
+            let detours = Arc::clone(&detours);
             let spawned = std::thread::Builder::new()
                 .name("ferrox-shadowtls-in".to_owned())
                 .spawn(move || {
                     let _guard = ActiveGuard(active);
-                    if let Err(error) = handle_client(&client, &config, &halted, route.as_ref()) {
+                    if let Err(error) =
+                        handle_client(&client, &config, &halted, route.as_ref(), &detours)
+                    {
                         eprintln!("shadowtls inbound: {error}");
                     }
                 });
@@ -1825,6 +1896,7 @@ fn handle_client(
     config: &ServerConfig,
     halted: &Arc<AtomicBool>,
     route: Option<&Arc<proxy::RouteShared>>,
+    detours: &Arc<proxy::Detours>,
 ) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(crate::budgets::handshake()));
     let first = read_frame(&mut client.try_clone()?)?;
@@ -1848,7 +1920,14 @@ fn handle_client(
         return match version {
             Version::V1 => {
                 relay_v1(client, &upstream, halted)?;
-                serve_inner(client, &upstream, config, None, &Authorized::default())
+                serve_inner(
+                    client,
+                    &upstream,
+                    config,
+                    None,
+                    &Authorized::default(),
+                    detours,
+                )
             }
             Version::V2 => match relay_v2(client, &upstream, halted, &config.password)? {
                 Some(done) => serve_inner(
@@ -1857,6 +1936,7 @@ fn handle_client(
                     config,
                     Some(done),
                     &Authorized::default(),
+                    detours,
                 ),
                 None => Ok(()),
             },
@@ -1910,7 +1990,7 @@ fn handle_client(
         return Ok(());
     }
     let (done, authorized) = relay_v3(client, &upstream, halted, &user.password, random)?;
-    serve_inner(client, &upstream, config, Some(done), &authorized)
+    serve_inner(client, &upstream, config, Some(done), &authorized, detours)
 }
 
 fn copy_until_ccs(
@@ -2333,6 +2413,7 @@ fn serve_inner(
     config: &ServerConfig,
     leftover: Option<Vec<u8>>,
     authorized: &Authorized,
+    detours: &Arc<proxy::Detours>,
 ) -> io::Result<()> {
     let Some((host, port)) = config.detour_target.as_ref() else {
         eprintln!(
@@ -2349,22 +2430,15 @@ fn serve_inner(
     } else {
         format!("{host}:{port}")
     })?;
-    let detour = match target {
-        crate::conn::Target::Ip(addr) => crate::conn::dial_tcp(&addr, crate::budgets::dial())?,
-        #[cfg(any(unix, windows))]
-        crate::conn::Target::Unix(_) => {
-            let _ = client.shutdown(std::net::Shutdown::Both);
-            let _ = upstream.shutdown(std::net::Shutdown::Both);
-            return Ok(());
-        }
-    };
     let version = config.version;
+    let first = leftover.unwrap_or_default();
     if version == Version::V1 {
-        if let Some(first) = leftover.as_deref()
-            && !first.is_empty()
-        {
+        let Some(detour) = dial_detour(&target, client, upstream)? else {
+            return Ok(());
+        };
+        if !first.is_empty() {
             let mut sink = detour.try_clone()?;
-            sink.write_all(first)?;
+            sink.write_all(&first)?;
         }
         let _ = upstream.shutdown(std::net::Shutdown::Both);
         crate::proxy::relay_handoff(client, &detour);
@@ -2375,18 +2449,6 @@ fn serve_inner(
         .clone()
         .unwrap_or_else(|| config.password.clone());
     let random = authorized.server_random;
-    let duplicated = (
-        detour.try_clone(),
-        detour.try_clone(),
-        client.try_clone(),
-        client.try_clone(),
-    );
-    let (Ok(detour_read), Ok(detour_write), Ok(client_read), Ok(client_write)) = duplicated else {
-        eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
-        let _ = client.shutdown(std::net::Shutdown::Both);
-        let _ = detour.shutdown(std::net::Shutdown::Both);
-        return Ok(());
-    };
     let (read_hash, write_hash, ignore) = if version == Version::V3 {
         let keys = PostKeys {
             read: authorized.read.clone().unwrap_or_else(|| {
@@ -2407,8 +2469,62 @@ fn serve_inner(
     } else {
         (None, None, None)
     };
-    let first = leftover.unwrap_or_default();
     let _ = upstream.shutdown(std::net::Shutdown::Both);
+    if version == Version::V3
+        && let Some(tag) = config.detour.as_deref()
+        && detours.has(tag)
+    {
+        let inner = client.try_clone()?;
+        let client_read = client.try_clone()?;
+        let client_write = client.try_clone()?;
+        let pending = first.len();
+        let reader = Reader {
+            io: Prefixed {
+                inner: client_read,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version,
+            read: read_hash,
+            ignore,
+            frame: first,
+            at: 0,
+            pending_end: pending,
+            remaining: 0,
+        };
+        let writer = Writer {
+            io: client_write,
+            version,
+            write: write_hash,
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        let codec = Arc::new(CodecStream {
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+        });
+        let stream = Connection::Codec {
+            inner: Box::new(inner),
+            codec,
+        };
+        detours.serve(tag, stream);
+        return Ok(());
+    }
+    let Some(detour) = dial_detour(&target, client, upstream)? else {
+        return Ok(());
+    };
+    let duplicated = (
+        detour.try_clone(),
+        detour.try_clone(),
+        client.try_clone(),
+        client.try_clone(),
+    );
+    let (Ok(detour_read), Ok(detour_write), Ok(client_read), Ok(client_write)) = duplicated else {
+        eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = detour.shutdown(std::net::Shutdown::Both);
+        return Ok(());
+    };
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
@@ -2454,6 +2570,24 @@ fn serve_inner(
         let _ = detour.shutdown(std::net::Shutdown::Both);
     }
     Ok(())
+}
+
+fn dial_detour(
+    target: &crate::conn::Target,
+    client: &Connection,
+    upstream: &Connection,
+) -> io::Result<Option<Connection>> {
+    match target {
+        crate::conn::Target::Ip(addr) => {
+            crate::conn::dial_tcp(addr, crate::budgets::dial()).map(Some)
+        }
+        #[cfg(any(unix, windows))]
+        crate::conn::Target::Unix(_) => {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
