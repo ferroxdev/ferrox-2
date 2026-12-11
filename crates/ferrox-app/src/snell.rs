@@ -1141,12 +1141,15 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
 
 fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
     let limit = padding.len().min(cipher.len());
-    let mut at = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if limit >= 32 && std::is_x86_feature_detected!("avx2") {
+    let at = if limit >= 32 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature was detected, and both slices hold at least `limit` bytes.
-        at = unsafe { swap_interleave_avx2(padding, cipher, limit) };
-    }
+        unsafe { swap_interleave_avx2(padding, cipher, limit) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let at = 0usize;
     swap_interleave_swar(&mut padding[at..limit], &mut cipher[at..limit]);
 }
 

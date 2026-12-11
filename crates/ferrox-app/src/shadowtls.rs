@@ -146,11 +146,14 @@ unsafe fn xor_avx2(data: &mut [u8], mask: &[u8; 32]) -> usize {
 }
 
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
-    let mut at = 0;
     #[cfg(target_arch = "x86_64")]
-    if data.len() >= 32 && is_x86_feature_detected!("avx2") {
-        at = unsafe { xor_avx2(data, mask) };
-    }
+    let at = if data.len() >= 32 && is_x86_feature_detected!("avx2") {
+        unsafe { xor_avx2(data, mask) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let at = 0;
     let mut chunks = data[at..].chunks_exact_mut(mask.len());
     for chunk in &mut chunks {
         for (byte, key) in chunk.iter_mut().zip(mask) {
