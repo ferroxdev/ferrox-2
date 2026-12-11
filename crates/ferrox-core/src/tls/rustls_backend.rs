@@ -214,7 +214,7 @@ impl rustls::client::danger::ServerCertVerifier for CertPinned {
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         for intermediate in intermediates {
-            if !self.holds(intermediate) {
+            if !self.holds(intermediate) || !cert_is_ca(intermediate) {
                 continue;
             }
             // The pinned certificate acts as the only root, exactly as the reference's pinned-CA path does; the chain and the name still check, and a certificate that cannot anchor is refused rather than retried.
@@ -274,6 +274,18 @@ impl rustls::client::danger::ServerCertVerifier for CertPinned {
 }
 
 /// The leaf as the only trust anchor, so a pinned edge still gets the name and validity checks a chain this device cannot build would otherwise skip.
+/// Whether a certificate carries `basicConstraints` with cA true. A pinned intermediate may anchor a chain only then (the reference's `IsCA` requirement); webpki's `add` performs no CA check of its own, so a pinned end-entity cert would otherwise silently become a trust anchor for anything its key signs.
+fn cert_is_ca(cert: &rustls::pki_types::CertificateDer<'_>) -> bool {
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert.as_ref()) else {
+        return false;
+    };
+    parsed
+        .basic_constraints()
+        .ok()
+        .flatten()
+        .is_some_and(|basic| basic.value.ca)
+}
+
 fn anchored(
     leaf: &rustls::pki_types::CertificateDer<'_>,
 ) -> Result<Arc<rustls::client::WebPkiServerVerifier>, rustls::Error> {
@@ -314,6 +326,22 @@ pub fn verify_cert_pinned(
         rustls::pki_types::UnixTime::now(),
     )
     .is_ok()
+}
+
+/// Whether a leaf certificate answers any of `names` (the `verifyPeerCertByName` contract for lanes whose library exposes no verifier hook): exact case-insensitive match, or a one-label wildcard pattern (`*.suffix` covers exactly one label). Trailing dots are insignificant.
+#[must_use]
+pub fn cert_matches_names(leaf: &[u8], names: &[String]) -> bool {
+    let presented = certificate_names(leaf, false);
+    names.iter().any(|pattern| {
+        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+        presented.iter().any(|name| {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == pattern
+                || (pattern.starts_with("*.")
+                    && name.ends_with(&pattern[1..])
+                    && name.matches('.').count() == pattern.matches('.').count())
+        })
+    })
 }
 
 /// The key is the identity: a WARP edge is named by its public key alone, so a
@@ -402,7 +430,7 @@ impl rustls::client::danger::ServerCertVerifier for EitherPinned {
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         for intermediate in intermediates {
-            if !certificate_pinned(&self.cert_pins, intermediate) {
+            if !certificate_pinned(&self.cert_pins, intermediate) || !cert_is_ca(intermediate) {
                 continue;
             }
             let anchor = anchored(intermediate)?;
@@ -741,8 +769,8 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
                 names,
             })
         })
-    } else if !cfg.insecure && !names.is_empty() {
-        // A named chain is the whole contract the way a pin is, so `insecure` outranks it.
+    } else if !names.is_empty() {
+        // A named chain is the whole contract the way a pin is: `insecure` skips trust, never the name contract the operator wrote.
         let plain = build_chain(&roots, &provider)?;
         let _ = chain.set(Ok(Arc::clone(&plain)));
         Some(Arc::new(Named {
@@ -4931,7 +4959,56 @@ mod tests {
         );
     }
 
-    /// A material built for an insecure config has no verifier, so a later secure caller naming the same anchors and names must not reuse it: the key carries the mode that decided whether the verifier exists.
+    /// A pinned intermediate anchors a chain only when it is a CA: a pinned end-entity certificate (CA:FALSE) whose key an attacker holds must not become a trust anchor for leaves it signs.
+    #[test]
+    fn a_pinned_non_ca_intermediate_does_not_anchor() {
+        use rustls::client::danger::ServerCertVerifier as _;
+
+        let mint = |ca: bool| {
+            let x_key = rcgen::KeyPair::generate().expect("key");
+            let mut x_params =
+                rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+            if ca {
+                x_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            }
+            let x_cert = x_params.self_signed(&x_key).expect("x cert");
+            let issuer =
+                rcgen::Issuer::from_ca_cert_pem(x_cert.pem().as_bytes(), x_key.clone())
+                    .expect("issuer");
+            let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+            let leaf_params =
+                rcgen::CertificateParams::new(vec!["tls.test".to_owned()]).expect("params");
+            let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf");
+            (x_cert.der().to_vec(), leaf.der().to_vec())
+        };
+        let name = rustls::pki_types::ServerName::try_from("tls.test".to_owned()).expect("name");
+        let mut check = |ca: bool| {
+            let (x_der, leaf_der) = mint(ca);
+            let pin: [u8; 32] = sha2::Sha256::digest(&x_der).into();
+            let verifier = CertPinned {
+                cert_pins: Arc::from(vec![pin]),
+                names: Arc::from(["tls.test".to_owned()]),
+            };
+            let leaf = rustls::pki_types::CertificateDer::from(leaf_der.as_slice());
+            let x = rustls::pki_types::CertificateDer::from(x_der.as_slice());
+            verifier
+                .verify_server_cert(
+                    &leaf,
+                    &[x],
+                    &name,
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .is_ok()
+        };
+        assert!(
+            !check(false),
+            "a pinned non-CA intermediate must not anchor the chain"
+        );
+        assert!(check(true), "a pinned CA intermediate still anchors");
+    }
+
+    /// A material built for an insecure config names its verifier too: `verifyPeerCertByName` is a contract like a pin, so `insecure` skips trust but never the name check. The cache key still separates the modes.
     #[test]
     fn an_insecure_material_does_not_stand_in_for_a_named_secure_one() {
         let mut insecure = client("connection.test", &[b"test-only"]);
@@ -4943,8 +5020,8 @@ mod tests {
         let unchecked = material(&insecure).expect("builds");
         let checked = material(&secure).expect("builds");
         assert!(
-            unchecked.verifier.is_none(),
-            "an insecure config checks no name"
+            unchecked.verifier.is_some(),
+            "an insecure config still carries its configured names"
         );
         assert!(
             checked.verifier.is_some(),

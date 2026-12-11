@@ -773,7 +773,7 @@ end"#,
 }
 
 fn fold_literal_rule(rule: &str) -> String {
-    for prefix in ["domain:", "full:", "keyword:", "dotless:"] {
+    for prefix in ["domain:", "full:", "keyword:"] {
         if let Some(rest) = rule.strip_prefix(prefix) {
             return format!("{prefix}{}", ScriptRouter::simple_lowercase(rest));
         }
@@ -1834,6 +1834,9 @@ assert(matches[1] == 1)
 local folded = geodata.BuildDomainMatcher("domain:ABC.test")
 assert(#folded:Match("ABC.test") == 0)
 assert(#folded:Match("abc.test") == 1)
+local dotless = geodata.BuildDomainMatcher("dotless:Foo")
+assert(dotless:MatchAny("foo") == false)
+assert(dotless:MatchAny("xFoo") == true)
 "#,
         )
         .exec()

@@ -368,7 +368,10 @@ fn spawn_legacy(
         .generation
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         + 1;
-    std::thread::spawn(move || {
+    // A refused spawn must not abort the process: probing simply does not start this cycle (the next probe call retries).
+    if std::thread::Builder::new()
+        .name("ferrox-observatory".to_owned())
+        .spawn(move || {
         let mut statuses: Vec<Observed> = Vec::new();
         loop {
             if observatory
@@ -391,10 +394,15 @@ fn spawn_legacy(
                     let url = config.url.clone();
                     let tag = tag.clone();
                     let outbound = outbound.clone();
-                    workers.push(std::thread::spawn(move || {
-                        let result = probe(&outbound, &url, "GET", Duration::from_secs(5), false);
-                        update_legacy(&statuses, &observatory, &tag, &result);
-                    }));
+                    if let Ok(worker) = std::thread::Builder::new()
+                        .name("ferrox-probe".to_owned())
+                        .spawn(move || {
+                            let result = probe(&outbound, &url, "GET", Duration::from_secs(5), false);
+                            update_legacy(&statuses, &observatory, &tag, &result);
+                        })
+                    {
+                        workers.push(worker);
+                    }
                 }
                 for worker in workers {
                     let _ = worker.join();
@@ -419,7 +427,11 @@ fn spawn_legacy(
                 std::thread::sleep(config.interval);
             }
         }
-    });
+        })
+        .is_err()
+    {
+        eprintln!("observatory: probe thread spawn refused");
+    }
 }
 
 fn update_legacy(

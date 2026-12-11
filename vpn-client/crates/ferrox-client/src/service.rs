@@ -130,6 +130,7 @@ struct Service {
     last_auto_update: Instant,
     latency_results: Option<Receiver<LatencyResult>>,
     subscription_results: Option<Receiver<SubscriptionResult>>,
+    subscription_sender: Option<Sender<SubscriptionResult>>,
     stats_detail: bool,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
@@ -164,6 +165,7 @@ impl Service {
             last_auto_update: Instant::now(),
             latency_results: None,
             subscription_results: None,
+            subscription_sender: None,
             stats_detail: false,
             reconnect_at: None,
             reconnect_delay: Duration::from_secs(1),
@@ -366,6 +368,7 @@ impl Service {
         }
         if done {
             self.subscription_results = None;
+            self.subscription_sender = None;
         }
         for (id, result) in ready {
             self.apply_subscription_result(id, result);
@@ -1007,8 +1010,16 @@ impl Service {
             ToastLevel::Info,
             format!("updating `{}`", subscription.name),
         );
-        let (tx, rx): (Sender<SubscriptionResult>, _) = mpsc::channel();
-        self.subscription_results = Some(rx);
+        // One shared results channel for every in-flight fetch: replacing the receiver per call would disconnect earlier fetches and silently discard their results (every auto-update cycle kept only the last subscription's result).
+        let tx = match &self.subscription_sender {
+            Some(tx) => tx.clone(),
+            None => {
+                let (tx, rx): (Sender<SubscriptionResult>, _) = mpsc::channel();
+                self.subscription_results = Some(rx);
+                self.subscription_sender = Some(tx.clone());
+                tx
+            }
+        };
         thread::Builder::new()
             .name("ferrox-subscription".to_owned())
             .spawn(move || {

@@ -1350,9 +1350,10 @@ fn sing_box_tls(
         .unwrap_or(address)
         .to_owned();
     let cert_pins = pins(options.get("certificate_sha256"), "certificate_sha256")?;
-    let spki_pins = ferrox_core::foxy::pin::Pins::parse_checked(listable_strings(
+    let spki_pins = ferrox_core::foxy::pin::Pins::parse_checked(strict_pin_strings(
         options.get("certificate_public_key_sha256"),
-    ))
+        "certificate_public_key_sha256",
+    )?)
     .ok_or("shadowtls certificate_public_key_sha256 is not base64 over 32 bytes")?;
     let pinned = !cert_pins.is_empty() || !spki_pins.is_empty();
     let names_roots = !listable_strings(options.get("certificate")).is_empty()
@@ -1575,9 +1576,28 @@ fn listable_strings(value: Option<&Json>) -> Vec<String> {
     }
 }
 
+/// Pin strings as the reference carries them: one string, or an array of strings. Any other shape (a number where a digest belongs) refuses instead of reading as an empty pin list and widening trust to system roots.
+fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Json::Str(text)) if !text.is_empty() => Ok(vec![text.clone()]),
+        Some(Json::Str(_)) => Ok(Vec::new()),
+        Some(Json::Arr(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("shadowtls {field} entries must be strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("shadowtls {field} is not a string or array of strings")),
+    }
+}
+
 fn pins(value: Option<&Json>, field: &str) -> Result<Vec<[u8; 32]>, String> {
     let mut pins = Vec::new();
-    for text in listable_strings(value) {
+    for text in strict_pin_strings(value, field)? {
         let bytes = ferrox_core::b64::decode(text.as_bytes())
             .ok_or_else(|| format!("shadowtls {field} `{text}` is not base64"))?;
         let pin = <[u8; 32]>::try_from(bytes.as_slice())

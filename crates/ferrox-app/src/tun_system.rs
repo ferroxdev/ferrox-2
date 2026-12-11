@@ -755,7 +755,10 @@ fn accept_loop(
                 let out = out.clone();
                 let nat = std::sync::Arc::clone(&nat);
                 let port = peer.port();
-                flows.push(thread::spawn(move || {
+                // A refused spawn drops only this flow (its stream closes with the closure), never the accept loop or the process.
+                if let Ok(handle) = thread::Builder::new()
+                    .name("ferrox-tun-flow".to_owned())
+                    .spawn(move || {
                     let conn = crate::conn::Connection::Tcp(stream);
                     let destination = crate::proxy::Destination::Address(destination);
                     let dial = match &destination {
@@ -785,7 +788,10 @@ fn accept_loop(
                     if let Ok(mut nat) = nat.lock() {
                         nat.closed(port, generation);
                     }
-                }));
+                    })
+                {
+                    flows.push(handle);
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));

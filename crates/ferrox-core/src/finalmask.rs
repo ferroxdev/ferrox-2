@@ -217,6 +217,8 @@ impl Fragment {
         if lengths.is_empty()
             || delays.is_empty()
             || lengths.iter().any(|width| width.low < 0)
+            || delays.iter().any(|delay| delay.low < 0)
+            || max_split.low < 0
             || lengths.last()?.low <= 0
         {
             return None;

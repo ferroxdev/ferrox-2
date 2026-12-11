@@ -7590,6 +7590,8 @@ pub(crate) struct HysteriaOut {
     host: String,
     config: ferrox_core::hysteria::Config,
     roots: Option<ferrox_core::tls::Anchors>,
+    ech: Option<Arc<[u8]>>,
+    verify_names: Arc<[String]>,
 }
 
 impl HysteriaOut {
@@ -7600,6 +7602,10 @@ impl HysteriaOut {
             port: self.port,
             config: self.config.clone(),
             roots: self.roots.clone(),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
+            ech: self.ech.clone(),
+            verify_names: self.verify_names.clone(),
         }
     }
 }
@@ -7731,6 +7737,7 @@ pub(crate) struct ShadowsocksOut {
     tls: Option<Arc<ferrox_core::tls::TlsConfig>>,
     reality: Option<Arc<ferrox_core::tls::RealityClientConfig>>,
     hysteria_roots: Option<ferrox_core::tls::Anchors>,
+    quic_ech: Option<Arc<[u8]>>,
 }
 
 impl VmessOut {
@@ -19907,6 +19914,8 @@ fn hysteria_dial_session(vless: &VlessOut) -> Option<crate::hysteria::Dial> {
         port: vless.port,
         config: config.clone(),
         roots: vless.hysteria_roots.clone(),
+        ech: vless.quic_ech.clone(),
+        verify_names: std::sync::Arc::default(),
     })
 }
 
@@ -20382,6 +20391,8 @@ fn vmess_hysteria_dial(vmess: &VmessOut) -> Option<crate::hysteria::Dial> {
         port: vmess.port,
         config: config.clone(),
         roots: vmess.hysteria_roots.clone(),
+        ech: vmess.quic_ech.clone(),
+        verify_names: std::sync::Arc::default(),
     })
 }
 
@@ -20570,6 +20581,8 @@ fn ss_hysteria_dial(ss: &ShadowsocksOut) -> Option<crate::hysteria::Dial> {
         port: ss.port,
         config: config.clone(),
         roots: ss.hysteria_roots.clone(),
+        ech: ss.quic_ech.clone(),
+        verify_names: std::sync::Arc::default(),
     })
 }
 
@@ -25260,6 +25273,8 @@ fn trojan_hysteria_dial(trojan: &TrojanOut) -> Option<crate::hysteria::Dial> {
         port: trojan.port,
         config: config.clone(),
         roots: trojan.hysteria_roots.clone(),
+        ech: trojan.quic_ech.clone(),
+        verify_names: std::sync::Arc::default(),
     })
 }
 
@@ -50432,6 +50447,7 @@ fn loopback_shadowsocks(
         tls: None,
         reality: None,
         hysteria_roots: None,
+        quic_ech: None,
         headers,
         heartbeat,
     }))
@@ -51462,7 +51478,20 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 };
                 (tls_ca_roots(outbound), ech, None)
             }
-            Carrier::Hysteria(_) => (None, None, tls_ca_roots(outbound)),
+            Carrier::Hysteria(_) => {
+                let ech = if quic_tls {
+                    match crate::config::quic_ech_config(outbound, &address) {
+                        Ok(ech) => ech,
+                        Err(why) => {
+                            eprintln!("trojan: {why}; the quic dial will fail");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                (None, ech, tls_ca_roots(outbound))
+            }
             _ => (None, None, None),
         };
         return Some(TrojanOut {
@@ -51639,12 +51668,27 @@ fn find_hysteria_outbound(root: &Json) -> Option<HysteriaOut> {
                 continue;
             }
         };
+        // ECH and verify-names ride the same TLS settings the generic QUIC carrier honours: a config naming them must not silently lose them on this lane.
+        let (ech, verify_names) = match crate::config::quic_ech_config(outbound, &address) {
+            Ok(ech) => {
+                let names = crate::config::outbound_tls(outbound, &address)
+                    .map(|tls| tls.verify_names.clone())
+                    .unwrap_or_default();
+                (ech, names)
+            }
+            Err(why) => {
+                eprintln!("hysteria outbound: {why}; it is not used");
+                continue;
+            }
+        };
         return Some(HysteriaOut {
             address,
             port,
             host,
             config,
             roots,
+            ech,
+            verify_names,
         });
     }
     None
@@ -51692,11 +51736,12 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
                 mux: Mux::default(),
                 pool: Pools::default(),
                 tls: None,
-                reality: None,
-                hysteria_roots: None,
-                headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
-                heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
-            });
+            reality: None,
+            hysteria_roots,
+            quic_ech,
+            headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
+            heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
+        });
         }
         if stream_security(outbound) == "reality" {
             let (carrier, host) = outbound_carrier(outbound, &address);
@@ -51729,6 +51774,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
                 tls: None,
                 reality: Some(reality),
                 hysteria_roots: None,
+                quic_ech: None,
                 headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
                 heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
             });
@@ -51748,6 +51794,17 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
         let hysteria_roots = match &carrier {
             Carrier::Hysteria(_) => tls_ca_roots(outbound),
             _ => None,
+        };
+        let quic_ech = if hysteria_tls {
+            match crate::config::quic_ech_config(outbound, &address) {
+                Ok(ech) => ech,
+                Err(why) => {
+                    eprintln!("shadowsocks: {why}; outbound refused");
+                    continue;
+                }
+            }
+        } else {
+            None
         };
         return Some(ShadowsocksOut {
             address,
@@ -52327,7 +52384,20 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 };
                 (tls_ca_roots(outbound), ech, None)
             }
-            Carrier::Hysteria(_) => (None, None, tls_ca_roots(outbound)),
+            Carrier::Hysteria(_) => {
+                let ech = if security == "tls" {
+                    match crate::config::quic_ech_config(outbound, &address) {
+                        Ok(ech) => ech,
+                        Err(why) => {
+                            eprintln!("vless: {why}; the quic dial will fail");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                (None, ech, tls_ca_roots(outbound))
+            }
             _ => (None, None, None),
         };
         return Some(VlessOut {
@@ -52369,7 +52439,20 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             };
             (tls_ca_roots(outbound), ech, None)
         }
-        Carrier::Hysteria(_) => (None, None, tls_ca_roots(outbound)),
+            Carrier::Hysteria(_) => {
+                let ech = if quic_tls {
+                    match crate::config::quic_ech_config(outbound, &address) {
+                        Ok(ech) => ech,
+                        Err(why) => {
+                            eprintln!("vmess: {why}; the quic dial will fail");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                (None, ech, tls_ca_roots(outbound))
+            }
         _ => (None, None, None),
     };
     Some(VlessOut {
@@ -52613,7 +52696,20 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 };
                 (tls_ca_roots(outbound), ech, None)
             }
-            Carrier::Hysteria(_) => (None, None, tls_ca_roots(outbound)),
+            Carrier::Hysteria(_) => {
+                let ech = if security == "tls" {
+                    match crate::config::quic_ech_config(outbound, &address) {
+                        Ok(ech) => ech,
+                        Err(why) => {
+                            eprintln!("vless: {why}; the quic dial will fail");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                (None, ech, tls_ca_roots(outbound))
+            }
             _ => (None, None, None),
         };
         return Some(VmessOut {
@@ -68402,6 +68498,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             hysteria_roots: None,
+            quic_ech: None,
         };
         let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let dport = downstream.local_addr().expect("addr").port();
@@ -68560,6 +68657,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             hysteria_roots: None,
+            quic_ech: None,
         };
         let conn = ferrox_core::kcp::dial(
             format!("127.0.0.1:{port}").parse().expect("addr"),
@@ -68667,6 +68765,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 hysteria_roots: None,
+                quic_ech: None,
             };
             let listener: SocketAddr = address.parse().expect("addr");
             let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -70744,6 +70843,7 @@ mod tests {
             tls: Some(Arc::new(tls)),
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
         })
     }
 
@@ -72268,6 +72368,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         });
@@ -74761,6 +74862,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         }
@@ -75032,6 +75134,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         };
@@ -75096,6 +75199,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         };
@@ -75171,6 +75275,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         };
@@ -75244,6 +75349,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         };
@@ -75330,6 +75436,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         };
@@ -75582,6 +75689,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         });
@@ -75672,6 +75780,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         });
@@ -80219,6 +80328,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         thread::spawn(move || crate::hysteria::serve_udp(&relay, &dial, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
@@ -83669,6 +83780,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         }
     }
 
@@ -84039,6 +84152,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -84233,6 +84348,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let Some(session) = crate::hysteria::connect(&dial) else {
             panic!("client connects");
@@ -85370,6 +85487,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: Some(roots.into()),
+            quic_ech: None,
         });
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut client = tunnel_stream(
@@ -85469,6 +85587,7 @@ mod tests {
             tls: None,
             reality: None,
             hysteria_roots: Some(roots.into()),
+            quic_ech: None,
         });
         xudp_association_once(out, "hysteria-ss-xudp");
     }
@@ -85660,6 +85779,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -85738,6 +85859,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let flow = crate::hysteria::open(&dial, b"", 0).expect("opens a stream");
         entered_rx
@@ -85778,6 +85901,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -85821,6 +85946,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -85903,6 +86030,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -85946,6 +86075,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -85987,6 +86118,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let server: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
         thread::spawn(move || {
@@ -86064,6 +86197,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         thread::spawn(move || crate::hysteria_v1::serve_udp(&relay, &dial, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
@@ -95116,6 +95251,7 @@ end
             tls: None,
             reality: None,
             hysteria_roots: None,
+            quic_ech: None,
             headers: Vec::new(),
             heartbeat: 0,
         }));

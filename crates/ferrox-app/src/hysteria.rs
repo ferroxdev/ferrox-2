@@ -40,6 +40,10 @@ pub(crate) struct Dial {
     pub(crate) port: u16,
     pub(crate) config: hysteria::Config,
     pub(crate) roots: Option<ferrox_core::tls::Anchors>,
+    /// The ECH config list for the QUIC ClientHello, when the outbound's TLS settings carry one; applied fail-closed at connect.
+    pub(crate) ech: Option<Arc<[u8]>>,
+    /// `verifyPeerCertByName` entries checked against the leaf after the handshake, before any auth frame.
+    pub(crate) verify_names: Arc<[String]>,
 }
 
 #[derive(Clone)]
@@ -742,6 +746,9 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     ) else {
         return None;
     };
+    if let Some(list) = dial.ech.as_deref() {
+        conn.set_ech_config_list(list).ok()?;
+    }
     let obfs = hysteria::Salamander::new(&dial.config.obfs_password);
     // A hop plan rotates the server port over a fresh socket per stay; salamander still seals each datagram, so only the destination and socket move, never a frame above. A gecko plan fragments and pads before the hop writes, so both ride one dial.
     let sock = match dial
@@ -792,6 +799,14 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
+    // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
+    if !dial.verify_names.is_empty()
+        && !conn.peer_cert().is_some_and(|cert| {
+            ferrox_core::tls::cert_matches_names(cert.as_ref(), &dial.verify_names)
+        })
+    {
+        return None;
+    }
     let keep_alive = dial
         .config
         .quic
@@ -974,6 +989,8 @@ pub(crate) struct Flow {
     stream: u64,
     pub(crate) backlog: Vec<u8>,
     pub(crate) at: usize,
+    /// Bytes at `backlog[at..]` a paced read already charged (header reads that restored their payload remainder): backlog delivery charges only the unpaid remainder, so a coalesced header+payload costs its wire bytes once, not twice.
+    backlog_paid: usize,
     /// Whether `read` may drive the socket itself: a flow on the server's routed socket must not, because `serve_loop` reads every datagram and routes it, and a second reader steals packets the router must see.
     drive: bool,
     /// The latch the session's pump bumps when this stream has data; `None` when this flow drives.
@@ -1049,6 +1066,8 @@ impl Flow {
         drive: bool,
         peer_fin: bool,
     ) -> Self {
+        // The handed-over backlog was already charged by the reads that produced it.
+        let backlog_paid = backlog.len();
         Self {
             session: Session {
                 shared,
@@ -1069,6 +1088,7 @@ impl Flow {
             stream,
             backlog,
             at: 0,
+            backlog_paid,
             drive,
             wake: None,
             reply: 0,
@@ -1192,13 +1212,22 @@ impl Flow {
         self.drain_reply()?;
         if self.at < self.backlog.len() {
             let avail = (self.backlog.len() - self.at).min(buf.len());
-            let n = self.reserve_paced(avail);
+            // Prepaid backlog bytes (charged by the header reads that restored them) deliver without new tokens; only the unpaid remainder reserves.
+            let free = self.backlog_paid.min(avail);
+            let want = avail - free;
+            let paid_take = if want == 0 {
+                0
+            } else {
+                self.reserve_paced(want)
+            };
+            let n = free + paid_take;
             if n == 0 {
                 std::thread::sleep(STREAM_POLL.min(Duration::from_millis(5)));
                 return Ok(None);
             }
             buf[..n].copy_from_slice(&self.backlog[self.at..self.at + n]);
             self.at += n;
+            self.backlog_paid -= free;
             self.meter.read(n);
             return Ok(Some(n));
         }
@@ -1376,6 +1405,7 @@ fn open_flow_with_reply(
         stream,
         backlog: Vec::new(),
         at: 0,
+        backlog_paid: 0,
         drive,
         wake,
         reply,
@@ -1390,6 +1420,8 @@ fn open_flow_with_reply(
 /// Reads a Hysteria v2 TCP request body whose `0x401` frame type is already in the backlog behind `at`, leaving every byte where it arrived.
 pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String> {
     let prefix = flow.at;
+    let paid_at_take = flow.backlog_paid;
+    let mut appended_paid = 0usize;
     let mut head = std::mem::take(&mut flow.backlog);
     let mut room = Unfilled::<4096>::new();
     loop {
@@ -1398,6 +1430,10 @@ pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String>
                 let address = address.to_owned();
                 flow.backlog = head;
                 flow.at = prefix + used;
+                // The restored remainder's prepaid bytes: what the header reads charged for the payload now sitting behind `at`, minus what the request itself consumed.
+                flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
+                flow.backlog_paid =
+                    flow.backlog_paid.min(flow.backlog.len() - flow.at);
                 return Some(address);
             }
             Err(hysteria::RequestError::Invalid) => return None,
@@ -1413,6 +1449,7 @@ pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String>
                 if n == 0 {
                     return None;
                 }
+                appended_paid += n;
                 head.extend_from_slice(&room.as_mut()[..n]);
             }
         }
@@ -1421,6 +1458,8 @@ pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String>
 
 /// Reads the standalone server's answer before its payload, leaving any bytes after the status, message and padding in the backlog for the relay.
 pub(crate) fn read_tcp_response(flow: &mut Flow, deadline: Instant) -> Option<(bool, String)> {
+    let paid_at_take = flow.backlog_paid;
+    let mut appended_paid = 0usize;
     let mut head = std::mem::take(&mut flow.backlog);
     let mut room = Unfilled::<4096>::new();
     loop {
@@ -1429,6 +1468,9 @@ pub(crate) fn read_tcp_response(flow: &mut Flow, deadline: Instant) -> Option<(b
                 let message = message.to_owned();
                 flow.backlog = head;
                 flow.at = used;
+                flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
+                flow.backlog_paid =
+                    flow.backlog_paid.min(flow.backlog.len() - flow.at);
                 return Some((ok, message));
             }
             Err(hysteria::RequestError::Invalid) => return None,
@@ -1444,6 +1486,7 @@ pub(crate) fn read_tcp_response(flow: &mut Flow, deadline: Instant) -> Option<(b
                 if n == 0 {
                     return None;
                 }
+                appended_paid += n;
                 head.extend_from_slice(&room.as_mut()[..n]);
             }
         }
@@ -6203,6 +6246,44 @@ mod tests {
             "the payload stayed where it arrived"
         );
         assert_eq!(&flow.backlog[flow.at..], payload);
+    }
+
+    /// A response header and its payload arriving coalesced are charged once: the header reads that restored the payload prepaid it, so backlog delivery must not charge it again.
+    #[test]
+    fn a_coalesced_header_and_payload_are_charged_once() {
+        let session = idle_session();
+        let pacer = Arc::new(Mutex::new(Pacer::new(1_000_000)));
+        pacer.lock().expect("bucket").tokens = 1_000.0;
+        let mut head = Vec::new();
+        hysteria::encode_tcp_response(true, "", &[], &mut head);
+        let header_len = head.len();
+        head.extend_from_slice(b"hello-payload");
+        let mut flow = Flow::from_parts(
+            Arc::clone(&session.shared),
+            Arc::clone(&session.sock),
+            session.local,
+            FIRST_FLOW_STREAM,
+            head,
+            true,
+            false,
+        );
+        flow.pacer = Some(Arc::clone(&pacer));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (ok, _message) = read_tcp_response(&mut flow, deadline).expect("response parses");
+        assert!(ok);
+        assert_eq!(flow.at, header_len);
+        let mut buf = [0u8; 64];
+        let n = flow
+            .read_step(&mut buf)
+            .expect("reads")
+            .expect("payload lands");
+        assert_eq!(&buf[..n], b"hello-payload");
+        let tokens = pacer.lock().expect("bucket").tokens;
+        assert!(
+            tokens >= 990.0,
+            "the prepaid payload delivered without a second charge (tokens {tokens})"
+        );
+        assert_eq!(flow.backlog_paid, 0, "the prepaid credit is spent");
     }
 
     /// A stream is served by the turn that first claims it, and a second claim leaves the pump's wake alone.

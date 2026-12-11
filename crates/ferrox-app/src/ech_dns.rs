@@ -132,6 +132,13 @@ fn query(
     server: &str,
     options: Option<&SocketOptions>,
 ) -> Result<(Vec<u8>, u32), String> {
+    // The installed resolver is authoritative when one is configured: the ECH name rides its transports (routed/encrypted per operator DNS) instead of a direct local dial that bypasses routing and leaks the name to the configured ECH endpoint's network path. Its miss falls through to the configured ECH server transports below.
+    if let Some(resolver) = crate::dnsapp::installed()
+        && let Some(records) = resolver.query_records(name, DNS_HTTPS)
+        && let Some(ech) = records.iter().find_map(|rdata| ech_from_rdata(rdata))
+    {
+        return Ok((ech, 300));
+    }
     if let Some(rest) = server.strip_prefix("https://") {
         let (authority_text, path) = rest
             .split_once('/')
@@ -157,6 +164,43 @@ fn query(
         return tcp(&host, port, name, options);
     }
     Err(format!("unsupported ECH DNS server {server}"))
+}
+
+/// The `ech` parameter of one HTTPS record's rdata (priority + target + params), bounds-checked; a compression pointer in the target ends the name walk (its pointee cannot be followed without the packet, which `query_records` does not retain).
+fn ech_from_rdata(rdata: &[u8]) -> Option<Vec<u8>> {
+    if rdata.len() < 2 || u16::from_be_bytes([rdata[0], rdata[1]]) == 0 {
+        return None;
+    }
+    let mut pos = 2usize;
+    loop {
+        let len = usize::from(*rdata.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 == 0xc0 {
+            pos += 1;
+            if pos > rdata.len() {
+                return None;
+            }
+            break;
+        }
+        pos = pos.checked_add(len)?;
+    }
+    while pos + 4 <= rdata.len() {
+        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        let length = usize::from(u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]));
+        let start = pos + 4;
+        let end = start.checked_add(length)?;
+        if end > rdata.len() {
+            return None;
+        }
+        if key == ECH_PARAM {
+            return Some(rdata[start..end].to_vec());
+        }
+        pos = end;
+    }
+    None
 }
 
 fn authority_host(text: &str) -> &str {

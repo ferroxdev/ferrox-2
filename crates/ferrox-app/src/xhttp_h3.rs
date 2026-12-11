@@ -1683,6 +1683,13 @@ impl H3Client {
                 return None;
             }
         }
+        if !tls.verify_names.is_empty()
+            && !conn.peer_cert().is_some_and(|cert| {
+                ferrox_core::tls::cert_matches_names(cert.as_ref(), &tls.verify_names)
+            })
+        {
+            return None;
+        }
         quic::send_h3_opening(&mut conn, &sock);
         let conn = Arc::new(Mutex::new(conn));
         let dead = Arc::new(AtomicBool::new(false));
