@@ -117,6 +117,62 @@ def vmess_link(payload: dict) -> str:
 
 CASES = [
     {
+        "name": "portless snell uses 8388",
+        "args": ["--link", "snell://the-psk@example.com#S"],
+        "want": {
+            "protocol": "snell",
+            "settings.server": "example.com",
+            "settings.server_port": 8388,
+        },
+    },
+    {
+        "name": "portless http uses 80",
+        "args": ["--link", "http://example.com#H"],
+        "want": {
+            "protocol": "http",
+            "settings.servers.0.address": "example.com",
+            "settings.servers.0.port": 80,
+        },
+    },
+    {
+        "name": "explicit snell port zero stays zero",
+        "args": ["--link", "snell://the-psk@example.com:0#S"],
+        "want": {
+            "protocol": "snell",
+            "settings.server_port": 0,
+        },
+    },
+    {
+        "name": "legacy ss carries its whole body",
+        "args": [
+            "--link",
+            "ss://"
+            + base64.b64encode(b"aes-256-gcm:the-password@example.com:8388").decode()
+            + "#L",
+        ],
+        "want": {
+            "protocol": "shadowsocks",
+            "settings.servers.0.address": "example.com",
+            "settings.servers.0.port": 8388,
+            "settings.servers.0.method": "aes-256-gcm",
+            "settings.servers.0.password": "the-password",
+        },
+    },
+    {
+        "name": "legacy ss ipv6 host loses its brackets",
+        "args": [
+            "--link",
+            "ss://"
+            + base64.b64encode(b"aes-256-gcm:the-password@[::1]:8388").decode()
+            + "#L",
+        ],
+        "want": {
+            "protocol": "shadowsocks",
+            "settings.servers.0.address": "::1",
+            "settings.servers.0.port": 8388,
+        },
+    },
+    {
         "name": "vless ws tls",
         "args": [
             "--vless",

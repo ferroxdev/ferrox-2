@@ -40130,7 +40130,13 @@ fn relay_handoff_with(
     };
     // A fused codec's reads block on a whole record, so a poll clock would cut one in half: drive it with a blocking copy.
     if target_write.is_codec() || client_write.is_codec() {
-        relay_codec(client_read, target_write, &target_read, &client_write);
+        relay_codec(
+            client_read,
+            target_write,
+            &target_read,
+            &client_write,
+            answer,
+        );
         return;
     }
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
@@ -40479,6 +40485,7 @@ fn relay_codec(
     target_write: Connection,
     target_read: &Connection,
     client_write: &Connection,
+    answer: Option<AnswerHooks>,
 ) {
     for connection in [&client_read, target_read, &target_write, client_write] {
         let _ = connection.set_read_timeout(None);
@@ -40492,13 +40499,15 @@ fn relay_codec(
         first.mark_ended();
         first.lane_done();
     });
-    codec_copy(target_read, client_write);
+    codec_copy_answering(target_read, client_write, answer);
     flow.mark_ended();
     flow.lane_done();
     join(&done);
 }
 
-fn codec_copy(mut src: &Connection, mut dst: &Connection) {
+fn codec_copy(src: &Connection, dst: &Connection) {
+    let mut src = src;
+    let mut dst = dst;
     if src.codec_pump_to(dst).is_some() {
         let _ = dst.shutdown(Shutdown::Write);
         return;
@@ -40517,6 +40526,26 @@ fn codec_copy(mut src: &Connection, mut dst: &Connection) {
         }
     }
     let _ = dst.shutdown(Shutdown::Write);
+}
+
+fn codec_copy_answering(src: &Connection, dst: &Connection, answer: Option<AnswerHooks>) {
+    if let Some(hooks) = answer {
+        let mut pending = crate::vision::Answer::pending();
+        if pending
+            .strip(|buf| {
+                let mut src = src;
+                src.read(buf)
+            })
+            .is_err()
+        {
+            (hooks.refused)();
+            let _ = src.shutdown(Shutdown::Both);
+            let _ = dst.shutdown(Shutdown::Both);
+            return;
+        }
+        (hooks.success)();
+    }
+    codec_copy(src, dst);
 }
 
 /// The direct Windows relay moves a pooled window batch through one `WSARecv` and one `WSASend`.
@@ -97635,6 +97664,100 @@ mod relay_tests {
             0,
             "the half-closed flow stayed open past its response grace"
         );
+    }
+
+    fn v2_record(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![23, 3, 3];
+        frame.extend_from_slice(&u16::try_from(payload.len()).expect("record").to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// A fused `ShadowTLS` codec is the reply lane too: the VLESS answer must leave it before the
+    /// first payload byte, and a refusal must count once. The codec path used to bypass the
+    /// answering lane and hand `[0, 0]` to the client as payload.
+    #[test]
+    fn a_fused_codec_handoff_strips_the_vless_answer() {
+        let front = listener();
+        let front_port = port_of(&front);
+        let back = listener();
+        let back_port = port_of(&back);
+        let mut client = Connection::connect(("127.0.0.1", front_port)).expect("dials the front");
+        let (client_local, _) = front.accept().expect("accepts the client");
+        let mut peer = Connection::connect(("127.0.0.1", back_port)).expect("dials the back");
+        let (target_local, _) = back.accept().expect("accepts the peer");
+        let codec = crate::shadowtls::v2_codec_for_test(target_local).expect("codec");
+        client
+            .set_read_timeout(Some(PATIENCE))
+            .expect("client timeout");
+
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicBool::new(false));
+        let relay = thread::spawn({
+            let succeeded = Arc::clone(&succeeded);
+            let refused = Arc::clone(&refused);
+            move || {
+                relay_handoff_answering(
+                    &client_local,
+                    &codec,
+                    Box::new(move || succeeded.store(true, Ordering::SeqCst)),
+                    Arc::new(move || refused.store(true, Ordering::SeqCst)),
+                    true,
+                );
+            }
+        });
+
+        peer.write_all(&v2_record(&[0, 0])).expect("answer");
+        peer.write_all(&v2_record(b"ok")).expect("payload");
+        let mut got = [0u8; 2];
+        client.read_exact(&mut got).expect("payload after answer");
+        assert_eq!(
+            &got, b"ok",
+            "the answer never reaches the client as payload"
+        );
+        assert!(succeeded.load(Ordering::SeqCst), "the answer counts once");
+        assert!(!refused.load(Ordering::SeqCst));
+
+        client.shutdown(Shutdown::Write).expect("client eof");
+        peer.shutdown(Shutdown::Write).expect("peer eof");
+        relay.join().expect("relay joins");
+    }
+
+    /// A refused answer counts once and never counts as success, whichever lane carried it.
+    #[test]
+    fn a_fused_codec_handoff_counts_a_refusal_once() {
+        let front = listener();
+        let front_port = port_of(&front);
+        let back = listener();
+        let back_port = port_of(&back);
+        let client = Connection::connect(("127.0.0.1", front_port)).expect("dials the front");
+        let (client_local, _) = front.accept().expect("accepts the client");
+        let mut peer = Connection::connect(("127.0.0.1", back_port)).expect("dials the back");
+        let (target_local, _) = back.accept().expect("accepts the peer");
+        let codec = crate::shadowtls::v2_codec_for_test(target_local).expect("codec");
+
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicBool::new(false));
+        let relay = thread::spawn({
+            let succeeded = Arc::clone(&succeeded);
+            let refused = Arc::clone(&refused);
+            move || {
+                relay_handoff_answering(
+                    &client_local,
+                    &codec,
+                    Box::new(move || succeeded.store(true, Ordering::SeqCst)),
+                    Arc::new(move || refused.store(true, Ordering::SeqCst)),
+                    true,
+                );
+            }
+        });
+
+        peer.write_all(&v2_record(&[1, 0])).expect("refusal");
+        client.shutdown(Shutdown::Write).expect("client eof");
+        peer.shutdown(Shutdown::Write).expect("peer eof");
+        relay.join().expect("relay joins");
+        assert!(refused.load(Ordering::SeqCst), "the refusal counts once");
+        assert!(!succeeded.load(Ordering::SeqCst));
     }
 
     /// The two ends of a raw VLESS relay: the client's socket and the server's, each with the
