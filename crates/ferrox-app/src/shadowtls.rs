@@ -181,10 +181,13 @@ fn read_frame_into<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> io::Result<(
     let mut header = [0u8; 5];
     reader.read_exact(&mut header)?;
     let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let total = 5 + length;
-    frame.resize(total, 0);
-    frame[..5].copy_from_slice(&header);
-    reader.read_exact(&mut frame[5..])?;
+    frame.clear();
+    frame.extend_from_slice(&header);
+    frame.reserve(length);
+    let read = reader.take(length as u64).read_to_end(frame)?;
+    if read != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(())
 }
 
@@ -1650,8 +1653,12 @@ impl ShadowTlsOut {
     }
 }
 
+fn relay_window() -> crate::proxy::RelayBuf {
+    crate::proxy::RelayBuf::with_window(crate::proxy::RELAY_BUFFER)
+}
+
 fn pump(from: &mut impl Read, to: &mut impl Write) -> usize {
-    let mut relay = crate::proxy::RelayBuf::with_window(crate::proxy::RELAY_BUFFER);
+    let mut relay = relay_window();
     let mut moved = 0usize;
     loop {
         let window = relay.as_mut();
@@ -2152,13 +2159,14 @@ fn relay_v2(
             return Err(error);
         }
         if app > 2 {
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut relay = relay_window();
             let mut failure = None;
             loop {
                 if halted.load(Ordering::SeqCst) {
                     break;
                 }
-                match reader.read(&mut buffer) {
+                let buffer = relay.as_mut();
+                match reader.read(buffer) {
                     Ok(0) => break,
                     Ok(read) => {
                         if let Err(error) = writer.write_all(&buffer[..read]) {
@@ -2392,13 +2400,14 @@ fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) ->
         });
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut relay = relay_window();
     let mut failure = None;
     loop {
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let read = match client_read.read(&mut buffer) {
+        let buffer = relay.as_mut();
+        let read = match client_read.read(buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if is_timeout(&error) => continue,
@@ -3481,74 +3490,8 @@ mod math_order3_cost {
 
 #[cfg(test)]
 mod math_order11_frame_cost {
-    use std::io::{Cursor, Read, Write};
-
-    fn old_read_frame_into<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> std::io::Result<()> {
-        let mut header = [0u8; 5];
-        reader.read_exact(&mut header)?;
-        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        frame.clear();
-        frame.extend_from_slice(&header);
-        frame.reserve(length);
-        let read = reader.take(length as u64).read_to_end(frame)?;
-        if read != length {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn frame_fast(data: &[u8], frames: usize, rounds: usize) -> usize {
-        let mut frame = Vec::new();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut reader = Cursor::new(data);
-            for _ in 0..frames {
-                super::read_frame_into(&mut reader, &mut frame).expect("frame");
-                total = total.wrapping_add(frame.len());
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn frame_old(data: &[u8], frames: usize, rounds: usize) -> usize {
-        let mut frame = Vec::new();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut reader = Cursor::new(data);
-            for _ in 0..frames {
-                old_read_frame_into(&mut reader, &mut frame).expect("frame");
-                total = total.wrapping_add(frame.len());
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn the_frame_read_matches_the_take_walk() {
-        for length in [0usize, 1, 2, 5, 96, 1500, 16384, 65535] {
-            let mut wire = Vec::with_capacity(5 + length);
-            wire.extend_from_slice(&[23, 3, 3]);
-            wire.extend_from_slice(&(length as u16).to_be_bytes());
-            wire.extend((0..length).map(|at| (at * 31) as u8));
-            let mut fast = Vec::new();
-            let mut old = Vec::new();
-            super::read_frame_into(&mut Cursor::new(&wire), &mut fast).expect("fast");
-            old_read_frame_into(&mut Cursor::new(&wire), &mut old).expect("old");
-            assert_eq!(fast, old, "length {length}");
-        }
-        let wire: Vec<u8> = {
-            let mut wire = Vec::new();
-            for length in [1usize, 96, 1500, 4096] {
-                wire.extend_from_slice(&[23, 3, 3]);
-                wire.extend_from_slice(&(length as u16).to_be_bytes());
-                wire.extend((0..length).map(|at| (at * 13) as u8));
-            }
-            wire
-        };
-        assert_eq!(frame_fast(&wire, 4, 64), frame_old(&wire, 4, 64));
-    }
+    use super::*;
+    use std::io::{Cursor, Write};
 
     struct Sink(usize);
 
@@ -3576,6 +3519,21 @@ mod math_order11_frame_cost {
         assert_eq!(moved.0, data.len());
         assert_eq!(moved.1, data.len());
         assert_eq!(counts.allocs, 0, "the second pump takes the pooled window");
+        assert_eq!(counts.bytes, 0);
+    }
+
+    #[test]
+    fn the_raw_relay_takes_the_pooled_window() {
+        let first = relay_window();
+        let ptr = first.as_mut().as_ptr();
+        drop(first);
+        let ((len, second_ptr), counts) = ferrox_core::alloc_count::measure(|| {
+            let mut relay = relay_window();
+            (relay.as_mut().len(), relay.as_mut().as_ptr())
+        });
+        assert_eq!(len, crate::proxy::RELAY_BUFFER);
+        assert_eq!(second_ptr, ptr);
+        assert_eq!(counts.allocs, 0, "the second raw relay allocates nothing");
         assert_eq!(counts.bytes, 0);
     }
 }

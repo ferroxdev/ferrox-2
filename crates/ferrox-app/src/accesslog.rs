@@ -629,16 +629,13 @@ fn capped_destination(destination: &dyn std::fmt::Display, out: &mut [u8]) -> us
     }
     impl std::fmt::Write for CappedWriter<'_> {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            for ch in text.chars() {
-                let len = ch.len_utf8();
-                if self.len + len > self.out.len() {
-                    break;
-                }
-                let mut scratch = [0u8; 4];
-                let encoded = ch.encode_utf8(&mut scratch).as_bytes();
-                self.out[self.len..self.len + len].copy_from_slice(encoded);
-                self.len += len;
+            let room = self.out.len() - self.len;
+            let mut take = text.len().min(room);
+            while !text.is_char_boundary(take) {
+                take -= 1;
             }
+            self.out[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+            self.len += take;
             Ok(())
         }
     }

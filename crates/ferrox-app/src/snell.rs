@@ -6665,18 +6665,24 @@ mod math_order11_record_cost {
             b"probe-psk".to_vec(),
             true,
         );
-        let mut out = Vec::new();
         let mut expected = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
+            let mut out = Vec::new();
             assert_eq!(
                 reader.read_record_into(&mut out).expect("record"),
                 RecordEnd::Data
             );
-            expected.push(out.clone());
+            expected.push(out);
         }
+        let mut reader = RecordReader::v45(
+            Box::new(Cursor::new(wire.clone())),
+            b"probe-psk".to_vec(),
+            true,
+        );
+        let mut out = Vec::with_capacity(expected.iter().map(Vec::len).max().unwrap_or(0));
         let ptr = out.as_ptr();
         let cap = out.capacity();
-        for want in expected.iter().take(2) {
+        for want in &expected {
             assert_eq!(
                 reader.read_record_into(&mut out).expect("record"),
                 RecordEnd::Data
