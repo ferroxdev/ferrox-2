@@ -2133,7 +2133,8 @@ mod tests {
         let worker = spawn_writer(Box::new(TornWriter {
             received: std::sync::Arc::clone(&received),
             calls: std::sync::atomic::AtomicUsize::new(0),
-        }));
+        }))
+        .expect("writer spawns");
         worker
             .tx
             .send(SinkMsg::Line("abcdef\n".to_owned()))
@@ -2494,9 +2495,9 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = Some(spawn_writer(Box::new(BlockingWriter {
+            *slot = spawn_writer(Box::new(BlockingWriter {
                 gate: std::sync::Arc::clone(&gate),
-            })));
+            }));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         let producer = std::thread::spawn(move || {
@@ -2561,7 +2562,7 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = Some(spawn_writer(Box::new(PanicWriter)));
+            *slot = spawn_writer(Box::new(PanicWriter));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2655,9 +2656,9 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = Some(spawn_writer(Box::new(BlockingWriter {
+            *slot = spawn_writer(Box::new(BlockingWriter {
                 gate: std::sync::Arc::clone(&gate),
-            })));
+            }));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         // Park the writer: one record fills its flush.

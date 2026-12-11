@@ -827,7 +827,7 @@ impl Client {
                     continue;
                 }
                 ReceivedPacket::Reset => {
-                    Err("psiphon broker: session reset during handshake".to_owned())
+                    return Err("psiphon broker: session reset during handshake".to_owned());
                 }
             }
         }

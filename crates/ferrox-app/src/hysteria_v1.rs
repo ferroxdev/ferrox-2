@@ -1807,6 +1807,7 @@ fn resolve_dest(
     let Ok(mut lane) = handle.lock() else {
         return;
     };
+    let uplink = lane.uplink_pacer.clone();
     if let Some(flow) = lane.flows.get_mut(&session)
         && flow.generation == generation
         && let Some(at) = flow.assocs.find(&host, port)
@@ -1814,7 +1815,6 @@ fn resolve_dest(
         flow.assocs.list[at].resolving = false;
         if let Some(peer) = peer.filter(|_| !blocked) {
             flow.assocs.list[at].dest = Some(peer);
-            let uplink = lane.uplink_pacer.clone();
             flow.assocs.drain(at, |payload| {
                 if flow
                     .target
@@ -1833,7 +1833,7 @@ fn resolve_dest(
             let queued = flow.assocs.list[at].waiting.bytes();
             flow.assocs.evict(at);
             if queued > 0
-                && let Some(pacer) = &lane.uplink_pacer
+                && let Some(pacer) = &uplink
             {
                 pacer
                     .lock()

@@ -2632,11 +2632,12 @@ mod tests {
     fn a_mid_body_reset_resumes_by_range() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
         let port = listener.local_addr().expect("front address").port();
-        let (heads, received) = std::sync::mpsc::channel();
+        let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+        let (body_tx, body_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let server = std::thread::spawn(move || {
             let (mut first, _) = listener.accept().expect("accept the first dial");
             let (head, _) = read_request(&mut first);
-            heads.send(head).expect("report the first head");
+            head_tx.send(head).expect("report the first head");
             first
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
                 .expect("partial body");
@@ -2644,8 +2645,8 @@ mod tests {
             drop(first);
             let (mut second, _) = listener.accept().expect("accept the resumed dial");
             let (head, body) = read_request(&mut second);
-            heads.send(head).expect("report the resumed head");
-            received.send(body).expect("report the resumed body");
+            head_tx.send(head).expect("report the resumed head");
+            body_tx.send(body).expect("report the resumed body");
             second
                 .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nConnection: close\r\n\r\n world")
                 .expect("tail");
@@ -2665,7 +2666,7 @@ mod tests {
         http.round_trip_to(b"hello", &mut reply)
             .expect("the reply resumes whole");
         assert_eq!(reply, b"hello world");
-        let first_head = heads
+        let first_head = head_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("first head");
         assert!(
@@ -2674,7 +2675,7 @@ mod tests {
                 .any(|line| line.eq_ignore_ascii_case("content-length: 5")),
             "the first attempt carries the payload: {first_head}"
         );
-        let resumed_head = heads
+        let resumed_head = head_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("resumed head");
         assert!(
@@ -2684,7 +2685,7 @@ mod tests {
             "the retry resumes at the delivered byte: {resumed_head}"
         );
         assert_eq!(
-            received
+            body_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("resumed body"),
             Vec::<u8>::new(),
