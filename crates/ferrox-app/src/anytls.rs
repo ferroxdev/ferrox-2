@@ -1045,7 +1045,7 @@ impl AnyTlsStream {
     }
 
     fn data_packet(&self, buf: &[u8]) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(buf.len() + HEADER);
+        let mut packet = Vec::with_capacity(buf.len() + HEADER * buf.len().div_ceil(MAX_FRAME));
         for chunk in frame_chunks(buf) {
             push_frame(&mut packet, PSH, self.id, chunk);
         }
@@ -1947,13 +1947,14 @@ fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
     // The length field is u16: clamp the payload to it so the header can never understate the bytes written and desync the stream (callers already chunk to MAX_FRAME; this is the seatbelt).
     let payload = &payload[..payload.len().min(MAX_FRAME)];
     let length = payload.len();
-    let head = frame_header(command, stream, length);
     out.reserve(HEADER + length);
     let at = out.len();
-    // SAFETY: the reservation leaves room for the header and payload, and both copies stay inside it.
+    // SAFETY: the reservation leaves room for the header and payload, and every write stays inside it.
     unsafe {
         let dst = out.as_mut_ptr().add(at);
-        std::ptr::copy_nonoverlapping(head.as_ptr(), dst, HEADER);
+        dst.write(command);
+        std::ptr::copy_nonoverlapping(stream.to_be_bytes().as_ptr(), dst.add(1), 4);
+        std::ptr::copy_nonoverlapping((length as u16).to_be_bytes().as_ptr(), dst.add(5), 2);
         std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(HEADER), length);
         out.set_len(at + HEADER + length);
     }
@@ -3849,5 +3850,88 @@ mod math_order6_cost {
             assert_eq!(fast_key(key), old_key(key), "{key:?}");
         }
         assert_eq!(key_fast("5001000", 64), key_old("5001000", 64));
+    }
+}
+
+#[cfg(test)]
+mod math_order10_frame_cost {
+    use super::*;
+
+    fn old_push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
+        let payload = &payload[..payload.len().min(MAX_FRAME)];
+        let length = payload.len();
+        let head = frame_header(command, stream, length);
+        out.reserve(HEADER + length);
+        let at = out.len();
+        // SAFETY: the reservation leaves room for the header and payload, and both copies stay inside it.
+        unsafe {
+            let dst = out.as_mut_ptr().add(at);
+            std::ptr::copy_nonoverlapping(head.as_ptr(), dst, HEADER);
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(HEADER), length);
+            out.set_len(at + HEADER + length);
+        }
+    }
+
+    #[inline(never)]
+    fn old_probe(payload: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::with_capacity(HEADER + payload.len());
+            old_push_frame(&mut out, PSH, 7, std::hint::black_box(payload));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(payload: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::with_capacity(HEADER + payload.len());
+            push_frame(&mut out, PSH, 7, std::hint::black_box(payload));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_frame_header_matches_the_assembled_one() {
+        let payload: Vec<u8> = (0..MAX_FRAME + 33).map(|at| (at * 37) as u8).collect();
+        for len in [0, 1, 2, 7, 4096, MAX_FRAME, MAX_FRAME + 1] {
+            let mut fast = Vec::new();
+            let mut old = Vec::new();
+            push_frame(&mut fast, PSH, 0x1234_5678, &payload[..len]);
+            old_push_frame(&mut old, PSH, 0x1234_5678, &payload[..len]);
+            assert_eq!(fast, old, "len {len}");
+        }
+        assert_eq!(
+            fast_probe(&payload[..4096], 64),
+            old_probe(&payload[..4096], 64)
+        );
+    }
+
+    #[test]
+    fn the_data_capacity_holds_every_frame() {
+        for len in [
+            0,
+            1,
+            MAX_FRAME - 1,
+            MAX_FRAME,
+            MAX_FRAME + 1,
+            2 * MAX_FRAME,
+            2 * MAX_FRAME + 1,
+            3 * MAX_FRAME + 17,
+        ] {
+            let data = vec![0x5au8; len];
+            let chunks = frame_chunks(&data).count();
+            assert_eq!(chunks, len.div_ceil(MAX_FRAME), "len {len}");
+            let mut packet = Vec::with_capacity(len + HEADER * chunks);
+            let base = packet.as_ptr();
+            for chunk in frame_chunks(&data) {
+                push_frame(&mut packet, PSH, 7, chunk);
+            }
+            assert_eq!(packet.as_ptr(), base, "len {len}");
+            assert_eq!(packet.len(), len + HEADER * chunks, "len {len}");
+        }
     }
 }

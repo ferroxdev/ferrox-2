@@ -51,7 +51,7 @@ fn napping(duration: Duration, stopped: impl Fn() -> bool) {
     }
 }
 
-fn push_decimal(out: &mut Vec<u8>, mut value: usize) {
+fn push_decimal_bytes(out: &mut Vec<u8>, mut value: usize) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     loop {
@@ -83,7 +83,7 @@ fn build_request(
     request.extend_from_slice(host.as_bytes());
     if let Some(port) = port {
         request.push(b':');
-        push_decimal(&mut request, usize::from(port));
+        push_decimal_bytes(&mut request, usize::from(port));
     }
     request.extend_from_slice(b"\r\n");
     if !token.is_empty() {
@@ -102,7 +102,7 @@ fn build_request(
         request.extend_from_slice(b"Content-Type: ");
         request.extend_from_slice(content_type.as_bytes());
         request.extend_from_slice(b"\r\nContent-Length: ");
-        push_decimal(&mut request, body.len());
+        push_decimal_bytes(&mut request, body.len());
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"Connection: close\r\n\r\n");
@@ -350,10 +350,7 @@ impl Client {
     ) -> Option<(Vec<SocketAddr>, Metadata)> {
         let nonce_hex = realm::hex_encode(&meta.nonce);
         let obfs_hex = realm::hex_encode(&meta.obfs);
-        let body = format!(
-            "{{\"addresses\":{},\"nonce\":\"{nonce_hex}\",\"obfs\":\"{obfs_hex}\"}}",
-            encode_address_list(locals)
-        );
+        let body = connect_body(locals, &nonce_hex, &obfs_hex);
         let reply = crate::json::parse(&self.exchange(
             "POST",
             &join_path(id, "connect"),
@@ -692,17 +689,44 @@ fn cap_locals(mut locals: Vec<SocketAddr>) -> Vec<SocketAddr> {
 
 /// The JSON addresses object the rendezvous reads: `{"addresses":["ip:port"]}`.
 fn encode_addresses(addrs: &[SocketAddr]) -> String {
-    let mut body = String::with_capacity(17 + addrs.len() * 20);
+    let mut body = String::with_capacity(17 + addrs.len() * 24);
     body.push_str("{\"addresses\":");
     push_address_list(&mut body, addrs);
     body.push('}');
     body
 }
 
+#[cfg(test)]
 fn encode_address_list(addrs: &[SocketAddr]) -> String {
-    let mut body = String::with_capacity(2 + addrs.len() * 20);
+    let mut body = String::with_capacity(2 + addrs.len() * 24);
     push_address_list(&mut body, addrs);
     body
+}
+
+fn connect_body(locals: &[SocketAddr], nonce_hex: &str, obfs_hex: &str) -> String {
+    let mut body = String::with_capacity(35 + locals.len() * 24 + nonce_hex.len() + obfs_hex.len());
+    body.push_str("{\"addresses\":");
+    push_address_list(&mut body, locals);
+    body.push_str(",\"nonce\":\"");
+    body.push_str(nonce_hex);
+    body.push_str("\",\"obfs\":\"");
+    body.push_str(obfs_hex);
+    body.push_str("\"}");
+    body
+}
+
+fn push_decimal(out: &mut String, mut value: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits"));
 }
 
 fn push_address_list(body: &mut String, addrs: &[SocketAddr]) {
@@ -712,7 +736,21 @@ fn push_address_list(body: &mut String, addrs: &[SocketAddr]) {
             body.push(',');
         }
         body.push('"');
-        let _ = std::fmt::write(body, format_args!("{addr}"));
+        match addr {
+            SocketAddr::V4(addr) => {
+                for (index, octet) in addr.ip().octets().iter().enumerate() {
+                    if index > 0 {
+                        body.push('.');
+                    }
+                    push_decimal(body, u16::from(*octet));
+                }
+                body.push(':');
+                push_decimal(body, addr.port());
+            }
+            SocketAddr::V6(_) => {
+                let _ = std::fmt::write(body, format_args!("{addr}"));
+            }
+        }
         body.push('"');
     }
     body.push(']');
@@ -762,9 +800,8 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     let body = if bodyless {
         String::new()
     } else if chunked {
-        // One buffer and one `String` venue for every chunk: the old body allocated a line, a chunk and its `str` copy per piece.
+        // One buffer for every chunk, read straight into its tail: no per-chunk staging copy.
         let mut out = Vec::new();
-        let mut buf = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return None;
@@ -780,9 +817,9 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
             if size > MAX_BODY - out.len() {
                 return None;
             }
-            buf.resize(size, 0);
-            reader.read_exact(&mut buf).ok()?;
-            out.extend_from_slice(&buf);
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..]).ok()?;
             let mut tail = [0u8; 2];
             reader.read_exact(&mut tail).ok()?;
         }
@@ -3114,6 +3151,120 @@ mod soap_action_cost {
         assert_eq!(
             fast("192.0.2.1", 1900, service, action, body, 32),
             slow("192.0.2.1", 1900, service, action, body, 32)
+        );
+    }
+}
+
+#[cfg(test)]
+mod math_order10_connect_cost {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn addresses() -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for index in 0..8u16 {
+            out.push(SocketAddr::from((
+                Ipv4Addr::new(192, 0, 2, index as u8 + 1),
+                1000 + index,
+            )));
+            out.push(SocketAddr::from((
+                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, index + 1),
+                2000 + index,
+            )));
+        }
+        out
+    }
+
+    fn old_address_list(addrs: &[SocketAddr]) -> String {
+        let mut body = String::with_capacity(2 + addrs.len() * 20);
+        body.push('[');
+        for (at, addr) in addrs.iter().enumerate() {
+            if at > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            let _ = std::fmt::write(&mut body, format_args!("{addr}"));
+            body.push('"');
+        }
+        body.push(']');
+        body
+    }
+
+    fn old_connect_body(locals: &[SocketAddr], nonce_hex: &str, obfs_hex: &str) -> String {
+        format!(
+            "{{\"addresses\":{},\"nonce\":\"{nonce_hex}\",\"obfs\":\"{obfs_hex}\"}}",
+            old_address_list(locals)
+        )
+    }
+
+    #[inline(never)]
+    fn old_address_probe(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address_list(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_address_probe(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += encode_address_list(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old_connect_probe(addrs: &[SocketAddr], nonce: &str, obfs: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_connect_body(
+                std::hint::black_box(addrs),
+                std::hint::black_box(nonce),
+                std::hint::black_box(obfs),
+            )
+            .len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_connect_probe(addrs: &[SocketAddr], nonce: &str, obfs: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += connect_body(
+                std::hint::black_box(addrs),
+                std::hint::black_box(nonce),
+                std::hint::black_box(obfs),
+            )
+            .len();
+        }
+        total
+    }
+
+    #[test]
+    fn the_connect_body_matches_the_format() {
+        let addrs = addresses();
+        let nonce = "00112233445566778899aabbccddeeff";
+        let obfs = "ffeeddccbbaa99887766554433221100";
+        assert_eq!(
+            encode_address_list(&addrs),
+            old_address_list(&addrs),
+            "address list"
+        );
+        assert_eq!(
+            connect_body(&addrs, nonce, obfs),
+            old_connect_body(&addrs, nonce, obfs),
+            "connect body"
+        );
+        assert_eq!(
+            fast_address_probe(&addrs, 64),
+            old_address_probe(&addrs, 64)
+        );
+        assert_eq!(
+            fast_connect_probe(&addrs, nonce, obfs, 64),
+            old_connect_probe(&addrs, nonce, obfs, 64)
         );
     }
 }

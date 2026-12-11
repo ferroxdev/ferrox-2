@@ -2131,7 +2131,8 @@ impl MeekHttp {
         let Some((cookie_name, cookie_value)) = self.cookie.as_mut() else {
             return;
         };
-        let before = cookie_value.clone();
+        let before = std::mem::take(cookie_value);
+        let mut updated = false;
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("set-cookie") {
                 continue;
@@ -2141,7 +2142,12 @@ impl MeekHttp {
                 && name.trim() == cookie_name
             {
                 value.trim().clone_into(cookie_value);
+                updated = true;
             }
+        }
+        let changed = updated && *cookie_value != before;
+        if !updated {
+            *cookie_value = before;
         }
         if let Some(header) = self.cookie_header.as_mut() {
             header.clear();
@@ -2150,9 +2156,7 @@ impl MeekHttp {
             header.push_str(cookie_value);
         }
         // A renewed cookie re-keys both padding streams: the server derives them from the cookie it issued, so the old ciphers would desync every later frame.
-        if *cookie_value != before
-            && let Some(config) = self.profile.payload_padding
-        {
+        if changed && let Some(config) = self.profile.payload_padding {
             let renewed = cookie_value.clone();
             let limit = self.profile.request_limit;
             if self.request_padding.is_some()
@@ -2181,16 +2185,14 @@ impl MeekHttp {
 
 /// Whether a header is connection-specific and must not cross HTTP/3.
 fn is_hop_by_hop(name: &str) -> bool {
-    [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "upgrade",
-        "host",
-    ]
-    .into_iter()
-    .any(|hop| name.eq_ignore_ascii_case(hop))
+    match name.len() {
+        4 => name.eq_ignore_ascii_case("host"),
+        7 => name.eq_ignore_ascii_case("upgrade"),
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        _ => false,
+    }
 }
 
 /// The protocol name the meek cookie reports, with the CDN marker removed.
@@ -3655,5 +3657,62 @@ mod math_order9_cost {
             assert_eq!(old_block, new_block);
         }
         assert_eq!(restore_old_probe(65537, 4), restore_new_probe(65537, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order10_hop_cost {
+    use super::is_hop_by_hop;
+
+    fn old(name: &str) -> bool {
+        [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "host",
+        ]
+        .into_iter()
+        .any(|hop| name.eq_ignore_ascii_case(hop))
+    }
+
+    #[inline(never)]
+    fn fast_probe(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(is_hop_by_hop(std::hint::black_box(name)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old_probe(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(old(std::hint::black_box(name)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_hop_match_costs_one_length_switch() {
+        for name in [
+            "connection",
+            "Connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "host",
+            "content-length",
+            "x-forwarded-for",
+            "",
+            "a",
+            "1234567890123456",
+        ] {
+            assert_eq!(is_hop_by_hop(name), old(name), "{name:?}");
+            assert_eq!(fast_probe(name, 64), old_probe(name, 64), "{name:?}");
+        }
     }
 }

@@ -393,8 +393,33 @@ thread_local! {
     static ADDRESS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+fn push_decimal(out: &mut String, mut value: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits"));
+}
+
 fn push_socket_addr(out: &mut String, to: SocketAddr) {
     out.clear();
+    if let SocketAddr::V4(to) = to {
+        for (index, octet) in to.ip().octets().iter().enumerate() {
+            if index > 0 {
+                out.push('.');
+            }
+            push_decimal(out, u16::from(*octet));
+        }
+        out.push(':');
+        push_decimal(out, to.port());
+        return;
+    }
     let _ = std::fmt::write(out, format_args!("{to}"));
 }
 
@@ -10823,6 +10848,57 @@ mod math_order6_addr_cost {
             push_socket_addr(&mut fast, to);
             assert_eq!(fast, to.to_string());
             assert_eq!(addr_fast(to, 64), addr_old(to, 64));
+        }
+    }
+}
+
+#[cfg(test)]
+mod math_order10_addr_cost {
+    use super::push_socket_addr;
+    use std::net::SocketAddr;
+
+    fn old_push(out: &mut String, to: SocketAddr) {
+        out.clear();
+        let _ = std::fmt::write(out, format_args!("{to}"));
+    }
+
+    #[inline(never)]
+    fn format_probe(to: SocketAddr, rounds: usize) -> usize {
+        let mut out = String::with_capacity(48);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            old_push(&mut out, std::hint::black_box(to));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn manual_probe(to: SocketAddr, rounds: usize) -> usize {
+        let mut out = String::with_capacity(48);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            push_socket_addr(&mut out, std::hint::black_box(to));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_manual_address_matches_the_display() {
+        let manual = std::hint::black_box(manual_probe as fn(SocketAddr, usize) -> usize);
+        let format = std::hint::black_box(format_probe as fn(SocketAddr, usize) -> usize);
+        for to in [
+            "0.0.0.0:0".parse().expect("address"),
+            "192.0.2.10:1234".parse().expect("address"),
+            "255.255.255.255:65535".parse().expect("address"),
+            "[2001:db8::1]:443".parse().expect("address"),
+            "[::1]:1".parse().expect("address"),
+        ] {
+            let mut rendered = String::new();
+            push_socket_addr(&mut rendered, to);
+            assert_eq!(rendered, to.to_string(), "{to}");
+            assert_eq!(manual(to, 64), format(to, 64), "{to}");
         }
     }
 }

@@ -29,12 +29,8 @@ pub(crate) fn snapshot() -> Snapshot {
 }
 
 pub(crate) fn install_snapshot(snapshot: Snapshot) -> FlowGuard {
-    let previous = FLOW.with(|flow| {
-        let mut flow = flow.borrow_mut();
-        let previous = flow.clone();
-        *flow = snapshot.0;
-        previous
-    });
+    let mut previous = snapshot.0;
+    FLOW.with(|flow| std::mem::swap(&mut *flow.borrow_mut(), &mut previous));
     FlowGuard(previous)
 }
 
@@ -48,8 +44,7 @@ pub(crate) fn flow(source: Option<SocketAddr>, email: &str, level: u32) -> FlowG
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
-        let previous = self.0.clone();
-        FLOW.with(|flow| *flow.borrow_mut() = previous);
+        FLOW.with(|flow| std::mem::swap(&mut *flow.borrow_mut(), &mut self.0));
     }
 }
 
@@ -2730,5 +2725,84 @@ mod math_order8_cost {
                 "chunk {chunk}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order10_flow_cost {
+    use super::*;
+
+    struct OldGuard(Flow);
+
+    impl Drop for OldGuard {
+        fn drop(&mut self) {
+            let previous = self.0.clone();
+            FLOW.with(|flow| *flow.borrow_mut() = previous);
+        }
+    }
+
+    fn old_install(snapshot: Snapshot) -> OldGuard {
+        let previous = FLOW.with(|flow| {
+            let mut flow = flow.borrow_mut();
+            let previous = flow.clone();
+            *flow = snapshot.0;
+            previous
+        });
+        OldGuard(previous)
+    }
+
+    fn sample() -> Snapshot {
+        Snapshot(Flow {
+            source: Some(SocketAddr::from(([192, 0, 2, 7], 1234))),
+            email: "probe@example.invalid".to_owned(),
+            level: 7,
+        })
+    }
+
+    #[inline(never)]
+    fn old_probe(rounds: usize) -> usize {
+        let snapshot = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let guard = old_install(snapshot.clone());
+            total = total.wrapping_add(FLOW.with(|flow| flow.borrow().level as usize));
+            drop(guard);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(rounds: usize) -> usize {
+        let snapshot = sample();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let guard = install_snapshot(snapshot.clone());
+            total = total.wrapping_add(FLOW.with(|flow| flow.borrow().level as usize));
+            drop(guard);
+        }
+        total
+    }
+
+    #[test]
+    fn the_flow_swap_moves_the_snapshot() {
+        let first = sample();
+        let first_email = first.0.email.as_ptr();
+        let first_guard = install_snapshot(first);
+        assert_eq!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
+        assert_eq!(identity(), ("probe@example.invalid".to_owned(), 7));
+
+        let second = Snapshot(Flow {
+            source: None,
+            email: "second@example.invalid".to_owned(),
+            level: 9,
+        });
+        let second_guard = install_snapshot(second);
+        assert_ne!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
+        drop(second_guard);
+        assert_eq!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
+
+        drop(first_guard);
+        assert_eq!(identity(), (String::new(), 0));
+        assert_eq!(fast_probe(32), old_probe(32));
     }
 }
