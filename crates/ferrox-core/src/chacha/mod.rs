@@ -803,7 +803,7 @@ mod sse2_counter_tests {
     #[test]
     fn sse2_replaces_lane_zero_and_keeps_the_nonce_tail() {
         let tail = [11u32, 22, 33];
-        let v = S4::from_lanes(&[7, tail[0], tail[1], tail[2]]);
+        let v = unsafe { S4::from_lanes(&[7, tail[0], tail[1], tail[2]]) };
 
         for first in [0u32, 1, u32::MAX - 1, u32::MAX] {
             let got = lanes(v.with_counters(first));
@@ -815,7 +815,8 @@ mod sse2_counter_tests {
             );
         }
 
-        let got = lanes(S4::from_lanes(&[99, tail[0], tail[1], tail[2]]).with_counters(5));
+        let got =
+            lanes(unsafe { S4::from_lanes(&[99, tail[0], tail[1], tail[2]]) }.with_counters(5));
         assert_eq!(got[0], 5, "the old lane 0 is gone, not or-ed into");
     }
 }

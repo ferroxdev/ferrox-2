@@ -101,14 +101,9 @@ pub(crate) unsafe fn xor_blocks(
     buf: &mut [u8],
 ) -> u32 {
     unsafe {
-        wide_blocks::<Z16>(
-            key,
-            nonce,
-            start,
-            head,
-            buf,
-            |k, n, ctr, head, buf| unsafe { super::avx2::xor_blocks(k, n, ctr, head, buf) },
-        )
+        wide_blocks::<Z16>(key, nonce, start, head, buf, |k, n, ctr, head, buf| {
+            super::avx2::xor_blocks(k, n, ctr, head, buf)
+        })
     }
 }
 
@@ -129,9 +124,7 @@ pub(crate) unsafe fn xor_blocks_from(
             head,
             src,
             dst,
-            |k, n, ctr, head, src, dst| unsafe {
-                super::avx2::xor_blocks_from(k, n, ctr, head, src, dst)
-            },
+            |k, n, ctr, head, src, dst| super::avx2::xor_blocks_from(k, n, ctr, head, src, dst),
         )
     }
 }
