@@ -489,9 +489,17 @@ matrix_engine_skip_reason() {
   return 0
 }
 
+require_fragments() {
+  local fragment
+  for fragment in "$@"; do
+    [[ -n "$fragment" ]] || { echo "::error::empty config fragment" >&2; return 1; }
+  done
+}
+
 server_config() {
   local port="$3" cover="${4:-}"
   local extra=""
+  require_fragments "$1" "$2" || return 1
   local routes="{\"type\": \"field\", \"inboundTag\": [\"matrix-server\"], \"outboundTag\": \"direct\"}"
   if [[ -n "$cover" ]]; then
     extra=", $cover"
@@ -526,7 +534,7 @@ print(json.dumps(d, separators=(",", ":")))
 # TLS inbound in the same process instead of a public endpoint the runner would have to reach.
 cover_inbound() {
   local port="$1" dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "{\"tag\": \"matrix-cover\", \"listen\": \"127.0.0.1\", \"port\": $port, \"protocol\": \"vless\", \"settings\": {\"clients\": [{\"id\": \"$UUID\"}], \"decryption\": \"none\"}, \"streamSettings\": {\"network\": \"tcp\", \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}}"
 }
 
@@ -582,7 +590,10 @@ matrix_reality_dir() {
   dir="$root/$dir"
   mkdir -p "$dir"
   if [[ ! -s "$dir/keys.txt" ]]; then
-    "${ferrox_bin:?no ferrox binary to mint the reality keypair}" x25519 >"$dir/keys.txt" || return 1
+    local tmp
+    tmp="$(mktemp "$dir/.keys.XXXXXX")" || return 1
+    "${ferrox_bin:?no ferrox binary to mint the reality keypair}" x25519 >"$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$dir/keys.txt"
   fi
   echo "$dir"
 }
@@ -606,7 +617,10 @@ matrix_wireguard_dir() {
   local pair
   for pair in server server-inner; do
     if [[ ! -s "$dir/$pair.txt" ]]; then
-      "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$dir/$pair.txt" || return 1
+      local tmp
+      tmp="$(mktemp "$dir/.$pair.XXXXXX")" || return 1
+      "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$tmp" || { rm -f "$tmp"; return 1; }
+      mv -f "$tmp" "$dir/$pair.txt"
     fi
   done
   echo "$dir"
@@ -653,7 +667,10 @@ matrix_wireguard_engine_dir() {
   dir="$root/$1"
   mkdir -p "$dir" || return 1
   if [[ ! -s "$dir/client.txt" ]]; then
-    "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$dir/client.txt" || return 1
+    local tmp
+    tmp="$(mktemp "$dir/.client.XXXXXX")" || return 1
+    "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$dir/client.txt"
   fi
   echo "$dir"
 }
@@ -784,7 +801,7 @@ matrix_wireguard_inner_server_public() {
 # The server's TLS: the identity the client is asked to trust.
 tls_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"tcp\", \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
@@ -792,49 +809,49 @@ tls_server_settings() {
 # verify certificate the third reference reads. Each takes the one it knows.
 tls_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"tcp\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 # TUIC is TLS over QUIC; the ALPN the pins agree on is h3.
 tuic_tls_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tuic_tls_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h3\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 # The TLS arm of a carried lane: the same identity the tcp arm uses, under the carrier's framing.
 tls_ws_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"ws\", \"security\": \"tls\", \"wsSettings\": {\"path\": \"/tunnel\"}, \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_ws_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"ws\", \"security\": \"tls\", \"wsSettings\": {\"path\": \"/tunnel\"}, \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 tls_grpc_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_grpc_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
@@ -858,21 +875,21 @@ kcp_settings() {
 # otherwise defaults its TLS to h2/http1.1, which a h3-only lane refuses.
 quic_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"quic\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}, \"quicSettings\": {}}"
 }
 
 quic_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"quic\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h3\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}, \"quicSettings\": {}}"
 }
 
 # MASQUE CONNECT-IP is TLS by definition; the h3 ALPN names the carrier this cell measures.
 masque_server_settings() {
   local mode="${1:-h3}" dir stream
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   case "$mode" in
     h1) stream="\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\", \"http/1.1\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}" ;;
     h2) stream="\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\", \"h2\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}" ;;
@@ -884,7 +901,7 @@ masque_server_settings() {
 
 masque_inner_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"protocol\": \"masque\", \"settings\": {\"warp\": true, \"users\": [{\"email\": \"matrix@carrier.test\", \"pass\": \"$PASSWORD\"}], \"address\": [\"10.15.0.1/24\", \"fd15::1/64\"]}, \"streamSettings\": {\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
@@ -899,8 +916,8 @@ matrix_xmux() {
 masque_client_settings() {
   local port="$1" mode="${2:-h3}" dir pin auth stream xmux
   xmux="$(matrix_xmux)"
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   auth="$(printf '%s' "matrix@carrier.test:$PASSWORD" | base64)"
   case "$mode" in
     h1) stream="\"network\": \"masque\", \"security\": \"tls\", \"masqueSettings\": {\"headers\": {\"Authorization\": \"Basic $auth\"}$xmux}, \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"http/1.1\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}" ;;
@@ -934,14 +951,14 @@ ws_ed_settings() {
 
 tls_ws_ed_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"ws\", \"wsSettings\": {\"path\": \"/tunnel?ed=2048\"}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_ws_ed_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"ws\", \"wsSettings\": {\"path\": \"/tunnel?ed=2048\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
@@ -951,27 +968,27 @@ httpupgrade_ed_settings() {
 
 tls_httpupgrade_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"httpupgrade\", \"httpupgradeSettings\": {\"path\": \"/tunnel\", \"host\": \"carrier.test\"}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_httpupgrade_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"httpupgrade\", \"httpupgradeSettings\": {\"path\": \"/tunnel\", \"host\": \"carrier.test\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 tls_httpupgrade_ed_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"httpupgrade\", \"httpupgradeSettings\": {\"path\": \"/tunnel?ed=2048\", \"host\": \"carrier.test\"}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_httpupgrade_ed_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"httpupgrade\", \"httpupgradeSettings\": {\"path\": \"/tunnel?ed=2048\", \"host\": \"carrier.test\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
@@ -981,14 +998,14 @@ grpc_multi_settings() {
 
 tls_grpc_multi_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_grpc_multi_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
@@ -1000,14 +1017,14 @@ xhttp_h1_settings() {
 # xHTTP over TLS: the ALPN is what decides H1 from H2; the carrier's own mode stays independent.
 tls_xhttp_server_settings() {
   local mode="$1" alpn="$2" dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"xhttp\", \"xhttpSettings\": {\"path\": \"/share\", \"mode\": \"$mode\"}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"$alpn\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_xhttp_client_settings() {
   local mode="$1" alpn="$2" xmux="${3:-}" dir pin extra=""
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   if [[ "$xmux" == xmux ]]; then
     extra=', "xmux": {"maxConnections": 4, "cMaxReuseTimes": 64, "hMaxRequestTimes": 600, "hMaxReusableSecs": 1800}'
   fi
@@ -1016,26 +1033,26 @@ tls_xhttp_client_settings() {
 
 hysteria_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"streamSettings\": {\"network\": \"hysteria\", \"hysteriaSettings\": {\"version\": 2, \"auth\": \"$HYSTERIA_AUTH\"}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 hysteria_client_settings() {
   local dir pin
-  dir="$(matrix_tls_dir)"
-  pin="$(matrix_tls_pin "$dir/cert.pem")"
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
   echo "\"streamSettings\": {\"network\": \"hysteria\", \"hysteriaSettings\": {\"version\": 2, \"auth\": \"$HYSTERIA_AUTH\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h3\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 hysteria_v1_server_settings() {
   local dir
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"protocol\": \"hysteria\", \"settings\": {\"version\": 1, \"users\": [{\"auth\": \"$HYSTERIA_AUTH\"}]}, \"streamSettings\": {\"network\": \"hysteria\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"hysteria\"], \"obfs\": \"$HYSTERIA_V1_OBFS\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 hysteria_v1_client_settings() {
   local dir port="$1"
-  dir="$(matrix_tls_dir)"
+  dir="$(matrix_tls_dir)" || return 1
   echo "\"tag\": \"proxy\", \"protocol\": \"hysteria\", \"settings\": {\"version\": 1, \"address\": \"127.0.0.1\", \"port\": $port, \"auth\": \"$HYSTERIA_AUTH\"}, \"streamSettings\": {\"network\": \"hysteria\", \"security\": \"tls\", \"hysteriaSettings\": {\"version\": 1, \"auth\": \"$HYSTERIA_AUTH\"}, \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"hysteria\"], \"caCertFile\": \"$dir/cert.pem\", \"obfs\": \"$HYSTERIA_V1_OBFS\"}}"
 }
 
@@ -1131,6 +1148,7 @@ wireguard_identity() {
 
 nested_server_config() {
   local port="$1" inner_port="$2" outer="$3" inner="$4" client="$5" inner_listen="${6:-127.0.0.1}"
+  require_fragments "$outer" "$inner" "$client" || return 1
   cat <<EOF
 {"inbounds": [{"tag": "matrix-server", "listen": "127.0.0.1", "port": $port, $outer}, {"tag": "matrix-inner", "listen": "$inner_listen", "port": $inner_port, $inner}],
  "outbounds": [{$client}, {"tag": "inner", "protocol": "freedom", "settings": {"redirect": "$inner_listen:$inner_port"}}, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
@@ -1144,6 +1162,7 @@ EOF
 nested_server_config_sharded() {
   local shards="$1" port="$2" inner_port="$3" client="$4"
   local i outer inbounds="" outbounds="" rules="" inner
+  require_fragments "$client" || return 1
   outer="$(masque_server_settings)"
   for ((i = 0; i < shards; i++)); do
     inner="$(wireguard_inner_server_shard "$i" "$shards")" || return 1
@@ -1164,6 +1183,7 @@ EOF
 nested_classic_config_sharded() {
   local shards="$1" port="$2" inner_port="$3" client="$4"
   local i outer inbounds="" outbounds="" rules="" inner
+  require_fragments "$client" || return 1
   for ((i = 0; i < shards; i++)); do
     outer="$(wireguard_classic_server_shard "$i")" || return 1
     inner="$(wireguard_inner_server_shard "$i" "$shards")" || return 1

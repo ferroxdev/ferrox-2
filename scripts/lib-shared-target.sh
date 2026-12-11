@@ -15,11 +15,15 @@
 # edits in a crate leaves that crate's inputs at checkout time and rebuilds it;
 # the paths are compared by tree hash, never assumed.
 
+ferrox_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES git "$@"
+}
+
 ferrox_shared_target() {
-  local toplevel parent
-  toplevel="$(git rev-parse --show-toplevel)"
-  parent="$(cd "$toplevel/.." && pwd)"
-  printf '%s\n' "$parent/.ferrox-target"
+  local main
+  main="$(ferrox_main_worktree)" || return 1
+  printf '%s\n' "$(cd "$main/.." && pwd -P)/.ferrox-target"
 }
 
 # The main checkout is the seed's only writer, so its HEAD is the source the
@@ -28,12 +32,12 @@ ferrox_main_worktree() {
   local dir
   while IFS= read -r dir; do
     [[ -d "$dir" ]] || continue
-    if [[ "$(git -C "$dir" rev-parse --git-dir 2>/dev/null)" == \
-          "$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null)" ]]; then
+    if [[ "$(ferrox_git -C "$dir" rev-parse --git-dir 2>/dev/null)" == \
+          "$(ferrox_git -C "$dir" rev-parse --git-common-dir 2>/dev/null)" ]]; then
       (cd "$dir" && pwd -P)
       return 0
     fi
-  done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
+  done < <(ferrox_git worktree list --porcelain | sed -n 's/^worktree //p')
   return 1
 }
 
@@ -45,27 +49,30 @@ ferrox_reuse_paths() {
 }
 
 ferrox_reuse_paths_clean() {
-  local path="$1" rel
+  local path="$1" rel status
   while IFS= read -r rel; do
-    [[ -z "$(git -C "$path" status --porcelain --untracked-files=all -- "$rel" 2>/dev/null)" ]] || return 1
+    status="$(ferrox_git -C "$path" status --porcelain --untracked-files=all -- "$rel" 2>/dev/null)" || return 1
+    [[ -z "$status" ]] || return 1
   done < <(ferrox_reuse_paths)
 }
 
 # The caller has established that both sides are clean, so the index's tree hash
 # is the content hash: equal trees compile to the same artefacts.
 ferrox_reuse_path_same() {
-  local dest="$1" main="$2" rel="$3"
-  [[ "$(git -C "$dest" rev-parse "HEAD:$rel" 2>/dev/null)" == \
-     "$(git -C "$main" rev-parse "HEAD:$rel" 2>/dev/null)" ]]
+  local dest="$1" main="$2" rel="$3" theirs ours
+  theirs="$(ferrox_git -C "$dest" rev-parse "HEAD:$rel" 2>/dev/null)" || return 1
+  ours="$(ferrox_git -C "$main" rev-parse "HEAD:$rel" 2>/dev/null)" || return 1
+  [[ "$theirs" == "$ours" ]]
 }
 
 # Cargo's own freshness check is the gate: a no-op test build costs a fraction
 # of a second, and a stale one is a build the worktree would have paid anyway.
 ferrox_refresh_seed() {
   local main="$1" shared="$2" log
-  ferrox_write_cargo_config "$main" "$shared"
+  ferrox_write_cargo_config "$main" "$shared" || return 1
   log="$(mktemp "${TMPDIR:-/tmp}/ferrox-seed.XXXXXX")"
-  if ! ( cd "$main" && CARGO_INCREMENTAL=0 cargo test --workspace --locked --no-run \
+  if ! ( cd "$main" && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$shared" \
+          cargo test --workspace --locked --no-run \
           --message-format=json >"$log" 2>&1 ); then
     rm -f "$log"
     return 1
@@ -85,12 +92,12 @@ ferrox_depinfo_names() {
 
 ferrox_touch_path() {
   local dest="$1" rel="$2" stamp="$3" files
-  files="$(git -C "$dest" ls-files -- "$rel" 2>/dev/null)"
+  files="$(ferrox_git -C "$dest" ls-files -- "$rel" 2>/dev/null)"
   [[ -n "$files" ]] || return 0
   if [[ -n "$stamp" ]]; then
-    git -C "$dest" ls-files -z -- "$rel" | ( cd "$dest" && xargs -0 touch -t "$stamp" )
+    ferrox_git -C "$dest" ls-files -z -- "$rel" | ( cd "$dest" && xargs -0 touch -t "$stamp" )
   else
-    git -C "$dest" ls-files -z -- "$rel" | ( cd "$dest" && xargs -0 touch )
+    ferrox_git -C "$dest" ls-files -z -- "$rel" | ( cd "$dest" && xargs -0 touch )
   fi
 }
 
@@ -98,18 +105,19 @@ ferrox_touch_path() {
 # main's. Inputs that differ stay newer than the dep-info, so Cargo rebuilds
 # exactly those crates and their dependants.
 ferrox_adopt_seed_inputs() {
-  local dest="$1" shared="$2" main rewritten rel
-  main="$(ferrox_main_worktree)" || return 1
+  local dest="$1" shared="$2" main="${3:-}" target="${4:-}" rewritten rel
+  [[ -n "$main" ]] || main="$(ferrox_main_worktree)" || return 1
+  [[ -n "$target" ]] || target="$dest/target"
   [[ ! "$dest" -ef "$main" ]] || return 1
   ferrox_target_is_shared "$main" "$shared" || return 1
-  ferrox_depinfo_names "$dest/target" "$main" || return 1
+  ferrox_depinfo_names "$target" "$main" || return 1
   ferrox_reuse_paths_clean "$main" || return 1
   ferrox_reuse_paths_clean "$dest" || return 1
   rewritten="$(python3 "$(dirname "${BASH_SOURCE[0]}")/rewrite-depinfo.py" \
-    "$main" "$dest" "$dest/target" 2>/dev/null)" || return 1
+    "$main" "$dest" "$target" 2>/dev/null)" || return 1
   # A stream this cargo does not know stays named after the seed: do not age a
   # unit whose inputs still point somewhere else.
-  ferrox_depinfo_names "$dest/target" "$main" && return 1
+  ferrox_depinfo_names "$target" "$main" && return 1
   while IFS= read -r rel; do
     if ferrox_reuse_path_same "$dest" "$main" "$rel"; then
       ferrox_touch_path "$dest" "$rel" 202001010000
@@ -154,14 +162,21 @@ ferrox_lock_acquire() {
   lock="$(ferrox_lock_path "$shared")"
   mkdir -p "$(dirname "$lock")" || return 1
   ready="$(mktemp "${TMPDIR:-/tmp}/ferrox-lock.XXXXXX")" || return 1
-  python3 - "$lock" "$ready" <<'PY' >/dev/null 2>&1 &
+  python3 - "$lock" "$ready" "$$" <<'PY' >/dev/null 2>&1 &
 import fcntl
 import os
 import sys
 import time
 
-path, ready = sys.argv[1], sys.argv[2]
-parent = os.getppid()
+path, ready, launcher = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def report(value):
@@ -169,6 +184,8 @@ def report(value):
         handle.write(value)
 
 
+if os.getppid() != launcher:
+    os._exit(1)
 try:
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
     deadline = time.monotonic() + 300
@@ -177,14 +194,14 @@ try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except BlockingIOError:
-            if os.getppid() != parent:
+            if os.getppid() != launcher or not alive(launcher):
                 os._exit(1)
             if time.monotonic() >= deadline:
                 report("timeout")
                 os._exit(1)
             time.sleep(0.1)
     report("ok")
-    while os.getppid() == parent:
+    while os.getppid() == launcher and alive(launcher):
         time.sleep(0.2)
     os.close(fd)
 except OSError:
@@ -292,6 +309,35 @@ ferrox_target_probe_selftest() {
   echo "probe selftest: ok"
 }
 
+ferrox_pointer_selftest() {
+  local tmp dest shared rc
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ferrox-shared.XXXXXX")"
+  dest="$tmp/dest"
+  shared="$tmp/seed"
+  mkdir -p "$dest/.cargo"
+  printf 'unmanaged\n' > "$dest/.cargo/config.toml"
+  rc=0
+  ferrox_write_cargo_config "$dest" "$shared" 2>/dev/null || rc=$?
+  if [[ $rc -eq 0 || "$(cat "$dest/.cargo/config.toml")" != unmanaged ]]; then
+    rm -rf "$tmp"
+    echo "shared selftest: unmanaged Cargo config was replaced" >&2
+    return 1
+  fi
+  mkdir -p "$dest/target"
+  : > "$dest/target/keep"
+  mkdir -p "$dest/target.claim"
+  : > "$dest/target.claim/x"
+  rc=0
+  ferrox_publish_target "$dest" "$dest/target.claim" || rc=$?
+  if [[ $rc -ne 2 || ! -e "$dest/target/keep" || -e "$dest/target.claim" ]]; then
+    rm -rf "$tmp"
+    echo "shared selftest: publish clobbered a real target" >&2
+    return 1
+  fi
+  rm -rf "$tmp"
+  echo "shared selftest: ok"
+}
+
 # Reserve Cargo's own locks before a reclaimer moves a target aside. The holder
 # is a process, so a build starting after the probe either waits on these locks
 # or finds the target gone; the inode a build waits on stays inside the moved
@@ -300,13 +346,21 @@ ferrox_target_reserve() {
   local target="$1" ready status waited=0
   [[ -d "$target" ]] || return 1
   ready="$(mktemp "${TMPDIR:-/tmp}/ferrox-reserve.XXXXXX")" || return 1
-  python3 - "$target" "$ready" <<'PY' >/dev/null 2>&1 &
+  python3 - "$target" "$ready" "$$" <<'PY' >/dev/null 2>&1 &
 import fcntl
 import os
 import sys
 import time
 
-target, ready = sys.argv[1], sys.argv[2]
+target, ready, launcher = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def report(value):
@@ -314,6 +368,8 @@ def report(value):
         handle.write(value)
 
 
+if os.getppid() != launcher:
+    os._exit(1)
 fds = []
 try:
     for part in ("", "debug", "release", "doc"):
@@ -329,8 +385,7 @@ except OSError:
     report("busy")
     os._exit(1)
 report("ok")
-parent = os.getppid()
-while os.getppid() == parent:
+while os.getppid() == launcher and alive(launcher):
     time.sleep(0.2)
 for fd in fds:
     os.close(fd)
@@ -424,8 +479,14 @@ ferrox_cargo_config_text() {
   echo "rustflags = [\"-D\", \"warnings\", \"--cfg\", \"aes_armv8\", \"--cfg\", \"polyval_armv8\"]"
 }
 
+ferrox_config_owned() {
+  local path="$1" config="$2"
+  [[ -L "$path" && "$path" -ef "$config" ]] && return 0
+  [[ -f "$path" ]] && cmp -s <(ferrox_cargo_config_text) "$path"
+}
+
 ferrox_write_cargo_config() {
-  local dest="$1" shared="$2" config tmp
+  local dest="$1" shared="$2" config tmp entry
   config="$(ferrox_cargo_config_path "$shared")"
   mkdir -p "$dest/.cargo" "$shared"
   tmp="$(mktemp "$shared/.cargo-config.XXXXXX")"
@@ -436,7 +497,14 @@ ferrox_write_cargo_config() {
   chmod 444 "$tmp"
   mv -f "$tmp" "$config"
 
-  rm -f "$dest/.cargo/config.toml" "$dest/.cargo/config"
+  for entry in "$dest/.cargo/config.toml" "$dest/.cargo/config"; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    if ! ferrox_config_owned "$entry" "$config"; then
+      echo "::error::$entry is not managed by ferrox; move it aside and rerun" >&2
+      return 1
+    fi
+    rm -f "$entry"
+  done
   ln -s "$config" "$dest/.cargo/config.toml"
 }
 
@@ -487,7 +555,7 @@ ferrox_clone_target() {
   mkdir -p "$staging"
   for part in "${parts[@]}"; do
     [[ -d "$shared/$part" ]] || continue
-    ferrox_clone_dir "$shared/$part" "$staging/$part"
+    ferrox_clone_dir "$shared/$part" "$staging/$part" || return 1
   done
   if [[ -f "$shared/.rustc_info.json" ]]; then
     cp "$shared/.rustc_info.json" "$staging/.rustc_info.json"
@@ -498,10 +566,20 @@ ferrox_clone_target() {
   rm -rf "$staging/debug/incremental" "$staging/release/incremental"
   rm -f "$staging"/debug/.cargo-*lock "$staging"/release/.cargo-*lock
   printf '%s\n' "$$" > "$staging/.ferrox-claim"
-  # A half-copied target must never read as claimed: replace `target` only once
-  # the clone is complete.
-  rm -rf "$dest/target"
-  mv "$staging" "$dest/target"
+}
+
+# Publish only after adoption touched the staging tree, and never delete a real
+# target that appeared meanwhile: 0 published, 2 kept the newcomer.
+ferrox_publish_target() {
+  local dest="$1" staging="$2" current
+  current="$dest/target"
+  if [[ -L "$current" ]]; then
+    rm -f "$current"
+  elif [[ -e "$current" ]]; then
+    rm -rf "$staging"
+    return 2
+  fi
+  mv "$staging" "$current"
 }
 
 # A checkout still running the pre-clone scripts parks a real target in
@@ -528,7 +606,7 @@ ferrox_target_is_own() {
 }
 
 ferrox_claim_target() {
-  local dest="$1" shared="$2" main fresh=0
+  local dest="$1" shared="$2" main snapshot fresh=0 status
   ferrox_seal_aside "$shared"
   if ferrox_target_is_own "$dest"; then
     return 0
@@ -540,20 +618,34 @@ ferrox_claim_target() {
   fi
   # Refresh the seed before the clone, so the clone carries the fresh artefacts
   # rather than the ones the refresh would have replaced. Adoption is only safe
-  # when the clone was taken after a successful refresh.
+  # when the clone was taken after a successful refresh of the same HEAD.
   if main="$(ferrox_main_worktree)" &&
       [[ ! "$dest" -ef "$main" ]] &&
       ferrox_target_is_shared "$main" "$shared" &&
       ferrox_reuse_paths_clean "$main" &&
       ferrox_reuse_paths_clean "$dest" &&
+      snapshot="$(ferrox_git -C "$main" rev-parse HEAD)" &&
       ferrox_refresh_seed "$main" "$shared"; then
     fresh=1
   fi
-  ferrox_clone_target "$dest" "$shared"
-  if [[ "$fresh" != 1 ]] || ! ferrox_adopt_seed_inputs "$dest" "$shared"; then
+  status=0
+  ferrox_clone_target "$dest" "$shared" || status=$?
+  if [[ $status -ne 0 ]]; then
+    ferrox_lock_release "$shared"
+    return 1
+  fi
+  if [[ "$fresh" == 1 ]] &&
+      [[ "$(ferrox_git -C "$main" rev-parse HEAD 2>/dev/null)" == "$snapshot" ]] &&
+      [[ "$(ferrox_target_profiles)" == debug ]] &&
+      ferrox_adopt_seed_inputs "$dest" "$shared" "$main" "$dest/target.claim"; then
+    :
+  else
     ferrox_invalidate_seed_inputs "$dest"
   fi
+  status=0
+  ferrox_publish_target "$dest" "$dest/target.claim" || status=$?
   ferrox_lock_release "$shared"
+  [[ $status -ne 1 ]]
 }
 
 ferrox_config_is_shared() {
@@ -589,7 +681,7 @@ ferrox_link_upstream() {
 
 ferrox_link_worktree() {
   local dest="$1" top="$2" shared="$3"
-  ferrox_write_cargo_config "$dest" "$shared"
-  ferrox_claim_target "$dest" "$shared"
+  ferrox_write_cargo_config "$dest" "$shared" || return 1
+  ferrox_claim_target "$dest" "$shared" || return 1
   ferrox_link_upstream "$dest" "$top" >/dev/null
 }
