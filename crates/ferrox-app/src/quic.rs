@@ -3387,7 +3387,7 @@ struct GeckoMessage {
 /// datagram that lands on an unexpired table.
 #[derive(Default)]
 struct Reassembly {
-    messages: HashMap<(IpAddr, u8), GeckoMessage>,
+    messages: HashMap<(IpAddr, u16, u8), GeckoMessage>,
     per_source: HashMap<IpAddr, usize>,
     spare: Vec<GeckoMessage>,
     next_expiry: Option<Instant>,
@@ -3459,6 +3459,22 @@ pub(crate) struct Gecko {
     reassembly: Mutex<Reassembly>,
 }
 
+/// Entropy-seeded start for the 1-byte fragment message id: two clients behind one NAT must not both begin at 0 and collide deterministically inside the reassembly TTL.
+fn gecko_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+}
+
+/// The next fragment message id from a Gecko's counter: the counter steps by the golden gamma and the id is the murmur-finalized top byte, so two seeds that agree in their low byte (the old sequential ids' lockstep collision: a guaranteed 256-message colliding run behind one NAT) decorrelate immediately and any remaining collision is a transient 1-in-256, not a run.
+fn gecko_msg_id(counter: &std::sync::atomic::AtomicU64) -> u8 {
+    let z = counter.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = z ^ z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    (x >> 56) as u8
+}
+
 impl Gecko {
     fn new(
         sock: UdpSocket,
@@ -3471,7 +3487,7 @@ impl Gecko {
             obfs,
             min: usize::from(window.min_pkt),
             max: usize::from(window.max_pkt),
-            msg: AtomicU64::new(0),
+            msg: AtomicU64::new(gecko_seed()),
             fragment: Mutex::new(None),
             reassembly: Mutex::new(Reassembly::default()),
         }
@@ -3489,7 +3505,7 @@ impl Gecko {
             obfs,
             min: usize::from(window.min_pkt),
             max: usize::from(window.max_pkt),
-            msg: AtomicU64::new(0),
+            msg: AtomicU64::new(gecko_seed()),
             fragment: Mutex::new(None),
             reassembly: Mutex::new(Reassembly::default()),
         })
@@ -3543,7 +3559,7 @@ impl Gecko {
                     % (ferrox_core::hysteria::GECKO_MAX_CHUNKS
                         - ferrox_core::hysteria::GECKO_MIN_CHUNKS
                         + 1) as u64) as usize;
-            let msg_id = self.msg.fetch_add(1, Ordering::Relaxed) as u8;
+            let msg_id = gecko_msg_id(&self.msg);
             *fragment = Some(FragmentState {
                 msg_id,
                 total,
@@ -3639,8 +3655,8 @@ impl Gecko {
     ) -> std::io::Result<Option<usize>> {
         let total = usize::from(frame.total_chunks);
         let index = usize::from(frame.chunk_idx);
-        // Keyed by address, not address-and-port: a hop opens a fresh socket per stay, so one split message can arrive from several source ports.
-        let key = (from.ip(), frame.msg_id);
+        // Keyed by address only: a hopped sender arrives from several source ports mid-message, and the receiver cannot tell a hopping sender from two fixed clients behind one NAT — the entropy-seeded message id is what separates those clients (see `gecko_seed`).
+        let key = (from.ip(), 0, frame.msg_id);
         let now = Instant::now();
         let Ok(mut table) = self.reassembly.lock() else {
             return Ok(None);
@@ -4572,10 +4588,7 @@ pub(crate) fn udp_to_server_with_source(
     options: Option<&crate::sockopt::SocketOptions>,
     source: Option<IpAddr>,
 ) -> Option<(UdpSocket, SocketAddr, SocketAddr)> {
-    let peer = match options {
-        Some(options) => options.resolve_addr(address, port)?,
-        None => crate::proxy::resolve_outbound(address, port)?,
-    };
+    let peer = crate::proxy::resolve_outbound_with_options_source(options, address, port, source)?;
     let (sock, local) = datagram_to_with_source(peer, options, source)?;
     Some((sock, peer, local))
 }
@@ -8593,12 +8606,29 @@ mod tests {
 
     /// A datagram that lands on a table whose earliest expiry is still ahead is not a
     /// reason to walk it: the sweep only runs when some message can actually expire.
+    /// Two Gecko counters whose seeds agree in the low byte produced identical sequential ids (the old `fetch_add(1) as u8`): behind one NAT that is a guaranteed 256-message lockstep collision inside the reassembly TTL. The finalized ids decorrelate immediately.
+    #[test]
+    fn gecko_message_ids_decorrelate_seeds_that_share_a_low_byte() {
+        let a = std::sync::atomic::AtomicU64::new(0x0000_0000_0000_12AB);
+        let b = std::sync::atomic::AtomicU64::new(0x59C8_1355_0000_12AB);
+        let mut same = 0usize;
+        for _ in 0..64 {
+            if gecko_msg_id(&a) == gecko_msg_id(&b) {
+                same += 1;
+            }
+        }
+        assert!(
+            same <= 16,
+            "the id sequences decorrelate across seeds ({same}/64 collide; sequential ids collided 64/64)"
+        );
+    }
+
     #[test]
     fn a_gecko_table_is_walked_only_when_a_message_can_expire() {
         let now = Instant::now();
         let mut table = Reassembly {
             messages: HashMap::from([(
-                (IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1),
+                (IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0, 1),
                 GeckoMessage {
                     slots: Vec::new(),
                     arena: Vec::new(),
@@ -8720,7 +8750,7 @@ mod tests {
         table
             .messages
             .keys()
-            .filter(|(at, _)| *at == source)
+            .filter(|(at, _, _)| *at == source)
             .count()
     }
 
@@ -8738,7 +8768,7 @@ mod tests {
         for id in 1..=u32::try_from(GECKO_MAX_MESSAGES).expect("fits") {
             let at = IpAddr::V4(std::net::Ipv4Addr::from(id));
             table.messages.insert(
-                (at, 0),
+                (at, 0, 0),
                 GeckoMessage {
                     slots: Vec::new(),
                     arena: Vec::new(),
@@ -8826,6 +8856,7 @@ mod tests {
         let mut touched = std::collections::HashSet::new();
         let mut chunks = std::collections::HashSet::new();
         let mut total: Option<u8> = None;
+        let mut expected_id: Option<u8> = None;
         for listener in &listeners {
             let mut buf = [0u8; 2048];
             while let Ok((n, _)) = listener.recv_from(&mut buf) {
@@ -8848,7 +8879,8 @@ mod tests {
                     assert!(!ours, "this lane's fragment of {n} bytes did not decode");
                     continue;
                 };
-                if frame.msg_id != 0 {
+                let expected_id = *expected_id.get_or_insert(frame.msg_id);
+                if frame.msg_id != expected_id {
                     continue;
                 }
                 total.get_or_insert(frame.total_chunks);
@@ -8869,7 +8901,7 @@ mod tests {
             touched.len() > 1,
             "the fragments moved off the single dialed port"
         );
-        let total = total.expect("a message-zero fragment arrived");
+        let total = total.expect("a fragment of the dialed message arrived");
         assert_eq!(
             chunks.len(),
             usize::from(total),

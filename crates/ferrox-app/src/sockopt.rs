@@ -272,6 +272,7 @@ impl DomainStrategy {
     }
 
     /// Whether a failed lookup is fatal for this strategy.
+    #[cfg(test)]
     fn forces(self) -> bool {
         matches!(
             self,
@@ -798,8 +799,14 @@ impl SocketOptions {
     }
 
     /// Whether a failed lookup is fatal for this strategy rather than a fallback to the name.
+    #[cfg(test)]
     pub(crate) fn forces_domain(&self) -> bool {
         self.domain.forces()
+    }
+
+    /// Whether the strategy names a family selection at all: an empty filtered set under one refuses the name (the `resolve` path's verdict), whatever the force flag says.
+    pub(crate) fn has_domain_strategy(&self) -> bool {
+        self.domain.has_strategy()
     }
 
     /// The resolver's answer in the family order this config's `domainStrategy` names. A bound

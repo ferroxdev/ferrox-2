@@ -28,9 +28,6 @@ pub(crate) fn replace(
         return None;
     }
     let servers = nameservers();
-    if servers.is_empty() {
-        return None;
-    }
     let (answer_host, answer_port) = if by_srv {
         srv(&servers, host)?
     } else {
@@ -214,6 +211,12 @@ fn valid_name(named: &str) -> bool {
 }
 
 fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
+    // An installed resolver with network servers is authoritative: its failure answers nothing here, never a plaintext detour around the operator's DNS through the system nameservers. An installed resolver with only local servers leaves the system path below as the local transport it stands for.
+    if let Some(resolver) = crate::dnsapp::installed()
+        && resolver.has_network_servers()
+    {
+        return resolver.query_records(name, qtype);
+    }
     let mut id = [0u8; 2];
     getrandom::fill(&mut id).ok()?;
     let id = u16::from_be_bytes(id);
@@ -560,6 +563,180 @@ mod tests {
             replace(AddressPortStrategy::SrvAddressOnly, host, 1),
             Some(("edge.example.test".to_owned(), 1))
         );
+    }
+
+    /// With a resolver installed, SRV answers come through its (possibly encrypted) transports — the plaintext system-nameserver path with its spoofable answer is not consulted.
+    #[test]
+    fn an_srv_strategy_prefers_the_installed_resolver_over_system_servers() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::an_srv_strategy_prefers_the_installed_resolver_over_system_servers",
+        ) {
+            return;
+        }
+        let resolver_target = ["resolver-edge", "example", "test"];
+        let resolver_server = nameserver(SRV, vec![srv_rdata(0, 0, 9001, &resolver_target)]);
+        let system_target = ["spoofed", "example", "test"];
+        let system_server = nameserver(SRV, vec![srv_rdata(0, 0, 9000, &system_target)]);
+        let _servers = test_servers(vec![system_server]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}"]}}}}"#,
+                resolver_server.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolvers installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(got, Some(("resolver-edge.example.test".to_owned(), 9001)));
+    }
+
+    /// An installed resolver with network servers that answers nothing usable is authoritative: the plaintext system path must not be consulted as a detour around it, however spoofable its answer.
+    #[test]
+    fn a_failing_installed_resolver_is_not_bypassed_to_system_servers() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::a_failing_installed_resolver_is_not_bypassed_to_system_servers",
+        ) {
+            return;
+        }
+        let resolver_server = nameserver(SRV, vec![]);
+        let system_target = ["spoofed", "example", "test"];
+        let system_server = nameserver(SRV, vec![srv_rdata(0, 0, 9000, &system_target)]);
+        let _servers = test_servers(vec![system_server]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}"]}}}}"#,
+                resolver_server.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolver installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(
+            got, None,
+            "the system answer is not a fallback around a failing installed resolver"
+        );
+    }
+
+    /// With no system nameserver readable at all, an installed resolver still answers: its transports do not depend on `/etc/resolv.conf` existing.
+    #[test]
+    fn an_srv_strategy_uses_the_installed_resolver_when_no_system_server_exists() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::an_srv_strategy_uses_the_installed_resolver_when_no_system_server_exists",
+        ) {
+            return;
+        }
+        let target = ["resolver-edge", "example", "test"];
+        let resolver_server = nameserver(SRV, vec![srv_rdata(0, 0, 9001, &target)]);
+        let _servers = test_servers(vec![]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}"]}}}}"#,
+                resolver_server.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolver installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(got, Some(("resolver-edge.example.test".to_owned(), 9001)));
+    }
+
+    /// Server selection mirrors the address lookups (`lookup_with`): a domain-matched server is asked before the config-order fallback, so a plain server listed first cannot win a name the matched server was configured for.
+    #[test]
+    fn a_domain_matched_server_is_asked_before_config_order_fallbacks() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::a_domain_matched_server_is_asked_before_config_order_fallbacks",
+        ) {
+            return;
+        }
+        let wrong = ["wrong", "example", "test"];
+        let right = ["right", "example", "test"];
+        let general = nameserver(SRV, vec![srv_rdata(0, 0, 9000, &wrong)]);
+        let matched = nameserver(SRV, vec![srv_rdata(0, 0, 9001, &right)]);
+        let _servers = test_servers(vec![]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}", {{"address":"udp://127.0.0.1:{}","domains":["example.test"]}}]}}}}"#,
+                general.port(),
+                matched.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolver installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(
+            got,
+            Some(("right.example.test".to_owned(), 9001)),
+            "the domain-matched server wins over the config-order fallback"
+        );
+    }
+
+    /// An SRV record in a non-IN class is not an answer: the class is checked like the address path checks it.
+    #[test]
+    fn an_srv_record_in_another_class_is_refused() {
+        if !crate::conn::in_a_quiet_process(
+            "address_port::tests::an_srv_record_in_another_class_is_refused",
+        ) {
+            return;
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let address = socket.local_addr().expect("has an address");
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+        let target = ["wrong", "example", "test"];
+        let record = srv_rdata(0, 0, 9000, &target);
+        std::thread::spawn(move || {
+            loop {
+                let mut query = vec![0u8; ANSWER_MAX];
+                let Ok((read, from)) = socket.recv_from(&mut query) else {
+                    return;
+                };
+                let mut answer = response(&query[..read], SRV, std::slice::from_ref(&record));
+                let class_at = read + 2 + 2;
+                answer[class_at] = 0;
+                answer[class_at + 1] = 3;
+                let _ = socket.send_to(&answer, from);
+            }
+        });
+        let _servers = test_servers(vec![]);
+        crate::dnsapp::install(
+            &crate::json::parse(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{}"]}}}}"#,
+                address.port()
+            ))
+            .expect("config"),
+        )
+        .expect("resolver installs");
+        let got = replace(
+            AddressPortStrategy::SrvPortAndAddress,
+            "_svc._tcp.example.test",
+            1,
+        );
+        crate::dnsapp::install(&crate::json::parse("{}").expect("parses"))
+            .expect("resolver clears");
+        assert_eq!(got, None, "a class-3 SRV record is not a usable answer");
     }
 
     #[test]

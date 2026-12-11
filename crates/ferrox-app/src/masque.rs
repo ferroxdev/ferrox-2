@@ -1195,7 +1195,7 @@ fn assemble(
     large_segments: bool,
     initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
-    run: impl FnOnce(Receiver<Vec<u8>>, Sender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
+    run: impl FnOnce(Receiver<Vec<u8>>, SyncSender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
     let config = Arc::new(DeviceConfig {
         secret: [0u8; 32],
@@ -1208,7 +1208,7 @@ fn assemble(
         large_segments,
         dns: Vec::new(),
     });
-    let (packets_tx, packets_rx) = mpsc::channel();
+    let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
@@ -2832,7 +2832,7 @@ fn io(
     keepalive: Option<Duration>,
     mut pacer: Option<Pacer>,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: Sender<Packet>,
+    to_stack: SyncSender<Packet>,
     routes: UdpRoutes,
 ) {
     let mut local = local;
@@ -2882,7 +2882,7 @@ fn io(
                     break;
                 }
                 Emission::TooLarge(icmp) => {
-                    let _ = to_stack.send(Packet {
+                    let _ = to_stack.try_send(Packet {
                         peer: [0u8; 32],
                         bytes: bytes::Bytes::from(icmp).into(),
                         at: 0,
@@ -2967,7 +2967,7 @@ fn delivery(routes: &UdpRoutes, packet: &[u8]) -> Option<Delivery> {
     wg_stack::stack_packet(packet).then_some(Delivery::Stack)
 }
 
-pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u8]) {
+pub(crate) fn deliver(to_stack: &SyncSender<Packet>, routes: &UdpRoutes, packet: &[u8]) {
     match delivery(routes, packet) {
         Some(Delivery::Udp(lane)) => {
             let _ = lane.send(wg_stack::LanePacket {
@@ -2977,7 +2977,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
             });
         }
         Some(Delivery::Stack) => {
-            let _ = to_stack.send(Packet {
+            let _ = to_stack.try_send(Packet {
                 peer: [0u8; 32],
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
@@ -2989,7 +2989,7 @@ pub(crate) fn deliver(to_stack: &Sender<Packet>, routes: &UdpRoutes, packet: &[u
 
 /// Hand a datagram's inner packet to the stack or a UDP lane, retaining the prefix the stack records as its offset.
 pub(crate) fn deliver_owned(
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     routes: &UdpRoutes,
     datagram: bytes::Bytes,
     offset: usize,
@@ -3006,7 +3006,7 @@ pub(crate) fn deliver_owned(
             });
         }
         Delivery::Stack => {
-            let _ = to_stack.send(Packet {
+            let _ = to_stack.try_send(Packet {
                 peer: [0u8; 32],
                 bytes: datagram.into(),
                 at: offset,
@@ -3265,7 +3265,7 @@ pub(crate) fn serve_inbound(
     let sock = sock.with_options(spec.sockopt.clone());
     let sock = Arc::new(sock.with_gso(spec.quic.is_none_or(|params| !params.disable_gso)));
     let _ = sock.set_read_timeout(Some(DEMUX_POLL));
-    let (packets, packets_rx) = mpsc::channel();
+    let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
     let shared = Arc::new(Shared {
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
@@ -3356,7 +3356,7 @@ fn serve_cleartext_inbound(
             .apply_to_listener(&listener)
             .map_err(|error| format!("masque sockopt on `{address}`: {error}"))?;
     }
-    let (packets, packets_rx) = mpsc::channel();
+    let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
     let shared = Arc::new(Shared {
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
@@ -3652,7 +3652,7 @@ impl TunnelQueue {
 pub(crate) struct Shared {
     pool: Mutex<AddressPool>,
     pub(crate) tunnels: Mutex<HashMap<IpAddr, TunnelQueue>>,
-    packets: Sender<Packet>,
+    packets: SyncSender<Packet>,
     local: Vec<IpAddr>,
 }
 
@@ -3774,7 +3774,7 @@ fn test_pool() -> AddressPool {
 
 #[cfg(test)]
 pub(crate) fn test_shared() -> Arc<Shared> {
-    let (packets, _packets_rx) = mpsc::channel();
+    let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
     let pool = test_pool();
     Arc::new(Shared {
         local: pool.server.clone(),
@@ -4072,9 +4072,20 @@ fn demux(
             .as_ref()
             .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
         {
-            if let Ok(table) = routes.lock() {
-                for (_, tx) in table.values() {
-                    let _ = tx.send(Arrival::Stop);
+            // Collect the senders and drop the routes lock before signalling: a blocking send under the lock would hang `register_sources` behind any worker too busy to recv its Stop.
+            let workers: Vec<_> = match routes.lock() {
+                Ok(table) => table.values().map(|(_, tx)| tx.clone()).collect(),
+                Err(_) => Vec::new(),
+            };
+            for tx in workers {
+                let until = Instant::now() + std::time::Duration::from_millis(200);
+                loop {
+                    match tx.try_send(Arrival::Stop) {
+                        Err(std::sync::mpsc::TrySendError::Full(_)) if Instant::now() < until => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Ok(()) | Err(_) => break,
+                    }
                 }
             }
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -4286,7 +4297,7 @@ fn worker(
                 {
                     OwnedSend::Queued => break,
                     OwnedSend::TooLarge(icmp) => {
-                        let _ = shared.packets.send(Packet {
+                        let _ = shared.packets.try_send(Packet {
                             peer: [0u8; 32],
                             bytes: bytes::Bytes::from(icmp).into(),
                             at: 0,
@@ -5077,7 +5088,7 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
             let _ = other.try_send(stack_packet(packet));
         }
         Some(Forward::Stack) => {
-            let _ = shared.packets.send(Packet {
+            let _ = shared.packets.try_send(Packet {
                 peer: peer_key(addrs),
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
@@ -5110,7 +5121,7 @@ fn forward_owned(
             let _ = other.try_send(stack_packet(&datagram[offset..]));
         }
         Forward::Stack => {
-            let _ = shared.packets.send(Packet {
+            let _ = shared.packets.try_send(Packet {
                 peer: peer_key(addrs),
                 bytes: datagram.into(),
                 at: offset,
@@ -5332,9 +5343,26 @@ mod tests {
         );
     }
 
+    /// Delivery into the stack never parks on a full bounded queue: the carrier thread must keep draining the tunnel queue the stack sends into, or the pair wedges (AB–BA). A full queue drops the datagram (UDP semantics) instead.
+    #[test]
+    fn deliver_to_a_full_stack_queue_drops_instead_of_parking() {
+        let (tx, _rx) = mpsc::sync_channel::<Packet>(1);
+        tx.try_send(Packet {
+            peer: [0u8; 32],
+            bytes: Vec::new().into(),
+            at: 0,
+        })
+        .expect("prefills the queue");
+        let routes: UdpRoutes = Arc::new(Mutex::new(HashMap::new()));
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[6] = 0x20;
+        deliver(&tx, &routes, &packet);
+    }
+
     #[test]
     fn the_tunnel_queue_is_bounded() {
-        let (release, held) = mpsc::channel();
+        let (release, held) = mpsc::sync_channel(QUEUE);
         let inner = assemble(
             Vec::new(),
             DEFAULT_MTU,
@@ -5347,8 +5375,8 @@ mod tests {
             },
         );
         let sender = inner.to_tunnel.clone();
-        let (filled, filling) = mpsc::channel();
-        let (sent, done) = mpsc::channel();
+        let (filled, filling) = mpsc::sync_channel(QUEUE);
+        let (sent, done) = mpsc::sync_channel(QUEUE);
         let producer = std::thread::spawn(move || {
             for packet in 0..QUEUE {
                 sender
@@ -5895,7 +5923,7 @@ mod tests {
 
     #[test]
     fn a_packet_from_outside_the_tunnel_is_not_forwarded() {
-        let (packets, _packets_rx) = mpsc::channel();
+        let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
@@ -5941,7 +5969,7 @@ mod tests {
 
     #[test]
     fn a_full_tunnel_queue_does_not_stall_dispatch_for_other_tunnels() {
-        let (packets, _packets_rx) = mpsc::channel();
+        let (packets, _packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
@@ -5958,7 +5986,7 @@ mod tests {
             tunnels.insert(blocked, TunnelQueue::new(blocked_tx, None));
             tunnels.insert(open, TunnelQueue::new(open_tx, None));
         }
-        let (stack, from_stack) = mpsc::channel();
+        let (stack, from_stack) = mpsc::sync_channel(QUEUE);
         let dispatcher = std::thread::spawn(move || dispatch(&shared, from_stack, None));
         stack
             .send(stack_packet(&ipv4_packet([10, 14, 0, 2], [10, 14, 0, 3])))
@@ -5978,7 +6006,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_datagram_is_the_buffer_that_arrived() {
-        let (packets, packets_rx) = mpsc::channel();
+        let (packets, packets_rx) = mpsc::sync_channel(QUEUE);
         let shared = Arc::new(Shared {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
@@ -6034,7 +6062,7 @@ mod tests {
 
     #[test]
     fn a_delivered_datagram_is_the_buffer_that_arrived() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let mut packet = ipv4_packet([10, 14, 0, 2], [192, 0, 2, 1]);
         packet[9] = 6;
@@ -6066,7 +6094,7 @@ mod tests {
     /// offset rather than a copy that moved it.
     #[test]
     fn a_lane_datagram_keeps_its_prefix() {
-        let (to_stack, _stack_rx) = mpsc::channel();
+        let (to_stack, _stack_rx) = mpsc::sync_channel(QUEUE);
         let (lane, lanes) = mpsc::channel();
         let mut table = HashMap::new();
         table.insert(4321, lane);
@@ -6119,7 +6147,7 @@ mod tests {
     /// A first IPv4 UDP fragment goes to the stack, not the datagram lane.
     #[test]
     fn an_ipv4_udp_fragment_reaches_the_stack() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let payload = vec![0x5a; 3000];
         let datagram = connectip::UdpDatagram {
@@ -6150,7 +6178,7 @@ mod tests {
 
     #[test]
     fn an_ipv6_fragment_reaches_the_stack() {
-        let (to_stack, stack_rx) = mpsc::channel();
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let packet = ipv6_fragment();
         deliver(&to_stack, &routes, &packet);

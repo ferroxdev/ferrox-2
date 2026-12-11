@@ -206,7 +206,7 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 pub(crate) struct WireGuardOut {
     config: Arc<DeviceConfig>,
     flows: Sender<ClientFlow>,
-    to_tunnel: Sender<Vec<u8>>,
+    to_tunnel: SyncSender<Vec<u8>>,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
     dns_servers: Vec<IpAddr>,
@@ -311,8 +311,9 @@ impl WireGuardOut {
         dns_servers: Vec<IpAddr>,
         noise: crate::noize::WireGuardNoize,
     ) -> Self {
-        let (packets_tx, packets_rx) = mpsc::channel();
-        let (to_tunnel, from_tunnel) = mpsc::channel();
+        // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
+        let (packets_tx, packets_rx) = mpsc::sync_channel(256);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -373,7 +374,7 @@ impl WireGuardOut {
         dns_port: u16,
     ) -> Self {
         let (flows, _) = mpsc::channel();
-        let (to_tunnel, _) = mpsc::channel();
+        let (to_tunnel, _) = mpsc::sync_channel(1);
         Self {
             config: Arc::new(config),
             flows,
@@ -990,6 +991,24 @@ impl WireGuardOut {
         addresses(&answer, qtype)
     }
 
+    /// Send into the bounded tunnel queue within `deadline`, retrying `try_send` in slices: a full queue must not stretch the exchange past it.
+    fn send_before(&self, packet: Vec<u8>, deadline: Instant) -> bool {
+        let mut packet = packet;
+        loop {
+            match self.to_tunnel.try_send(packet) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    packet = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
     /// Ask one DNS server through the tunnel, resending a prefixed query when the first is lost.
     fn exchange(
         &self,
@@ -1030,11 +1049,12 @@ impl WireGuardOut {
             self.remove_dns_route(port);
             return None;
         };
-        if self.to_tunnel.send(packet).is_err() {
+        // The deadline is computed before the first send and every send is bounded by what remains of it: a full tunnel queue must not stretch the exchange past DNS_TIMEOUT (the route reserved above leaks with it).
+        let deadline = Instant::now() + DNS_TIMEOUT;
+        if !self.send_before(packet, deadline) {
             self.remove_dns_route(port);
             return None;
         }
-        let deadline = Instant::now() + DNS_TIMEOUT;
         let mut resend_at = Instant::now() + DNS_RETRY;
         let result = loop {
             let now = Instant::now();
@@ -1045,7 +1065,7 @@ impl WireGuardOut {
                 let Some(packet) = build() else {
                     break None;
                 };
-                if self.to_tunnel.send(packet).is_err() {
+                if !self.send_before(packet, deadline) {
                     break None;
                 }
                 resend_at = now + DNS_RETRY;
@@ -1335,8 +1355,8 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::channel();
-    let (to_tunnel, from_tunnel) = mpsc::channel();
+    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
@@ -1705,7 +1725,7 @@ fn io(
     config: DeviceConfig,
     transport: Transport,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: Sender<Packet>,
+    to_stack: SyncSender<Packet>,
     routes: Option<UdpRoutes>,
     stop: Option<Arc<AtomicBool>>,
     recycle: Sender<Vec<u8>>,
@@ -2065,7 +2085,7 @@ fn receive_datagram(
     source: SocketAddr,
     packet: &mut [u8],
     transport: &Transport,
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -2130,7 +2150,7 @@ fn receive_datagram_owned(
     source: SocketAddr,
     mut packet: Vec<u8>,
     transport: &Transport,
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -2361,7 +2381,7 @@ fn handle_initiation(
     source: SocketAddr,
     packet: &[u8],
     transport: &Transport,
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     cookies: &mut CookieGuard,
     ipv6: bool,
     sends: &mut Vec<Vec<u8>>,
@@ -2524,7 +2544,7 @@ fn retire_learned(peers: &[Peer], index: usize, current: IpAddr, owner: usize) {
 fn flush(
     events: &mut Vec<Event>,
     transport: &Transport,
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     routes: Option<&UdpRoutes>,
     peers: &Peers,
     peer: Option<usize>,
@@ -2620,7 +2640,7 @@ fn deliver_data(
     peers: &Peers,
     peer: Option<usize>,
     routes: Option<&UdpRoutes>,
-    to_stack: &Sender<Packet>,
+    to_stack: &SyncSender<Packet>,
     recycle: Option<&Sender<Vec<u8>>>,
 ) {
     let Some(index) = peer else {
@@ -2654,7 +2674,8 @@ fn deliver_data(
         recycle_slot(inner, at, recycle);
         return;
     }
-    let _ = to_stack.send(Packet {
+    // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
+    let _ = to_stack.try_send(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,
@@ -3371,7 +3392,7 @@ mod tests {
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
-        let (to_stack, packets) = mpsc::channel();
+        let (to_stack, packets) = mpsc::sync_channel(256);
         let mut packet = vec![0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -3603,7 +3624,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let source = client.local_addr().expect("the client's address");
-        let (to_stack, _keep) = mpsc::channel();
+        let (to_stack, _keep) = mpsc::sync_channel(256);
         let mut cookies = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -3658,7 +3679,7 @@ mod tests {
         let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
             return;
         };
-        let (to_stack, _stack) = mpsc::channel();
+        let (to_stack, _stack) = mpsc::sync_channel(256);
         let mut peers = Peers::new(Vec::new());
         let mut cookies = CookieGuard::default();
         let mut incoming = Vec::new();
@@ -4221,7 +4242,7 @@ mod tests {
             large_segments: false,
             dns: Vec::new(),
         };
-        let (to_tunnel, packets) = mpsc::channel();
+        let (to_tunnel, packets) = mpsc::sync_channel(256);
         let routes: UdpRoutes = Arc::default();
         let out = WireGuardOut {
             config: Arc::new(config),
@@ -4411,7 +4432,7 @@ mod tests {
             .expect("target")
             .local_addr()
             .expect("address");
-        let (to_stack, _packets) = mpsc::channel();
+        let (to_stack, _packets) = mpsc::sync_channel(256);
         let mut sends = Vec::new();
         let mut capacity = 0;
         for _ in 0..2 {
@@ -4779,7 +4800,7 @@ mod tests {
             .expect("timeout");
 
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _) = mpsc::channel();
+        let (to_stack, _) = mpsc::sync_channel(256);
         let mut guard = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -4876,7 +4897,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _) = mpsc::channel();
+        let (to_stack, _) = mpsc::sync_channel(256);
         let mut guard = CookieGuard::default();
         let mut junk = [0u8; INITIATION_SIZE];
         junk[0] = 1;
@@ -4945,7 +4966,7 @@ mod tests {
             dns: Vec::new(),
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
-        let (to_stack, _stack) = mpsc::channel();
+        let (to_stack, _stack) = mpsc::sync_channel(256);
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
         routes.lock().expect("routes").insert(9, lane);

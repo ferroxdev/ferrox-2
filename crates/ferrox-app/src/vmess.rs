@@ -602,6 +602,8 @@ struct SizeAead {
     aead: Aead,
     nonce: [u8; 12],
     counter: u16,
+    /// Set once the last fresh nonce (65535) has sealed: the counter rests there and further seals refuse, in place of wrapping onto nonce 0.
+    spent: bool,
 }
 
 impl SizeAead {
@@ -619,6 +621,7 @@ impl SizeAead {
             aead,
             nonce,
             counter: 0,
+            spent: false,
         })
     }
     /// The wire's 18 bytes open to the frame's total: the two plain octets are sealed here (`AEADChunkSizeParser::Decode`) and the overhead is added back.
@@ -643,6 +646,10 @@ impl SizeAead {
     }
     /// The wire's 18 bytes seal the frame's body total less the tag, the shape the reference's encoder writes (`AEADChunkSizeParser::Encode`) and its nonce steps beside the body's.
     fn seal_len(&mut self, total: u16, sealed: &mut [u8; SIZE_FIELD]) -> bool {
+        // Never wrap: a reused (key, nonce) pair reuses the AEAD keystream for both confidentiality and forgery. The last fresh nonce still seals once; the chunk after it ends the flow instead (fresh connection, fresh IV).
+        if self.spent {
+            return false;
+        }
         let mut plain = total.wrapping_sub(TAG_LEN as u16).to_be_bytes();
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
@@ -655,7 +662,11 @@ impl SizeAead {
         };
         sealed[..HEADER_LEN].copy_from_slice(&plain);
         sealed[HEADER_LEN..].copy_from_slice(&tag);
-        self.counter = self.counter.wrapping_add(1);
+        if self.counter == u16::MAX {
+            self.spent = true;
+        } else {
+            self.counter = self.counter.wrapping_add(1);
+        }
         true
     }
 }
@@ -665,6 +676,8 @@ pub(crate) struct Flow {
     aead: Aead,
     nonce: [u8; 12],
     counter: u16,
+    /// Set once the last fresh nonce has sealed an AEAD chunk: further seals refuse instead of wrapping onto nonce 0 (the plain leg never sets it).
+    spent: bool,
     shake: Option<Shake>,
     /// The sealed size field when the request asks for an authenticated length: the
     /// size parser leaves the mask draw for an AEAD of its own (`proxy/vmess/encoding/server.go`),
@@ -718,6 +731,7 @@ impl Flow {
             aead,
             nonce,
             counter: 0,
+            spent: false,
             shake,
             len_seal: None,
             end_marker: true,
@@ -737,6 +751,10 @@ impl Flow {
         &self.nonce
     }
     fn seal_onto(&mut self, plain: &[u8], out: &mut Vec<u8>) -> bool {
+        // AEAD legs must never reuse a (key, nonce) pair: the last fresh nonce seals once, then the flow ends here (callers already treat `false` as fatal) and the caller redials with a fresh IV+key. The plain leg has no nonce to reuse.
+        if self.spent && !matches!(self.aead, Aead::Plain) {
+            return false;
+        }
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
         match &self.aead {
@@ -767,7 +785,11 @@ impl Flow {
                 out.extend_from_slice(&tag);
             }
         }
-        self.advance();
+        if matches!(self.aead, Aead::Plain) || self.counter != u16::MAX {
+            self.advance();
+        } else {
+            self.spent = true;
+        }
         true
     }
     /// Step the nonce; the reference's 16-bit chunk counter wraps at its end (`GenerateChunkNonce`).
@@ -1080,6 +1102,12 @@ fn stage_frames_into(
     staging: &mut Vec<u8>,
     pad: &mut PadSource,
 ) -> bool {
+    // A spent sender refuses before any pad draw or seal, so the boundary failure stages nothing and advances nothing. (Exhaustion reached mid-batch still discards the staging with its counters advanced; every caller treats `false` as fatal-close, so no retry can desync on it.)
+    if (send.spent && !matches!(send.aead, Aead::Plain))
+        || send.len_seal.as_ref().is_some_and(|seal| seal.spent)
+    {
+        return false;
+    }
     if plain.is_empty() {
         if !stage_frame(send, plain, staging, pad) {
             return false;
@@ -4929,7 +4957,7 @@ mod tests {
     }
 
     #[test]
-    fn counter_wrap_matches_the_reference() {
+    fn a_sender_never_wraps_its_aead_counter() {
         for cipher in [Cipher::Chacha, Cipher::Aes, Cipher::None] {
             let mut send = Flow::fresh(
                 cipher,
@@ -4939,32 +4967,43 @@ mod tests {
                 &[0x66u8; 16],
             )
             .expect("fresh");
-            let mut recv = Flow::fresh(
-                cipher,
-                &[0x55u8; 16],
-                &[0x66u8; 16],
-                OPT_STREAM,
-                &[0x66u8; 16],
-            )
-            .expect("fresh");
             send.counter = u16::MAX;
-            recv.counter = u16::MAX;
             let mut sealed = Vec::new();
-            assert!(send.seal_onto(b"ping", &mut sealed));
-            let back = recv.open_chunk(&mut sealed).expect("opens");
-            assert_eq!(&sealed[..back], b"ping");
-            assert_eq!(send.counter, 0);
-            assert_eq!(recv.counter, 0);
-            let mut again = Vec::new();
-            assert!(send.seal_onto(b"pong", &mut again));
-            let back = recv.open_chunk(&mut again).expect("opens");
-            assert_eq!(&again[..back], b"pong");
-            let mut field = [0u8; SIZE_FIELD];
-            if let Some(sizes) = send.len_seal.as_mut() {
+            if cipher == Cipher::None {
+                // The plain leg has no nonce to reuse: wrapping is harmless and stays interoperable.
+                assert!(send.seal_onto(b"ping", &mut sealed));
+                assert_eq!(send.counter, 0);
+            } else {
+                // The last fresh nonce itself still seals (counter 65535 was never spent); only the chunk after it refuses, so no (key, nonce) pair is ever reused and no valid nonce is wasted.
+                assert!(
+                    send.seal_onto(b"ping", &mut sealed),
+                    "the final fresh nonce seals once"
+                );
+                assert!(!sealed.is_empty(), "the final chunk reaches the wire");
+                assert_eq!(
+                    send.counter,
+                    u16::MAX,
+                    "the counter rests at the spent nonce"
+                );
+                let mut again = Vec::new();
+                assert!(
+                    !send.seal_onto(b"ping", &mut again),
+                    "an AEAD sender must end the flow rather than reuse chunk 0's nonce"
+                );
+                assert!(again.is_empty(), "nothing is emitted past exhaustion");
+                send.len_seal = SizeAead::fresh(&[0x02; 16], cipher, &[0x01; 16]);
+                let sizes = send.len_seal.as_mut().expect("length seal");
                 sizes.counter = u16::MAX;
-                assert!(sizes.seal_len(32, &mut field));
-                assert_eq!(sizes.counter, 0);
-                assert!(sizes.seal_len(32, &mut field));
+                let mut field = [0u8; SIZE_FIELD];
+                assert!(
+                    sizes.seal_len(32, &mut field),
+                    "the length nonce at MAX seals once"
+                );
+                assert!(
+                    !sizes.seal_len(32, &mut field),
+                    "a spent length seal ends the flow instead of wrapping"
+                );
+                assert_eq!(sizes.counter, u16::MAX);
             }
         }
     }

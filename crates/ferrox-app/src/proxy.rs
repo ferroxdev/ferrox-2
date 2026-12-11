@@ -18391,13 +18391,29 @@ mod fallback_merge_tests {
     }
 }
 
+/// `resolve_outbound_stopping`'s explicit-options form, with the caller's flow source explicit and no happy-eyeballs race armed: a UDP lane never consumes the armed race (only a TCP dial does), so arming one here would leak stale candidates onto the pooled thread.
+pub(crate) fn resolve_outbound_with_options_source(
+    options: Option<&crate::sockopt::SocketOptions>,
+    address: &str,
+    port: u16,
+    source: Option<std::net::IpAddr>,
+) -> Option<SocketAddr> {
+    let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
+    let resolved =
+        resolve_outbound_watching(options, address, port, stop.as_deref(), source, false);
+    if let Some(server) = resolved {
+        crate::tun_route::pin_dialled(server.ip());
+    }
+    resolved
+}
+
 fn resolve_outbound_stopping(
     address: &str,
     port: u16,
     stop: Option<&AtomicBool>,
 ) -> Option<SocketAddr> {
     let options = dial_options();
-    let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop);
+    let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop, None, true);
     if let Some(server) = resolved {
         crate::tun_route::pin_dialled(server.ip());
     }
@@ -18409,6 +18425,8 @@ fn resolve_outbound_watching(
     address: &str,
     port: u16,
     stop: Option<&AtomicBool>,
+    explicit_source: Option<std::net::IpAddr>,
+    race_armed: bool,
 ) -> Option<SocketAddr> {
     if let Ok(ip) = address.parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, port));
@@ -18421,15 +18439,16 @@ fn resolve_outbound_watching(
         None => (std::borrow::Cow::Borrowed(address), port),
     };
     let addrs = resolve_name_all_watching(address.as_ref(), port, true, stop)?;
-    let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
-        .ok()
-        .flatten();
-    if let Some(options) = options
-        && options.happy_eyeballs_races()
-    {
+    let source = explicit_source.or_else(|| {
+        resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+            .ok()
+            .flatten()
+    });
+    if let Some(options) = options {
+        // The sockopt's domain strategy filters the candidate set whether or not happy-eyeballs racing is armed; racing only decides whether alternatives are armed, never which address is picked.
         let set = options.race_set(&addrs, source);
         if let Some(primary) = set.first().copied() {
-            if set.len() >= 2 {
+            if race_armed && options.happy_eyeballs_races() && set.len() >= 2 {
                 for addr in &set {
                     crate::tun_route::pin_dialled(addr.ip());
                 }
@@ -18437,7 +18456,7 @@ fn resolve_outbound_watching(
             }
             return Some(primary);
         }
-        if options.forces_domain() {
+        if options.has_domain_strategy() {
             return None;
         }
     }
@@ -48139,7 +48158,29 @@ fn enable_user_stats() {
 }
 
 fn same_vless_user(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    // Bytes 6–7 (the version/variant region) are masked: clients in the wild present UUIDs differing exactly there and the reference serves them (see `the_mux_route_bytes_are_not_identity`). Every other byte must match exactly.
     a[..6] == b[..6] && a[8..] == b[8..]
+}
+
+#[cfg(test)]
+#[test]
+fn vless_user_matching_masks_only_the_version_variant_bytes() {
+    let base = *b"0123456789abcdef";
+    assert!(same_vless_user(&base, &base));
+    for index in [6usize, 7] {
+        let mut other = base;
+        other[index] ^= 0xff;
+        assert!(
+            same_vless_user(&base, &other),
+            "byte {index} is in the masked region"
+        );
+    }
+    let mut other = base;
+    other[0] ^= 0xff;
+    assert!(
+        !same_vless_user(&base, &other),
+        "byte 0 still authenticates"
+    );
 }
 
 fn inbound_users(inbound: &Json, portals: &crate::reverse::Portals) -> VlessUsers {

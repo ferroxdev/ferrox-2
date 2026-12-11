@@ -82,6 +82,18 @@ fn padding_cipher(
         .map_err(|_| "psiphon meek padding cipher".to_owned())
 }
 
+/// The encrypted padding header for one request: the no-padding prefix byte, or a padding frame's three-byte header.
+struct PaddingPlan {
+    header: [u8; 3],
+    header_len: u8,
+}
+
+impl PaddingPlan {
+    fn as_slice(&self) -> &[u8] {
+        &self.header[..usize::from(self.header_len)]
+    }
+}
+
 /// Prepend padding to a request body, advancing the request cipher once per payload.
 struct PaddingSender {
     cipher: PaddingCipher,
@@ -94,7 +106,11 @@ struct PaddingSender {
     direction: Vec<u8>,
     /// Header bytes this cipher has encrypted since the last rebuild: the snapshot a front-rejected retry restores.
     consumed: u64,
-    padded: Vec<u8>,
+    /// Random filler for an empty poll's padding frame, bounded by the limit; a payload plan leaves it empty and the caller's body is sent from its own buffer.
+    filler: Vec<u8>,
+    /// Whether this logical request already drew its empty-poll frame (`empty_poll_size` is `None` when the draw omitted it), held across a retry's replan so the resend keeps the same frame length.
+    empty_poll_drawn: bool,
+    empty_poll_size: Option<usize>,
 }
 
 impl PaddingSender {
@@ -113,7 +129,9 @@ impl PaddingSender {
             cookie: cookie.to_owned(),
             direction: direction.to_vec(),
             consumed: 0,
-            padded: Vec::new(),
+            filler: Vec::new(),
+            empty_poll_drawn: false,
+            empty_poll_size: None,
         })
     }
 
@@ -127,6 +145,7 @@ impl PaddingSender {
         self.cipher = padding_cipher(&self.key, cookie, &self.direction)?;
         cookie.clone_into(&mut self.cookie);
         self.consumed = 0;
+        self.finish_plan();
         Ok(())
     }
 
@@ -138,37 +157,73 @@ impl PaddingSender {
         Ok(())
     }
 
-    /// A non-empty payload gets the no-padding prefix (the body itself is never refused for size: the shaped limit caps only an empty poll's drawn padding, and a prefix-only frame is valid at any body length); an empty one may be padded or omitted within that limit.
-    fn padded(&mut self, body: &[u8]) -> Result<&[u8], String> {
-        self.padded.clear();
+    /// A non-empty payload gets the no-padding prefix (the body itself is never refused for size: the shaped limit caps only an empty poll's drawn padding, and a prefix-only frame is valid at any body length); an empty one may be padded or omitted within that limit. The plan carries only the encrypted header: the caller sends the body from its own buffer, so no whole-body copy is made.
+    fn plan(&mut self, body: &[u8]) -> Result<PaddingPlan, String> {
         if body.is_empty() {
-            if coin_probability(self.config.omit) || self.limit <= 3 {
-                return Ok(&self.padded);
-            }
-            let span = self.config.max.saturating_sub(self.config.min) + 1;
-            let size = (self.config.min
-                + usize::try_from(random_below(u64::try_from(span).unwrap_or(1))).unwrap_or(0))
-            .min(self.limit - 3);
-            let mut header = [1u8, (size >> 8) as u8, size as u8];
-            self.cipher.apply_keystream(&mut header);
-            self.consumed += 3;
-            self.padded.extend_from_slice(&header);
-            self.padded.resize(header.len() + size, 0);
-            getrandom::fill(&mut self.padded[header.len()..])
-                .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
-            return Ok(&self.padded);
+            let drawn = if self.empty_poll_drawn {
+                self.empty_poll_size
+            } else {
+                let drawn = if coin_probability(self.config.omit) || self.limit <= 3 {
+                    None
+                } else {
+                    let span = self.config.max.saturating_sub(self.config.min) + 1;
+                    let size = (self.config.min
+                        + usize::try_from(random_below(u64::try_from(span).unwrap_or(1)))
+                            .unwrap_or(0))
+                    .min(self.limit - 3);
+                    Some(size)
+                };
+                self.empty_poll_drawn = true;
+                self.empty_poll_size = drawn;
+                drawn
+            };
+            return match drawn {
+                None => {
+                    self.filler.clear();
+                    Ok(PaddingPlan {
+                        header: [0; 3],
+                        header_len: 0,
+                    })
+                }
+                Some(size) => {
+                    let mut header = [1u8, (size >> 8) as u8, size as u8];
+                    self.cipher.apply_keystream(&mut header);
+                    self.consumed += 3;
+                    self.filler.resize(size, 0);
+                    getrandom::fill(&mut self.filler)
+                        .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+                    Ok(PaddingPlan {
+                        header,
+                        header_len: 3,
+                    })
+                }
+            };
         }
         let mut prefix = [0u8];
         self.cipher.apply_keystream(&mut prefix);
         self.consumed += 1;
-        self.padded.push(prefix[0]);
-        self.padded.extend_from_slice(body);
-        Ok(&self.padded)
+        self.filler.clear();
+        Ok(PaddingPlan {
+            header: [prefix[0], 0, 0],
+            header_len: 1,
+        })
+    }
+
+    /// Release the held empty-poll draw once the exchange is done: the next logical request draws afresh. A retry replans before this runs, over a restored cipher, and re-emits the same header.
+    fn finish_plan(&mut self) {
+        self.empty_poll_drawn = false;
+        self.empty_poll_size = None;
     }
 
     #[cfg(test)]
     fn pad(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        Ok(self.padded(body)?.to_vec())
+        let plan = self.plan(body)?;
+        let mut out = Vec::with_capacity(plan.header_len as usize + self.filler.len() + body.len());
+        out.extend_from_slice(plan.as_slice());
+        out.extend_from_slice(&self.filler);
+        out.extend_from_slice(body);
+        self.finish_plan();
+        Ok(out)
     }
 }
 
@@ -1472,6 +1527,7 @@ impl MeekHttp {
     }
 
     /// One request, a sink for the reply body and the body bound that sink allows.
+    #[allow(clippy::too_many_lines)]
     fn round_trip_into<W: Write + ?Sized>(
         &mut self,
         body: &[u8],
@@ -1489,19 +1545,23 @@ impl MeekHttp {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
             let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
             let cookie_snapshot = self.cookie.as_ref().map(|(_, value)| value.clone());
-            // Owned for the attempt (bounded by the sender's limit check) so a retry can restore the cipher while the identical bytes are resent.
-            let mut owned: Option<Vec<u8>> = match sender.as_mut() {
-                Some(sender) => Some(sender.padded(body)?.to_vec()),
+            // Plan only the encrypted header (and an empty poll's bounded filler): the body rides the caller's own buffer, never a whole-body copy.
+            let mut plan: Option<PaddingPlan> = match sender.as_mut() {
+                Some(sender) => Some(sender.plan(raw_body)?),
                 None => None,
             };
-            let mut body = owned.as_deref().unwrap_or(raw_body);
             let mut sink = CountingWriter {
                 inner: sink,
                 written: 0,
             };
             let mut attempts = 0u8;
             loop {
-                match self.exchange_into(body, &mut sink, max_body) {
+                let prefix: &[u8] = plan.as_ref().map_or(&[], PaddingPlan::as_slice);
+                let filler: &[u8] = match (sender.as_ref(), plan.as_ref()) {
+                    (Some(sender), Some(plan)) if plan.header_len == 3 => &sender.filler,
+                    _ => &[],
+                };
+                match self.exchange_into(prefix, filler, raw_body, &mut sink, max_body) {
                     Ok(()) => break,
                     Err(failure) => {
                         // A padded attempt that may have reached the server has moved its cipher; only a front rejection (never tunnelled) is safe to resend, with the snapshot restored. Other padded failures re-establish instead.
@@ -1527,12 +1587,15 @@ impl MeekHttp {
                                 if sender.rekey(new_cookie).is_err() {
                                     return Err(failure.message);
                                 }
-                                // Re-pad only after `open()` succeeds: advancing the fresh cipher for a body that may never be sent would desync every later request.
+                                // Re-plan only after `open()` succeeds: advancing the fresh cipher for a body that may never be sent would desync every later request.
                                 repad = true;
                             } else if let Some(snapshot) = cipher_snapshot
                                 && sender.restore(snapshot).is_err()
                             {
                                 return Err(failure.message);
+                            } else if cipher_snapshot.is_some() {
+                                // The restored cipher re-emits the identical header on replan (an empty poll keeps its drawn size), so the resend is byte-identical without holding the first attempt's bytes.
+                                repad = true;
                             }
                         }
                         attempts += 1;
@@ -1540,8 +1603,7 @@ impl MeekHttp {
                         std::thread::sleep(failure.retry_after.unwrap_or_default().max(backoff));
                         self.open()?;
                         if repad && let Some(sender) = sender.as_mut() {
-                            owned = Some(sender.padded(raw_body)?.to_vec());
-                            body = owned.as_deref().unwrap_or(&[]);
+                            plan = Some(sender.plan(raw_body)?);
                         }
                     }
                 }
@@ -1555,6 +1617,9 @@ impl MeekHttp {
             Ok(sink.written)
         })();
         self.request_padding = sender;
+        if let Some(sender) = self.request_padding.as_mut() {
+            sender.finish_plan();
+        }
         // Absorb during the exchange could not rekey the taken sender: if the cookie moved, rebuild its stream now so the next request pads under the cookie it presents.
         if let (Some(sender), Some((_, current))) =
             (self.request_padding.as_mut(), self.cookie.as_ref())
@@ -1869,9 +1934,11 @@ impl MeekHttp {
         self.stream.as_ref().is_none_or(MeekStream::peer_closed)
     }
 
-    /// Exchange one request, writing the response body to the sink.
+    /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
     fn exchange_into<W: Write + ?Sized>(
         &mut self,
+        prefix: &[u8],
+        filler: &[u8],
         body: &[u8],
         sink: &mut W,
         max_body: usize,
@@ -1879,7 +1946,8 @@ impl MeekHttp {
         if self.stream.is_none() {
             self.open()?;
         }
-        if !body.is_empty() && self.peer_closed() {
+        let total = prefix.len() + filler.len() + body.len();
+        if total > 0 && self.peer_closed() {
             self.stream = None;
             self.open()?;
         }
@@ -1965,7 +2033,7 @@ impl MeekHttp {
                 host,
                 self.path,
                 &lowered_refs,
-                body,
+                &[prefix, filler, body],
                 timeout,
                 h3_read_chunk(self.limit_buffer_sizes),
                 &mut body_sink,
@@ -1991,7 +2059,7 @@ impl MeekHttp {
             return Ok(());
         }
         let mut head: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Owned(
-            crate::foxy_account::request_head("POST", host, self.path, &headers, body.len()),
+            crate::foxy_account::request_head("POST", host, self.path, &headers, total),
         );
         if let Some(transform) = self.http_transform.as_deref().map(Vec::as_slice) {
             head = crate::psiphon_dns::apply_bytes_transform(transform, head)
@@ -2008,7 +2076,7 @@ impl MeekHttp {
                 .ok_or_else(|| "psiphon meek has no connection".to_owned())?;
             let mut stream = DeadlineStream { stream, deadline };
             if let Err(error) = stream
-                .write_parts(&[head.as_ref(), body])
+                .write_parts(&[head.as_ref(), prefix, filler, body])
                 .and_then(|()| stream.flush())
             {
                 return Err(format!("psiphon meek request: {error}").into());
@@ -2784,10 +2852,9 @@ mod tests {
             .request_padding
             .as_mut()
             .expect("sender survives")
-            .padded(b"payload")
-            .expect("pads")
-            .to_vec();
-        assert_eq!(got, expected_sender.padded(b"payload").expect("pads"));
+            .pad(b"payload")
+            .expect("pads");
+        assert_eq!(got, expected_sender.pad(b"payload").expect("pads"));
         let mut fresh_sender = PaddingSender::new(
             &http.meek.obfuscated_key,
             "renewed",
@@ -2796,7 +2863,7 @@ mod tests {
             limit,
         )
         .expect("sender");
-        let wire = fresh_sender.padded(b"answer").expect("pads").to_vec();
+        let wire = fresh_sender.pad(b"answer").expect("pads");
         let stripped = http
             .response_padding
             .as_mut()
@@ -2841,7 +2908,7 @@ mod tests {
         let mut sender =
             PaddingSender::new("key", "cookie", b"requests", config, 1024).expect("sender");
         for _ in 0..16 {
-            let padded = sender.padded(&[]).expect("pads");
+            let padded = sender.pad(&[]).expect("pads");
             assert!(
                 padded.len() <= 1024,
                 "the poll pad fits the request limit: {}",
@@ -2880,6 +2947,70 @@ mod tests {
             first, second,
             "the restored cipher re-emits the identical frame"
         );
+    }
+
+    /// The planned parts borrow the caller's body buffer: its pointer and capacity do not move, a payload plan holds no body copy, and an empty poll's filler stays inside the limit across a restore-and-replan retry.
+    #[test]
+    fn planned_parts_borrow_the_callers_body_without_copying_it() {
+        let config = PaddingConfig {
+            omit: 0.0,
+            min: 8,
+            max: 32,
+        };
+        let mut sender =
+            PaddingSender::new("key", "cookie", b"requests", config, 1024).expect("sender");
+        let body = vec![0x5au8; 8192];
+        let body_ptr = body.as_ptr();
+        let body_cap = body.capacity();
+        let plan = sender.plan(&body).expect("plans");
+        assert_eq!(plan.header_len, 1, "a payload carries the prefix only");
+        let parts: [&[u8]; 3] = [plan.as_slice(), &sender.filler, &body];
+        assert_eq!(
+            parts[2].as_ptr(),
+            body_ptr,
+            "the body part is the caller's buffer"
+        );
+        assert_eq!(body.as_ptr(), body_ptr, "the caller's buffer did not move");
+        assert_eq!(
+            body.capacity(),
+            body_cap,
+            "the caller's buffer did not grow"
+        );
+        assert!(
+            sender.filler.is_empty(),
+            "a payload plan holds no body copy"
+        );
+        sender.finish_plan();
+        let snapshot = sender.snapshot();
+        let first = sender.plan(&[]).expect("plans a poll");
+        assert_eq!(
+            first.header_len, 3,
+            "a padded poll carries its frame header"
+        );
+        assert!(
+            3 + sender.filler.len() <= 1024,
+            "the poll frame fits the request limit"
+        );
+        let first_header = first.header;
+        let first_len = sender.filler.len();
+        let filler_cap = sender.filler.capacity();
+        sender.restore(snapshot).expect("restores");
+        let second = sender.plan(&[]).expect("replans the poll");
+        assert_eq!(
+            second.header, first_header,
+            "the replanned header is identical"
+        );
+        assert_eq!(
+            sender.filler.len(),
+            first_len,
+            "the replanned poll keeps its size"
+        );
+        assert_eq!(
+            sender.filler.capacity(),
+            filler_cap,
+            "the filler buffer does not grow on a retry"
+        );
+        sender.finish_plan();
     }
 
     /// A cookie carries the seed and the encrypted endpoint payload.
@@ -3413,10 +3544,15 @@ mod pad_cost {
     fn pad_fast(sender: &mut PaddingSender, body: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            let out = sender.padded(std::hint::black_box(body)).unwrap();
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out[0]));
+            let plan = sender.plan(std::hint::black_box(body)).unwrap();
+            let len = usize::from(plan.header_len) + sender.filler.len() + body.len();
+            let first = if plan.header_len > 0 {
+                plan.header[0]
+            } else {
+                body[0]
+            };
+            sender.finish_plan();
+            total = total.wrapping_add(len).wrapping_add(usize::from(first));
         }
         total
     }
@@ -3439,7 +3575,7 @@ mod pad_cost {
         let mut fast = sender();
         let mut old = sender();
         assert_eq!(
-            fast.padded(&body).unwrap(),
+            fast.pad(&body).unwrap(),
             old_pad(&mut old, &body).unwrap().as_slice()
         );
         assert_eq!(pad_fast(&mut fast, &body, 4), pad_old(&mut old, &body, 4));

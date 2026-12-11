@@ -110,30 +110,35 @@ pub(crate) struct Bridge {
 impl Bridge {
     pub(crate) fn start(addr: &str) -> Option<Arc<Self>> {
         let mut listener = None;
+        let mut narrowed_wildcard = false;
         for candidate in crate::sockopt::resolve_bind_addrs(addr).ok()? {
-            if let Ok(bound) = TcpListener::bind(candidate) {
+            // Narrow an unspecified candidate to loopback BEFORE binding: bind-then-rebind would release the port in between for a squatter to claim and receive the token page.
+            let bind_addr = if candidate.ip().is_unspecified() {
+                SocketAddr::new(
+                    if candidate.is_ipv4() {
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    },
+                    candidate.port(),
+                )
+            } else {
+                candidate
+            };
+            if let Ok(bound) = TcpListener::bind(bind_addr) {
+                // Only a successful bind of a narrowed candidate earns the wildcard line below; a failed narrowed candidate followed by a literal bind must not claim both messages.
+                narrowed_wildcard = candidate.ip().is_unspecified();
                 listener = Some(bound);
                 break;
             }
         }
         let listener = listener?;
-        let mut local = listener.local_addr().ok()?;
+        let local = listener.local_addr().ok()?;
+        if narrowed_wildcard {
+            eprintln!("browser dialer: {addr} is a wildcard bind; the bridge listens on {local}");
+        }
         // The page carries the token and the dialer trusts that page with every request header and payload, so a bridge the network can reach would hand a dial proxy to anyone who opens the port. The reference's page runs beside the proxy, on loopback.
         let listener = if local.ip().is_loopback() {
-            listener
-        } else if local.ip().is_unspecified() {
-            let narrowed = SocketAddr::new(
-                if local.is_ipv4() {
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                } else {
-                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                },
-                local.port(),
-            );
-            drop(listener);
-            let listener = TcpListener::bind(narrowed).ok()?;
-            local = listener.local_addr().ok()?;
-            eprintln!("browser dialer: {addr} is a wildcard bind; the bridge listens on {local}");
             listener
         } else {
             eprintln!(

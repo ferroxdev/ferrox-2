@@ -220,7 +220,9 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
             let window_end = (written + MAX_LINE).min(batch.len());
             let mut seg_end = window_end;
             if seg_end < batch.len()
-                && let Some(pos) = batch[written..seg_end].rfind('\n')
+                && let Some(pos) = batch.as_bytes()[written..seg_end]
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
             {
                 seg_end = written + pos + 1;
             }
@@ -233,7 +235,12 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
             }
         }
         if written > 0 {
-            batch.drain(..written);
+            // A partial write can stop inside a multi-byte char: drain only to the last char boundary at or before `written` (the partial char stays for the next flush) instead of panicking and killing the writer thread.
+            let mut cut = written;
+            while cut > 0 && !batch.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            batch.drain(..cut);
         }
         // A sink that never accepts again must not grow the batch without bound.
         if batch.len() > 1024 * 1024 {
@@ -550,7 +557,7 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
         Some("-") => Ok(Some(Box::new(std::io::stdout()))),
         Some(path) => {
             let mut options = OpenOptions::new();
-            options.create(true).append(true).read(true);
+            options.create(true).append(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -559,12 +566,14 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
             let mut file = options
                 .open(path)
                 .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
-            // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment.
-            if file.metadata().map_or(0, |meta| meta.len()) > 0 {
+            // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment. The tail check reads through a separate handle so a write-only log file still opens.
+            if file.metadata().map_or(0, |meta| meta.len()) > 0
+                && let Ok(mut reader) = OpenOptions::new().read(true).open(path)
+            {
                 use std::io::{Read as _, Seek as _, SeekFrom};
-                let torn = file.seek(SeekFrom::End(-1)).is_ok() && {
+                let torn = reader.seek(SeekFrom::End(-1)).is_ok() && {
                     let mut last = [0u8; 1];
-                    file.read_exact(&mut last).is_ok() && last[0] != b'\n'
+                    reader.read_exact(&mut last).is_ok() && last[0] != b'\n'
                 };
                 if torn {
                     let _ = file.write_all(b"\n");
@@ -2106,6 +2115,99 @@ mod tests {
             b"abc\n",
             "the torn head is terminated on the old writer"
         );
+    }
+
+    /// Segmented flushing never slices the batch by char boundaries: a multi-byte char straddling the segment window (and 1-byte partial writes splitting chars) flush intact instead of panicking the writer thread.
+    #[test]
+    fn flush_batch_handles_multibyte_boundaries_and_tiny_writes() {
+        struct Dribble(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Dribble {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(1);
+                self.0.lock().expect("bytes").extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> =
+            Some(Box::new(Dribble(std::sync::Arc::clone(&received))));
+        let mut batch = "a".repeat(4095);
+        batch.push('é');
+        batch.push('\n');
+        batch.push_str(&"b".repeat(5000));
+        batch.push('\n');
+        let whole = batch.clone();
+        assert!(flush_batch(&mut writer, &mut batch), "drains fully");
+        assert_eq!(received.lock().expect("bytes").clone(), whole.as_bytes());
+    }
+
+    /// A partial write that stops inside a multi-byte char and then errors must not panic the writer thread: the suffix from the last char boundary is retained for the next flush.
+    #[test]
+    fn flush_batch_partial_write_then_error_mid_char_retains_the_suffix() {
+        struct Halting(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Halting {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let mut held = self.0.lock().expect("bytes");
+                if held.len() >= 4096 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "sink stops mid-batch",
+                    ));
+                }
+                let n = buf.len().min(4096 - held.len());
+                held.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer: Option<Box<dyn Write + Send>> =
+            Some(Box::new(Halting(std::sync::Arc::clone(&received))));
+        let mut batch = "a".repeat(4095);
+        batch.push('é');
+        batch.push('\n');
+        batch.push_str(&"b".repeat(5000));
+        batch.push('\n');
+        let whole = batch.clone();
+        assert!(
+            !flush_batch(&mut writer, &mut batch),
+            "the error leaves a suffix retained"
+        );
+        assert!(
+            batch.starts_with('é'),
+            "the retained suffix begins at the last char boundary, not mid-char: {:?}…",
+            &batch[..batch.len().min(8)]
+        );
+        assert_eq!(batch.len(), whole.len() - 4095);
+        assert_eq!(received.lock().expect("bytes").len(), 4096);
+    }
+
+    /// A write-only (`0o200`) access log still opens: the writer no longer demands read access for the torn-tail check, which reads through its own best-effort handle (without read permission that check is skipped, but opening the log must not fail).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_only_access_log_still_opens() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-writeonly-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, b"abc").expect("seed a torn tail");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
+            .expect("write-only");
+        let opened = open_access(Some(path.to_str().expect("utf8 path")));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("readable again");
+        let _ = std::fs::remove_file(&path);
+        assert!(opened.is_ok(), "a write-only log opens");
     }
 
     /// A torn final line from a killed earlier process is terminated at open, before the first new record.

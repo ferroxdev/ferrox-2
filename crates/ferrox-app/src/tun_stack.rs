@@ -150,6 +150,9 @@ fn serve_userspace(
     for _ in 1..queues {
         devices.push(Arc::new(first.try_clone()?));
     }
+    // Cloning re-applies the cached UDP-offload mask device-wide (tun-rs `try_clone` re-sets offloads when the builder enabled them), undoing the narrowing `build` did: narrow again after every clone exists, since the mask is the device's, not one fd's.
+    #[cfg(target_os = "linux")]
+    let _ = tcp_only_offload(&first);
     #[cfg(target_os = "linux")]
     if stopping.is_some() {
         for device in &devices {
@@ -334,6 +337,9 @@ pub(crate) fn build(
     if let Some(address) = primary_address {
         attached.insert(0, IpAddr::V4(address));
     }
+    // Narrow the freshly built device to TCP offloads (mirrors the native handler): an un-narrowed USO-capable device delivers UDP aggregates this stack drops whole.
+    #[cfg(target_os = "linux")]
+    let _ = tcp_only_offload(&device);
     #[cfg(target_os = "linux")]
     let offload = device.tcp_gso();
     #[cfg(not(target_os = "linux"))]

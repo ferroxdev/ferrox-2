@@ -1455,8 +1455,10 @@ impl Device {
     }
 
     fn clone_writer_stopping(&self, stopping: Option<Arc<AtomicBool>>) -> io::Result<PacketWriter> {
+        let handle = self.handle.try_clone()?;
+        // No O_NONBLOCK here: `try_clone` shares one file description, so setting it would flip the host's own descriptor (and every other writer's) as a side effect. A stoppable writer instead polls writable in stop-bounded slices before its one write (see `write_framed_stopping`); a write that still meets a full ring is dropped for the device to retransmit, never parked on.
         Ok(PacketWriter {
-            handle: self.handle.try_clone()?,
+            handle,
             framing: self.framing,
             gso: self.gso,
             bridge: self.bridge.clone(),
@@ -1760,6 +1762,26 @@ fn write_framed_stopping(
     if matches!(framing, Framing::Raw) {
         return write_packet_to_stopping(handle, packet, stop);
     }
+    // Virtio/Utun framed writes park the same way a raw write can: wait writable in stop-bounded slices first, so joining a closing inbound never hangs behind a full TUN ring.
+    if let Some(stop) = stop {
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                if wait_writable_fd(handle.fd(), std::time::Duration::from_millis(200))? {
+                    break;
+                }
+            }
+            #[cfg(not(unix))]
+            break;
+        }
+        // Recheck after the wait: stop may have been set while parked writable, and no packet leaves after it.
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+    }
     write_framed(handle, framing, gso, packet)
 }
 
@@ -1943,6 +1965,10 @@ fn build_queues(spec: &Spec, queues: usize) -> io::Result<(Vec<tun_rs::SyncDevic
         devices.push(device.try_clone()?);
     }
     devices.push(device);
+    // As in `serve_userspace`: each clone re-applies the cached UDP-offload mask, so the narrowing is re-asserted once all clones exist (the mask belongs to the device).
+    if offload {
+        let _ = crate::tun_stack::tcp_only_offload(&devices[0]);
+    }
     Ok((devices, offload))
 }
 
@@ -2278,10 +2304,6 @@ impl SendWindow {
     /// Fold one device ACK into the window, already scaled by the shift the peer offered; a stale number never moves the cursor, and a zero-window probe still opens the window.
     fn acked(&self, ack: u32, window: u32, sent: u32) {
         let mut state = self.state.load(SeqCst);
-        if ack.wrapping_sub((state >> 32) as u32) < 1u32 << 31 {
-            // A fresh ACK (including a zero-window persist probe) is peer activity.
-            self.last_ack.store(ack_nanos(), SeqCst);
-        }
         loop {
             let una = (state >> 32) as u32;
             if ack.wrapping_sub(una) >= 1u32 << 31 {
@@ -2291,6 +2313,8 @@ impl SendWindow {
             if sent.wrapping_sub(ack) >= 1u32 << 31 {
                 break;
             }
+            // Stamp on validation, before the CAS: a thread preempted between a successful CAS and a later store would let `room()` read the old stamp past its deadline and kill a flow a live probe just spoke for. A CAS loser restamps only after revalidating under the winner's state.
+            self.last_ack.store(ack_nanos(), SeqCst);
             let next = (u64::from(ack) << 32) | u64::from(window);
             match self
                 .state
@@ -2387,11 +2411,15 @@ struct Flow {
     server_isn: u32,
     /// The shift the peer offered for its own receive window in the SYN, so each ACK's window field is read in bytes.
     peer_shift: u8,
+    /// Whether the peer's SYN carried a window scale: this side's receive window is then the scaled one (our SYN-ACK advertises `OUR_WINDOW_SHIFT`) an in-window RST is judged against.
+    scaled: bool,
     /// Answers in a row that did not arrive inside the queue's wait, so an upload whose peer speaks once a segment stops paying it and a ping-pong keeps it.
     misses: AtomicU32,
     /// The upload half, installed once the lane is live: a direct dial or the loopback pair's device end. A retransmitted SYN waits for it instead of replaying a handshake no lane carries yet.
     write_half: Mutex<Option<Connection>>,
     rcv_nxt: Arc<AtomicU32>,
+    /// Furthest device sequence end seen (data + FIN): a legitimate abort RST carries exactly this while bytes sit in the upload pipe ahead of `rcv_nxt`.
+    peer_end: Arc<AtomicU32>,
     snd_nxt: Arc<AtomicU32>,
     /// Payload reached the proxy since the response thread's last idle expiry: a flow is alive when either direction spoke inside the budget.
     busy: Arc<AtomicBool>,
@@ -3033,9 +3061,12 @@ impl Handler {
                 Lane::Direct(relay) => (Some(relay), true),
             }
         };
-        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex.
+        // A front-lane association handshake is a network round trip: open it before taking the legs lock so one slow front cannot stall every other queue's dispatch behind the table mutex. Skip it entirely when the tuple already has a leg or the table is full — a full table used to pay a handshake per datagram before dropping it.
         let mut preopened = None;
-        if selected && (render.is_some() || direct_relay.is_none()) {
+        if selected && (render.is_some() || direct_relay.is_none()) && {
+            let table = self.legs.table();
+            !table.contains_key(&key) && table.len() < TUN_FLOW_CAP
+        } {
             match Association::open(&self.associate) {
                 Ok(association) => preopened = Some(association),
                 Err(_) => return Ok(()),
@@ -3257,10 +3288,25 @@ impl Handler {
         }
         if tcp.flags & FLAG_RST != 0 {
             let flow = self.flows.table().get(&key).cloned();
-            if let Some(flow) = flow
-                && tcp.seq == flow.rcv_nxt.load(Relaxed)
-            {
-                self.close_flow(key, flow.id, None);
+            if let Some(flow) = flow {
+                let rcv = flow.rcv_nxt.load(Relaxed);
+                if tcp.seq == rcv || tcp.seq == flow.peer_end.load(Relaxed) {
+                    // The exact-next-segment RST, or the device's own abort at its furthest sent byte while upload data still sits in the pipe ahead of rcv_nxt.
+                    self.close_flow(key, flow.id, None);
+                } else if tcp.seq.wrapping_sub(rcv)
+                    < if flow.scaled {
+                        65535u32 << OUR_WINDOW_SHIFT
+                    } else {
+                        65535
+                    }
+                {
+                    // In-window but not at a plausible end: RFC 5961 challenge ACK instead of closing on a guess.
+                    self.emit_ack(
+                        &flow,
+                        (ip.destination, tcp.destination_port),
+                        (ip.source, tcp.source_port),
+                    );
+                }
             }
             return Ok(());
         }
@@ -3275,6 +3321,12 @@ impl Handler {
             }
             let fin = tcp.flags & FLAG_FIN != 0;
             let len = payload.len() as u32;
+            // Furthest device sequence end seen (data + FIN), for exact-abort RST matching while bytes sit in the pipe. Recorded before the upload-half branch below: a segment the not-yet-live lane drops for retransmit was still seen, and the device's abort RST carries its end.
+            let seg_end = tcp.seq.wrapping_add(len).wrapping_add(u32::from(fin));
+            let seen_end = flow.peer_end.load(Relaxed);
+            if seg_end.wrapping_sub(seen_end) < 1u32 << 31 && seg_end != seen_end {
+                flow.peer_end.store(seg_end, Relaxed);
+            }
             // What the queue served behind the upload: an answer already carries this segment's ack, a refused one ends the flow.
             let mut served = Served::None;
             // A pure ACK only moves the window: it never touches the upload half, so it takes no pipe lock.
@@ -3504,7 +3556,11 @@ impl Handler {
                     .device
                     .write_packet_stopping(&emit, self.stopping.as_deref());
                 self.emit = emit;
-                return wrote.map(|_| ());
+                return match wrote {
+                    // A replay that meets a stopping/full device is dropped, not an error: the device retransmits its SYN, and erroring here would abort the rest of its GRO batch (and log per retransmit).
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                };
             }
             return Ok(());
         }
@@ -3548,8 +3604,10 @@ impl Handler {
             isn: syn_seq,
             server_isn,
             peer_shift: peer_shift.unwrap_or(0),
+            scaled: peer_shift.is_some(),
             write_half: Mutex::new(None),
             rcv_nxt: Arc::clone(&rcv_nxt),
+            peer_end: Arc::new(AtomicU32::new(syn_seq.wrapping_add(1))),
             snd_nxt: Arc::clone(&snd_nxt),
             busy: Arc::clone(&busy),
             last_acked: AtomicU32::new(syn_seq.wrapping_add(1)),
@@ -3876,7 +3934,11 @@ impl Handler {
                 .device
                 .write_packet_stopping(&emit, self.stopping.as_deref());
             self.emit = emit;
-            return wrote.map(|_| ());
+            return match wrote {
+                // As the SYN-ACK replay: an undelivered echo reply is dropped for the device's retransmit, not an error aborting its batch.
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
         }
         if let Some((key, seq)) = icmp_error_flow(ip.protocol, body) {
             let Some(flow) = self.flows.table().get(&key).cloned() else {
@@ -4121,10 +4183,14 @@ fn spawn_leg_reader(
             if !udp_datagram(&datagram, &mut out) {
                 continue;
             }
-            if dev_writer.write_packet(&out).is_err() {
-                break;
+            match dev_writer.write_packet(&out) {
+                Ok(true) => {
+                    last_heard = std::time::Instant::now();
+                }
+                // A dropped packet is not activity: stamping it would keep the leg alive on releases the device never received.
+                Ok(false) => {}
+                Err(_) => break,
             }
-            last_heard = std::time::Instant::now();
         }
         let _ = ended.send(Ended::Datagram(key, id));
     });
@@ -4709,6 +4775,14 @@ mod tests {
             window.last_ack_instant() > before,
             "a zero-window probe counts as peer activity"
         );
+        let stamped = window.last_ack_instant();
+        std::thread::sleep(Duration::from_millis(2));
+        window.acked(1_001, 0, 1_000);
+        assert_eq!(
+            window.last_ack_instant(),
+            stamped,
+            "an ACK past the sent cursor is rejected and must not restamp activity"
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         let parked = Arc::clone(&window);
         let sent_thread = Arc::clone(&sent);
@@ -5149,6 +5223,166 @@ mod tests {
         );
     }
 
+    /// An RST at the furthest seen device byte closes the flow even with upload bytes still in the pipe; an in-window RST elsewhere earns a challenge ACK and the flow survives.
+    #[cfg(unix)]
+    #[test]
+    fn an_rst_at_the_seen_end_closes_but_an_in_window_rst_only_challenges() {
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+        let (a, b) = unix_socketpair().unwrap();
+        let b = unsafe { std::os::unix::net::UnixStream::from_raw_fd(b.into_raw_fd()) };
+        b.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let flow = test_flow(5_000, 3_000);
+        flow.peer_end.store(5_500, Relaxed);
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            source_port: 44_444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            destination_port: 8080,
+        };
+        handler.flows.table().insert(key, Arc::new(flow));
+        let rst = |seq: u32| {
+            build_tcp_packet(
+                ([10, 0, 0, 1], 44_444),
+                ([10, 0, 0, 2], 8080),
+                seq,
+                3_000,
+                FLAG_RST,
+                4096,
+                b"",
+            )
+        };
+        handler.dispatch(&rst(5_200)).unwrap();
+        assert!(
+            handler.flows.table().contains_key(&key),
+            "an in-window RST does not close the flow"
+        );
+        let mut buf = [0u8; 2048];
+        let n = {
+            use std::io::Read as _;
+            (&b).read(&mut buf).expect("challenge ACK arrives")
+        };
+        let (_ip, body) = ip_head(&buf[..n]).expect("ip packet");
+        let (tcp, _) = tcp_head(body).expect("tcp packet");
+        assert_eq!(tcp.flags & FLAG_ACK, FLAG_ACK, "a challenge ACK is emitted");
+        handler.dispatch(&rst(5_500)).unwrap();
+        assert!(
+            !handler.flows.table().contains_key(&key),
+            "an RST at the furthest seen byte closes the flow"
+        );
+    }
+
+    /// A data segment the not-yet-live lane drops for retransmit was still seen: its end is recorded, so the device's abort RST at exactly that byte closes the flow instead of earning a challenge ACK against a stale end.
+    #[cfg(unix)]
+    #[test]
+    fn a_segment_seen_before_the_lane_is_live_still_marks_the_abort_end() {
+        let (a, _b) = unix_socketpair().unwrap();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let flow = Arc::new(test_flow(5_000, 3_000));
+        let seen_end = Arc::clone(&flow.peer_end);
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            source_port: 44_444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            destination_port: 8080,
+        };
+        handler.flows.table().insert(key, flow);
+        let data = build_tcp_packet(
+            ([10, 0, 0, 1], 44_444),
+            ([10, 0, 0, 2], 8080),
+            5_000,
+            3_000,
+            FLAG_PSH | FLAG_ACK,
+            65_535,
+            &[7u8; 500],
+        );
+        handler.dispatch(&data).unwrap();
+        assert_eq!(
+            seen_end.load(Relaxed),
+            5_500,
+            "the dropped-for-retransmit segment still advanced the seen end"
+        );
+        let rst = build_tcp_packet(
+            ([10, 0, 0, 1], 44_444),
+            ([10, 0, 0, 2], 8080),
+            5_500,
+            3_000,
+            FLAG_RST,
+            4096,
+            b"",
+        );
+        handler.dispatch(&rst).unwrap();
+        assert!(
+            !handler.flows.table().contains_key(&key),
+            "the abort RST at the seen end closes the flow"
+        );
+    }
+
+    /// An RST inside the scaled receive window (the peer's SYN carried a window scale, so ours is the scaled one) earns the same challenge ACK as an unscaled in-window RST; judged against the unscaled 65535 it would pass silently.
+    #[cfg(unix)]
+    #[test]
+    fn an_rst_inside_the_scaled_window_challenges_instead_of_passing() {
+        use std::io::Read as _;
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+        let (a, b) = unix_socketpair().unwrap();
+        let b = unsafe { std::os::unix::net::UnixStream::from_raw_fd(b.into_raw_fd()) };
+        b.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let flow = Arc::new(Flow {
+            scaled: true,
+            ..test_flow(5_000, 3_000)
+        });
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            source_port: 44_444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            destination_port: 8080,
+        };
+        handler.flows.table().insert(key, flow);
+        let rst = build_tcp_packet(
+            ([10, 0, 0, 1], 44_444),
+            ([10, 0, 0, 2], 8080),
+            5_000 + 70_000,
+            3_000,
+            FLAG_RST,
+            4096,
+            b"",
+        );
+        handler.dispatch(&rst).unwrap();
+        assert!(
+            handler.flows.table().contains_key(&key),
+            "an in-window scaled RST does not close the flow"
+        );
+        let mut buf = [0u8; 2048];
+        let n = (&b).read(&mut buf).expect("challenge ACK arrives");
+        let (_ip, body) = ip_head(&buf[..n]).expect("ip packet");
+        let (tcp, _) = tcp_head(body).expect("tcp packet");
+        assert_eq!(tcp.flags & FLAG_ACK, FLAG_ACK, "a challenge ACK is emitted");
+    }
+
+    /// Cloning a stoppable writer must not flip `O_NONBLOCK` on the shared file description: `try_clone` shares one description, so the host's own descriptor (and every other writer's) would change mode as a side effect. Stoppable writers poll instead.
+    #[cfg(unix)]
+    #[test]
+    fn cloning_a_stoppable_writer_leaves_the_shared_flags_alone() {
+        use std::os::fd::AsRawFd as _;
+        let (a, _b) = unix_socketpair().unwrap();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let fd = device.as_raw_fd();
+        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let _writer = device
+            .clone_writer_stopping(Some(Arc::new(std::sync::atomic::AtomicBool::new(false))))
+            .expect("clones");
+        let after = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(
+            after & libc::O_NONBLOCK,
+            before & libc::O_NONBLOCK,
+            "cloning a stoppable writer leaves the shared description's blocking mode unchanged"
+        );
+    }
+
     #[test]
     fn a_path_mtu_report_names_the_segment_size_left_for_the_path() {
         let v4 = [3, 4, 0, 0, 0, 0, 0x04, 0xb0];
@@ -5564,8 +5798,10 @@ mod tests {
             isn: 999,
             server_isn: 1000,
             peer_shift: 0,
+            scaled: false,
             write_half: Mutex::new(None),
             rcv_nxt: Arc::new(AtomicU32::new(rcv)),
+            peer_end: Arc::new(AtomicU32::new(rcv)),
             snd_nxt: Arc::new(AtomicU32::new(snd)),
             busy: Arc::new(AtomicBool::new(false)),
             last_acked: AtomicU32::new(rcv),
