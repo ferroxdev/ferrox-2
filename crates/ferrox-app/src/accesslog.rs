@@ -243,14 +243,11 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
                 let _ = w.write_all(b"\n");
             }
             while batch.len() > 64 * 1024 {
-                match batch.find('\n') {
-                    Some(pos) => {
-                        batch.drain(..=pos);
-                    }
-                    None => {
-                        batch.clear();
-                        break;
-                    }
+                if let Some(pos) = batch.find('\n') {
+                    batch.drain(..=pos);
+                } else {
+                    batch.clear();
+                    break;
                 }
             }
             batch.shrink_to_fit();

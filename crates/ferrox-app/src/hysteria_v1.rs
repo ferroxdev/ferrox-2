@@ -618,13 +618,10 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
         else {
             continue;
         };
-        let message = match wire::decode_udp(&data) {
-            Ok(message) => message,
-            Err(_) => {
-                // Undecodable garbage is charged its wire size before the drop (as v2): a garbage flood must pace the discard loop, not run at line rate.
-                let _ = crate::hysteria::pace_datagram(session, data.len(), stop);
-                continue;
-            }
+        let Ok(message) = wire::decode_udp(&data) else {
+            // Undecodable garbage is charged its wire size before the drop (as v2): a garbage flood must pace the discard loop, not run at line rate.
+            let _ = crate::hysteria::pace_datagram(session, data.len(), stop);
+            continue;
         };
         // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly and before the session gate: wrong-session datagrams are retained like the bad-host arm below, or the gate itself is a free flood path.
         if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
@@ -1322,12 +1319,9 @@ fn udp_reader(
             frags: 1,
             payload: &buf[..n],
         };
-        let fragments = match wire::fragments_udp(&message, max) {
-            Ok(fragments) => fragments,
-            Err(_) => {
-                refund_charged(&pacer);
-                break;
-            }
+        let Ok(fragments) = wire::fragments_udp(&message, max) else {
+            refund_charged(&pacer);
+            break;
         };
         let mut accepted = 0usize;
         for frag in fragments {
@@ -1338,13 +1332,13 @@ fn udp_reader(
             }
         }
         crate::quic::flush_egress(&mut conn, sock);
-        if pacer.is_some() && accepted < n {
-            if let Some(pacer) = &pacer {
-                pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(n - accepted);
-            }
+        if accepted < n
+            && let Some(pacer) = &pacer
+        {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(n - accepted);
         }
     }
 }
@@ -1656,7 +1650,11 @@ fn resolve_udp_peer(host: &str, port: u16) -> Option<SocketAddr> {
     .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next())
 }
 
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn resolve_pending(
     lane: Arc<Mutex<UdpLane>>,
     shared: Arc<Mutex<QuicheConnection>>,

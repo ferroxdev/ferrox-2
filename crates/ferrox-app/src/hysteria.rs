@@ -2869,17 +2869,14 @@ fn udp_reader(
             address,
             payload: &buf[..n],
         };
-        let fragments = match hysteria::fragments_udp_allow_empty(&message, max) {
-            Ok(fragments) => fragments,
-            Err(_) => {
-                if let Some(pacer) = &pacer {
-                    pacer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(n);
-                }
-                break;
+        let Ok(fragments) = hysteria::fragments_udp_allow_empty(&message, max) else {
+            if let Some(pacer) = &pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(n);
             }
+            break;
         };
         let mut accepted = 0usize;
         for frag in fragments {

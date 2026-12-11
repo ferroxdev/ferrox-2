@@ -824,7 +824,6 @@ impl Client {
                 ReceivedPacket::Plain(plain) => return Ok(plain),
                 ReceivedPacket::Reset if attempt == 0 => {
                     self.session = None;
-                    continue;
                 }
                 ReceivedPacket::Reset => {
                     return Err("psiphon broker: session reset during handshake".to_owned());
