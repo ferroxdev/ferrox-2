@@ -3613,7 +3613,7 @@ impl H2Client {
         }
         let reader = H2StreamReader {
             conn: Arc::clone(&self.conn),
-            stream: state,
+            stream: Arc::clone(&state),
             id: sid,
             at: 0,
             cur: Vec::new(),
