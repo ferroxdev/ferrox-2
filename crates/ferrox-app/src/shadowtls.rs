@@ -3529,7 +3529,8 @@ mod math_order11_frame_cost {
         drop(first);
         let ((len, second_ptr), counts) = ferrox_core::alloc_count::measure(|| {
             let mut relay = relay_window();
-            (relay.as_mut().len(), relay.as_mut().as_ptr())
+            let window = relay.as_mut();
+            (window.len(), window.as_ptr())
         });
         assert_eq!(len, crate::proxy::RELAY_BUFFER);
         assert_eq!(second_ptr, ptr);
