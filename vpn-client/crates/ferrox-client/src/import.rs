@@ -35,7 +35,7 @@ impl From<&str> for ImportError {
 }
 
 /// Decodes a base64 body in any of the spellings subscriptions use.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let trimmed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     for engine in [&STANDARD, &URL_SAFE, &URL_SAFE_NO_PAD] {
         if let Ok(bytes) = engine.decode(trimmed.as_str()) {
@@ -66,7 +66,7 @@ pub(crate) struct Share {
 }
 
 pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
-    let (_scheme, rest) = link
+    let (scheme, rest) = link
         .split_once("://")
         .ok_or_else(|| ImportError("a share link needs a scheme".to_owned()))?;
     let (before_hash, name) = match rest.split_once('#') {
@@ -88,7 +88,10 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
                 .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?;
             (host, port)
         }
-        None => (hostport, 0),
+        None => (
+            hostport,
+            default_port_for_scheme(&scheme.to_ascii_lowercase()),
+        ),
     };
     let host = host
         .strip_prefix('[')
@@ -109,6 +112,16 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         params,
         name,
     })
+}
+
+fn default_port_for_scheme(scheme: &str) -> u16 {
+    match scheme {
+        "snell" | "ss" | "ss2022" | "shadowsocks" => 8388,
+        "wg" | "wireguard" => 51820,
+        "socks" | "socks5" | "socks5h" => 1080,
+        "http" => 80,
+        _ => 443,
+    }
 }
 
 fn pick_name(share: &Share, fallback: &str) -> String {
@@ -586,6 +599,7 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
         "vmess" => Some(Protocol::Vmess),
         "trojan" => Some(Protocol::Trojan),
         "shadowsocks" => Some(Protocol::Shadowsocks),
+        "snell" => Some(Protocol::Snell),
         "wireguard" => Some(Protocol::Wireguard),
         "socks" => Some(Protocol::Socks),
         "http" => Some(Protocol::Http),
@@ -593,8 +607,8 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
     }
 }
 
-/// The dial pair: `peers[0]` for `WireGuard`, xray's simplified `settings.address` for `VLESS` and
-/// `VMess` (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
+/// The dial pair: `peers[0]` for `WireGuard`, xray's simplified `settings.address` for `VLESS`,
+/// `VMess` and `Snell` (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
 fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String, u16)> {
     let settings = settings?;
     if matches!(protocol, Protocol::Wireguard) {
@@ -608,11 +622,13 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
     }
     let vnext = matches!(protocol, Protocol::Vless | Protocol::Vmess);
     // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext.
-    if vnext
-        && settings
-            .get("address")
-            .and_then(Value::as_str)
-            .is_some_and(|address| !address.trim().is_empty())
+    if matches!(
+        protocol,
+        Protocol::Vless | Protocol::Vmess | Protocol::Snell
+    ) && settings
+        .get("address")
+        .and_then(Value::as_str)
+        .is_some_and(|address| !address.trim().is_empty())
     {
         return endpoint_of(settings);
     }
@@ -746,6 +762,41 @@ mod tests {
     }
 
     #[test]
+    fn a_portless_snell_link_uses_the_snell_default() {
+        let profile = parse_link("snell://the-psk@example.com#S").expect("snell");
+        assert_eq!(profile.protocol, Protocol::Snell);
+        assert_eq!(profile.port, 8388);
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_link_keeps_its_whole_body() {
+        let body = STANDARD.encode("aes-256-gcm:the-password@example.com:8388");
+        let profile = parse_link(&format!("ss://{body}#L")).expect("ss");
+        assert_eq!(profile.protocol, Protocol::Shadowsocks);
+        assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.port, 8388);
+    }
+
+    #[test]
+    fn portless_links_get_their_scheme_defaults() {
+        let ss = STANDARD.encode("aes-256-gcm:the-password@example.com:8388");
+        for (link, port) in [
+            ("snell://the-psk@example.com#S".to_owned(), 8388),
+            (format!("ss://{ss}#L"), 8388),
+            ("wireguard://private-key@example.com#W".to_owned(), 51_820),
+            ("socks://example.com#S".to_owned(), 1080),
+            ("http://example.com#H".to_owned(), 80),
+            ("https://example.com#H".to_owned(), 443),
+            (
+                "vless://11111111-1111-1111-1111-111111111111@example.com#V".to_owned(),
+                443,
+            ),
+        ] {
+            assert_eq!(split_share(&link).expect("share").port, port, "{link}");
+        }
+    }
+
+    #[test]
     fn a_vmess_link_parses() {
         let body = serde_json::json!({
             "v": "2", "ps": "V", "add": "example.com", "port": "443",
@@ -799,6 +850,21 @@ mod tests {
         assert_eq!(profiles[0].protocol, Protocol::Vless);
         assert_eq!(profiles[0].address, "edge.example");
         assert_eq!(profiles[0].port, 443);
+    }
+
+    #[test]
+    fn xray_snell_outbounds_import() {
+        let bodies = [
+            r#"{"protocol":"snell","tag":"snell","settings":{"servers":[{"address":"edge.example","port":8388}]}}"#,
+            r#"{"protocol":"snell","tag":"snell","settings":{"address":"edge.example","port":8388,"psk":"the-psk"}}"#,
+        ];
+        for body in bodies {
+            let profiles = parse_subscription(body, SubscriptionFormat::Xray).expect("xray");
+            assert_eq!(profiles.len(), 1);
+            assert_eq!(profiles[0].protocol, Protocol::Snell);
+            assert_eq!(profiles[0].address, "edge.example");
+            assert_eq!(profiles[0].port, 8388);
+        }
     }
 
     #[test]

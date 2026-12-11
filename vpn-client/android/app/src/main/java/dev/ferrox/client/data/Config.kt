@@ -492,11 +492,15 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         }
         Protocol.SNELL -> {
             value.int("version")?.let { params["version"] = it.toString() }
-            value.str("obfs")?.let { params["obfs"] = it }
-            value.str("obfs_host")?.let { params["obfs-host"] = it }
+            (value.str("obfs_mode") ?: value.str("obfs"))?.let { params["obfs"] = it }
+            (value.str("obfs_host") ?: value.str("obfs-host"))?.let { params["obfs-host"] = it }
             value.str("obfs_uri")?.let { params["obfs-uri"] = it }
+            value.str("mode")?.let { params["mode"] = it }
             value.str("userkey")?.let { params["userkey"] = it }
             if (value.bool("reuse") == true) params["reuse"] = "1"
+        }
+        Protocol.SHADOWTLS -> {
+            value.int("version")?.let { params["version"] = it.toString() }
         }
         Protocol.WIREGUARD -> {
             (value.str("peer_public_key") ?: peer?.str("public_key"))?.let { params["publickey"] = it }
@@ -661,8 +665,8 @@ private fun splitShare(link: String): Share {
     val defaultPort = when (scheme) {
         "http" -> 80
         "https" -> 443
-        "socks", "socks5" -> 1080
-        "ss", "ss2022", "shadowsocks" -> 8388
+        "socks", "socks5", "socks5h" -> 1080
+        "ss", "ss2022", "shadowsocks", "snell" -> 8388
         "wireguard", "wg" -> 51820
         else -> 443
     }

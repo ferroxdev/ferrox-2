@@ -3594,9 +3594,10 @@ impl Handler {
         let snd_nxt = Arc::new(AtomicU32::new(server_isn.wrapping_add(1)));
         let busy = Arc::new(AtomicBool::new(false));
         let signaled = Arc::new(AtomicBool::new(false));
+        // RFC 7323 §2.2: the SYN's window field is never scaled, only the ACKs after it are.
         let send = Arc::new(SendWindow::new(
             server_isn.wrapping_add(1),
-            u32::from(tcp.window) << peer_shift.unwrap_or(0),
+            u32::from(tcp.window),
         ));
         let id = self.flows.next_id();
         let flow = Arc::new(Flow {
@@ -6045,6 +6046,24 @@ mod tests {
             tcp_checksum(&[10, 0, 0, 1], &[10, 0, 0, 2], &reply[IPV4_HEADER..rn]),
             0,
             "the options are covered by the checksum"
+        );
+        let key = FlowKey {
+            source: IpAddr::V4([10, 0, 0, 2].into()),
+            source_port: 44444,
+            destination: IpAddr::V4([10, 0, 0, 1].into()),
+            destination_port: 8080,
+        };
+        let flow = handler
+            .flows
+            .table()
+            .get(&key)
+            .cloned()
+            .expect("the SYN opened a flow");
+        let at_syn_ack = AtomicU32::new(flow.server_isn.wrapping_add(1));
+        assert_eq!(
+            flow.send.room_now(&at_syn_ack),
+            Some(65_535),
+            "the SYN's window field is never scaled"
         );
     }
 

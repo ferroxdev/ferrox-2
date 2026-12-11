@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -431,5 +432,61 @@ class ConfigTest {
         val root = parser.parseToJsonElement(config.json).jsonObject
         assertTrue(root["routing"]!!.jsonObject["rules"]!!.jsonArray.isNotEmpty())
         assertTrue(root["dns"]!!.jsonObject["servers"]!!.jsonArray.isNotEmpty())
+    }
+
+    @Test
+    fun aSnellLinkWithoutAPortUsesTheSnellDefault() {
+        val profile = Profile(
+            name = "snell",
+            protocol = Protocol.SNELL,
+            link = "snell://the-psk@example.com#snell",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals(
+            "8388",
+            outbound["settings"]!!.jsonObject["server_port"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun aSingBoxSnellOutboundKeepsItsObfuscation() {
+        val profile = Profile(
+            name = "snell",
+            protocol = Protocol.SNELL,
+            raw = """{"type":"snell","tag":"snell","server":"example.com","server_port":8388,"psk":"the-psk","version":4,"obfs_mode":"http","obfs_host":"cdn.example"}""",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        val settings = outbound["settings"]!!.jsonObject
+        assertEquals("http", settings["obfs_mode"]!!.jsonPrimitive.content)
+        assertEquals("cdn.example", settings["obfs_host"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun aSingBoxSnellV6ModeIsNotAnObfsMode() {
+        val profile = Profile(
+            name = "snell",
+            protocol = Protocol.SNELL,
+            raw = """{"type":"snell","tag":"snell","server":"example.com","server_port":8388,"psk":"the-psk","version":6,"mode":"unshaped"}""",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        val settings = outbound["settings"]!!.jsonObject
+        assertEquals("unshaped", settings["mode"]!!.jsonPrimitive.content)
+        assertFalse(settings.containsKey("obfs_mode"))
+    }
+
+    @Test
+    fun aSingBoxShadowTlsOutboundKeepsItsVersion() {
+        val profile = Profile(
+            name = "shadowtls",
+            protocol = Protocol.SHADOWTLS,
+            raw = """{"type":"shadowtls","tag":"shadowtls","server":"example.com","server_port":443,"password":"the-password","version":3,"tls":{"enabled":true,"server_name":"example.com"}}""",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        val server = outbound["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("3", server["version"]!!.jsonPrimitive.content)
     }
 }

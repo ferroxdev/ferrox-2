@@ -331,6 +331,22 @@ class ImportTest {
     }
 
     @Test
+    fun importsAnXraySnellOutbound() {
+        val bodies = listOf(
+            """{"outbounds":[{"tag":"snell","protocol":"snell","settings":{"servers":[{"address":"example.com","port":8388}]}}]}""",
+            """{"outbounds":[{"tag":"snell","protocol":"snell","settings":{"address":"example.com","port":8388,"psk":"the-psk"}}]}""",
+        )
+        for (body in bodies) {
+            val result = parseXrayConfig(body)
+            assertTrue(result is ImportResult.Profiles)
+            val profile = (result as ImportResult.Profiles).profiles.single()
+            assertEquals(Protocol.SNELL, profile.protocol)
+            assertEquals("example.com", profile.address)
+            assertEquals(8388, profile.port)
+        }
+    }
+
+    @Test
     fun doesNotMistakeAnXrayDocumentForSingBox() {
         val xray = """{"outbounds":[{"protocol":"vless","settings":{"vnext":[]}}]}"""
         assertFalse(looksLikeSingBox(xray))
