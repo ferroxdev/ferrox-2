@@ -577,7 +577,7 @@ fn send_batch(
         if moved < 0 {
             return 0;
         }
-        return moved as usize;
+        moved as usize
     }
     #[cfg(not(target_os = "linux"))]
     {
