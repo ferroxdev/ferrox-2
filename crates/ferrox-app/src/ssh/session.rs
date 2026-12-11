@@ -1,0 +1,1240 @@
+//! One SSH transport under many `direct-tcpip` channels: the session cache, userauth, the
+//! reader thread, and the channel that the relay reads and writes like a socket.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use crate::budgets;
+use crate::conn::Connection;
+use crate::json::Json;
+use crate::proxy::{self, Destination, LaneWrite, Push};
+
+use super::keys::{PrivateKey, authorized_keys};
+use super::packet::{
+    Algorithms, KexContext, MSG_CHANNEL_CLOSE, MSG_CHANNEL_DATA, MSG_CHANNEL_EOF,
+    MSG_CHANNEL_FAILURE, MSG_CHANNEL_OPEN, MSG_CHANNEL_OPEN_CONFIRMATION, MSG_CHANNEL_OPEN_FAILURE,
+    MSG_CHANNEL_REQUEST, MSG_CHANNEL_WINDOW_ADJUST, MSG_DEBUG, MSG_DISCONNECT, MSG_EXT_INFO,
+    MSG_GLOBAL_REQUEST, MSG_IGNORE, MSG_KEXINIT, MSG_REQUEST_FAILURE, MSG_SERVICE_ACCEPT,
+    MSG_SERVICE_REQUEST, MSG_USERAUTH_BANNER, MSG_USERAUTH_FAILURE, MSG_USERAUTH_PK_OK,
+    MSG_USERAUTH_REQUEST, MSG_USERAUTH_SUCCESS, Packet, PacketReader, PacketWriter, kex, random,
+    read_banner, read_until, truncated_owned,
+};
+use super::wire::{expand_env, put_str, put_u32, take_str, take_u32};
+
+/// How long an idle session is kept before the next dial replaces it.
+const IDLE_SESSION: Duration = Duration::from_secs(60);
+/// How long a channel-open waits for the server's confirmation.
+const OPEN_BUDGET: Duration = Duration::from_secs(10);
+/// The window this side grants the server per channel: two megabytes, adjusted at half.
+const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
+/// The largest payload the server may send in one `CHANNEL_DATA`.
+const LOCAL_MAX_PACKET: u32 = 32 * 1024;
+/// The largest `CHANNEL_DATA` payload this side sends in one packet.
+const MAX_SEND: usize = 32 * 1024;
+
+pub(crate) struct SshOut {
+    config: Arc<SshConfig>,
+    session: Mutex<Option<Arc<Session>>>,
+    connecting: Mutex<()>,
+}
+
+impl std::fmt::Debug for SshOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshOut")
+            .field("address", &self.config.address)
+            .field("port", &self.config.port)
+            .field("user", &self.config.user)
+            .finish_non_exhaustive()
+    }
+}
+
+struct SshConfig {
+    address: String,
+    port: u16,
+    user: String,
+    methods: Vec<AuthMethod>,
+    algorithms: Algorithms,
+    pins: Vec<Vec<u8>>,
+    client_version: Vec<u8>,
+}
+
+enum AuthMethod {
+    Password(Vec<u8>),
+    Key(PrivateKey),
+}
+
+impl SshOut {
+    pub(crate) fn edge(&self) -> Option<SocketAddr> {
+        proxy::resolve_outbound(&self.config.address, self.config.port)
+    }
+
+    pub(crate) fn dial(self: &Arc<Self>, client: &Connection, target: &Destination) {
+        let Some(channel) = self.open(target) else {
+            return;
+        };
+        proxy::relay_ssh_stream(client, channel, None);
+    }
+
+    fn open(self: &Arc<Self>, target: &Destination) -> Option<SshChannel> {
+        for _ in 0..2 {
+            let session = self.session()?;
+            match session.open(target) {
+                Ok(channel) => return Some(channel),
+                Err(_) if session.alive() => return None,
+                Err(_) => session.close(),
+            }
+        }
+        None
+    }
+
+    fn session(self: &Arc<Self>) -> Option<Arc<Session>> {
+        let _gate = self.connecting.lock().ok()?;
+        {
+            let mut slot = self.session.lock().ok()?;
+            if let Some(existing) = slot.as_ref() {
+                if existing.alive() && !existing.idle_expired() {
+                    return Some(Arc::clone(existing));
+                }
+                if let Some(stale) = slot.take() {
+                    stale.close();
+                }
+            }
+        }
+        let session = self.connect()?;
+        *self.session.lock().ok()? = Some(Arc::clone(&session));
+        Some(session)
+    }
+
+    fn connect(self: &Arc<Self>) -> Option<Arc<Session>> {
+        Session::connect(&self.config)
+    }
+}
+
+struct Session {
+    transport: Arc<Transport>,
+    next_id: AtomicU32,
+    active: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.transport.shutdown();
+    }
+}
+
+impl Session {
+    fn connect(config: &Arc<SshConfig>) -> Option<Arc<Self>> {
+        let server = proxy::resolve_outbound(&config.address, config.port)?;
+        let raw = proxy::dial_or_report(&server)?;
+        let reader_io = raw.try_clone().ok()?;
+        let writer_io = raw.try_clone().ok()?;
+        let budget = budgets::handshake();
+        let _ = raw.set_read_timeout(Some(budget));
+        let _ = raw.set_write_timeout(Some(budget));
+        let mut writer = PacketWriter::new(writer_io);
+        let mut reader = PacketReader::new(reader_io);
+        writer.send_identification(&config.client_version).ok()?;
+        let server_version = read_banner(&mut reader).ok()?;
+        let context = KexContext {
+            algorithms: &config.algorithms,
+            client_version: &config.client_version,
+            server_version: &server_version,
+            pins: &config.pins,
+            session_id: None,
+            server_init: None,
+        };
+        let session_id = kex(&mut writer, &mut reader, &context).ok()?;
+        service(&mut writer, &mut reader).ok()?;
+        authenticate(&mut writer, &mut reader, config, &session_id).ok()?;
+        let _ = raw.set_read_timeout(None);
+        let _ = raw.set_write_timeout(Some(budgets::relay_stall()));
+        let transport = Arc::new(Transport {
+            writer: Mutex::new(writer),
+            io: raw,
+            alive: AtomicBool::new(true),
+            channels: Mutex::new(HashMap::new()),
+        });
+        let session = Arc::new(Self {
+            transport: Arc::clone(&transport),
+            next_id: AtomicU32::new(0),
+            active: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+        });
+        let read_config = Arc::clone(config);
+        std::thread::Builder::new()
+            .name("ferrox-ssh".to_owned())
+            .spawn(move || {
+                read_loop(
+                    &transport,
+                    reader,
+                    &read_config,
+                    &server_version,
+                    session_id,
+                );
+            })
+            .ok()?;
+        Some(session)
+    }
+
+    fn alive(&self) -> bool {
+        self.transport.alive.load(Ordering::Acquire)
+    }
+
+    fn idle_expired(&self) -> bool {
+        self.active.load(Ordering::Relaxed) == 0
+            && self
+                .last_used
+                .lock()
+                .is_ok_and(|last| last.elapsed() >= IDLE_SESSION)
+    }
+
+    fn close(&self) {
+        self.transport.shutdown();
+    }
+
+    fn touch(&self) {
+        if let Ok(mut last) = self.last_used.lock() {
+            *last = Instant::now();
+        }
+    }
+
+    fn channel_closed(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn open(self: &Arc<Self>, target: &Destination) -> io::Result<SshChannel> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(ChannelState::new(Arc::downgrade(&self.transport), id));
+        self.transport
+            .channels
+            .lock()
+            .map_err(poison)?
+            .insert(id, Arc::clone(&state));
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let (host, port) = target_parts(target);
+        let mut request = vec![MSG_CHANNEL_OPEN];
+        put_str(&mut request, b"direct-tcpip");
+        put_u32(&mut request, id);
+        put_u32(&mut request, LOCAL_WINDOW);
+        put_u32(&mut request, LOCAL_MAX_PACKET);
+        put_str(&mut request, host.as_bytes());
+        put_u32(&mut request, u32::from(port));
+        put_str(&mut request, b"0.0.0.0");
+        put_u32(&mut request, 0);
+        if self.transport.send(&request).is_err() {
+            self.transport.remove_channel(id);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the ssh session is closed",
+            ));
+        }
+        if let Err(error) = state.wait_open() {
+            self.transport.remove_channel(id);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.touch();
+        Ok(SshChannel {
+            session: Arc::clone(self),
+            state,
+            holders: Arc::new(AtomicUsize::new(1)),
+        })
+    }
+}
+
+struct Transport {
+    writer: Mutex<PacketWriter>,
+    io: Connection,
+    alive: AtomicBool,
+    channels: Mutex<HashMap<u32, Arc<ChannelState>>>,
+}
+
+impl Transport {
+    fn send(&self, payload: &[u8]) -> io::Result<()> {
+        let result = match self.writer.lock() {
+            Ok(mut writer) => writer.send(payload),
+            Err(_) => return Err(io::Error::other("the ssh writer is poisoned")),
+        };
+        if result.is_err() {
+            self.shutdown();
+        }
+        result
+    }
+
+    fn channel_data(&self, remote: u32, data: &[u8]) -> io::Result<()> {
+        let result = match self.writer.lock() {
+            Ok(mut writer) => writer.send_channel_data(remote, data),
+            Err(_) => return Err(io::Error::other("the ssh writer is poisoned")),
+        };
+        if result.is_err() {
+            self.shutdown();
+        }
+        result
+    }
+
+    fn window_adjust(&self, remote: u32, amount: u32) {
+        let mut payload = vec![MSG_CHANNEL_WINDOW_ADJUST];
+        put_u32(&mut payload, remote);
+        put_u32(&mut payload, amount);
+        let _ = self.send(&payload);
+    }
+
+    fn channel_eof(&self, remote: u32) {
+        let mut payload = vec![MSG_CHANNEL_EOF];
+        put_u32(&mut payload, remote);
+        let _ = self.send(&payload);
+    }
+
+    fn channel_close(&self, remote: u32) {
+        let mut payload = vec![MSG_CHANNEL_CLOSE];
+        put_u32(&mut payload, remote);
+        let _ = self.send(&payload);
+    }
+
+    fn channel_failure(&self, remote: u32) {
+        let mut payload = vec![MSG_CHANNEL_FAILURE];
+        put_u32(&mut payload, remote);
+        let _ = self.send(&payload);
+    }
+
+    fn request_failure(&self) {
+        let _ = self.send(&[MSG_REQUEST_FAILURE]);
+    }
+
+    fn remove_channel(&self, id: u32) {
+        if let Ok(mut channels) = self.channels.lock() {
+            channels.remove(&id);
+        }
+    }
+
+    fn shutdown(&self) {
+        let was_alive = self.alive.swap(false, Ordering::AcqRel);
+        if was_alive {
+            let _ = self.io.shutdown(Shutdown::Both);
+        }
+        let states: Vec<Arc<ChannelState>> = match self.channels.lock() {
+            Ok(channels) => channels.values().cloned().collect(),
+            Err(_) => return,
+        };
+        for state in states {
+            if let Ok(mut inner) = state.inner.lock() {
+                inner.eof = true;
+                inner.closed = true;
+            }
+            state.ready.notify_all();
+        }
+    }
+}
+
+struct ChannelState {
+    transport: Weak<Transport>,
+    id: u32,
+    inner: Mutex<ChannelInner>,
+    ready: Condvar,
+    armed: AtomicBool,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct ChannelInner {
+    opened: bool,
+    failed: Option<String>,
+    remote_id: u32,
+    remote_window: u32,
+    remote_max_packet: u32,
+    window_in: u32,
+    data: VecDeque<Vec<u8>>,
+    consumed: u32,
+    eof: bool,
+    closed: bool,
+    eof_sent: bool,
+    close_sent: bool,
+}
+
+impl ChannelState {
+    fn new(transport: Weak<Transport>, id: u32) -> Self {
+        Self {
+            transport,
+            id,
+            inner: Mutex::new(ChannelInner {
+                opened: false,
+                failed: None,
+                remote_id: 0,
+                remote_window: 0,
+                remote_max_packet: 0,
+                window_in: LOCAL_WINDOW,
+                data: VecDeque::new(),
+                consumed: 0,
+                eof: false,
+                closed: false,
+                eof_sent: false,
+                close_sent: false,
+            }),
+            ready: Condvar::new(),
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    fn wait_open(&self) -> io::Result<()> {
+        let deadline = Instant::now() + OPEN_BUDGET;
+        let mut inner = self.inner.lock().map_err(poison)?;
+        loop {
+            if inner.opened {
+                return Ok(());
+            }
+            if let Some(failure) = inner.failed.take() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, failure));
+            }
+            if inner.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the ssh session closed before the channel opened",
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the ssh channel open timed out",
+                ));
+            }
+            let (next, _) = self.ready.wait_timeout(inner, left).map_err(poison)?;
+            inner = next;
+        }
+    }
+}
+
+pub(crate) struct SshChannel {
+    session: Arc<Session>,
+    state: Arc<ChannelState>,
+    holders: Arc<AtomicUsize>,
+}
+
+impl Clone for SshChannel {
+    fn clone(&self) -> Self {
+        self.holders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            session: Arc::clone(&self.session),
+            state: Arc::clone(&self.state),
+            holders: Arc::clone(&self.holders),
+        }
+    }
+}
+
+impl Read for SshChannel {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let armed = self.state.armed.load(Ordering::Relaxed);
+        loop {
+            let mut inner = self.state.inner.lock().map_err(poison)?;
+            if let Some(front) = inner.data.front_mut() {
+                let take = front.len().min(buf.len());
+                buf[..take].copy_from_slice(&front[..take]);
+                if take == front.len() {
+                    inner.data.pop_front();
+                } else {
+                    front.drain(..take);
+                }
+                inner.consumed = inner.consumed.saturating_add(take as u32);
+                let remote = inner.remote_id;
+                let opened = inner.opened;
+                let adjust = if inner.consumed >= LOCAL_WINDOW / 2 {
+                    let amount = inner.consumed;
+                    inner.consumed = 0;
+                    inner.window_in = inner.window_in.saturating_add(amount);
+                    amount
+                } else {
+                    0
+                };
+                drop(inner);
+                if adjust > 0
+                    && opened
+                    && let Some(transport) = self.state.transport.upgrade()
+                {
+                    transport.window_adjust(remote, adjust);
+                }
+                return Ok(take);
+            }
+            if inner.eof || inner.closed {
+                return Ok(0);
+            }
+            if armed {
+                let (next, wait) = self
+                    .state
+                    .ready
+                    .wait_timeout(inner, budgets::RELAY_POLL)
+                    .map_err(poison)?;
+                drop(next);
+                if wait.timed_out() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the ssh channel read timed out",
+                    ));
+                }
+            } else {
+                drop(self.state.ready.wait(inner).map_err(poison)?);
+            }
+        }
+    }
+}
+
+impl Write for SshChannel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.push(buf) {
+            Push::Took(take) => Ok(take),
+            Push::Parked => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the ssh channel window is full",
+            )),
+            Push::Lost => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the ssh channel is closed",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LaneWrite for SshChannel {
+    fn push(&mut self, data: &[u8]) -> Push {
+        if data.is_empty() {
+            return Push::Took(0);
+        }
+        let Some(transport) = self.state.transport.upgrade() else {
+            return Push::Lost;
+        };
+        let (remote, take) = {
+            let Ok(mut inner) = self.state.inner.lock() else {
+                return Push::Lost;
+            };
+            if inner.closed || inner.failed.is_some() || inner.eof_sent {
+                return Push::Lost;
+            }
+            let take = data
+                .len()
+                .min(inner.remote_window as usize)
+                .min(inner.remote_max_packet as usize)
+                .min(MAX_SEND);
+            if take == 0 || !inner.opened {
+                return Push::Parked;
+            }
+            inner.remote_window -= u32::try_from(take).unwrap_or(0);
+            (inner.remote_id, take)
+        };
+        match transport.channel_data(remote, &data[..take]) {
+            Ok(()) => Push::Took(take),
+            Err(_) => Push::Lost,
+        }
+    }
+
+    fn wait_room(&mut self, _turn: Duration) {
+        std::thread::sleep(budgets::RELAY_POLL);
+    }
+}
+
+impl proxy::Duplicate for SshChannel {
+    fn duplicate(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+
+    fn arm_read(&self) {
+        self.state.armed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl proxy::HalfShut for SshChannel {
+    fn spill(&self) {
+        let Ok(mut inner) = self.state.inner.lock() else {
+            return;
+        };
+        if inner.eof_sent || inner.closed {
+            return;
+        }
+        inner.eof_sent = true;
+        let remote = inner.remote_id;
+        let opened = inner.opened;
+        drop(inner);
+        if opened && let Some(transport) = self.state.transport.upgrade() {
+            transport.channel_eof(remote);
+        }
+    }
+}
+
+impl Drop for SshChannel {
+    fn drop(&mut self) {
+        if self.holders.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let (remote, send) = {
+            let Ok(mut inner) = self.state.inner.lock() else {
+                self.session.channel_closed();
+                return;
+            };
+            let send = inner.opened && !inner.close_sent && !inner.closed;
+            inner.close_sent = true;
+            inner.eof = true;
+            inner.closed = true;
+            let remote = inner.remote_id;
+            (remote, send)
+        };
+        self.state.ready.notify_all();
+        if let Some(transport) = self.state.transport.upgrade() {
+            if send {
+                transport.channel_close(remote);
+            }
+            transport.remove_channel(self.state.id);
+        }
+        self.session.channel_closed();
+    }
+}
+
+fn read_loop(
+    transport: &Transport,
+    mut reader: PacketReader,
+    config: &SshConfig,
+    server_version: &[u8],
+    session_id: [u8; 32],
+) {
+    while let Ok(packet) = reader.recv() {
+        if packet.kind() == Some(MSG_KEXINIT) {
+            let raw = packet.raw().to_vec();
+            reader.recycle(packet.into_buffer());
+            let context = KexContext {
+                algorithms: &config.algorithms,
+                client_version: &config.client_version,
+                server_version,
+                pins: &config.pins,
+                session_id: Some(session_id),
+                server_init: Some(&raw),
+            };
+            let result = match transport.writer.lock() {
+                Ok(mut writer) => kex(&mut writer, &mut reader, &context),
+                Err(_) => break,
+            };
+            if result.is_err() {
+                break;
+            }
+            continue;
+        }
+        let keep = dispatch(transport, &packet);
+        reader.recycle(packet.into_buffer());
+        if !keep {
+            break;
+        }
+    }
+    transport.shutdown();
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch(transport: &Transport, packet: &Packet) -> bool {
+    let Some(kind) = packet.kind() else {
+        return true;
+    };
+    let body = packet.body();
+    match kind {
+        MSG_DISCONNECT => false,
+        MSG_GLOBAL_REQUEST => {
+            let mut at = 0;
+            if take_str(body, &mut at).is_err() {
+                return true;
+            }
+            let want_reply = body.get(at).is_some_and(|byte| *byte != 0);
+            if want_reply {
+                transport.request_failure();
+            }
+            true
+        }
+        MSG_CHANNEL_OPEN_CONFIRMATION => {
+            let mut at = 0;
+            let (Ok(local), Ok(remote), Ok(window), Ok(max_packet)) = (
+                take_u32(body, &mut at),
+                take_u32(body, &mut at),
+                take_u32(body, &mut at),
+                take_u32(body, &mut at),
+            ) else {
+                return true;
+            };
+            if let Some(state) = channel(transport, local) {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.opened = true;
+                    inner.remote_id = remote;
+                    inner.remote_window = window;
+                    inner.remote_max_packet = max_packet.max(1);
+                }
+                state.ready.notify_all();
+            } else {
+                transport.channel_close(remote);
+            }
+            true
+        }
+        MSG_CHANNEL_OPEN_FAILURE => {
+            let mut at = 0;
+            let Ok(local) = take_u32(body, &mut at) else {
+                return true;
+            };
+            let reason = take_u32(body, &mut at).unwrap_or(0);
+            let message = take_str(body, &mut at)
+                .ok()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|text| !text.is_empty())
+                .unwrap_or("the server refused the channel");
+            if let Some(state) = channel(transport, local) {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.failed = Some(format!("{message} (reason {reason})"));
+                }
+                state.ready.notify_all();
+            }
+            true
+        }
+        MSG_CHANNEL_WINDOW_ADJUST => {
+            let mut at = 0;
+            let (Ok(local), Ok(extra)) = (take_u32(body, &mut at), take_u32(body, &mut at)) else {
+                return true;
+            };
+            if let Some(state) = channel(transport, local) {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.remote_window = inner.remote_window.saturating_add(extra);
+                }
+                state.ready.notify_all();
+            }
+            true
+        }
+        MSG_CHANNEL_DATA => {
+            let mut at = 0;
+            let (Ok(local), Ok(data)) = (take_u32(body, &mut at), take_str(body, &mut at)) else {
+                return true;
+            };
+            let Ok(length) = u32::try_from(data.len()) else {
+                return false;
+            };
+            if length > LOCAL_MAX_PACKET {
+                return false;
+            }
+            if let Some(state) = channel(transport, local) {
+                let overran = match state.inner.lock() {
+                    Ok(mut inner) => {
+                        if inner.closed || inner.eof || length == 0 {
+                            false
+                        } else if length > inner.window_in {
+                            true
+                        } else {
+                            inner.window_in -= length;
+                            inner.data.push_back(data.to_vec());
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
+                state.ready.notify_all();
+                if overran {
+                    return false;
+                }
+            }
+            true
+        }
+        MSG_CHANNEL_EOF => {
+            let mut at = 0;
+            let Ok(local) = take_u32(body, &mut at) else {
+                return true;
+            };
+            if let Some(state) = channel(transport, local) {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.eof = true;
+                }
+                state.ready.notify_all();
+            }
+            true
+        }
+        MSG_CHANNEL_CLOSE => {
+            let mut at = 0;
+            let Ok(local) = take_u32(body, &mut at) else {
+                return true;
+            };
+            if let Some(state) = channel(transport, local) {
+                let (remote, reply) = match state.inner.lock() {
+                    Ok(mut inner) => {
+                        inner.eof = true;
+                        inner.closed = true;
+                        let remote = inner.remote_id;
+                        let reply = inner.opened && !inner.close_sent;
+                        inner.close_sent = true;
+                        (remote, reply)
+                    }
+                    Err(_) => (0, false),
+                };
+                state.ready.notify_all();
+                if reply {
+                    transport.channel_close(remote);
+                }
+            }
+            true
+        }
+        MSG_CHANNEL_REQUEST => {
+            let mut at = 0;
+            let (Ok(local), Ok(_request)) = (take_u32(body, &mut at), take_str(body, &mut at))
+            else {
+                return true;
+            };
+            let want_reply = body.get(at).is_some_and(|byte| *byte != 0);
+            if want_reply
+                && let Some(state) = channel(transport, local)
+                && let Ok(inner) = state.inner.lock()
+                && inner.opened
+            {
+                let remote = inner.remote_id;
+                drop(inner);
+                transport.channel_failure(remote);
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn channel(transport: &Transport, id: u32) -> Option<Arc<ChannelState>> {
+    let channels = transport.channels.lock().ok()?;
+    channels.get(&id).cloned()
+}
+
+fn service(writer: &mut PacketWriter, reader: &mut PacketReader) -> io::Result<()> {
+    let mut request = vec![MSG_SERVICE_REQUEST];
+    put_str(&mut request, b"ssh-userauth");
+    writer.send(&request)?;
+    let packet = read_until(reader, MSG_SERVICE_ACCEPT)?;
+    reader.recycle(packet.into_buffer());
+    Ok(())
+}
+
+fn authenticate(
+    writer: &mut PacketWriter,
+    reader: &mut PacketReader,
+    config: &SshConfig,
+    session_id: &[u8; 32],
+) -> io::Result<()> {
+    if none_auth(writer, reader, &config.user)? {
+        return Ok(());
+    }
+    for method in &config.methods {
+        match method {
+            AuthMethod::Password(password) => {
+                if password_auth(writer, reader, &config.user, password)? {
+                    return Ok(());
+                }
+            }
+            AuthMethod::Key(key) => {
+                for &algorithm in key.algorithms() {
+                    if key_auth(writer, reader, &config.user, key, algorithm, session_id)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(truncated_owned("ssh authentication failed".to_owned()))
+}
+
+fn none_auth(writer: &mut PacketWriter, reader: &mut PacketReader, user: &str) -> io::Result<bool> {
+    let mut request = vec![MSG_USERAUTH_REQUEST];
+    put_str(&mut request, user.as_bytes());
+    put_str(&mut request, b"ssh-connection");
+    put_str(&mut request, b"none");
+    writer.send(&request)?;
+    auth_reply(reader)
+}
+
+fn password_auth(
+    writer: &mut PacketWriter,
+    reader: &mut PacketReader,
+    user: &str,
+    password: &[u8],
+) -> io::Result<bool> {
+    let mut request = vec![MSG_USERAUTH_REQUEST];
+    put_str(&mut request, user.as_bytes());
+    put_str(&mut request, b"ssh-connection");
+    put_str(&mut request, b"password");
+    request.push(0);
+    put_str(&mut request, password);
+    writer.send(&request)?;
+    auth_reply(reader)
+}
+
+fn key_auth(
+    writer: &mut PacketWriter,
+    reader: &mut PacketReader,
+    user: &str,
+    key: &PrivateKey,
+    algorithm: &str,
+    session_id: &[u8; 32],
+) -> io::Result<bool> {
+    let mut probe = vec![MSG_USERAUTH_REQUEST];
+    put_str(&mut probe, user.as_bytes());
+    put_str(&mut probe, b"ssh-connection");
+    put_str(&mut probe, b"publickey");
+    probe.push(0);
+    put_str(&mut probe, algorithm.as_bytes());
+    put_str(&mut probe, &key.blob());
+    writer.send(&probe)?;
+    match key_reply(reader)? {
+        KeyReply::Ok => {}
+        KeyReply::Rejected => return Ok(false),
+        KeyReply::Done => return Ok(true),
+    }
+    let mut request = vec![MSG_USERAUTH_REQUEST];
+    put_str(&mut request, user.as_bytes());
+    put_str(&mut request, b"ssh-connection");
+    put_str(&mut request, b"publickey");
+    request.push(1);
+    put_str(&mut request, algorithm.as_bytes());
+    put_str(&mut request, &key.blob());
+    let mut signed = Vec::with_capacity(request.len() + 36);
+    put_str(&mut signed, session_id);
+    signed.extend_from_slice(&request);
+    let signature = key.sign(algorithm, &signed)?;
+    put_str(&mut request, &signature);
+    writer.send(&request)?;
+    auth_reply(reader)
+}
+
+enum KeyReply {
+    Ok,
+    Rejected,
+    Done,
+}
+
+fn key_reply(reader: &mut PacketReader) -> io::Result<KeyReply> {
+    loop {
+        let packet = reader.recv()?;
+        match packet.kind() {
+            Some(MSG_USERAUTH_PK_OK) => {
+                reader.recycle(packet.into_buffer());
+                return Ok(KeyReply::Ok);
+            }
+            Some(MSG_USERAUTH_FAILURE) => {
+                reader.recycle(packet.into_buffer());
+                return Ok(KeyReply::Rejected);
+            }
+            Some(MSG_USERAUTH_SUCCESS) => {
+                reader.recycle(packet.into_buffer());
+                return Ok(KeyReply::Done);
+            }
+            Some(MSG_USERAUTH_BANNER | MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG) => {
+                reader.recycle(packet.into_buffer());
+            }
+            Some(MSG_DISCONNECT) => {
+                return Err(truncated_owned(
+                    "the server disconnected during authentication".to_owned(),
+                ));
+            }
+            Some(other) => {
+                return Err(truncated_owned(format!(
+                    "the server sent message {other} while checking a key"
+                )));
+            }
+            None => {
+                return Err(truncated_owned(
+                    "the server sent an empty packet".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn auth_reply(reader: &mut PacketReader) -> io::Result<bool> {
+    loop {
+        let packet = reader.recv()?;
+        let success = match packet.kind() {
+            Some(MSG_USERAUTH_SUCCESS) => true,
+            Some(MSG_USERAUTH_FAILURE) => false,
+            Some(MSG_USERAUTH_BANNER | MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG) => {
+                reader.recycle(packet.into_buffer());
+                continue;
+            }
+            Some(MSG_DISCONNECT) => {
+                return Err(truncated_owned(
+                    "the server disconnected during authentication".to_owned(),
+                ));
+            }
+            Some(other) => {
+                return Err(truncated_owned(format!(
+                    "the server sent message {other} during authentication"
+                )));
+            }
+            None => {
+                return Err(truncated_owned(
+                    "the server sent an empty packet".to_owned(),
+                ));
+            }
+        };
+        reader.recycle(packet.into_buffer());
+        return Ok(success);
+    }
+}
+
+fn target_parts(target: &Destination) -> (String, u16) {
+    match target {
+        Destination::Name(host, port) => (host.clone(), *port),
+        Destination::Address(address) => (address.ip().to_string(), address.port()),
+    }
+}
+
+fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("the ssh session state is poisoned")
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
+    let Some(list) = root.get("outbounds").and_then(Json::as_arr) else {
+        return Ok(None);
+    };
+    let Some(first) = list.iter().find(|item| {
+        let protocol = item
+            .get("protocol")
+            .or_else(|| item.get("type"))
+            .and_then(Json::as_str);
+        protocol == Some("ssh")
+    }) else {
+        return Ok(None);
+    };
+    let settings = first.get("settings").unwrap_or(first);
+    let server = settings
+        .get("servers")
+        .and_then(Json::as_arr)
+        .and_then(|servers| servers.first())
+        .unwrap_or(settings);
+    let field = |name: &str| {
+        [server.get(name), settings.get(name)]
+            .into_iter()
+            .flatten()
+            .find(|value| !matches!(**value, Json::Null))
+    };
+    let address = field("address")
+        .or_else(|| field("server"))
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("ssh outbound has no server address")?;
+    let port = match field("port")
+        .or_else(|| field("server_port"))
+        .filter(|value| !matches!(**value, Json::Null))
+    {
+        None => 22,
+        Some(value) => value
+            .as_port()
+            .map(|port| if port == 0 { 22 } else { port })
+            .ok_or("ssh outbound `port` is not a port")?,
+    };
+    let user = field("user")
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("root")
+        .to_owned();
+    let password = field("password")
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.as_bytes().to_vec());
+    let mut key_texts = strings("private_key", field("private_key"), false)?;
+    let key_path = match field("private_key_path") {
+        Some(Json::Null) | None => None,
+        Some(Json::Str(text)) => Some(text.as_str()),
+        Some(_) => return Err("ssh outbound private_key_path is not a string".to_owned()),
+    };
+    if key_texts.is_empty()
+        && let Some(path) = key_path.filter(|value| !value.is_empty())
+    {
+        let expanded = expand_env(path);
+        let bytes = crate::config::read_cert_file(&expanded)
+            .ok_or_else(|| format!("ssh outbound cannot read private_key_path {expanded}"))?;
+        key_texts.push(
+            String::from_utf8(bytes)
+                .map_err(|_| "ssh outbound private_key_path is not UTF-8".to_owned())?,
+        );
+    }
+    let mut methods = Vec::new();
+    if let Some(password) = password {
+        methods.push(AuthMethod::Password(password));
+    }
+    for text in key_texts {
+        methods.push(AuthMethod::Key(
+            PrivateKey::parse(text.as_bytes())
+                .map_err(|error| format!("ssh outbound private key: {error}"))?,
+        ));
+    }
+    let host_keys = strings("host_key", field("host_key"), false)?;
+    let pins = if host_keys.is_empty() {
+        Vec::new()
+    } else {
+        authorized_keys(&host_keys.join("\n"))
+            .map_err(|error| format!("ssh outbound host_key: {error}"))?
+    };
+    let host_key_algorithms = field("host_key_algorithms")
+        .map(|value| strings("host_key_algorithms", Some(value), true))
+        .transpose()?;
+    let algorithms = Algorithms::from_config(server, settings, host_key_algorithms.as_deref())
+        .map_err(|error| format!("ssh outbound algorithms: {error}"))?;
+    let client_version = match field("client_version")
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        Some(version) => {
+            if version.contains('\r') || version.contains('\n') {
+                return Err("ssh outbound client_version carries a line break".to_owned());
+            }
+            version.as_bytes().to_vec()
+        }
+        None => random_version(),
+    };
+    Ok(Some(SshOut {
+        config: Arc::new(SshConfig {
+            address: address.to_owned(),
+            port,
+            user,
+            methods,
+            algorithms,
+            pins,
+            client_version,
+        }),
+        session: Mutex::new(None),
+        connecting: Mutex::new(()),
+    }))
+}
+
+fn strings(name: &str, value: Option<&Json>, split: bool) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Str(text)) => {
+            if split {
+                Ok(text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect())
+            } else if text.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![text.clone()])
+            }
+        }
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                if matches!(item, Json::Null) {
+                    continue;
+                }
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("ssh outbound {name} holds a non-string"))?;
+                let text = text.trim();
+                if !text.is_empty() {
+                    out.push(text.to_owned());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("ssh outbound {name} is not a list")),
+    }
+}
+
+fn random_version() -> Vec<u8> {
+    let picks = random::<2>().unwrap_or_default();
+    if picks[0].is_multiple_of(2) {
+        format!("SSH-2.0-OpenSSH_7.{}", picks[1] % 10).into_bytes()
+    } else {
+        format!("SSH-2.0-OpenSSH_8.{}", picks[1] % 9).into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Option<SshOut>, String> {
+        let root = crate::json::parse(text).expect("json");
+        outbound(&root)
+    }
+
+    #[test]
+    fn the_reference_defaults_fill_a_server() {
+        let out = parse(r#"{"outbounds":[{"type":"ssh","server":"example.com"}]}"#)
+            .expect("config")
+            .expect("ssh");
+        assert_eq!(out.config.address, "example.com");
+        assert_eq!(out.config.port, 22);
+        assert_eq!(out.config.user, "root");
+        assert!(out.config.methods.is_empty());
+        assert_eq!(out.config.pins, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn the_xray_settings_shape_and_a_password_are_read() {
+        let out = parse(
+            r#"{"outbounds":[{"protocol":"ssh","settings":{"servers":[{"address":"host","port":2222,"user":"bob","password":"pw"}]}}]}"#,
+        )
+        .expect("config")
+        .expect("ssh");
+        assert_eq!(out.config.address, "host");
+        assert_eq!(out.config.port, 2222);
+        assert_eq!(out.config.user, "bob");
+        assert!(
+            matches!(out.config.methods[0], AuthMethod::Password(ref pw) if pw.as_slice() == b"pw")
+        );
+    }
+
+    #[test]
+    fn a_zero_port_takes_twenty_two_and_a_bad_port_is_refused() {
+        let out = parse(r#"{"outbounds":[{"type":"ssh","server":"host","port":0}]}"#)
+            .expect("config")
+            .expect("ssh");
+        assert_eq!(out.config.port, 22);
+        assert_eq!(
+            parse(r#"{"outbounds":[{"type":"ssh","server":"host","port":70000}]}"#).unwrap_err(),
+            "ssh outbound `port` is not a port"
+        );
+    }
+
+    #[test]
+    fn a_passphrase_without_a_key_is_not_a_refusal() {
+        let out = parse(
+            r#"{"outbounds":[{"type":"ssh","server":"host","password":"pw","private_key_passphrase":"secret"}]}"#,
+        )
+        .expect("config")
+        .expect("ssh");
+        assert_eq!(out.config.user, "root");
+        assert_eq!(out.config.methods.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_server_and_a_line_break_are_refused() {
+        assert_eq!(
+            parse(r#"{"outbounds":[{"type":"ssh","user":"bob"}]}"#).unwrap_err(),
+            "ssh outbound has no server address"
+        );
+        let error = parse(
+            r#"{"outbounds":[{"type":"ssh","server":"host","client_version":"SSH-2.0-a\nb"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error, "ssh outbound client_version carries a line break");
+    }
+
+    #[test]
+    fn another_protocol_is_not_an_ssh_outbound() {
+        assert!(
+            parse(r#"{"outbounds":[{"type":"snell","server":"host"}]}"#)
+                .expect("config")
+                .is_none()
+        );
+    }
+}

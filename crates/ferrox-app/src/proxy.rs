@@ -2882,6 +2882,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         Outbound::Http(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
+        | Outbound::Ssh(_)
         | Outbound::Veepn(_)
         | Outbound::Route(_)
         | Outbound::Block(_)
@@ -3974,6 +3975,7 @@ pub(crate) enum Outbound {
     AnyTls(Arc<crate::anytls::AnyTlsOut>),
     ShadowTls(Arc<crate::shadowtls::ShadowTlsOut>),
     Snell(Arc<crate::snell::SnellOut>),
+    Ssh(Arc<crate::ssh::SshOut>),
     Naive(Arc<crate::naive::NaiveOut>),
     Socks(SocksOut),
     Foxy(Box<FoxyOut>),
@@ -4030,6 +4032,7 @@ impl Outbound {
             Self::AnyTls(anytls) => anytls.edge(),
             Self::ShadowTls(shadowtls) => shadowtls.edge(),
             Self::Snell(snell) => snell.edge(),
+            Self::Ssh(ssh) => ssh.edge(),
             Self::Naive(naive) => naive.edge(),
             Self::Socks(socks) => resolve_outbound(&socks.address, socks.port),
             Self::Http(http) => resolve_outbound(&http.address, http.port),
@@ -6041,7 +6044,8 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Masque(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
-        | Outbound::Snell(_) => true,
+        | Outbound::Snell(_)
+        | Outbound::Ssh(_) => true,
         Outbound::WireGuard(_)
         | Outbound::Warp(_)
         | Outbound::Hysteria(_)
@@ -28161,6 +28165,30 @@ pub(crate) fn relay_anytls_stream(
     });
 }
 
+pub(crate) fn relay_ssh_stream(
+    client: &Connection,
+    stream: crate::ssh::SshChannel,
+    finish: Option<Box<dyn FnOnce() + Send>>,
+) {
+    let Some(upstream) = client.try_clone().ok() else {
+        drop(stream);
+        if let Some(finish) = finish {
+            finish();
+        }
+        return;
+    };
+    let stall = Some(crate::budgets::relay_stall());
+    let _ = client.set_write_timeout(stall);
+    let _ = upstream.set_write_timeout(stall);
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    flow.then(move || {
+        if let Some(finish) = finish {
+            finish();
+        }
+    });
+}
+
 pub(crate) fn relay_naive_stream(client: &Connection, stream: crate::naive::NaiveStream) {
     let Some(upstream) = client.try_clone().ok() else {
         stream.abort();
@@ -34744,6 +34772,7 @@ fn dial_socks_outbound(
         Outbound::AnyTls(anytls) => anytls.dial(client, target),
         Outbound::ShadowTls(shadowtls) => shadowtls.dial(client, target),
         Outbound::Snell(snell) => snell.dial(client, target),
+        Outbound::Ssh(ssh) => ssh.dial(client, target),
         Outbound::Naive(naive) => naive.dial(client, target),
         Outbound::Http(http) => {
             dial_http_outbound(client, server, http, target, ladder);
@@ -40128,15 +40157,9 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
-    // A fused codec's reads block on a whole record, so a poll clock would cut one in half: drive it with a blocking copy.
+    // A fused v3 codec decodes resumably on a lane; v1/v2 keep the blocking pair-thread copy.
     if target_write.is_codec() || client_write.is_codec() {
-        relay_codec(
-            client_read,
-            target_write,
-            &target_read,
-            &client_write,
-            answer,
-        );
+        relay_codec(client_read, target_write, target_read, client_write, answer);
         return;
     }
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
@@ -40478,16 +40501,29 @@ fn poll_handoff(
     poll_copy::handoff(client_read, target_write, target_read, client_write)
 }
 
-/// A fused codec leg copies blocking, one thread each way, because a record cannot resume past a
-/// timed-out read: the plaintext goes straight through the codec, no lane and no poll clock.
+/// A fused v3 codec splits into a decode lane (records to a plain socket) and an encode copy (plain
+/// bytes framed onto the codec); both park on their descriptors so an idle tunnel holds no thread
+/// per direction. v1/v2 and a host with no lane worker keep the blocking pair-thread copy.
 fn relay_codec(
     client_read: Connection,
     target_write: Connection,
-    target_read: &Connection,
-    client_write: &Connection,
+    target_read: Connection,
+    client_write: Connection,
     answer: Option<AnswerHooks>,
 ) {
-    for connection in [&client_read, target_read, &target_write, client_write] {
+    #[cfg(any(unix, windows))]
+    if answer.is_none()
+        && let Some(codec) = client_read
+            .codec()
+            .or_else(|| target_write.codec())
+            .cloned()
+        && codec.can_lane()
+        && lane_pool::start_codec()
+    {
+        relay_codec_lanes(client_read, target_write, target_read, client_write);
+        return;
+    }
+    for connection in [&client_read, &target_read, &target_write, &client_write] {
         let _ = connection.set_read_timeout(None);
         let _ = connection.set_write_timeout(None);
     }
@@ -40499,15 +40535,105 @@ fn relay_codec(
         first.mark_ended();
         first.lane_done();
     });
-    codec_copy_answering(target_read, client_write, answer);
+    codec_copy_answering(&target_read, &client_write, answer);
     flow.mark_ended();
     flow.lane_done();
     join(&done);
 }
 
-fn codec_copy(src: &Connection, dst: &Connection) {
-    let mut src = src;
-    let mut dst = dst;
+/// Decode one v3 record and offer its plaintext to `dst` without waiting; the reader keeps a partial
+/// record across a parked step, so the lane resumes the same record rather than a torn one.
+#[cfg(any(unix, windows))]
+struct CodecPump {
+    codec: Arc<crate::shadowtls::CodecStream>,
+    dst: Connection,
+}
+
+#[cfg(any(unix, windows))]
+impl CodecPump {
+    fn step(&mut self) -> lane_pool::Next {
+        match self.codec.pump_step(&mut self.dst) {
+            lane_pool::Next::Done => {
+                let _ = self.dst.shutdown(Shutdown::Write);
+                lane_pool::Next::Done
+            }
+            next => next,
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn relay_codec_lanes(
+    client_read: Connection,
+    target_write: Connection,
+    target_read: Connection,
+    client_write: Connection,
+) {
+    for connection in [&client_read, &target_read, &target_write, &client_write] {
+        let _ = connection.set_read_timeout(Some(crate::budgets::CODEC_POLL));
+        let _ = connection.set_write_timeout(Some(crate::budgets::CODEC_POLL));
+    }
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let flow = RelayFinish::new(false, close, None);
+    let forward_stall = client_read
+        .policy()
+        .or_else(|| target_write.policy())
+        .and_then(|flow| flow.conn_idle())
+        .unwrap_or_else(crate::budgets::relay_stall);
+    let reply_stall = target_read
+        .policy()
+        .or_else(|| client_write.policy())
+        .and_then(|flow| flow.conn_idle())
+        .unwrap_or_else(crate::budgets::relay_stall);
+    let first = Arc::clone(&flow);
+    let forward: lane_pool::Step = if let Some(codec) = client_read.codec().cloned() {
+        let mut pump = CodecPump {
+            codec,
+            dst: target_write,
+        };
+        Box::new(move || pump.step())
+    } else {
+        let mut copy = TcpCopy::new(client_read, target_write);
+        copy.stall = forward_stall;
+        copy.reply_idle = forward_stall;
+        Box::new(move || copy.step(&first))
+    };
+    lane_pool::submit_codec(
+        forward,
+        Box::new({
+            let flow = Arc::clone(&flow);
+            move || {
+                flow.mark_ended();
+                flow.lane_done();
+            }
+        }),
+    );
+    let second = Arc::clone(&flow);
+    let reply: lane_pool::Step = if let Some(codec) = target_read.codec().cloned() {
+        let mut pump = CodecPump {
+            codec,
+            dst: client_write,
+        };
+        Box::new(move || pump.step())
+    } else {
+        let mut copy = TcpCopy::new(target_read, client_write);
+        copy.stall = reply_stall;
+        copy.reply_idle = reply_stall;
+        Box::new(move || copy.step(&second))
+    };
+    lane_pool::submit_codec(
+        reply,
+        Box::new({
+            let flow = Arc::clone(&flow);
+            move || {
+                flow.mark_ended();
+                flow.lane_done();
+            }
+        }),
+    );
+}
+
+fn codec_copy(mut src: &Connection, mut dst: &Connection) {
     if src.codec_pump_to(dst).is_some() {
         let _ = dst.shutdown(Shutdown::Write);
         return;
@@ -41990,6 +42116,10 @@ pub(crate) mod lane_pool {
 
     static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
 
+    /// The codec legs run on their own pool: a v3 detour must keep as many flows in flight as the
+    /// thread pair it replaced, and their decode/encode state must not queue behind a plain relay.
+    static CODEC_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+
     static PROXY_PEER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Called once by a process whose config dials a proxy peer, before its first flow.
@@ -43228,6 +43358,26 @@ pub(crate) mod lane_pool {
 
     pub(crate) fn submit(step: Step, complete: Complete) {
         submit_to(&pool(), step, complete);
+    }
+
+    /// A codec lane's pool width: eight workers per core, capped at the widest cell's flows, so a
+    /// 64-flow detour keeps every leg in flight instead of rotating eight lanes across the set.
+    fn codec_lanes() -> usize {
+        std::thread::available_parallelism().map_or(16, |cores| {
+            cores.get().saturating_mul(8).clamp(RELAY_LANES, 64)
+        })
+    }
+
+    fn codec_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(CODEC_POOL.get_or_init(|| spawn_pool_with(codec_lanes(), None)))
+    }
+
+    pub(crate) fn start_codec() -> bool {
+        start_in(&codec_pool())
+    }
+
+    pub(crate) fn submit_codec(step: Step, complete: Complete) {
+        submit_to(&codec_pool(), step, complete);
     }
 
     fn mux_pool() -> std::sync::Arc<Pool> {
@@ -48997,7 +49147,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
             None
         }
         // The chain's refusals carry their one line already; groups resolve before this.
-        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "selector"
+        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
         | "urltest" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
@@ -49149,6 +49299,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(snell) = crate::snell::outbound(root)? {
         return Ok(Some(Outbound::Snell(Arc::new(snell))));
+    }
+    if let Some(ssh) = crate::ssh::outbound(root)? {
+        return Ok(Some(Outbound::Ssh(Arc::new(ssh))));
     }
     if let Some(naive) = crate::naive::outbound(root)? {
         return Ok(Some(Outbound::Naive(Arc::new(naive))));

@@ -1100,7 +1100,7 @@ pub(crate) fn resolve_fronting(
     if addresses.is_empty() {
         let resolved = resolve_with_deadline(config, host, port, deadline)
             .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))?;
-        fronting_drop_hijacked(config, host, port, resolved, deadline)
+        fronting_drop_hijacked(config, host, port, resolved, deadline).map(permute_fronting)
     } else {
         if steered && let Ok(dns) = resolve_with_deadline(config, host, port, deadline) {
             for addr in dns {
@@ -1111,8 +1111,17 @@ pub(crate) fn resolve_fronting(
             }
         }
         let resolved = crate::proxy::with_system_fallback(host, port, with_port(&addresses, port));
-        fronting_drop_hijacked(config, host, port, resolved, deadline)
+        fronting_drop_hijacked(config, host, port, resolved, deadline).map(permute_fronting)
     }
+}
+
+/// A pseudorandom dial order, as the reference's `tcpDial` uses, so an unreachable family never pins every front.
+fn permute_fronting(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    for index in (1..addresses.len()).rev() {
+        let pick = usize::try_from(random_below(index as u64 + 1)).unwrap_or(0);
+        addresses.swap(index, pick);
+    }
+    addresses
 }
 
 /// A public front never dials a private answer: on a hijacked network the system resolver
