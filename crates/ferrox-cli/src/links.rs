@@ -132,7 +132,6 @@ fn split(link: &str) -> Result<Share, String> {
     }
     Ok(Share {
         userinfo: percent_decode(&userinfo),
-        userinfo: percent_decode(userinfo),
         host,
         port,
         params,
