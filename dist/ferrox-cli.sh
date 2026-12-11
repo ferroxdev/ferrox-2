@@ -1913,6 +1913,7 @@ def decode_b64(text):
 
 def split_share():
     rest = link.split("://", 1)[1]
+    scheme = link.split("://", 1)[0].lower()
     body = rest.split("#", 1)[0]
     body, _, query = body.partition("?")
     user, sep, hostport = body.rpartition("@")
@@ -1927,6 +1928,11 @@ def split_share():
         host, _, port = hostport.rpartition(":")
         if not host or not port.isdigit():
             host, port = hostport, "0"
+    if not port.isdigit():
+        port = str({"ss": 8388, "ss2022": 8388, "shadowsocks": 8388,
+                    "snell": 8388, "wg": 51820, "wireguard": 51820,
+                    "socks": 1080, "socks5": 1080, "socks5h": 1080,
+                    "http": 80}.get(scheme, 443))
     params = {}
     for pair in query.split("&"):
         if not pair:
@@ -2053,8 +2059,8 @@ def vmess():
         "streamSettings": result}
 
 def shadowsocks(share):
-    if not share["host"] or share["port"] == 0:
-        decoded = (decode_b64(share["user"]) or b"").decode("utf-8", "replace")
+    if not share["user"]:
+        decoded = (decode_b64(share["host"]) or b"").decode("utf-8", "replace")
         credentials, _, hostport = decoded.rpartition("@")
         host, _, port = hostport.rpartition(":")
         try:
@@ -2062,11 +2068,16 @@ def shadowsocks(share):
         except ValueError:
             port = 0
     else:
-        raw = decode_b64(share["user"])
-        credentials = raw.decode("utf-8", "replace") if raw else share["user"]
+        if ":" in share["user"]:
+            credentials = share["user"]
+        else:
+            raw = decode_b64(share["user"])
+            credentials = raw.decode("utf-8", "replace") if raw else share["user"]
         host, port = share["host"], share["port"]
     if ":" not in credentials:
         fail("an ss link is ss://method:password@host:port; nothing was started.")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
     method, _, password = credentials.partition(":")
     return {"protocol": "shadowsocks", "settings": {"servers": [{
         "address": host, "port": port, "method": method, "password": password}]},
@@ -3027,13 +3038,18 @@ pid_exe_is() {
   if [ -e "/proc/$pid/exe" ]; then
     exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
     [ "$exe" = "$want" ] && return 0
-    # A script-form binary runs under its interpreter, with itself as argv[1].
+    # A script-form binary runs under its interpreter, with itself in the first arguments.
     set -- $(ps -p "$pid" -ww -o command= 2>/dev/null)
-    [ "$2" = "$want" ]
-    return
+    for first in "${1:-}" "${2:-}" "${3:-}"; do
+      [ "$first" = "$want" ] && return 0
+    done
+    return 1
   fi
-  first="$(ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}')"
-  [ "$first" = "$want" ]
+  set -- $(ps -p "$pid" -ww -o command= 2>/dev/null)
+  for first in "${1:-}" "${2:-}" "${3:-}"; do
+    [ "$first" = "$want" ] && return 0
+  done
+  return 1
 }
 
 lane_pid_runs() {

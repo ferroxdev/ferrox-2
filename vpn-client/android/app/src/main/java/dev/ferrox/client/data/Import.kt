@@ -521,7 +521,7 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
         return parseHostPort(endpoint)
     }
     if (settings == null) return null
-    if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) {
+    if (protocol == Protocol.VLESS || protocol == Protocol.VMESS || protocol == Protocol.SNELL) {
         // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
         if (settings.string("address")?.isNotBlank() == true) {
             return endpointOf(settings)
@@ -545,6 +545,7 @@ private fun xrayProtocol(name: String): Protocol? = when (name) {
     "vmess" -> Protocol.VMESS
     "trojan" -> Protocol.TROJAN
     "shadowsocks" -> Protocol.SHADOWSOCKS
+    "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP

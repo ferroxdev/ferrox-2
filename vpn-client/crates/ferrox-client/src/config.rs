@@ -10,7 +10,9 @@ use crate::model::{
     DnsSettings, FoxyAccount, LaneKind, LaneRegion, LaneSettings, Profile, Protocol, RouteAction,
     RouteKind, RoutingRule, Settings, now_ms,
 };
+#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -1746,9 +1748,8 @@ fn vless_outbound(share: &Share) -> Value {
 fn vmess_outbound(link: &str) -> Result<Value, String> {
     let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
-    let bytes = STANDARD
-        .decode(body.trim())
-        .map_err(|_| "vmess: body is not base64".to_owned())?;
+    let bytes =
+        crate::import::decode_base64(body).ok_or_else(|| "vmess: body is not base64".to_owned())?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| format!("vmess: {error}"))?;
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
     let port = value
@@ -1851,10 +1852,8 @@ fn trojan_outbound(share: &Share) -> Value {
 }
 
 fn shadowsocks_outbound(share: &Share) -> Value {
-    let (userinfo, host, port) = if share.host.is_empty() {
-        let decoded = STANDARD
-            .decode(share.userinfo.trim())
-            .ok()
+    let (userinfo, host, port) = if share.userinfo.is_empty() {
+        let decoded = crate::import::decode_base64(&share.host)
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default();
         let (credentials, hostport) = decoded.rsplit_once('@').unwrap_or(("", ""));
@@ -1865,13 +1864,19 @@ fn shadowsocks_outbound(share: &Share) -> Value {
             port.parse().unwrap_or(0),
         )
     } else {
-        let decoded = STANDARD
-            .decode(share.userinfo.trim())
-            .ok()
+        let decoded = crate::import::decode_base64(&share.userinfo)
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_else(|| share.userinfo.clone());
-        (decoded, share.host.clone(), share.port)
+            .filter(|decoded| decoded.contains(':'));
+        (
+            decoded.unwrap_or_else(|| share.userinfo.clone()),
+            share.host.clone(),
+            share.port,
+        )
     };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
     let (method, password) = userinfo.split_once(':').unwrap_or(("", ""));
     json!({
         "protocol": "shadowsocks",
@@ -2622,6 +2627,85 @@ mod tests {
         assert_eq!(outbound["settings"]["obfs_mode"], "http");
         assert_eq!(outbound["settings"]["obfs_host"], "cdn.example");
         assert_eq!(outbound["settings"]["reuse"], true);
+    }
+
+    #[test]
+    fn a_portless_snell_link_uses_the_snell_default() {
+        let profile = Profile {
+            link: Some("snell://the-psk@example.com#S".to_owned()),
+            protocol: Protocol::Snell,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["settings"]["server_port"], 8388);
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_ipv6_host_loses_its_brackets() {
+        let body = STANDARD.encode("aes-256-gcm:the-password@[::1]:8388");
+        let profile = Profile {
+            link: Some(format!("ss://{body}#L")),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["servers"][0];
+        assert_eq!(server["address"], "::1");
+        assert_eq!(server["port"], 8388);
+    }
+
+    #[test]
+    fn a_url_safe_shadowsocks_body_becomes_a_whole_outbound() {
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode("aes-256-gcm:~~>>??@example.com:8388");
+        let profile = Profile {
+            link: Some(format!("ss://{body}#U")),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["servers"][0];
+        assert_eq!(server["address"], "example.com");
+        assert_eq!(server["port"], 8388);
+        assert_eq!(server["method"], "aes-256-gcm");
+        assert_eq!(server["password"], "~~>>??");
+    }
+
+    #[test]
+    fn a_url_safe_vmess_body_becomes_a_whole_outbound() {
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"add":"edge.example","port":"8443","id":"11111111-1111-1111-1111-111111111111","ps":"U"}"#,
+        );
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#U")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "edge.example");
+        assert_eq!(server["port"], 8443);
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_link_becomes_a_whole_outbound() {
+        let body = STANDARD.encode("aes-256-gcm:the-password@example.com:8388");
+        let profile = Profile {
+            link: Some(format!("ss://{body}#L")),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["servers"][0];
+        assert_eq!(server["address"], "example.com");
+        assert_eq!(server["port"], 8388);
+        assert_eq!(server["method"], "aes-256-gcm");
+        assert_eq!(server["password"], "the-password");
     }
 
     #[test]

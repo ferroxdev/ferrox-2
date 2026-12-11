@@ -514,6 +514,40 @@ impl CodecStream {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
+    let raw_read = io.try_clone()?;
+    let raw_write = io.try_clone()?;
+    let reader = Reader {
+        io: Prefixed {
+            inner: raw_read,
+            prefix: Vec::new(),
+            at: 0,
+        },
+        version: Version::V2,
+        read: None,
+        ignore: None,
+        frame: Vec::new(),
+        at: 0,
+        pending_end: 0,
+        remaining: 0,
+    };
+    let writer = Writer {
+        io: raw_write,
+        version: Version::V2,
+        write: None,
+        v2_sum: Some([0; V2_TAG]),
+        scratch: Vec::new(),
+    };
+    Ok(Connection::Codec {
+        inner: Box::new(io),
+        codec: Arc::new(CodecStream {
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+        }),
+    })
+}
+
 struct Reader {
     io: Prefixed<Connection>,
     version: Version,
