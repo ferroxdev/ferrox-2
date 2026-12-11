@@ -3524,7 +3524,7 @@ mod math_order11_frame_cost {
 
     #[test]
     fn the_raw_relay_takes_the_pooled_window() {
-        let first = relay_window();
+        let mut first = relay_window();
         let ptr = first.as_mut().as_ptr();
         drop(first);
         let ((len, second_ptr), counts) = ferrox_core::alloc_count::measure(|| {
