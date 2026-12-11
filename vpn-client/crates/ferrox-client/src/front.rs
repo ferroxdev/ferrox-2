@@ -346,13 +346,13 @@ fn accept_loop(
                         }
                         let meter = Arc::clone(&meter);
                         let credentials = Arc::clone(&credentials);
-                        let accepts = Arc::clone(&accepts);
-                        spawn_counted(&accepts, || {
+                        let held = Arc::clone(&accepts);
+                        spawn_counted(&accepts, move || {
                             thread::Builder::new()
                                 .name("ferrox-front-flow".to_owned())
                                 .stack_size(512 * 1024)
                                 .spawn(move || {
-                                    let _guard = AcceptGuard(accepts);
+                                    let _guard = AcceptGuard(held);
                                     let _ = stream.set_nonblocking(false);
                                     let _ = stream.set_nodelay(true);
                                     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
