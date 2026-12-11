@@ -4610,7 +4610,7 @@ impl DomainMatcher {
         full && self.substr.is_empty() && self.regex.is_empty() && self.adguard.is_empty()
     }
 
-    pub(crate) fn matches(&self, host: &str, lower: &str) -> bool {
+    pub(crate) fn matches(&self, _host: &str, lower: &str) -> bool {
         #[cfg(test)]
         DOMAIN_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
         let lower = lower.trim_end_matches('.');
