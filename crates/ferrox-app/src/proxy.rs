@@ -787,6 +787,7 @@ fn serve_inbounds_counted(
     }
     let routed =
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
+    let detours = Arc::new(Detours::build(root, outbound, route));
     let redirect_targets = collect_redirect_targets(route, outbound);
     let mut inbounds = 0;
     let mut refused = 0;
@@ -1003,6 +1004,7 @@ fn serve_inbounds_counted(
                             label,
                             route,
                             handler_stop.as_ref(),
+                            Arc::clone(&detours),
                         ) {
                             if let Some(stop) = &handler_stop {
                                 handler_stops.push((Arc::clone(stop), address.clone()));
@@ -1067,16 +1069,7 @@ fn serve_inbounds_counted(
                             }
                             continue;
                         }
-                        let accounts = Arc::new(if protocol == "http" {
-                            http_accounts(inbound)
-                        } else {
-                            socks_accounts(inbound)
-                        });
-                        let role = match protocol {
-                            "http" => Role::Http { out, accounts },
-                            "socks" => Role::Socks { out, accounts },
-                            _ => Role::Mixed { out, accounts },
-                        };
+                        let role = socks_http_role(protocol, out, inbound);
                         if let Some(wake) = spawn_role_wake(
                             address,
                             inbound_role(inbound, role),
@@ -3513,6 +3506,19 @@ fn http_accounts(inbound: &Json) -> SocksAccounts {
     }
 }
 
+fn socks_http_role(protocol: &str, out: Outbound, inbound: &Json) -> Role {
+    let accounts = Arc::new(if protocol == "http" {
+        http_accounts(inbound)
+    } else {
+        socks_accounts(inbound)
+    });
+    match protocol {
+        "http" => Role::Http { out, accounts },
+        "socks" => Role::Socks { out, accounts },
+        _ => Role::Mixed { out, accounts },
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Role {
     Vless {
@@ -3621,6 +3627,47 @@ enum Role {
     V6Only(Box<Role>),
     /// The listener asks the kernel for MPTCP; the accepted stream serves the inner role unchanged.
     Mptcp(Box<Role>),
+}
+
+/// The inbound roles a `ShadowTLS` detour may hand its decoded stream to directly, so the tunnel
+/// does not open a loopback socket to a listener this process already owns.
+pub(crate) struct Detours(HashMap<String, Role>);
+
+impl Detours {
+    fn build(root: &Json, outbound: Option<&Outbound>, route: Option<&Arc<RouteShared>>) -> Self {
+        let mut roles = HashMap::new();
+        let Some(list) = root.get("inbounds").and_then(Json::as_arr) else {
+            return Self(roles);
+        };
+        for inbound in list {
+            let protocol =
+                canonical_protocol(inbound.get("protocol").and_then(Json::as_str).unwrap_or(""));
+            if !matches!(protocol, "socks" | "http" | "mixed") {
+                continue;
+            }
+            if crate::config::has_tcp_mask(inbound.get("streamSettings")) {
+                continue;
+            }
+            let Some(tag) = inbound_tag(inbound) else {
+                continue;
+            };
+            let Some(out) = routed_out(outbound, route, inbound, true) else {
+                continue;
+            };
+            roles.insert(tag, socks_http_role(protocol, out, inbound));
+        }
+        Self(roles)
+    }
+
+    pub(crate) fn has(&self, tag: &str) -> bool {
+        self.0.contains_key(tag)
+    }
+
+    pub(crate) fn serve(&self, tag: &str, stream: Connection) {
+        if let Some(role) = self.0.get(tag) {
+            dispatch(stream, role.clone(), None);
+        }
+    }
 }
 
 impl Role {
