@@ -121,6 +121,7 @@ class LaneTest {
         val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("tun-in", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
     }
 
     @Test

@@ -22,6 +22,12 @@ on:
       - "!.github/workflows/client.yml"
       - ".github/actions/**"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Run the macOS test host (hosted macOS capacity is often unavailable)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -46,6 +52,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       links: ${{ steps.scope.outputs.links }}
       reason: ${{ steps.scope.outputs.reason }}
+      hosts: ${{ steps.hosts.outputs.matrix }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,6 +70,19 @@ jobs:
           else
             python3 scripts/ci-scope.py scope --wide
           fi
+      - name: choose the test hosts
+        id: hosts
+        shell: bash
+        env:
+          MACOS: ${{ vars.FERROX_MACOS_RUNNERS }}
+          EVENT: ${{ github.event_name }}
+          WANT: ${{ inputs.macos }}
+        run: |
+          matrix='[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"windows x86_64","os":"windows-latest"}]'
+          if [[ "$MACOS" == "true" || ( "$EVENT" == "workflow_dispatch" && "$WANT" == "true" ) ]]; then
+            matrix='[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"macos aarch64","os":"macos-latest"},{"name":"windows x86_64","os":"windows-latest"}]'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   gates:
     name: gates that need no toolchain
@@ -186,14 +206,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: linux x86_64
-            os: ubuntu-latest
-          - name: macos aarch64
-            os: macos-latest
-          - name: windows x86_64
-            os: windows-latest
+      matrix: ${{ fromJSON(needs.plan.outputs.hosts) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

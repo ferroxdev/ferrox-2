@@ -447,7 +447,7 @@ jobs:
           REPEATS: ${{ inputs.repeats }}
           CPU_CLASS: ${{ inputs.cpu_class || 'any' }}
         run: |
-          common=(--tier "$TIER" --no-build --cpu-class "$CPU_CLASS")
+          common=(--tier "$TIER" --no-build --ab --cpu-class "$CPU_CLASS")
           IFS=',' read -ra pats <<< "$ONLY"
           for pat in "${pats[@]}"; do [[ -n "$pat" ]] && common+=(--only "$pat"); done
           [[ -n "$REPEATS" ]] && common+=(--repeats "$REPEATS")
@@ -495,7 +495,7 @@ jobs:
       - name: diff base -> head
         shell: bash
         run: |
-          python3 scripts/benchmark-delta.py \
+          python3 scripts/benchmark-delta.py --full \
             --new target/ab/head/matrix-results.json \
             --baseline target/ab/base/matrix-results.json \
             | tee target/ab/delta.md

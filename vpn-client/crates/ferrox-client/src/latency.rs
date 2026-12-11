@@ -34,11 +34,34 @@ pub fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Option<u32> {
         });
         rx.recv_timeout(timeout).ok()?
     };
-    for address in addresses {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    connect_any(&addresses, remaining)
+}
+
+/// Connects to every resolved address at once, so one blackholed family cannot
+/// spend the whole budget before a reachable address is tried. The first
+/// successful handshake wins and the caller's total wait stays `timeout`.
+fn connect_any(addresses: &[SocketAddr], timeout: Duration) -> Option<u32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for &address in addresses {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let elapsed = TcpStream::connect_timeout(&address, timeout)
+                .ok()
+                .map(|_| millis(started.elapsed()));
+            let _ = tx.send(elapsed);
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let mut pending = addresses.len();
+    while pending > 0 {
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        let started = Instant::now();
-        if TcpStream::connect_timeout(&address, remaining).is_ok() {
-            return Some(millis(started.elapsed()));
+        match rx.recv_timeout(remaining) {
+            Ok(Some(elapsed)) => return Some(elapsed),
+            Ok(None) => pending -= 1,
+            Err(_) => return None,
         }
     }
     None
@@ -203,6 +226,22 @@ mod tests {
             parse_http("https://example.com"),
             Some(("example.com".to_owned(), 443, "/".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_blackholed_address_does_not_starve_a_reachable_one() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let addresses = [
+            SocketAddr::from(([192, 0, 2, 1], 9)),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+        ];
+        let started = Instant::now();
+        assert!(connect_any(&addresses, Duration::from_millis(500)).is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -214,6 +214,140 @@ def changes_markdown(changes, before_date="previous run", threshold=CHANGE_THRES
     return "\n".join(lines)
 
 
+def ab_markdown(after, before, threshold=CHANGE_THRESHOLD):
+    """A full base-vs-head report from two matrix bundles, not only the moves.
+
+    The two arms already carry every median, spread, workload and gate the
+    matrix paid for, so this table adds no measurement. It lists every common
+    scenario and engine, marks the moves beyond `threshold`, and keeps the
+    absolute before and after values beside the ratio so a reader can separate
+    a real regression from a small number moving a long way.
+    """
+    threshold = checked_threshold(threshold)
+    previous = {scenario.get("id"): scenario for scenario in before.get("scenarios", [])}
+    current = {scenario.get("id"): scenario for scenario in after.get("scenarios", [])}
+    common = sorted(set(previous) & set(current), key=str)
+    changes = compare_results(after, before, threshold)
+    lines = [
+        f"Base `{before.get('commit', '?')}` ({before.get('date', '?')}) to "
+        f"head `{after.get('commit', '?')}` ({after.get('date', '?')}) on "
+        f"`{after.get('runner', '?')}`; tier `{after.get('tier', '?')}`, "
+        f"`{after.get('repeats', '?')}` repeats."
+    ]
+    improvements = sum(change["verdict"] == "improvement" for change in changes)
+    regressions = sum(change["verdict"] == "regression" for change in changes)
+    lines += [
+        "",
+        f"{len(common)} scenario(s) in both arms; {improvements} improvement(s), "
+        f"{regressions} regression(s) beyond {threshold:.0%}; every measured value is below.",
+        "",
+        "## Throughput",
+        "",
+        "| scenario | server | engine | base MiB/s | head MiB/s | change | read | base spread | head spread | gate |",
+        "| -------- | ------ | ------ | ---------: | ---------: | -----: | ---- | ----------- | ----------- | ---- |",
+    ]
+    cost_rows = []
+    for scenario_id in common:
+        old = previous[scenario_id]
+        new = current[scenario_id]
+        base = new.get("base") or old.get("base") or scenario_id
+        server = new.get("server") or old.get("server") or "\u2014"
+        old_medians = old.get("medians", {})
+        new_medians = new.get("medians", {})
+        old_spread = old.get("spread", {})
+        new_spread = new.get("spread", {})
+        for engine in sorted(set(old_medians) | set(new_medians)):
+            before_values = old_medians.get(engine, {})
+            after_values = new_medians.get(engine, {})
+            through = move_for("throughput_mib_s", before_values.get("throughput_mib_s"),
+                               after_values.get("throughput_mib_s"), threshold)
+            lines.append(
+                "| `" + str(base) + "` | " + str(server) + " | " + str(engine) + " | "
+                + format_metric(through["before"], "MiB/s") + " | "
+                + format_metric(through["after"], "MiB/s") + " | "
+                + format_change(through) + " | " + through["verdict"] + " | "
+                + format_spread(old_spread.get(engine)) + " | "
+                + format_spread(new_spread.get(engine)) + " | "
+                + ("pass" if new.get("gate_passed") else "fail") + " |"
+            )
+            for metric in COMPARE_METRICS:
+                if metric == "throughput_mib_s":
+                    continue
+                found = move_for(metric, before_values.get(metric),
+                                 after_values.get(metric), threshold)
+                if found["kind"] == "empty":
+                    continue
+                label, unit, _ = COMPARE_METRICS[metric]
+                cost_rows.append(
+                    "| `" + str(base) + "` | " + str(server) + " | " + str(engine) + " | "
+                    + label + " | " + format_metric(found["before"], unit) + " | "
+                    + format_metric(found["after"], unit) + " | "
+                    + format_change(found) + " | " + found["verdict"] + " |"
+                )
+    lines += ["", "## Cost and latency", ""]
+    if cost_rows:
+        lines += [
+            "| scenario | server | engine | metric | base | head | change | read |",
+            "| -------- | ------ | ------ | ------ | ---: | ---: | -----: | ---- |",
+            *cost_rows,
+        ]
+    else:
+        lines.append("No cost or latency metric ran in both arms.")
+    added = sorted(set(current) - set(previous), key=str)
+    removed = sorted(set(previous) - set(current), key=str)
+    if added or removed:
+        lines += ["", "## Coverage", ""]
+        for scenario_id in added:
+            lines.append(f"- new scenario: `{scenario_id}`")
+        for scenario_id in removed:
+            lines.append(f"- removed scenario: `{scenario_id}`")
+    return "\n".join(lines)
+
+
+def move_for(metric, before, after, threshold=CHANGE_THRESHOLD):
+    """Every measured move, so a full table never hides an unchanged cell."""
+    threshold = checked_threshold(threshold)
+    _, _, direction = COMPARE_METRICS[metric]
+    if before is None and after is None:
+        return {"kind": "empty", "before": None, "after": None,
+                "change": None, "verdict": "\u2014"}
+    if before is None:
+        return {"kind": "new", "before": None, "after": after,
+                "change": None, "verdict": "new"}
+    if after is None:
+        return {"kind": "missing", "before": before, "after": None,
+                "change": None, "verdict": "missing"}
+    if before == 0:
+        if after == 0:
+            return {"kind": "unchanged", "before": before, "after": after,
+                    "change": 0.0, "verdict": "noise"}
+        better = after > 0 if direction == "higher" else after < 0
+        return {"kind": "new", "before": before, "after": after,
+                "change": None, "verdict": "improvement" if better else "regression"}
+    change = (after - before) / before
+    better = change > 0 if direction == "higher" else change < 0
+    if abs(change) <= threshold:
+        verdict = "noise"
+    else:
+        verdict = "improvement" if better else "regression"
+    return {"kind": "change", "before": before, "after": after,
+            "change": change, "verdict": verdict}
+
+
+def format_change(found):
+    """The signed move, or the coverage word when a side is missing."""
+    if found["change"] is None:
+        return "\u2014"
+    return f"{found['change']:+.1%}"
+
+
+def format_spread(found):
+    """Repeat spread as CV and state, or a dash when there is no sample."""
+    if not found:
+        return "\u2014"
+    return f"{found.get('cv', 0.0):.1%} {found.get('state', '?')}"
+
+
 def format_metric(value, unit):
     """A compact metric value for a table cell."""
     if value is None:

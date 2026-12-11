@@ -135,7 +135,7 @@ fun buildLane(
     }
     rules.addAll(routingRules(settings.routing))
     val dns = dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)
-    if (tunFd != null && dns != null) routeDns(outbounds, rules)
+    if (tunFd != null && dns != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
         put("inbounds", JsonArray(inbounds))
@@ -1327,7 +1327,7 @@ private fun xrayDocument(
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
     val dns = dnsBlock(settings.dns, true)
-    if (tunFd != null && dns != null) routeDns(outbounds, rules)
+    if (tunFd != null && dns != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
     map["inbounds"] = inbounds
@@ -1429,7 +1429,12 @@ private fun prepareDocument(
             val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
             val routing = (document["routing"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
             val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
-            routeDns(outbounds, rules)
+            val tunTags = ((document["inbounds"] as? JsonArray) ?: JsonArray(emptyList())).mapNotNull { entry ->
+                val inbound = entry as? JsonObject ?: return@mapNotNull null
+                if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) != "tun") return@mapNotNull null
+                (inbound["tag"] as? JsonPrimitive)?.contentOrNull
+            }
+            routeDns(outbounds, rules, tunTags)
             document["outbounds"] = JsonArray(outbounds)
             routing["rules"] = JsonArray(rules)
             document["routing"] = JsonObject(routing)
@@ -1465,6 +1470,7 @@ private fun tunInboundWithFd(inbound: JsonObject, fd: Int): JsonObject {
     }
     val copy = inbound.toMutableMap()
     copy["settings"] = JsonObject(settings)
+    if (copy["tag"] == null) copy["tag"] = JsonPrimitive("tun-in")
     return JsonObject(copy)
 }
 
@@ -1591,7 +1597,7 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
 private const val DNS_OUT_TAG = "dns-out"
 
 // xray's `dns-out`: the engine resolver answers port-53 flows so a TUN works on a lane with no UDP.
-private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<JsonElement>) {
+private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<JsonElement>, inboundTags: List<String>) {
     outbounds += buildJsonObject {
         put("tag", DNS_OUT_TAG)
         put("protocol", "dns")
@@ -1602,6 +1608,7 @@ private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<Jso
         buildJsonObject {
             put("type", "field")
             put("port", 53)
+            if (inboundTags.isNotEmpty()) put("inboundTag", JsonArray(inboundTags.map { JsonPrimitive(it) }))
             put("outboundTag", DNS_OUT_TAG)
         },
     )

@@ -93,7 +93,7 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 **Leverage:** 5
 **Effort:** medium
 **Targets:** implemented
-**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml; CI: `compare.yml`
+**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml
 **Random weight:** 9
 
 ```text
@@ -148,7 +148,7 @@ For {method} — matrix row {index} of table {section} — replace the argument 
 **Leverage:** 4
 **Effort:** medium
 **Targets:** all
-**Gates:** `cargo test --workspace --all-features`; `./scripts/check.sh`; CI: `compare.yml`
+**Gates:** `cargo test --workspace --all-features`; `./scripts/check.sh`
 **Random weight:** 5
 
 ```text
@@ -262,7 +262,7 @@ Take the flaky test on {method} — matrix row {index} of table {section} — an
 **Leverage:** 3
 **Effort:** medium
 **Targets:** all
-**Gates:** `cargo test --workspace --all-features`; `./scripts/check.sh`; CI: `compare.yml`
+**Gates:** `cargo test --workspace --all-features`; `./scripts/check.sh`
 **Random weight:** 4
 
 ```text
@@ -326,7 +326,7 @@ Take one engine-adjacent surface {references} carry that this tree names but can
 **Leverage:** 5
 **Effort:** large
 **Targets:** implemented
-**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml; CI: `compare.yml`; CI: `parity.yml`
+**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml; CI: `parity.yml`
 **Random weight:** 9
 
 ```text

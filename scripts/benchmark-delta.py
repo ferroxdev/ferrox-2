@@ -79,6 +79,11 @@ def selftest():
     ok = any(change["verdict"] == "new scenario" for change in changes)
     failed += not ok
     print(f"selftest: {'ok  ' if ok else 'FAIL'} a new scenario counts as coverage")
+    text = benchstats.ab_markdown(after, before)
+    ok = all(part in text for part in ("## Throughput", "## Cost and latency",
+                                        "vless-raw-down-1", "+20.0%", "new scenario"))
+    failed += not ok
+    print(f"selftest: {'ok  ' if ok else 'FAIL'} the full table keeps both values and coverage")
     return 1 if failed else 0
 
 
@@ -97,6 +102,11 @@ def main(argv=None):
         action="store_true",
         help="exit 0 only when at least one cell moved beyond the threshold",
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="list every common cell with both absolutes, not only the moves",
+    )
     parser.add_argument("--quiet", action="store_true", help="print nothing")
     parser.add_argument("--selftest", action="store_true", help="check the rules")
     args = parser.parse_args(argv)
@@ -110,11 +120,14 @@ def main(argv=None):
     before = load(args.baseline)
     changes = benchstats.compare_results(after, before, args.threshold)
     if not args.quiet:
-        print(
-            benchstats.changes_markdown(
-                changes, before.get("date", "the previous run"), args.threshold
+        if args.full:
+            print(benchstats.ab_markdown(after, before, args.threshold))
+        else:
+            print(
+                benchstats.changes_markdown(
+                    changes, before.get("date", "the previous run"), args.threshold
+                )
             )
-        )
     if args.require_change:
         return 0 if changes else 1
     return 0

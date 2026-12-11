@@ -382,6 +382,28 @@ fn vless_outbound(share: &Share) -> Value {
 fn vmess(link: &str) -> Result<Value, String> {
     let body = link.split_once("://").map_or(link, |(_, body)| body);
     let body = body.split('#').next().unwrap_or(body);
+    if body.split('?').next().unwrap_or(body).contains('@') {
+        let share = split(link)?;
+        let alter_id = get(&share, "aid")
+            .and_then(|aid| aid.parse::<u64>().ok())
+            .unwrap_or(0);
+        let security = get(&share, "encryption")
+            .or_else(|| get(&share, "scy"))
+            .unwrap_or("auto");
+        return Ok(json!({
+            "protocol": "vmess",
+            "settings": {"vnext": [{
+                "address": &share.host,
+                "port": share.port,
+                "users": [{
+                    "id": &share.userinfo,
+                    "alterId": alter_id,
+                    "security": security
+                }]
+            }]},
+            "streamSettings": stream_from_share(&share)
+        }));
+    }
     let bytes = decode_base64(body.trim())
         .ok_or_else(|| "a vmess link body is not base64; nothing was started.".to_owned())?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -531,12 +553,11 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
 }
 
 fn hysteria_outbound(share: &Share, version: u8) -> Value {
-    let (auth, _) = userinfo(share);
     let mut settings = json!({
         "version": version,
         "address": &share.host,
         "port": share.port,
-        "auth": auth
+        "auth": share.userinfo.as_str()
     });
     if let Some(up) = get(share, "up") {
         settings["up"] = Value::String(up.to_owned());
@@ -1006,6 +1027,12 @@ mod tests {
         assert_eq!(peer["allowedIPs"], json!(["10.0.0.0/24"]));
     }
 
+    #[test]
+    fn a_hysteria_auth_keeps_an_encoded_colon() {
+        let value = outbound("hysteria2://user%3Apass@example.com:443#hysteria").expect("parses");
+        assert_eq!(value["settings"]["auth"], "user:pass");
+    }
+
     /// An uppercase VMESS scheme strips like the lowercase one.
     #[test]
     fn an_uppercase_vmess_scheme_parses() {
@@ -1019,6 +1046,44 @@ mod tests {
     #[test]
     fn an_unknown_scheme_is_refused_by_the_builder() {
         assert!(outbound("nosuch://u@example.com:443").is_err());
+    }
+
+    #[test]
+    fn a_standard_vmess_uri_reads_its_query_instead_of_base64() {
+        let link = concat!(
+            "vmess://11111111-2222-3333-4444-555555555555@example.com:443",
+            "?type=ws&security=tls&sni=example.com&host=example.com&path=%2Fv",
+            "&encryption=aes-128-gcm#standard"
+        );
+        let value = outbound(link).expect("parses");
+        assert_eq!(protocol(&value), "vmess");
+        assert_eq!(value["settings"]["vnext"][0]["address"], "example.com");
+        assert_eq!(value["settings"]["vnext"][0]["port"], 443);
+        assert_eq!(
+            value["settings"]["vnext"][0]["users"][0]["id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            value["settings"]["vnext"][0]["users"][0]["security"],
+            "aes-128-gcm"
+        );
+        assert_eq!(value["streamSettings"]["network"], "ws");
+        assert_eq!(value["streamSettings"]["wsSettings"]["path"], "/v");
+        assert_eq!(value["streamSettings"]["security"], "tls");
+    }
+
+    #[test]
+    fn a_standard_vmess_uri_without_a_query_is_plain_tcp() {
+        let value = outbound("vmess://11111111-2222-3333-4444-555555555555@192.0.2.18:80#plain")
+            .expect("parses");
+        assert_eq!(value["settings"]["vnext"][0]["address"], "192.0.2.18");
+        assert_eq!(value["settings"]["vnext"][0]["port"], 80);
+        assert_eq!(
+            value["settings"]["vnext"][0]["users"][0]["security"],
+            "auto"
+        );
+        assert_eq!(value["streamSettings"]["network"], "tcp");
+        assert_eq!(value["streamSettings"]["security"], "none");
     }
 
     #[test]

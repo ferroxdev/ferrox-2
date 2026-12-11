@@ -129,7 +129,7 @@ pub fn build_lane(
     rules.extend(routing_rules(&settings.routing));
     let dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
     if settings.tun && dns.is_some() {
-        route_dns(&mut outbounds, &mut rules);
+        route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
     let mut document = json!({
         "log": {"loglevel": settings.log_level.label()},
@@ -952,7 +952,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
     let mut rules = routing_rules(&settings.routing);
     let dns = dns_block(&settings.dns, true);
     if settings.tun && dns.is_some() {
-        route_dns(&mut outbounds, &mut rules);
+        route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
     let mut document = json!({
         "log": {"loglevel": settings.log_level.label()},
@@ -1171,6 +1171,7 @@ fn prepare_document(
         "protocol": "socks",
         "settings": {"auth": "noauth", "udp": true}
     }));
+    let tun_tags = tag_tun_inbounds(&mut inbounds);
     object.insert("inbounds".to_owned(), Value::Array(inbounds));
     // Route the app front to the profile's chosen outbound explicitly: the engine's default is the first outbound, which imported documents often order as freedom — app-front traffic would otherwise egress direct while the profile presents as proxied.
     if let Some(index) = chosen_outbound
@@ -1219,10 +1220,8 @@ fn prepare_document(
                 .and_then(|fields| fields.get_mut("rules"))
                 .and_then(Value::as_array_mut)
             {
-                rules.insert(
-                    0,
-                    json!({"type": "field", "port": 53, "outboundTag": DNS_OUT_TAG}),
-                );
+                let tun_tags: Vec<&str> = tun_tags.iter().map(String::as_str).collect();
+                rules.insert(0, dns_rule(&tun_tags));
             }
         }
     }
@@ -1423,12 +1422,33 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
 /// xray's `dns-out`: the engine resolver answers port-53 flows, so a TUN works on a lane that carries no UDP.
 const DNS_OUT_TAG: &str = "dns-out";
 
-fn route_dns(outbounds: &mut Vec<Value>, rules: &mut Vec<Value>) {
+fn dns_rule(inbound_tags: &[&str]) -> Value {
+    let mut rule = json!({"type": "field", "port": 53, "outboundTag": DNS_OUT_TAG});
+    if !inbound_tags.is_empty() {
+        rule["inboundTag"] = json!(inbound_tags);
+    }
+    rule
+}
+
+fn route_dns(outbounds: &mut Vec<Value>, rules: &mut Vec<Value>, inbound_tags: &[&str]) {
     outbounds.push(json!({"tag": DNS_OUT_TAG, "protocol": "dns", "settings": {}}));
-    rules.insert(
-        0,
-        json!({"type": "field", "port": 53, "outboundTag": DNS_OUT_TAG}),
-    );
+    rules.insert(0, dns_rule(inbound_tags));
+}
+
+fn tag_tun_inbounds(inbounds: &mut [Value]) -> Vec<String> {
+    let mut tags = Vec::new();
+    for inbound in inbounds {
+        if !is_tun_inbound(inbound) {
+            continue;
+        }
+        if inbound.get("tag").is_none() {
+            inbound["tag"] = json!("tun-in");
+        }
+        if let Some(tag) = inbound.get("tag").and_then(Value::as_str) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
 }
 
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
@@ -1900,13 +1920,12 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
 }
 
 fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
-    let (auth, _) = userinfo(share);
     let version = if protocol == Protocol::Hysteria { 1 } else { 2 };
     let mut settings = json!({
         "version": version,
         "address": &share.host,
         "port": share.port,
-        "auth": auth
+        "auth": share.userinfo.as_str()
     });
     if let Some(up) = get(share, "up") {
         settings["up"] = Value::String(up.to_owned());
@@ -2587,6 +2606,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_hysteria_auth_keeps_an_encoded_colon() {
+        let profile = Profile {
+            link: Some("hysteria2://user%3Apass@example.com:443#H".to_owned()),
+            protocol: Protocol::Hysteria2,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["settings"]["auth"], "user:pass");
+    }
+
     /// A hysteria2 salamander password reaches tlsSettings.
     #[test]
     fn a_hysteria2_obfs_password_survives_the_gui_share_conversion() {
@@ -3100,6 +3131,7 @@ mod tests {
         assert_eq!(outbound["tag"], DNS_OUT_TAG);
         assert_eq!(rule["port"], 53);
         assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+        assert_eq!(rule["inboundTag"], json!(["tun-in"]));
     }
 
     #[test]
@@ -3118,6 +3150,7 @@ mod tests {
         assert_eq!(outbound["tag"], DNS_OUT_TAG);
         assert_eq!(rule["port"], 53);
         assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+        assert_eq!(rule["inboundTag"], json!(["tun-in"]));
     }
 
     #[test]
