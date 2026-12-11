@@ -42,10 +42,17 @@ const MAX_ASSOCIATIONS_PER_SESSION: usize = 256;
 const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_TUIC_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
-/// Concurrent flows a lane carries before a dial opens another. A duplex transfer's two directions
-/// serialize on one connection's single pump, so spreading a concurrent burst across lanes is what
-/// lets the pumps use more than one core.
-const FLOWS_PER_LANE: usize = 2;
+
+/// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
+/// connection's single pump, so a burst spreads across lanes to use more than one core; a
+/// co-located server shares this machine's cores, so the client claims half of them and
+/// multiplexes further flows onto the lanes it has.
+fn lanes_for_burst() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores =
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    (cores / 2).clamp(1, LANES_PER_KEY)
+}
 const MAX_RESOLVING_PER_SESSION: usize = 32;
 const MAX_RESOLVE_PAYLOADS: usize = 4;
 const RESOLVE_QUEUE: usize = 256;
@@ -438,10 +445,10 @@ impl TuicOut {
                     .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
                     .min_by_key(|lane| lane.leases.load(Ordering::Acquire));
                 match best {
-                    // Every live lane is already carrying its share, so a new flow opens a connection of its own rather than queueing behind one pump.
+                    // Every live lane is busy and the burst has cores to spare, so a new flow opens a connection of its own rather than queueing behind one pump.
                     Some(lane)
-                        if lane.leases.load(Ordering::Acquire) >= FLOWS_PER_LANE
-                            && pool.len() < LANES_PER_KEY =>
+                        if lane.leases.load(Ordering::Acquire) >= 1
+                            && pool.len() < lanes_for_burst() =>
                     {
                         None
                     }
