@@ -1236,6 +1236,33 @@ fn fragment(peer: [u8; 32], packet: &[u8]) -> Option<FragmentParts> {
     }
 }
 
+/// The transport header offset and protocol of an IPv6 packet, walking Hop-by-Hop/Routing/Destination-Options(/unfragmented Fragment) headers. A genuinely fragmented packet reports protocol 44 at the fragment header (its transport is not visible until reassembly, and the stack's fragment path owns it).
+fn ipv6_transport(packet: &[u8]) -> Option<(usize, u8)> {
+    if packet.first()? >> 4 != 6 {
+        return None;
+    }
+    let mut next = *packet.get(6)?;
+    let mut at = IPV6_HEADER;
+    loop {
+        match next {
+            0 | 43 | 60 => {
+                let ext_len = (usize::from(*packet.get(at + 1)?) + 1) * 8;
+                next = *packet.get(at)?;
+                at += ext_len;
+            }
+            44 => {
+                let frag = u16::from_be_bytes([*packet.get(at + 2)?, *packet.get(at + 3)?]);
+                if frag & 0xfff9 != 0 {
+                    return Some((at, 44));
+                }
+                next = *packet.get(at)?;
+                at += 8;
+            }
+            other => return Some((at, other)),
+        }
+    }
+}
+
 /// The IP header length, TCP header length and packet length of a TCP segment.
 fn tcp_view(packet: &[u8]) -> Option<(usize, usize, usize)> {
     let (ip_header, total) = match packet.first()? >> 4 {
@@ -1248,15 +1275,16 @@ fn tcp_view(packet: &[u8]) -> Option<(usize, usize, usize)> {
             (header, total)
         }
         6 => {
-            if packet.len() < IPV6_HEADER || packet.get(6) != Some(&PROTOCOL_TCP) {
+            let (header, proto) = ipv6_transport(packet)?;
+            if proto != PROTOCOL_TCP {
                 return None;
             }
             let total =
                 IPV6_HEADER + usize::from(u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]));
-            if total < IPV6_HEADER + 20 || total > packet.len() {
+            if total < header + 20 || total > packet.len() {
                 return None;
             }
-            (IPV6_HEADER, total)
+            (header, total)
         }
         _ => return None,
     };
@@ -2949,10 +2977,11 @@ fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
             packet.get(header..)?
         }
         6 => {
-            if *packet.get(6)? != PROTOCOL_TCP {
+            let (header, proto) = ipv6_transport(packet)?;
+            if proto != PROTOCOL_TCP {
                 return None;
             }
-            packet.get(IPV6_HEADER..)?
+            packet.get(header..)?
         }
         _ => return None,
     };
@@ -2968,7 +2997,7 @@ fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
 pub(crate) fn inner_protocol(packet: &[u8]) -> Option<u8> {
     match packet.first()? >> 4 {
         4 => packet.get(9).copied(),
-        6 => packet.get(6).copied(),
+        6 => ipv6_transport(packet).map(|(_, proto)| proto),
         _ => None,
     }
 }
@@ -5737,6 +5766,27 @@ mod tests {
             _ => return false,
         };
         tcp_checksum(&source, &destination, &segment) == expected
+    }
+
+    /// An IPv6 SYN behind a Hop-by-Hop header still raises its listener: the transport walk reaches TCP instead of requiring it in the base header.
+    #[test]
+    fn an_ipv6_syn_behind_a_hop_by_hop_header_still_raises_a_listener() {
+        let mut packet = vec![0u8; 40 + 8 + 20];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&28u16.to_be_bytes());
+        packet[6] = 0;
+        packet[40] = PROTOCOL_TCP;
+        packet[41] = 0;
+        packet[48 + 2..48 + 4].copy_from_slice(&8080u16.to_be_bytes());
+        packet[48 + 12] = 0x50;
+        packet[48 + 13] = 0x02;
+        assert_eq!(inner_protocol(&packet), Some(PROTOCOL_TCP));
+        assert_eq!(tcp_syn_port(&packet), Some(8080));
+        assert_eq!(
+            tcp_view(&packet).map(|(header, _, _)| header),
+            Some(48),
+            "the TCP header sits behind the extension header"
+        );
     }
 
     #[test]

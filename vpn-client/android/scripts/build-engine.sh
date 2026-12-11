@@ -18,8 +18,9 @@ fi
 
 profile=release
 cargo_profile=release
+spawn_profile=release-unwind
 case "${1:-release}" in
-    debug) profile=debug; cargo_profile=dev ;;
+    debug) profile=debug; cargo_profile=dev; spawn_profile=dev ;;
     release) ;;
     *)
         echo "usage: $0 [debug|release]" >&2
@@ -72,9 +73,10 @@ build() {
         --profile "$cargo_profile" --target "$target" --locked
     mkdir -p "$jni/$abi"
     cp "$root/target/$target/$profile/ferrox-app" "$jni/$abi/libferrox_app.so"
+    # The JNI shim builds with unwinding (`release-unwind`): its `catch_unwind` guards are void under the workspace's panic=abort release profile.
     cargo build --manifest-path "$root/Cargo.toml" -p ferrox-spawn --lib \
-        --profile "$cargo_profile" --target "$target" --locked
-    cp "$root/target/$target/$profile/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
+        --profile "$spawn_profile" --target "$target" --locked
+    cp "$root/target/$target/$spawn_profile/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
     geo_dir="$client/app/src/main/assets/geo"
     mkdir -p "$geo_dir"
     for f in geosite.dat geoip.dat; do

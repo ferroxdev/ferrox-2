@@ -743,7 +743,22 @@ fn connect_edge(
 ) -> Result<TcpStream, String> {
     dial_until_bound(edge, |edge| match sockopt {
         Some(options) => options.connect_edge(edge, HANDSHAKE),
-        None => TcpStream::connect_timeout(&edge, HANDSHAKE),
+        None => {
+            // Fail closed under live capture when the edge's host-route pin was refused (see masque_h1).
+            if crate::tun_route::live_capture()
+                && matches!(
+                    crate::tun_route::pin_dialled_outcome(edge.ip()),
+                    crate::tun_route::PinOutcome::Refused
+                )
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "masque edge route pin refused",
+                ))
+            } else {
+                TcpStream::connect_timeout(&edge, HANDSHAKE)
+            }
+        }
     })
 }
 

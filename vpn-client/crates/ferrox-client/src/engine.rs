@@ -227,19 +227,22 @@ pub fn start(
             ));
         }
         if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
-            terminate(&mut child);
-            kill_group(&mut child);
-            let _ = child.wait();
-            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
-            let tail = recent_tail(&recent);
-            return Err(format!(
-                "the TUN device failed to start{}",
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(":\n{tail}")
-                }
-            ));
+            // (checked again below once the ready latch is folded in)
+            if !tun_seen && !(tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent)) {
+                terminate(&mut child);
+                kill_group(&mut child);
+                let _ = child.wait();
+                cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+                let tail = recent_tail(&recent);
+                return Err(format!(
+                    "the TUN device failed to start{}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":\n{tail}")
+                    }
+                ));
+            }
         }
         // Latch the ready line: the recent-log ring can evict it before the probe lands.
         tun_seen |=
@@ -503,6 +506,26 @@ fn spawn_pumps(
     }
 }
 
+/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
+fn note_tun_line(text: &str, ready: &Option<Arc<AtomicBool>>, failed: &Option<Arc<AtomicBool>>) {
+    if text.starts_with("tun inbound: interface ")
+        && text.contains(" up (stack ")
+        && let Some(flag) = ready
+    {
+        flag.store(true, Ordering::Relaxed);
+        // A ready line supersedes any earlier warning latch (e.g. the hybrid-stack fallback notice): the device came up, so the start must not be failed by a warning that preceded it.
+        if let Some(flag) = failed {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+    if text.starts_with("tun inbound:")
+        && !text.contains(" up (stack ")
+        && let Some(flag) = failed
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
 fn pump<R: std::io::Read + Send + 'static>(
     stream: R,
     events: EventSink,
@@ -529,18 +552,7 @@ fn pump<R: std::io::Read + Send + 'static>(
                         if text.is_empty() {
                             continue;
                         }
-                        if text.starts_with("tun inbound: interface ")
-                            && text.contains(" up (stack ")
-                            && let Some(flag) = &ready
-                        {
-                            flag.store(true, Ordering::Relaxed);
-                        }
-                        if text.starts_with("tun inbound:")
-                            && !text.contains(" up (stack ")
-                            && let Some(flag) = &failed
-                        {
-                            flag.store(true, Ordering::Relaxed);
-                        }
+                        note_tun_line(&text, &ready, &failed);
                         if let Ok(mut lines) = recent.lock() {
                             if lines.len() >= 64 {
                                 lines.remove(0);
@@ -686,21 +698,24 @@ pub(crate) fn output_bounded(
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
+    // Reader results arrive over channels: after a kill, a grandchild holding the inherited pipe can keep a reader blocked past EOF forever, and an unconditional join would hang the caller past its deadline. Detached readers are dropped with their pipes here; the buffered prefix already read is what a timed-out join would have waited for anyway.
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
         use std::io::Read as _;
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe.take() {
             let _ = pipe.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         use std::io::Read as _;
         let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe.take() {
             let _ = pipe.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -717,8 +732,12 @@ pub(crate) fn output_bounded(
             Err(error) => break Err(error.to_string()),
         }
     };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let stdout = out_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or_default();
     let status = status?;
     if stdout.len() > cap || stderr.len() > cap {
         return Err("output too large".to_owned());
@@ -817,5 +836,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A benign pre-up warning (`tun inbound: … unavailable …, using the userspace stack`) must not latch failure past the ready line that follows it.
+    #[test]
+    fn a_warning_before_the_up_line_does_not_fail_the_tun() {
+        let ready = Some(Arc::new(AtomicBool::new(false)));
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        note_tun_line(
+            "tun inbound: the hybrid stack is unavailable (x), using the userspace stack",
+            &ready,
+            &failed,
+        );
+        assert!(
+            failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "the warning latches failure on its own"
+        );
+        note_tun_line(
+            "tun inbound: interface ferrox0 up (stack loopback)",
+            &ready,
+            &failed,
+        );
+        assert!(
+            ready.as_ref().expect("ready flag").load(Ordering::Relaxed),
+            "the up line latches ready"
+        );
+        assert!(
+            !failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "the up line clears the earlier warning latch"
+        );
     }
 }

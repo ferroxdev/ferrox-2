@@ -138,11 +138,17 @@ class Engine(
             val binary = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
             val pid = if (binary.isFile) {
                 runCatching {
-                    nativeSpawn(
-                        arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
-                        envPairs,
-                        tun?.fd ?: -1,
-                    )
+                    // Hand the engine a dup of the tunnel fd, never the service's own number: the service may close its ParcelFileDescriptor on another thread while the spawn is in flight, and a bare Int would then alias whatever reuses the freed number (our own pipes included). The dup is ours to close the moment the spawn returns; the child holds its own copy after exec.
+                    val tunDup = tun?.dup()
+                    try {
+                        nativeSpawn(
+                            arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
+                            envPairs,
+                            tunDup?.fd ?: -1,
+                        )
+                    } finally {
+                        tunDup?.close()
+                    }
                 }.getOrElse { error ->
                     onLog("engine spawn failed: ${error.message}")
                     -1
@@ -155,13 +161,15 @@ class Engine(
                 val tunFailed = AtomicBoolean(false)
                 startNativeLogPump(tunReady, tunFailed, pid)
                 if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed, generation)) {
+                    val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
+                    // Publish before the generation re-check: a stop() landing in between must find this launch (and stop it), and a stop() that already passed sees the generation bump below.
+                    current = launch
                     if (generation != startGeneration.get()) {
+                        if (current === launch) current = null
                         runCatching { nativeStop(pid) }
                         configFile.delete()
                         throw EngineException("engine start was cancelled")
                     }
-                    val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
-                    current = launch
                     onLog("engine serving as pid $pid on 127.0.0.1:$socksPort")
                     return launch
                 }
@@ -209,7 +217,11 @@ class Engine(
                     generation,
                 )
             ) {
+                // Publish before the generation re-check, as on the native path: a concurrent stop() must find (and stop) this launch rather than race past a still-null current.
+                val launch = EngineLaunch(process, processPid(process), socksPort, configFile, stopFile, metricsPort)
+                current = launch
                 if (generation != startGeneration.get()) {
+                    if (current === launch) current = null
                     stopProcess(process, stopFile)
                     configFile.delete()
                     throw EngineException("engine start was cancelled")
@@ -232,7 +244,6 @@ class Engine(
             throw EngineException(lastError?.message ?: "cannot start ferrox-app")
         }
         val launch = EngineLaunch(started, processPid(started), socksPort, configFile, stopFile, metricsPort)
-        current = launch
         onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
         return launch
     }
@@ -293,11 +304,16 @@ class Engine(
         val thread = Thread {
             runCatching {
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
+                    lines.forEach { raw ->
+                        // Cap line length like the Process pump: a newline-free 10 MB stream must not OOM the app process.
+                        val line = if (raw.length > 8192) raw.substring(0, 8192) + "…[truncated]" else raw
                         noteTunLine(line, ready, failed)
                         onLog(line)
                     }
                 }
+            }.onFailure {
+                // A dead pump must fail the start fast instead of silently riding out the ready timeout.
+                failed.set(true)
             }
         }
         thread.name = "ferrox-engine-log"
@@ -424,6 +440,9 @@ class Engine(
                     }
                     if (out != null) return out
                     onLog("engine command via spawn returned nothing; falling back")
+                } catch (error: LinkageError) {
+                    // A missing/mismatched native symbol is an Error, not an Exception: it must take the same no-retry path, not escape as a fatal coroutine error.
+                    throw EngineException("engine command via spawn failed: ${error.message}")
                 } catch (error: Exception) {
                     // The native side throws only for commands that ran and failed (timeout, overflow, invalid arguments); re-running one under another launcher repeats its side effects and its wait.
                     throw EngineException("engine command via spawn failed: ${error.message}")
@@ -449,10 +468,11 @@ class Engine(
                 }
                 continue
             }
-            var stdout = ""
-            var stderr = ""
-            val out = Thread { stdout = readCappedText(process.inputStream) }
-            val err = Thread { stderr = readCappedText(process.errorStream) }
+            // Results travel through atomics: the reader threads may still be finishing when the bounded join expires, and plain captured vars would race the reads below.
+            val stdout = java.util.concurrent.atomic.AtomicReference("")
+            val stderr = java.util.concurrent.atomic.AtomicReference("")
+            val out = Thread { stdout.set(readCappedText(process.inputStream)) }
+            val err = Thread { stderr.set(readCappedText(process.errorStream)) }
             out.isDaemon = true
             err.isDaemon = true
             out.start()
@@ -465,10 +485,10 @@ class Engine(
             err.join(1_000)
             if (process.exitValue() != 0) {
                 throw EngineException(
-                    stderr.trim().ifEmpty { "ferrox-app exited with ${process.exitValue()}" },
+                    stderr.get().trim().ifEmpty { "ferrox-app exited with ${process.exitValue()}" },
                 )
             }
-            return stdout
+            return stdout.get()
         }
         throw EngineException("cannot start ferrox-app: ${lastError?.message}")
     }
@@ -486,14 +506,22 @@ class Engine(
             } catch (error: Exception) {
                 throw EngineException("cannot read the tunnel descriptor flags: ${error.message}")
             }
-            try {
+            val process = try {
                 Os.fcntlInt(fd, OsConstants.F_SETFD, flags and OsConstants.FD_CLOEXEC.inv())
                 builder.start()
             } catch (error: Exception) {
-                throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
-            } finally {
+                // Restore even on launch failure; a restore failure here leaves the flag cleared for the next serialized launch, which re-reads flags fresh.
                 bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+                throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
             }
+            bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+            // A restore that silently failed would leak the tunnel fd into every later utility child: verify cleared-then-restored and kill the launch if the descriptor is still inheritable.
+            val restored = runCatching { Os.fcntlInt(fd, OsConstants.F_GETFD, 0) }.getOrNull()
+            if (restored == null || (restored and OsConstants.FD_CLOEXEC) == 0) {
+                process.destroyForcibly()
+                throw EngineException("cannot restore the tunnel descriptor flags")
+            }
+            process
         }
     }
 
@@ -563,7 +591,12 @@ class Engine(
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
                 }
             }.isSuccess
-            if (connected && (!requireTun || tunReady.get())) return true
+            if (connected) {
+                // Recheck liveness after the connect: an engine that died on bind while a squatter took the port must not be certified ready by the squatter's answer.
+                val stillAlive = process?.isAlive
+                    ?: (spawnLoaded && runCatching { nativeIsRunning(pidValue) }.getOrDefault(false))
+                if (stillAlive && (!requireTun || tunReady.get())) return true
+            }
             Thread.sleep(40)
         }
         return false

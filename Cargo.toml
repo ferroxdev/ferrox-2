@@ -60,6 +60,11 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# The JNI shim (`ferrox-spawn`) is a library loaded into the Android process: its exports guard every call with `catch_unwind`, which `panic = "abort"` would silently void (any panic aborts the whole app process mid-fork). This profile keeps release optimizations with unwinding, for that library only.
+[profile.release-unwind]
+inherits = "release"
+panic = "unwind"
+
 [profile.bench]
 opt-level = 3
 lto = "thin"

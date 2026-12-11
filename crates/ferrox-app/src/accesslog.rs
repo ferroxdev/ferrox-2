@@ -176,7 +176,12 @@ impl SinkWorker {
             });
             let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
             if !joiner.is_finished() {
-                retired().push(joiner);
+                let mut parked = retired();
+                parked.push(joiner);
+                // Detach the oldest beyond the cap (dropping its handle) so a permanently parked writer cannot accumulate joiner threads and open fds unboundedly across reload cycles.
+                while parked.len() > 8 {
+                    parked.remove(0);
+                }
             }
         }
     }
@@ -184,18 +189,13 @@ impl SinkWorker {
 
 static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 
-/// A batch flushes mid-drain at this size, so a SIGKILL takes at most the queue, one capped batch and caller-held lines.
-const BATCH_CAP: usize = 8192;
-
 /// The most bytes one queued access line may carry, however large a caller-sized field was.
 const MAX_LINE: usize = 4096;
 
-/// Append one line, flushing at the cap so a flood cannot grow the in-memory batch without bound.
+/// Append one line and flush it at once: the writer batch then holds at most the in-flight line (plus a retained suffix behind a failing sink, bounded in `flush_batch`), so a SIGKILL's loss is the channel queue plus this line, not a full batch.
 fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
     batch.push_str(line);
-    if batch.len() >= BATCH_CAP {
-        let _ = flush_batch(writer, batch);
-    }
+    let _ = flush_batch(writer, batch);
 }
 
 /// Terminate a torn line on `writer` so its file never ends mid-record.
@@ -237,12 +237,22 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
             }
             batch.drain(..cut);
         }
-        // A sink that never accepts again must not grow the batch without bound.
-        if batch.len() > 1024 * 1024 {
+        // A sink that never accepts again must not grow the retained suffix without bound: drop the oldest complete lines (64 KiB retained tail) instead of the whole batch at a megabyte.
+        if batch.len() > 64 * 1024 {
             if written_any {
                 let _ = w.write_all(b"\n");
             }
-            batch.clear();
+            while batch.len() > 64 * 1024 {
+                match batch.find('\n') {
+                    Some(pos) => {
+                        batch.drain(..=pos);
+                    }
+                    None => {
+                        batch.clear();
+                        break;
+                    }
+                }
+            }
             batch.shrink_to_fit();
             let _ = w.flush();
             return false;
@@ -283,8 +293,17 @@ fn abandon_suffix(
     }
 }
 
-fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
-    let (tx, rx) = mpsc::sync_channel(64);
+/// Test seam: fail the next writer-thread spawn (see `a_failed_writer_spawn_fails_install`).
+#[cfg(test)]
+static FAIL_NEXT_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
+    // A short queue bounds what producers can park in front of a stuck sink and what a SIGKILL can take from the channel.
+    let (tx, rx) = mpsc::sync_channel(8);
+    #[cfg(test)]
+    if FAIL_NEXT_SPAWN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let thread_done = std::sync::Arc::clone(&done);
     let handle = std::thread::Builder::new()
@@ -337,11 +356,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
                 }
             }
         })
-        .ok();
-    if handle.is_none() {
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    SinkWorker { tx, handle, done }
+        .ok()?;
+    Some(SinkWorker {
+        tx,
+        handle: Some(handle),
+        done,
+    })
 }
 
 fn lock() -> MutexGuard<'static, Option<Config>> {
@@ -463,7 +483,15 @@ static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn install(root: &Json) -> Result<Config, String> {
     let config = parse(root)?;
-    let writer = open_access(config.access.as_deref())?;
+    let writer = open_access(config.access.as_deref(), true)?;
+    // Spawn before touching the live slot: a thread-spawn failure must fail startup instead of silently disabling logging for the process's life.
+    let worker = match writer {
+        Some(w) => Some(
+            spawn_writer(w)
+                .ok_or_else(|| "access log: writer thread failed to spawn".to_string())?,
+        ),
+        None => None,
+    };
     // Serialize only the slot+CONFIG swap under the install lock; the bounded shutdown wait runs after release so a contending install never convoys behind a parked writer.
     let old = {
         let _installing = INSTALL_LOCK
@@ -471,7 +499,7 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = {
             let mut slot = sink_slot();
-            std::mem::replace(&mut *slot, writer.map(spawn_writer))
+            std::mem::replace(&mut *slot, worker)
         };
         *lock() = Some(config.clone());
         old
@@ -489,7 +517,7 @@ pub(crate) fn restart() -> Result<(), String> {
     let Some(config) = lock().clone() else {
         return Ok(());
     };
-    let writer = open_access(config.access.as_deref())?;
+    let writer = open_access(config.access.as_deref(), false)?;
     // The sender clone and swap send run under the install lock (a concurrent install cannot replace the sink between them); only the bounded ack wait and any shutdown run outside it.
     let outcome = {
         let _installing = INSTALL_LOCK
@@ -528,6 +556,13 @@ pub(crate) fn restart() -> Result<(), String> {
             let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
         RestartOutcome::Fallback(next) => {
+            let spawned = match next {
+                Some(w) => Some(
+                    spawn_writer(w)
+                        .ok_or_else(|| "access log: writer thread failed to spawn".to_string())?,
+                ),
+                None => None,
+            };
             let old = {
                 let _installing = INSTALL_LOCK
                     .lock()
@@ -535,7 +570,7 @@ pub(crate) fn restart() -> Result<(), String> {
                 let old = sink_slot().take();
                 let mut slot = sink_slot();
                 if slot.is_none() {
-                    *slot = next.map(spawn_writer);
+                    *slot = spawned;
                 }
                 old
             };
@@ -547,7 +582,10 @@ pub(crate) fn restart() -> Result<(), String> {
     Ok(())
 }
 
-fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, String> {
+fn open_access(
+    access: Option<&str>,
+    terminate_torn: bool,
+) -> Result<Option<Box<dyn Write + Send>>, String> {
     match access {
         Some("-") => Ok(Some(Box::new(std::io::stdout()))),
         Some(path) => {
@@ -561,8 +599,15 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
             let mut file = options
                 .open(path)
                 .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
-            // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment. The tail check reads through a separate handle so a write-only log file still opens.
-            if file.metadata().map_or(0, |meta| meta.len()) > 0
+            // A pre-existing log keeps whatever mode it was created with; tighten to owner-only on every open (source addresses and emails are not world-readable material).
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd as _;
+                let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+            }
+            // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment. The tail check reads through a separate handle so a write-only log file still opens. Skipped on restart: the live writer may be mid-flush on the same path, and its own abandon path terminates the torn head without splitting a record.
+            if terminate_torn
+                && file.metadata().map_or(0, |meta| meta.len()) > 0
                 && let Ok(mut reader) = OpenOptions::new().read(true).open(path)
             {
                 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -580,6 +625,45 @@ fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, St
     }
 }
 
+/// Format a destination into at most 256 bytes (whole chars only), so a peer-sized authority cannot force an unbounded allocation or crowd the trailer fields out of the line.
+fn capped_destination(destination: &dyn std::fmt::Display) -> String {
+    struct CappedWriter {
+        out: String,
+        left: usize,
+    }
+    impl std::fmt::Write for CappedWriter {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for ch in text.chars() {
+                let len = ch.len_utf8();
+                if len > self.left {
+                    break;
+                }
+                self.out.push(ch);
+                self.left -= len;
+            }
+            Ok(())
+        }
+    }
+    let mut writer = CappedWriter {
+        out: String::with_capacity(64),
+        left: 256,
+    };
+    let _ = std::fmt::write(&mut writer, format_args!("{destination}"));
+    writer.out
+}
+
+/// Cap a caller field at 256 bytes on a char boundary (no allocation), so no single field can crowd the trailer out of the bounded line.
+fn cap_field(text: &str) -> &str {
+    if text.len() <= 256 {
+        return text;
+    }
+    let mut end = 256;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// One reference access line: `from <source> <accepted|rejected> <destination> [detour] reason email: <email>`.
 pub(crate) fn record(
     source: Option<SocketAddr>,
@@ -595,9 +679,9 @@ pub(crate) fn record(
     if sink_slot().is_none() {
         return;
     }
+    let capped = capped_destination(destination);
     let masked_destination = if mask4 < 32 || mask6 != 128 {
-        destination
-            .to_string()
+        capped
             .parse::<SocketAddr>()
             .ok()
             .map(|addr| address(addr, mask4, mask6))
@@ -612,25 +696,22 @@ pub(crate) fn record(
     if let Some(destination) = masked_destination {
         line.push_str(&destination);
     } else {
-        let _ = std::fmt::write(
-            &mut Escaper { out: &mut line },
-            format_args!("{destination}"),
-        );
+        push_escaped(&mut line, &capped);
     }
     if let Some(detour) = detour.filter(|detour| !detour.is_empty()) {
         line.push_str(" [");
-        push_escaped(&mut line, detour);
+        push_escaped(&mut line, cap_field(detour));
         line.push(']');
     }
     if !reason.is_empty() {
         line.push(' ');
-        push_escaped(&mut line, reason);
+        push_escaped(&mut line, cap_field(reason));
     }
     if !email.is_empty() {
         line.push_str(" email: ");
-        push_escaped(&mut line, email);
+        push_escaped(&mut line, cap_field(email));
     }
-    // One queued line is bounded however large a caller-sized field was: the channel's 64 lines plus the writer batch stay within a fixed multiple of this cap.
+    // One queued line is bounded however large a caller-sized field was: the channel's 8 lines plus the writer batch stay within a fixed multiple of this cap.
     if line.len() > MAX_LINE - 1 {
         let mut end = MAX_LINE - 1;
         while !line.is_char_boundary(end) {
@@ -647,8 +728,32 @@ pub(crate) fn record(
         };
         (worker.tx.clone(), std::sync::Arc::clone(&worker.done))
     };
-    if done.load(std::sync::atomic::Ordering::Relaxed) || tx.send(SinkMsg::Line(line)).is_err() {
+    if done.load(std::sync::atomic::Ordering::Relaxed) {
         clear_dead_sink(&done);
+        return;
+    }
+    if let Err(mpsc::SendError(message)) = tx.send(SinkMsg::Line(line)) {
+        // The cloned worker died between the slot clone and the send — possibly because `install` swapped in a fresh sink meanwhile. Re-resolve the slot once and retry there instead of dropping the line into the old worker's grave.
+        let SinkMsg::Line(line) = message else {
+            clear_dead_sink(&done);
+            return;
+        };
+        let retry = {
+            let slot = sink_slot();
+            slot.as_ref().and_then(|worker| {
+                (!std::sync::Arc::ptr_eq(&worker.done, &done)
+                    && !worker.done.load(std::sync::atomic::Ordering::Relaxed))
+                .then(|| (worker.tx.clone(), std::sync::Arc::clone(&worker.done)))
+            })
+        };
+        match retry {
+            Some((tx2, done2)) => {
+                if tx2.send(SinkMsg::Line(line)).is_err() {
+                    clear_dead_sink(&done2);
+                }
+            }
+            None => clear_dead_sink(&done),
+        }
     }
 }
 
@@ -849,18 +954,6 @@ fn push_escaped_codepoints(out: &mut String, value: &str) {
         }
     }
     out.push_str(&value[start..]);
-}
-
-/// The destination is a `Display`, so its bytes are escaped as they are written rather than materialised into a second string first.
-struct Escaper<'a> {
-    out: &'a mut String,
-}
-
-impl std::fmt::Write for Escaper<'_> {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        push_escaped(self.out, text);
-        Ok(())
-    }
 }
 
 fn address(address: SocketAddr, mask4: u8, mask6: i64) -> String {
@@ -1898,7 +1991,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("creates the log directory");
         let path = dir.join("access.log");
-        let _writer = open_access(Some(path.to_str().expect("utf-8 path")))
+        let _writer = open_access(Some(path.to_str().expect("utf-8 path")), true)
             .expect("opens")
             .expect("a file writer");
         let mode = std::fs::metadata(&path)
@@ -2198,11 +2291,90 @@ mod tests {
         std::fs::write(&path, b"abc").expect("seed a torn tail");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
             .expect("write-only");
-        let opened = open_access(Some(path.to_str().expect("utf8 path")));
+        let opened = open_access(Some(path.to_str().expect("utf8 path")), true);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("readable again");
         let _ = std::fs::remove_file(&path);
         assert!(opened.is_ok(), "a write-only log opens");
+    }
+
+    /// A writer-thread spawn failure fails installation instead of silently disabling logging for the process's life.
+    #[test]
+    fn a_failed_writer_spawn_fails_install() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-spawnfail-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        FAIL_NEXT_SPAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failed = install(&access_root(&path));
+        assert!(failed.is_err(), "install surfaces the spawn failure");
+        // Restore a working sink for later tests in this process.
+        install(&access_root(&path)).expect("access log installs");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pre-existing world-readable log is tightened to owner-only on open, not left loose.
+    #[cfg(unix)]
+    #[test]
+    fn a_preexisting_loose_access_log_is_tightened_on_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-loose-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, b"").expect("seed an existing log");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("world-readable");
+        let _writer = open_access(Some(path.to_str().expect("utf8 path")), true)
+            .expect("opens")
+            .expect("a file writer");
+        let mode = std::fs::metadata(&path)
+            .expect("the log")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600, "the pre-existing mode is tightened on open");
+    }
+
+    /// A huge peer-controlled destination is capped before escaping: the trailer fields survive and the line stays bounded.
+    #[test]
+    fn a_huge_destination_does_not_eat_the_trailer_fields() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-huge-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        install(&access_root(&path)).expect("access log installs");
+        let huge = "a".repeat(5000);
+        record(
+            Some("192.0.2.10:1234".parse().expect("source")),
+            true,
+            &huge,
+            Some("detour"),
+            "reason",
+            "user@example.com",
+        );
+        flush();
+        let text = std::fs::read_to_string(&path).expect("reads back");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            text.contains("email: user@example.com"),
+            "the trailer survives the huge destination: {text:?}"
+        );
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| line.len() <= MAX_LINE),
+            "the line stays bounded: {} bytes",
+            text.lines().next().map_or(0, str::len)
+        );
     }
 
     /// A torn final line from a killed earlier process is terminated at open, before the first new record.

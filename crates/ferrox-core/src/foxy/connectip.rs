@@ -1264,8 +1264,28 @@ pub fn udp_from_packet(packet: &[u8]) -> Option<Datagram<'_>> {
             (&packet[12..16], &packet[16..20], body, true)
         }
         6 => {
-            let (head, body) = ipv6_head(packet)?;
-            if head.next_header != PROTOCOL_UDP {
+            let (head, mut body) = ipv6_head(packet)?;
+            // Walk extension headers to the transport: a UDP packet behind Hop-by-Hop/Routing/Destination-Options (or one unfragmented Fragment header) is still UDP; a genuinely fragmented one is not visible here.
+            let mut next = head.next_header;
+            loop {
+                match next {
+                    0 | 43 | 60 => {
+                        let ext_len = (usize::from(*body.get(1)?) + 1) * 8;
+                        next = *body.first()?;
+                        body = body.get(ext_len..)?;
+                    }
+                    44 => {
+                        let frag = u16::from_be_bytes([*body.get(2)?, *body.get(3)?]);
+                        if frag & 0xfff9 != 0 {
+                            return None;
+                        }
+                        next = *body.first()?;
+                        body = body.get(8..)?;
+                    }
+                    _ => break,
+                }
+            }
+            if next != PROTOCOL_UDP {
                 return None;
             }
             (&packet[8..24], &packet[24..40], body, false)
@@ -2453,6 +2473,36 @@ mod tests {
             udp_from_packet(b"\x45").is_none(),
             "a header with no header"
         );
+    }
+
+    /// A UDP packet behind a Hop-by-Hop extension header still parses as UDP (the walk reaches the transport), with its checksum intact.
+    #[test]
+    fn a_udp_packet_behind_a_hop_by_hop_header_still_parses() {
+        let mut packet = Vec::new();
+        udp_datagram(
+            &UdpDatagram {
+                source: &[0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                destination: &[0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                source_port: 1234,
+                destination_port: 53,
+                payload: b"behind hbh",
+            },
+            &mut packet,
+        )
+        .expect_datagram();
+        // Splice an 8-byte Hop-by-Hop header (next = UDP, length 0) between the IPv6 header and the UDP header, growing the payload length to match.
+        let mut extended = Vec::new();
+        extended.extend_from_slice(&packet[..40]);
+        extended[6] = 0;
+        let length = u16::from_be_bytes([packet[4], packet[5]]) + 8;
+        extended[4..6].copy_from_slice(&length.to_be_bytes());
+        extended.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]);
+        extended.extend_from_slice(&packet[40..]);
+        let datagram = udp_from_packet(&extended).expect("parses behind the extension header");
+        assert_eq!(datagram.source_port, 1234);
+        assert_eq!(datagram.destination_port, 53);
+        assert_eq!(datagram.payload, b"behind hbh");
+        assert!(datagram.verified, "the checksum still verifies");
     }
 
     /// The two carriers write the same request: a HPACK block and a QPACK block whose fields a reader walking literals either way sees as one, so a carrier is a spelling and not a second codec.

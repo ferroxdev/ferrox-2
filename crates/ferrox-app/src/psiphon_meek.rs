@@ -1262,6 +1262,8 @@ struct MeekFailure {
     message: String,
     rejected: bool,
     retry_after: Option<Duration>,
+    /// The origin answered with an accepted status: it consumed our request payload (and part of its reply may already be delivered), so a retry resumes with `Range` instead of resending.
+    responded: bool,
 }
 
 impl MeekFailure {
@@ -1271,6 +1273,7 @@ impl MeekFailure {
             // Only front rejections prove the body never reached the origin's padding cipher; a 5xx may have been forwarded (origin advanced), so its identical resend would desync.
             rejected: matches!(status, 400 | 403 | 407 | 429),
             retry_after: None,
+            responded: false,
         }
     }
 
@@ -1291,6 +1294,7 @@ impl From<String> for MeekFailure {
             message,
             rejected: false,
             retry_after: None,
+            responded: false,
         }
     }
 }
@@ -1513,7 +1517,8 @@ impl MeekHttp {
     /// Send one request body and return the response body.
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         let mut reply = Vec::new();
-        self.round_trip_into(body, &mut reply, crate::foxy_account::MAX_BODY)?;
+        // One-shot callers (tactics fetches, broker packets) buffer the reply: bound it at the padded wire cap the streaming path already accepts, not the 1 MiB general cap a legitimate reply can exceed.
+        self.round_trip_into(body, &mut reply, 8 * 1024 * 1024)?;
         Ok(reply)
     }
 
@@ -1544,7 +1549,6 @@ impl MeekHttp {
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
             let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
-            let cookie_snapshot = self.cookie.as_ref().map(|(_, value)| value.clone());
             // Plan only the encrypted header (and an empty poll's bounded filler): the body rides the caller's own buffer, never a whole-body copy.
             let mut plan: Option<PaddingPlan> = match sender.as_mut() {
                 Some(sender) => Some(sender.plan(raw_body)?),
@@ -1555,39 +1559,43 @@ impl MeekHttp {
                 written: 0,
             };
             let mut attempts = 0u8;
+            // Once the origin answers (accepted status), it has consumed our payload: retries omit the body and resume the reply by Range instead of resending.
+            let mut server_acked = false;
+            let mut attempt_body: &[u8] = raw_body;
             loop {
                 let prefix: &[u8] = plan.as_ref().map_or(&[], PaddingPlan::as_slice);
                 let filler: &[u8] = match (sender.as_ref(), plan.as_ref()) {
                     (Some(sender), Some(plan)) if plan.header_len == 3 => &sender.filler,
                     _ => &[],
                 };
-                match self.exchange_into(prefix, filler, raw_body, &mut sink, max_body) {
+                let range_from = server_acked.then_some(sink.written as u64);
+                match self.exchange_into(
+                    prefix,
+                    filler,
+                    attempt_body,
+                    range_from,
+                    &mut sink,
+                    max_body,
+                ) {
                     Ok(()) => break,
                     Err(failure) => {
-                        // A padded attempt that may have reached the server has moved its cipher; only a front rejection (never tunnelled) is safe to resend, with the snapshot restored. Other padded failures re-establish instead.
+                        server_acked |= failure.responded || sink.written > 0;
+                        let resume = server_acked && !failure.rejected;
+                        // A padded attempt that may have reached the server has moved its cipher; only a front rejection (never tunnelled) is safe to resend identical, with the snapshot restored. An answered attempt instead resumes by Range with an empty body, both ciphers continuing.
                         let retry = !self.preconnected
-                            && sink.written == 0
                             && attempts < MAX_REQUEST_RETRIES
-                            && (failure.rejected
-                                || (!padded_on && (poll || self.stream.is_none())));
+                            && (resume
+                                || (sink.written == 0
+                                    && (failure.rejected
+                                        || (!padded_on && (poll || self.stream.is_none())))));
                         self.stream = None;
                         if !retry {
                             return Err(failure.message);
                         }
-                        // A cookie renewed during the rejected attempt changes what the resend must be: rekey and re-pad from the raw body instead of restoring the old stream.
-                        let renewed = match (&self.cookie, &cookie_snapshot) {
-                            (Some((_, current)), Some(old)) if current != old => {
-                                Some(current.clone())
-                            }
-                            _ => None,
-                        };
                         let mut repad = false;
                         if let Some(sender) = sender.as_mut() {
-                            if let Some(new_cookie) = &renewed {
-                                if sender.rekey(new_cookie).is_err() {
-                                    return Err(failure.message);
-                                }
-                                // Re-plan only after `open()` succeeds: advancing the fresh cipher for a body that may never be sent would desync every later request.
+                            if resume {
+                                // Both streams continue: the replanned empty poll advances the request stream exactly as the reference's omitted-payload retry does.
                                 repad = true;
                             } else if let Some(snapshot) = cipher_snapshot
                                 && sender.restore(snapshot).is_err()
@@ -1600,10 +1608,16 @@ impl MeekHttp {
                         }
                         attempts += 1;
                         let backoff = Duration::from_millis(50 * u64::from(attempts));
-                        std::thread::sleep(failure.retry_after.unwrap_or_default().max(backoff));
+                        // Cap the wait by the absolute budget: a 60 s Retry-After must not park the relay past its own deadline.
+                        let wait = failure.retry_after.unwrap_or_default().max(backoff);
+                        let wait = self.budget().map_or(wait, |left| wait.min(left));
+                        std::thread::sleep(wait);
                         self.open()?;
+                        if resume {
+                            attempt_body = &[];
+                        }
                         if repad && let Some(sender) = sender.as_mut() {
-                            plan = Some(sender.plan(raw_body)?);
+                            plan = Some(sender.plan(attempt_body)?);
                         }
                     }
                 }
@@ -1619,13 +1633,6 @@ impl MeekHttp {
         self.request_padding = sender;
         if let Some(sender) = self.request_padding.as_mut() {
             sender.finish_plan();
-        }
-        // Absorb during the exchange could not rekey the taken sender: if the cookie moved, rebuild its stream now so the next request pads under the cookie it presents.
-        if let (Some(sender), Some((_, current))) =
-            (self.request_padding.as_mut(), self.cookie.as_ref())
-            && sender.cookie != *current
-        {
-            let _ = sender.rekey(current);
         }
         if result.is_err()
             && let (Some(sender), Some((_, current))) =
@@ -1940,6 +1947,7 @@ impl MeekHttp {
         prefix: &[u8],
         filler: &[u8],
         body: &[u8],
+        range_from: Option<u64>,
         sink: &mut W,
         max_body: usize,
     ) -> Result<(), MeekFailure> {
@@ -2010,6 +2018,11 @@ impl MeekHttp {
             deduped.push(("Cookie", &cookie_joined));
         }
         let mut headers = deduped;
+        // A resumed retry asks for the unreceived tail only; the origin skips that many payload bytes it already sent.
+        let range_value = range_from.map(|from| format!("bytes={from}-"));
+        if let Some(range) = &range_value {
+            headers.push(("Range", range.as_str()));
+        }
         let timeout = self.budget()?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
@@ -2039,16 +2052,18 @@ impl MeekHttp {
                 &mut body_sink,
                 max_body.min(16 * 1024 * 1024),
             );
+            let (status, reply_headers) = reply?;
+            let accepted = status == 200 || (range_from.is_some() && status == 206);
+            if !accepted {
+                drop(body_sink);
+                return Err(MeekFailure::rejected_with(status, &reply_headers));
+            }
             if let BodySink::Strip(writer) = &mut body_sink
                 && let Some(error) = writer.error.take()
             {
-                return Err(error.into());
-            }
-            let (status, reply_headers) = reply?;
-            if status != 200 {
-                drop(body_sink);
-                self.absorb_cookie(&reply_headers);
-                return Err(MeekFailure::rejected_with(status, &reply_headers));
+                let mut failure: MeekFailure = error.into();
+                failure.responded = true;
+                return Err(failure);
             }
             if let BodySink::Strip(writer) = &mut body_sink {
                 writer.receiver.finish()?;
@@ -2068,7 +2083,7 @@ impl MeekHttp {
         let deadline = request_deadline(timeout);
         let chunk = response_read_chunk(self.limit_buffer_sizes);
         let connection_close;
-        let reply;
+        let mut reply;
         {
             let stream = self
                 .stream
@@ -2084,8 +2099,13 @@ impl MeekHttp {
             let mut reader = BufReader::with_capacity(1024, &mut stream);
             reply = crate::foxy_account::read_head(&mut reader)
                 .map_err(|_| "psiphon meek response".to_owned())?;
-            if reply.status != 200 {
-                self.absorb_cookie(&reply.headers);
+            // Interim 1xx heads (100 Continue, 103 Early Hints) precede the final response; only 101 is terminal.
+            while (100..200).contains(&reply.status) && reply.status != 101 {
+                reply = crate::foxy_account::read_head(&mut reader)
+                    .map_err(|_| "psiphon meek response".to_owned())?;
+            }
+            let accepted = reply.status == 200 || (range_from.is_some() && reply.status == 206);
+            if !accepted {
                 return Err(MeekFailure::rejected_with(reply.status, &reply.headers));
             }
             connection_close = crate::foxy_account::connection_closes(&reply.headers);
@@ -2104,19 +2124,32 @@ impl MeekHttp {
                     &mut strip,
                 );
                 if let Some(error) = strip.error.take() {
-                    return Err(error.into());
+                    let mut failure: MeekFailure = error.into();
+                    failure.responded = true;
+                    return Err(failure);
                 }
-                streamed.map_err(|_| "psiphon meek response".to_owned())?;
-                strip.receiver.finish()?;
-            } else {
-                crate::foxy_account::read_body_to(
-                    &mut reader,
-                    &reply.headers,
-                    chunk,
-                    max_body,
-                    sink,
-                )
-                .map_err(|_| "psiphon meek response".to_owned())?;
+                if streamed.is_err() {
+                    let mut failure: MeekFailure = "psiphon meek response".to_owned().into();
+                    failure.responded = true;
+                    return Err(failure);
+                }
+                if let Err(error) = strip.receiver.finish() {
+                    let mut failure: MeekFailure = error.into();
+                    failure.responded = true;
+                    return Err(failure);
+                }
+            } else if crate::foxy_account::read_body_to(
+                &mut reader,
+                &reply.headers,
+                chunk,
+                max_body,
+                sink,
+            )
+            .is_err()
+            {
+                let mut failure: MeekFailure = "psiphon meek response".to_owned().into();
+                failure.responded = true;
+                return Err(failure);
             }
         }
         self.absorb_cookie(&reply.headers);
@@ -2131,8 +2164,7 @@ impl MeekHttp {
         let Some((cookie_name, cookie_value)) = self.cookie.as_mut() else {
             return;
         };
-        let before = std::mem::take(cookie_value);
-        let mut updated = false;
+        // First matching cookie wins, as the reference takes it; later duplicates (front/CDN-injected) never replace the session id.
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("set-cookie") {
                 continue;
@@ -2142,12 +2174,8 @@ impl MeekHttp {
                 && name.trim() == cookie_name
             {
                 value.trim().clone_into(cookie_value);
-                updated = true;
+                break;
             }
-        }
-        let changed = updated && *cookie_value != before;
-        if !updated {
-            *cookie_value = before;
         }
         if let Some(header) = self.cookie_header.as_mut() {
             header.clear();
@@ -2155,31 +2183,7 @@ impl MeekHttp {
             header.push('=');
             header.push_str(cookie_value);
         }
-        // A renewed cookie re-keys both padding streams: the server derives them from the cookie it issued, so the old ciphers would desync every later frame.
-        if changed && let Some(config) = self.profile.payload_padding {
-            let renewed = cookie_value.clone();
-            let limit = self.profile.request_limit;
-            if self.request_padding.is_some()
-                && let Ok(sender) = PaddingSender::new(
-                    &self.meek.obfuscated_key,
-                    &renewed,
-                    b"meek-payload-padding-requests",
-                    config,
-                    limit,
-                )
-            {
-                self.request_padding = Some(sender);
-            }
-            if self.response_padding.is_some()
-                && let Ok(receiver) = PaddingReceiver::new(
-                    &self.meek.obfuscated_key,
-                    &renewed,
-                    b"meek-payload-padding-responses",
-                )
-            {
-                self.response_padding = Some(receiver);
-            }
-        }
+        // No padding rekey here: both peers created their padding streams once, from the original cookie, and advance them for the session's life; a renewed session id changes only the presented cookie. (The sender taken by `round_trip_into` likewise keeps its stream.)
     }
 }
 
@@ -2623,6 +2627,141 @@ mod tests {
         server.join().expect("server");
     }
 
+    /// A front that resets mid-body: the retry omits the already-acked request payload, resumes by `Range` at the delivered byte count, and accepts the 206 tail — the relay session survives instead of dying at the first reset.
+    #[test]
+    fn a_mid_body_reset_resumes_by_range() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (heads, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let (head, _) = read_request(&mut first);
+            heads.send(head).expect("report the first head");
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
+                .expect("partial body");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the resumed dial");
+            let (head, body) = read_request(&mut second);
+            heads.send(head).expect("report the resumed head");
+            received.send(body).expect("report the resumed body");
+            second
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nConnection: close\r\n\r\n world")
+                .expect("tail");
+            second.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        let mut reply = Vec::new();
+        http.round_trip_to(b"hello", &mut reply)
+            .expect("the reply resumes whole");
+        assert_eq!(reply, b"hello world");
+        let first_head = heads
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first head");
+        assert!(
+            first_head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-length: 5")),
+            "the first attempt carries the payload: {first_head}"
+        );
+        let resumed_head = heads
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resumed head");
+        assert!(
+            resumed_head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("range: bytes=5-")),
+            "the retry resumes at the delivered byte: {resumed_head}"
+        );
+        assert_eq!(
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .expect("resumed body"),
+            Vec::<u8>::new(),
+            "the acknowledged payload is not resent"
+        );
+        server.join().expect("server");
+    }
+
+    /// An interim 1xx head before the final 200 is skipped, not treated as the response.
+    #[test]
+    fn an_interim_1xx_head_is_skipped() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .expect("early hints then final");
+            stream.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        let mut reply = Vec::new();
+        http.round_trip_to(b"hi", &mut reply)
+            .expect("the final head answers");
+        assert_eq!(reply, b"hello");
+        server.join().expect("server");
+    }
+
+    /// The one-shot buffered path accepts replies past the general 1 MiB cap, up to the padded wire bound (tactics replies are server-sized).
+    #[test]
+    fn a_buffered_reply_past_one_mib_still_lands() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let body_len = 1024 * 1024 + 1;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("head");
+            let block = vec![b'y'; 64 * 1024];
+            let mut left = body_len;
+            while left > 0 {
+                let take = left.min(block.len());
+                stream.write_all(&block[..take]).expect("body");
+                left -= take;
+            }
+            stream.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        let reply = http.round_trip(b"hi").expect("the buffered reply lands");
+        assert_eq!(reply.len(), body_len);
+        assert!(reply.iter().all(|byte| *byte == b'y'));
+        server.join().expect("server");
+    }
+
     /// Read one HTTP request (head and Content-Length body) from a front.
     fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         let mut data = Vec::new();
@@ -2825,9 +2964,9 @@ mod tests {
         assert_eq!(http.cookie_header, Some(format!("{name}=renewed")));
     }
 
-    /// A renewed cookie re-keys the padding streams, so the next request pads under the cookie it presents.
+    /// A renewed session cookie changes only the presented cookie: both peers created their padding streams once from the original cookie and advance them for the session's life, so absorb must not rekey (the reference behaviour), and the first matching Set-Cookie wins.
     #[test]
-    fn a_renewed_cookie_rekeys_the_padding_streams() {
+    fn a_renewed_cookie_does_not_rekey_the_padding_streams() {
         let mut meek = entry();
         {
             let shape = std::sync::Arc::make_mut(&mut meek.shape);
@@ -2838,42 +2977,65 @@ mod tests {
         }
         let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
         assert!(http.request_padding.is_some(), "padding selected");
-        let (name, _) = http.cookie.clone().expect("cookie");
-        http.absorb_cookie(&[("Set-Cookie".to_owned(), format!("{name}=renewed"))]);
+        let (name, original) = http.cookie.clone().expect("cookie");
+        let key = http.meek.obfuscated_key.clone();
         let config = http.profile.payload_padding.expect("config");
         let limit = http.profile.request_limit;
-        let mut expected_sender = PaddingSender::new(
-            &http.meek.obfuscated_key,
-            "renewed",
-            b"meek-payload-padding-requests",
-            config,
-            limit,
-        )
-        .expect("sender");
-        let got = http
-            .request_padding
-            .as_mut()
-            .expect("sender survives")
-            .pad(b"payload")
-            .expect("pads");
-        assert_eq!(got, expected_sender.pad(b"payload").expect("pads"));
-        let mut fresh_sender = PaddingSender::new(
-            &http.meek.obfuscated_key,
-            "renewed",
+        // Both directions pad once under the original cookie, then the server renews the session id.
+        let sender = http.request_padding.as_mut().expect("sender survives");
+        let _ = sender.pad(b"first").expect("pads");
+        let mut peer_sender = PaddingSender::new(
+            &key,
+            &original,
             b"meek-payload-padding-responses",
             config,
             limit,
         )
         .expect("sender");
-        let wire = fresh_sender.pad(b"answer").expect("pads");
-        let stripped = http
+        let wire_one = peer_sender.pad(b"answer-one").expect("pads");
+        let first = http
             .response_padding
             .as_mut()
             .expect("receiver survives")
-            .strip(&wire)
+            .strip(&wire_one)
             .expect("strips")
             .to_vec();
-        assert_eq!(stripped, b"answer");
+        assert_eq!(first, b"answer-one");
+        http.absorb_cookie(&[
+            ("Set-Cookie".to_owned(), format!("{name}=renewed")),
+            ("Set-Cookie".to_owned(), format!("{name}=evil-later")),
+        ]);
+        assert_eq!(
+            http.cookie_header,
+            Some(format!("{name}=renewed")),
+            "the first matching cookie wins and is presented next"
+        );
+        // The continuing streams are byte-identical to peers that never heard of the renewal.
+        let mut expected_sender = PaddingSender::new(
+            &key,
+            &original,
+            b"meek-payload-padding-requests",
+            config,
+            limit,
+        )
+        .expect("sender");
+        let _ = expected_sender.pad(b"first").expect("pads");
+        let got = http
+            .request_padding
+            .as_mut()
+            .expect("sender survives")
+            .pad(b"second")
+            .expect("pads");
+        assert_eq!(got, expected_sender.pad(b"second").expect("pads"));
+        let wire_two = peer_sender.pad(b"answer-two").expect("pads");
+        let second = http
+            .response_padding
+            .as_mut()
+            .expect("receiver survives")
+            .strip(&wire_two)
+            .expect("strips")
+            .to_vec();
+        assert_eq!(second, b"answer-two");
     }
 
     /// A sender rekeyed mid-session pads under the new cookie from a fresh stream, byte-identical to a sender built for that cookie.
