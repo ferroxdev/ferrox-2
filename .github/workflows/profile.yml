@@ -75,6 +75,10 @@ jobs:
           [[ -n "$perf" ]] || { echo "::error::no working perf binary" >&2; exit 1; }
           sudo ln -sf "$perf" /usr/local/bin/perf
           sudo sysctl -w kernel.perf_event_paranoid=-1
+          # perf records as the non-root runner; kptr_restrict hides every kernel address from it,
+          # so without this the syscall and scheduler legs collapse to "[k] 0xffff..." and the
+          # profile cannot say where an I/O-bound gap spends its time.
+          sudo sysctl -w kernel.kptr_restrict=0
           # perf sched samples the sched tracepoints, which the non-root recorder can only
           # read once tracefs is world-readable; without this the scheduler leg is invisible.
           sudo mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
