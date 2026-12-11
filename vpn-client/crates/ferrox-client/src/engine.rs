@@ -853,6 +853,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_bounded_returns_promptly_when_a_grandchild_holds_stdout() {
+        use super::output_bounded;
+        use std::time::Duration;
         let mut command = std::process::Command::new("sh");
         command.args(["-c", "sleep 30 & echo done"]);
         let started = std::time::Instant::now();
