@@ -362,7 +362,7 @@ def filter_suite(pin: str, suite: str, patterns: list[str]) -> str:
     A suite with no test-name list cannot be narrowed, so it is reported as it is.
     """
     head, flags, names = suite_parts(suite)
-    if not flags:
+    if not flags or not names:
         return suite
     keep = [name for name in names if matches(pin, name, patterns)]
     if not keep:
@@ -1021,6 +1021,9 @@ def cmd_selftest(args: argparse.Namespace) -> int:
          filter_suite("xray-rust", suite, ["vmess"]),
          "cargo test -p p --test t -- --ignored --test-threads=1 vmess_over_raw_tcp"),
         ("a pin with no name in scope is skipped", filter_suite("xray-rust", suite, ["kcp"]), ""),
+        ("a suite with flags but no names is kept",
+         filter_suite("xray-rust", "cargo test -p p -- --ignored --test-threads=1", ["vmess"]),
+         "cargo test -p p -- --ignored --test-threads=1"),
         ("a pin-qualified pattern stays with its pin",
          "yes" if matches("xray-rust", "rust_socks_vless_reality",
                           ["xray-rust-hysteria=auth"]) else "no", "no"),

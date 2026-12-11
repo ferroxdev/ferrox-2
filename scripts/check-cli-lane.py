@@ -681,7 +681,7 @@ def check_status(state: pathlib.Path) -> int:
             "a lane with no allowance to report stays quiet",
             vless,
             "",
-            ("up for",),
+            ("up for", f"lane pid {lane.pid}"),
             ("quota",),
         ),
     ]
@@ -2184,6 +2184,13 @@ def check_vpn_pac(state: pathlib.Path) -> int:
             file=sys.stderr,
         )
         return 1
+    if "armed state (PAC)" not in output:
+        print(
+            "check-cli-lane: a read-back that still shows PAC enabled was not "
+            f"refused for PAC:\n{output}",
+            file=sys.stderr,
+        )
+        return 1
     if (state / "system-proxy.ports").exists() or (state / "system-proxy.state").exists():
         print(
             f"check-cli-lane: a failed PAC read-back left the marker behind:\n{output}",
@@ -2624,6 +2631,7 @@ def check_vpn_platform_refusal(state: pathlib.Path) -> int:
             (state / stale).unlink(missing_ok=True)
         env = dict(os.environ)
         env["FERROX_CONF_DIR"] = str(state)
+        env["FERROX_STATE_DIR"] = str(state)
         env["FERROX_BIN"] = str(lane)
         env["FERROX_FAKE_TRACE"] = "1"
         env["PATH"] = path
@@ -2697,6 +2705,7 @@ def check_vpn_platform_refusal(state: pathlib.Path) -> int:
         return 1
     env = dict(os.environ)
     env["FERROX_CONF_DIR"] = str(state)
+    env["FERROX_STATE_DIR"] = str(state)
     env["FERROX_BIN"] = str(lane)
     env["FERROX_FAKE_TRACE"] = "1"
     env["PATH"] = (
@@ -3890,6 +3899,7 @@ def main() -> int:
                 raise RuntimeError("check-cli-lane is shutting down")
             in_flight += 1
         try:
+            kwargs.setdefault("start_new_session", True)
             proc = real_popen(*args, **kwargs)
         except BaseException:
             with children_lock:
