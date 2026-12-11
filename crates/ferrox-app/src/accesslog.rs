@@ -29,7 +29,8 @@ pub(crate) fn snapshot() -> Snapshot {
 }
 
 pub(crate) fn install_snapshot(snapshot: Snapshot) -> FlowGuard {
-    let previous = FLOW.with(|flow| std::mem::replace(&mut *flow.borrow_mut(), snapshot.0));
+    let mut previous = snapshot.0;
+    FLOW.with(|flow| std::mem::swap(&mut *flow.borrow_mut(), &mut previous));
     FlowGuard(previous)
 }
 
@@ -43,8 +44,7 @@ pub(crate) fn flow(source: Option<SocketAddr>, email: &str, level: u32) -> FlowG
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
-        let previous = std::mem::take(&mut self.0);
-        FLOW.with(|flow| *flow.borrow_mut() = previous);
+        FLOW.with(|flow| std::mem::swap(&mut *flow.borrow_mut(), &mut self.0));
     }
 }
 
