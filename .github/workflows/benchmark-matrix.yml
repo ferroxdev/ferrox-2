@@ -445,12 +445,14 @@ jobs:
           TIER: ${{ inputs.tier }}
           ONLY: ${{ inputs.only }}
           REPEATS: ${{ inputs.repeats }}
+          ENGINES: ${{ inputs.engines }}
           CPU_CLASS: ${{ inputs.cpu_class || 'any' }}
         run: |
-          common=(--tier "$TIER" --no-build --ab --cpu-class "$CPU_CLASS")
+          common=(--tier "$TIER" --no-build --cpu-class "$CPU_CLASS")
           IFS=',' read -ra pats <<< "$ONLY"
           for pat in "${pats[@]}"; do [[ -n "$pat" ]] && common+=(--only "$pat"); done
           [[ -n "$REPEATS" ]] && common+=(--repeats "$REPEATS")
+          [[ -n "$ENGINES" ]] && common+=(--engines "$ENGINES")
           # A cell whose ratio gate fails still writes its numbers; the gate
           # is a product verdict, not a measurement verdict, and the diff below
           # is exactly how an arm that already loses to a comparator is read.
