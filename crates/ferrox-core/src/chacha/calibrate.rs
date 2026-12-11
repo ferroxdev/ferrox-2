@@ -31,7 +31,10 @@ fn measure() -> bool {
         let start = Instant::now();
         for block in 0..BLOCKS {
             let mut out = [0u8; 64];
-            xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut out, None);
+            // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+            unsafe {
+                xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut out, None)
+            };
             core::hint::black_box(&out);
             ctr = u32::from_le_bytes(out[..4].try_into().expect("four bytes"));
             lanes[block * 64..block * 64 + 64].copy_from_slice(&out);
@@ -95,7 +98,10 @@ mod tests {
         for ctr in [0u32, 1, 3, 7, u32::MAX - 1, u32::MAX] {
             let mut lanes = [0u8; 64];
             let mut scalar = [0u8; 64];
-            xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut lanes, None);
+            // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+            unsafe {
+                xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut lanes, None)
+            };
             portable::xor_block(&state, ctr, &mut scalar);
             assert_eq!(lanes, scalar, "counter {ctr}: the two cores disagree");
         }

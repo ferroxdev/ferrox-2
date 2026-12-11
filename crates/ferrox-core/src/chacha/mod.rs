@@ -23,7 +23,11 @@ pub(crate) trait Lanes: Copy {
     const LANES: usize;
     const CHUNKS: usize = Self::LANES / 4;
 
-    fn from_lanes(words: &[u32]) -> Self;
+    /// # Safety
+    /// `words` must hold exactly `Self::LANES` words and the CPU must support
+    /// every target feature the implementation uses. Every safe method is sound
+    /// only on a value built here.
+    unsafe fn from_lanes(words: &[u32]) -> Self;
 
     fn add(self, o: Self) -> Self;
     fn bitxor(self, o: Self) -> Self;
@@ -120,15 +124,17 @@ pub(crate) struct Base<V> {
     regs: [V; 4],
 }
 
+/// # Safety
+/// The CPU must support every target feature `V` uses.
 #[inline]
-fn base<V: Lanes>(state: &[u32; 16]) -> Base<V> {
+unsafe fn base<V: Lanes>(state: &[u32; 16]) -> Base<V> {
     debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
     let mut lanes = [0u32; 16];
     let regs = core::array::from_fn(|g| {
         for c in 0..V::CHUNKS {
             lanes[4 * c..4 * c + 4].copy_from_slice(&state[4 * g..4 * g + 4]);
         }
-        V::from_lanes(&lanes[..V::LANES])
+        unsafe { V::from_lanes(&lanes[..V::LANES]) }
     });
     Base { regs }
 }
@@ -435,7 +441,7 @@ fn one_block_impl<const FROM: bool>(
     src: &[u8],
     out: &mut [u8],
 ) -> u32 {
-    xor_groups_impl::<sse2::S4, 1, FROM>(&base::<sse2::S4>(state), ctr, src, out, None)
+    unsafe { xor_groups_impl::<sse2::S4, 1, FROM>(&base::<sse2::S4>(state), ctr, src, out, None) }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -447,7 +453,8 @@ fn one_block_impl<const FROM: bool>(
     out: &mut [u8],
 ) -> u32 {
     if calibrate::verdict() {
-        xor_groups_impl::<Wide, 1, FROM>(&base::<Wide>(state), ctr, src, out, None)
+        // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+        unsafe { xor_groups_impl::<Wide, 1, FROM>(&base::<Wide>(state), ctr, src, out, None) }
     } else {
         portable::xor_block_impl::<FROM>(state, ctr, src, out)
     }
@@ -466,7 +473,7 @@ pub(crate) fn xor_blocks(
     } else if std::is_x86_feature_detected!("avx2") {
         unsafe { avx2::xor_blocks(key, nonce, start, head, buf) }
     } else {
-        xor_ladder::<portable::U4>(key, nonce, start, head, buf)
+        unsafe { xor_ladder::<portable::U4>(key, nonce, start, head, buf) }
     }
 }
 
@@ -484,7 +491,7 @@ pub(crate) fn xor_blocks_from(
     } else if std::is_x86_feature_detected!("avx2") {
         unsafe { avx2::xor_blocks_from(key, nonce, start, head, src, dst) }
     } else {
-        xor_ladder_from::<portable::U4>(key, nonce, start, head, src, dst)
+        unsafe { xor_ladder_from::<portable::U4>(key, nonce, start, head, src, dst) }
     }
 }
 
@@ -519,7 +526,8 @@ pub(crate) fn xor_blocks(
     head: Option<&mut [u8; 32]>,
     buf: &mut [u8],
 ) -> u32 {
-    xor_ladder::<Wide>(key, nonce, start, head, buf)
+    // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+    unsafe { xor_ladder::<Wide>(key, nonce, start, head, buf) }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -531,13 +539,17 @@ pub(crate) fn xor_blocks_from(
     src: &[u8],
     dst: &mut [u8],
 ) -> u32 {
-    xor_ladder_from::<Wide>(key, nonce, start, head, src, dst)
+    // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+    unsafe { xor_ladder_from::<Wide>(key, nonce, start, head, src, dst) }
 }
 
 /// The group loop, then the tail: on `aarch64` the pass always leaves less than `group_bytes`, so only tests reach the group — the independent ladder every pass is read against.
+///
+/// # Safety
+/// The CPU must support every target feature `V` uses.
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline(always)]
-fn xor_ladder_impl<V: Lanes, const FROM: bool>(
+unsafe fn xor_ladder_impl<V: Lanes, const FROM: bool>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
@@ -546,7 +558,7 @@ fn xor_ladder_impl<V: Lanes, const FROM: bool>(
     buf: &mut [u8],
 ) -> u32 {
     let state = base_state(key, nonce);
-    let base = base::<V>(&state);
+    let base = unsafe { base::<V>(&state) };
     let mut ctr = start;
     let mut src = src;
     let mut rest = buf;
@@ -572,19 +584,19 @@ fn xor_ladder_impl<V: Lanes, const FROM: bool>(
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline(always)]
-fn xor_ladder<V: Lanes>(
+unsafe fn xor_ladder<V: Lanes>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
     head: Option<&mut [u8; 32]>,
     buf: &mut [u8],
 ) -> u32 {
-    xor_ladder_impl::<V, false>(key, nonce, start, head, &[], buf)
+    unsafe { xor_ladder_impl::<V, false>(key, nonce, start, head, &[], buf) }
 }
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline(always)]
-fn xor_ladder_from<V: Lanes>(
+unsafe fn xor_ladder_from<V: Lanes>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
@@ -592,7 +604,7 @@ fn xor_ladder_from<V: Lanes>(
     src: &[u8],
     dst: &mut [u8],
 ) -> u32 {
-    xor_ladder_impl::<V, true>(key, nonce, start, head, src, dst)
+    unsafe { xor_ladder_impl::<V, true>(key, nonce, start, head, src, dst) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -663,7 +675,7 @@ mod counter_tests {
         assert_eq!(state[12], 0, "the counter base is only a base at zero");
 
         for start in [0u32, 1, 7, u32::MAX - 8, u32::MAX] {
-            let base = base::<U4>(&state);
+            let base = unsafe { base::<U4>(&state) };
             let regs = counters::<U4, 8>(&base, start);
             for (s, reg) in regs.iter().enumerate() {
                 let want = start.wrapping_add((s * U4::CHUNKS) as u32);
@@ -718,10 +730,12 @@ mod avx2_counter_tests {
     #[target_feature(enable = "avx2")]
     unsafe fn the_two_chunk_contract() {
         let tail = [11u32, 22, 33];
-        let both = A8::from_lanes(&[
-            0, tail[0], tail[1], tail[2], //
-            0, tail[0], tail[1], tail[2],
-        ]);
+        let both = unsafe {
+            A8::from_lanes(&[
+                0, tail[0], tail[1], tail[2], //
+                0, tail[0], tail[1], tail[2],
+            ])
+        };
 
         let first = u32::MAX;
         let got = unsafe { lanes(both.with_counters(first)) };
@@ -885,10 +899,10 @@ mod from_tests {
                 .collect();
             let mut clean_head = [0u8; 32];
             let mut clean = src.clone();
-            xor_ladder::<U4>(&key, &nonce, 7, Some(&mut clean_head), &mut clean);
+            unsafe { xor_ladder::<U4>(&key, &nonce, 7, Some(&mut clean_head), &mut clean) };
             let mut dirty_head = [0xA5u8; 32];
             let mut dirty = src.clone();
-            xor_ladder::<U4>(&key, &nonce, 7, Some(&mut dirty_head), &mut dirty);
+            unsafe { xor_ladder::<U4>(&key, &nonce, 7, Some(&mut dirty_head), &mut dirty) };
             assert_eq!(
                 dirty, clean,
                 "len {len}: the head is not a previous message"
@@ -916,21 +930,25 @@ mod from_tests {
                 let mut dst = vec![0u8; len];
                 let mut want_head = [0u8; 32];
                 let mut got_head = [0u8; 32];
-                let want = xor_ladder::<U4>(
-                    &key,
-                    &nonce,
-                    7,
-                    head.then_some(&mut want_head),
-                    &mut in_place,
-                );
-                let got = xor_ladder_from::<U4>(
-                    &key,
-                    &nonce,
-                    7,
-                    head.then_some(&mut got_head),
-                    &src,
-                    &mut dst,
-                );
+                let want = unsafe {
+                    xor_ladder::<U4>(
+                        &key,
+                        &nonce,
+                        7,
+                        head.then_some(&mut want_head),
+                        &mut in_place,
+                    )
+                };
+                let got = unsafe {
+                    xor_ladder_from::<U4>(
+                        &key,
+                        &nonce,
+                        7,
+                        head.then_some(&mut got_head),
+                        &src,
+                        &mut dst,
+                    )
+                };
                 assert_eq!(got, want, "len {len} head {head}: block count");
                 assert_eq!(dst, in_place, "len {len} head {head}: bytes");
                 assert_eq!(got_head, want_head, "len {len} head {head}: one-time key");

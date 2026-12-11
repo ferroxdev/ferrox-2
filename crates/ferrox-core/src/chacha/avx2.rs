@@ -10,14 +10,6 @@ use core::arch::x86_64::*;
 #[derive(Clone, Copy)]
 pub(crate) struct A8(pub(crate) __m256i);
 
-impl core::fmt::Debug for A8 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut v = [0u32; 8];
-        unsafe { _mm256_storeu_si256(v.as_mut_ptr().cast(), self.0) };
-        f.debug_tuple("A8").field(&v).finish()
-    }
-}
-
 const ROTL16: [i32; 8] = [
     0x0100_0302,
     0x0504_0706,
@@ -54,7 +46,12 @@ impl Lanes for A8 {
     const LANES: usize = 8;
 
     #[inline]
-    fn from_lanes(words: &[u32]) -> Self {
+    unsafe fn from_lanes(words: &[u32]) -> Self {
+        assert_eq!(
+            words.len(),
+            Self::LANES,
+            "lane load needs the register's words"
+        );
         Self(unsafe { _mm256_loadu_si256(words.as_ptr().cast()) })
     }
 
@@ -392,7 +389,7 @@ pub(crate) unsafe fn xor_blocks(
 ) -> u32 {
     let state = base_state(key, nonce);
     // The ladder's group loop is unreachable: the pass loop breaks below a pass, which is that loop's own budget, so the tail needs no second `base_state`.
-    let rows = base::<A8>(&state);
+    let rows = unsafe { base::<A8>(&state) };
     let mut ctr = start;
     let mut rest = buf;
     let mut blocks = 0u32;
@@ -432,7 +429,7 @@ pub(crate) unsafe fn xor_blocks_from(
     dst: &mut [u8],
 ) -> u32 {
     let state = base_state(key, nonce);
-    let rows = base::<A8>(&state);
+    let rows = unsafe { base::<A8>(&state) };
     let mut ctr = start;
     let mut src = src;
     let mut rest = dst;
@@ -488,8 +485,9 @@ mod tests {
 
                 let our_blocks =
                     unsafe { xor_blocks(&key, &nonce, start, Some(&mut our_key), &mut ours) };
-                let their_blocks =
-                    xor_ladder::<A8>(&key, &nonce, start, Some(&mut their_key), &mut theirs);
+                let their_blocks = unsafe {
+                    xor_ladder::<A8>(&key, &nonce, start, Some(&mut their_key), &mut theirs)
+                };
 
                 assert_eq!(ours, theirs, "ciphertext at {len} bytes from {start}");
                 assert_eq!(
@@ -530,7 +528,7 @@ mod tests {
             let mut ours = plain.clone();
             let mut theirs = plain;
             let our_blocks = unsafe { xor_blocks(&key, &nonce, 0, None, &mut ours) };
-            let their_blocks = xor_ladder::<A8>(&key, &nonce, 0, None, &mut theirs);
+            let their_blocks = unsafe { xor_ladder::<A8>(&key, &nonce, 0, None, &mut theirs) };
             assert_eq!(ours, theirs, "ciphertext at {len} bytes");
             assert_eq!(our_blocks, their_blocks, "blocks at {len} bytes");
         }
