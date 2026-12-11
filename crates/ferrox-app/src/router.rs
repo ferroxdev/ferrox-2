@@ -986,12 +986,10 @@ impl Balancer {
             next ^= next << 13;
             next ^= next >> 7;
             next ^= next << 17;
-            match self.seed.compare_exchange_weak(
-                state,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .seed
+                .compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => return (next % count as u64) as usize,
                 Err(current) => state = current,
             }
@@ -6826,7 +6824,10 @@ mod tests {
         let mut inverted = PortSet::default();
         add_port_pieces(&mut inverted, "443-80", "port").expect("an inverted range loads");
         inverted.finish();
-        assert!(!inverted.contains(443), "an inverted range contains nothing");
+        assert!(
+            !inverted.contains(443),
+            "an inverted range contains nothing"
+        );
         assert!(!inverted.contains(80), "an inverted range contains nothing");
     }
 
@@ -6862,14 +6863,23 @@ mod tests {
                 balancer.random_index(1usize << 62)
             }));
         }
-        let picks: Vec<usize> = handles.into_iter().map(|h| h.join().expect("pick")).collect();
-        assert_ne!(picks[0], picks[1], "concurrent picks draw different indices");
+        let picks: Vec<usize> = handles
+            .into_iter()
+            .map(|h| h.join().expect("pick"))
+            .collect();
+        assert_ne!(
+            picks[0], picks[1],
+            "concurrent picks draw different indices"
+        );
         assert_eq!(
             balancer.seed.load(std::sync::atomic::Ordering::Relaxed),
             expected,
             "both advancements landed"
         );
     }
+
+    #[test]
+    fn a_rule_matches_every_selector_it_names() {
         let root = object(vec![(
             "routing",
             routing(vec![rule(

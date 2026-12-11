@@ -1482,8 +1482,7 @@ pub(crate) fn outbound_tls(
         server_name = ferrox_core::evasion::mixed_case_name(&server_name);
     }
     let alpn = tls_alpn(tls);
-    // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin.
-    // A non-string pin field refuses the outbound rather than reading as "no pin" and widening trust to the system roots.
+    // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin, and a non-string pin field refuses instead of widening trust to the system roots.
     let cert_pins = match tls.and_then(|s| s.get("pinnedPeerCertSha256")) {
         Some(Json::Str(text)) => cert_pinned_peer_cert_sha256(text)?,
         Some(_) => {
