@@ -388,19 +388,17 @@ fn accept_loop(
         })
 }
 
-/// Admit one flow thread against the accepts counter: the increment lands before the spawn and is handed back on spawn failure (the closure — and its decrementing guard — never exists then), so transient spawn refusals cannot leak the counter to a permanent MAX_FLOWS refusal.
+/// Admit one flow thread against the accepts counter: the increment lands before the spawn and is handed back on spawn failure (the closure — and its decrementing guard — never exists then), so transient spawn refusals cannot leak the counter to a permanent `MAX_FLOWS` refusal.
 fn spawn_counted(
     accepts: &AtomicUsize,
     spawn: impl FnOnce() -> io::Result<JoinHandle<()>>,
 ) -> bool {
     accepts.fetch_add(1, Ordering::Relaxed);
-    match spawn() {
-        Ok(_) => true,
-        Err(_) => {
-            accepts.fetch_sub(1, Ordering::Relaxed);
-            false
-        }
+    let spawned = spawn().is_ok();
+    if !spawned {
+        accepts.fetch_sub(1, Ordering::Relaxed);
     }
+    spawned
 }
 
 #[derive(Clone, Debug)]
@@ -846,7 +844,7 @@ fn pump_loop<R: std::io::Read, W: std::io::Write>(
                     ));
                 }
                 Ok(n) => written += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     add_metered(meter, counters, up, written as u64);
                     return Err(error);

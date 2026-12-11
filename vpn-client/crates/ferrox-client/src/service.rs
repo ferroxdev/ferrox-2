@@ -1011,14 +1011,13 @@ impl Service {
             format!("updating `{}`", subscription.name),
         );
         // One shared results channel for every in-flight fetch: replacing the receiver per call would disconnect earlier fetches and silently discard their results (every auto-update cycle kept only the last subscription's result).
-        let tx = match &self.subscription_sender {
-            Some(tx) => tx.clone(),
-            None => {
-                let (tx, rx): (Sender<SubscriptionResult>, _) = mpsc::channel();
-                self.subscription_results = Some(rx);
-                self.subscription_sender = Some(tx.clone());
-                tx
-            }
+        let tx = if let Some(tx) = &self.subscription_sender {
+            tx.clone()
+        } else {
+            let (tx, rx): (Sender<SubscriptionResult>, _) = mpsc::channel();
+            self.subscription_results = Some(rx);
+            self.subscription_sender = Some(tx.clone());
+            tx
         };
         thread::Builder::new()
             .name("ferrox-subscription".to_owned())
