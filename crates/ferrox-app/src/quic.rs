@@ -5755,7 +5755,10 @@ impl LaneIo {
         self.down
             .lock()
             .ok()
-            .and_then(|map| map.get(&id).map(|buf| LANE_DOWN_CAP.saturating_sub(buf.unread())))
+            .and_then(|map| {
+                map.get(&id)
+                    .map(|buf| LANE_DOWN_CAP.saturating_sub(buf.unread()))
+            })
             .unwrap_or(LANE_DOWN_CAP)
     }
 

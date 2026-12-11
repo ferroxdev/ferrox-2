@@ -1137,12 +1137,15 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                 quic::drained_lanes(&lane.sock);
                 lane.finish_handshake() && {
                     let turned = match lane.conn.lock() {
-                        Ok(mut conn) => {
-                            client_turn(
-                                &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids,
-                                &mut scratch,
-                            )
-                        }
+                        Ok(mut conn) => client_turn(
+                            &mut conn,
+                            &lane,
+                            &replies,
+                            &mut out,
+                            &mut uni,
+                            &mut ids,
+                            &mut scratch,
+                        ),
                         Err(_) => false,
                     };
                     turned && hand_off(&mut out, &replies)
@@ -1157,7 +1160,13 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                 };
                 // No datagram this arm, but a leg may have just freed room in a buffer the last turn filled to its cap: drain what quiche still holds rather than wait for the peer to send again.
                 client_turn(
-                    &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids, &mut scratch,
+                    &mut conn,
+                    &lane,
+                    &replies,
+                    &mut out,
+                    &mut uni,
+                    &mut ids,
+                    &mut scratch,
                 ) && hand_off(&mut out, &replies)
             }
             quic::Drain::Unbatchable => match lane.sock.recv_from(&mut buf) {
@@ -1177,7 +1186,12 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                     lane.finish_handshake() && {
                         let turned = match lane.conn.lock() {
                             Ok(mut conn) => client_turn(
-                                &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids,
+                                &mut conn,
+                                &lane,
+                                &replies,
+                                &mut out,
+                                &mut uni,
+                                &mut ids,
                                 &mut scratch,
                             ),
                             Err(_) => false,
@@ -1193,7 +1207,13 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                         break;
                     };
                     client_turn(
-                        &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids, &mut scratch,
+                        &mut conn,
+                        &lane,
+                        &replies,
+                        &mut out,
+                        &mut uni,
+                        &mut ids,
+                        &mut scratch,
                     ) && hand_off(&mut out, &replies)
                 }
                 Err(_) => break,
