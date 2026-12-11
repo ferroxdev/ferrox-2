@@ -849,6 +849,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A grandchild inheriting stdout must not hang the bounded-output caller past its deadline: readers detach on timeout instead of joining forever.
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_returns_promptly_when_a_grandchild_holds_stdout() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 30 & echo done"]);
+        let started = std::time::Instant::now();
+        let out = output_bounded(&mut command, Duration::from_millis(300), 1024)
+            .expect("the bounded call returns");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "returned promptly instead of hanging on the grandchild-held pipe: {:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success(), "the exited shell succeeded");
+    }
+
     /// A benign pre-up warning (`tun inbound: … unavailable …, using the userspace stack`) must not latch failure past the ready line that follows it.
     #[test]
     fn a_warning_before_the_up_line_does_not_fail_the_tun() {

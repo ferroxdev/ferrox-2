@@ -453,7 +453,8 @@ struct MeekTransport {
 
 impl Transport for MeekTransport {
     fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        self.http.round_trip(body)
+        // One broker packet per reply: bound the buffer at a single record's size with framing headroom, not the one-shot 8 MiB cap.
+        self.http.round_trip_bounded(body, 128 * 1024)
     }
 
     fn set_timeout(&mut self, timeout: Duration) {
