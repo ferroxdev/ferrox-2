@@ -871,7 +871,7 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    /// A spawn refusal hands the accepts increment back (the guard closure never exists), so transient failures cannot leak the counter to a permanent MAX_FLOWS refusal.
+    /// A spawn refusal hands the accepts increment back (the guard closure never exists), so transient failures cannot leak the counter to a permanent `MAX_FLOWS` refusal.
     #[test]
     fn a_failed_flow_spawn_hands_the_counter_back() {
         let accepts = Arc::new(AtomicUsize::new(0));
