@@ -34123,8 +34123,9 @@ fn freedom_socket_resolved(
         Destination::Name(host, port) => {
             let port = *port;
             if freedom.domain == FreedomDomain::AsIs {
+                // AsIs picks the resolver's first answer unfiltered, but still through the client resolver: the operator's private/filtered answer stands instead of the bootstrap set's global substitute disclosing the name direct.
                 let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
-                return resolve_endpoint_watching(host, port, stop.as_deref());
+                return resolve_client_endpoint_watching(host, port, stop.as_deref());
             }
             let socket_options = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
             let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
@@ -34159,7 +34160,7 @@ fn freedom_socket_resolved(
                 return None;
             }
             let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
-            resolve_endpoint_watching(host, port, stop.as_deref())
+            resolve_client_endpoint_watching(host, port, stop.as_deref())
         }
     }
 }

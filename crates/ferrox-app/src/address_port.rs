@@ -211,9 +211,9 @@ fn valid_name(named: &str) -> bool {
 }
 
 fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
-    // An installed resolver with network servers is authoritative: its failure answers nothing here, never a plaintext detour around the operator's DNS through the system nameservers. An installed resolver with only local servers leaves the system path below as the local transport it stands for.
+    // Under a live TUN capture an installed resolver is authoritative even when it has only local servers: the plaintext system path would leave the capture on the physical underlay (or loop through the hijack stub out of it).
     if let Some(resolver) = crate::dnsapp::installed()
-        && resolver.has_network_servers()
+        && (resolver.has_network_servers() || crate::tun_route::live_capture())
     {
         return resolver.query_records(name, qtype);
     }

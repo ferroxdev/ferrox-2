@@ -868,12 +868,23 @@ impl SocketOptions {
                 if budget.is_zero() {
                     return Err(format!("ech: resolve {host}: deadline exceeded"));
                 }
-                crate::proxy::resolve_bounded(host, port, budget, |host, port| {
-                    (host, port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                })
-                .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?
+                // Installed resolver first even under a deadline: the bare system answer here would leak the transport hostname in plaintext to the system stub on every query. The deadline bounds its transports through `system_budget`; only a miss (or nesting inside the resolver's own dial) falls to the bounded system answer.
+                match crate::dnsapp::installed()
+                    .and_then(|resolver| resolver.lookup_local(host))
+                    .map(|(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect::<Vec<_>>()
+                    }) {
+                    Some(addrs) if !addrs.is_empty() => addrs,
+                    Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
+                    _ => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
+                        (host, port)
+                            .to_socket_addrs()
+                            .map(std::iter::Iterator::collect)
+                    })
+                    .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?,
+                }
             }
             // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here. A literal short-circuits before the resolver, so the resolver's own transport dialing a literal server never trips its reentrancy guard.
             None if host.parse::<std::net::IpAddr>().is_ok() => {
@@ -1135,19 +1146,42 @@ pub(crate) fn connect(
                 if budget.is_zero() {
                     return Err(format!("ech: resolve {host}: deadline exceeded"));
                 }
-                crate::proxy::resolve_bounded(host, port, budget, |host, port| {
-                    (host, port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                })
-                .and_then(|addrs| addrs.first().copied())
-                .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
+                // Installed resolver first under a deadline too (see `resolve`): only a miss or nesting falls to the bounded system answer.
+                match crate::dnsapp::installed()
+                    .and_then(|resolver| resolver.lookup_local(host))
+                    .and_then(|(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect::<Vec<_>>()
+                            .first()
+                            .copied()
+                    }) {
+                    Some(addr) => addr,
+                    None => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
+                        (host, port)
+                            .to_socket_addrs()
+                            .map(std::iter::Iterator::collect)
+                    })
+                    .and_then(|addrs| addrs.first().copied())
+                    .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                }
             }
-            None => (host, port)
-                .to_socket_addrs()
-                .map_err(|e| format!("ech: resolve {host}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+            None => match crate::dnsapp::installed()
+                .and_then(|resolver| resolver.lookup_local(host))
+                .and_then(|(ips, _)| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect::<Vec<_>>()
+                        .first()
+                        .copied()
+                }) {
+                Some(addr) => addr,
+                None => (host, port)
+                    .to_socket_addrs()
+                    .map_err(|e| format!("ech: resolve {host}: {e}"))?
+                    .next()
+                    .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+            },
         },
     };
     if let Some(options) = options

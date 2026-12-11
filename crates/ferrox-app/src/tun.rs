@@ -4245,7 +4245,8 @@ fn record_sent(sent: &mut Sent, dest: SocketAddr) -> bool {
 
 /// The source a name-carrying UDP reply is rendered from: the configured resolver's answer in the leg's family, never the host system resolver the TUN exists to bypass. `None` drops the reply.
 fn reply_source_for_name(name: &str, port: u16, want_v6: bool) -> Option<SocketAddr> {
-    let (ips, _) = crate::dnsapp::installed()?.lookup(name)?;
+    // The client resolver is authoritative here too: a bootstrap-preferring lookup would let a (compromised) upstream force direct bootstrap queries for arbitrary names and override a filtered private answer.
+    let (ips, _) = crate::dnsapp::installed()?.lookup_client(name)?;
     ips.into_iter()
         .find(|ip| ip.is_ipv6() == want_v6)
         .map(|ip| SocketAddr::new(ip, port))

@@ -619,16 +619,18 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             continue;
         };
         let Ok(message) = wire::decode_udp(&data) else {
+            // Undecodable garbage is charged its wire size before the drop (as v2): a garbage flood must pace the discard loop, not run at line rate.
+            let _ = crate::hysteria::pace_datagram(session, data.len(), stop);
             continue;
         };
+        // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly and before the session gate: wrong-session datagrams are retained like the bad-host arm below, or the gate itself is a free flood path.
+        if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
+            continue;
+        }
         if known == 0 {
             known = lane.session.load(Ordering::Relaxed);
         }
         if known == 0 || u64::from(message.session) + 1 != known {
-            continue;
-        }
-        // Charge per fragment at decode (incomplete-fragment floods pace too), before reassembly.
-        if !crate::hysteria::pace_datagram(session, message.payload.len(), stop) {
             continue;
         }
         let Ok(ip) = message.host.parse::<std::net::IpAddr>() else {
@@ -650,12 +652,19 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(message.payload.len());
+                    .refund(message.payload.len().max(1));
             }
             continue;
         };
         let (front, tail) = crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-        let _ = crate::proxy::send_to_two(relay, front, tail, src);
+        if crate::proxy::send_to_two(relay, front, tail, src).is_err()
+            && let Some(pacer) = &session.rx_pacer
+        {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(payload.len());
+        }
     }
 }
 
@@ -722,6 +731,11 @@ impl Queue {
 
     fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Total queued payload bytes, for refunding the uplink charges of datagrams dropped with the queue.
+    fn bytes(&self) -> usize {
+        self.spans.iter().map(|(_, len)| *len as usize).sum()
     }
 
     fn is_empty(&self) -> bool {
@@ -893,8 +907,24 @@ struct PendingUdp {
 impl UdpLane {
     /// Drop pending resolutions older than the idle budget; a resolver completing afterwards finds no entry and stops its flow through the existing token checks.
     fn reap_pending(&mut self, now: u64, idle_nanos: u64) {
+        // Datagrams still queued on reaped pendings die undelivered: refund their charges before dropping them.
+        let dropped: usize = self
+            .pending
+            .values()
+            .filter(|pending| now.saturating_sub(pending.stamp) > idle_nanos)
+            .flat_map(|pending| pending.assocs.list.iter())
+            .map(|assoc| assoc.waiting.bytes())
+            .sum();
         self.pending
             .retain(|_, pending| now.saturating_sub(pending.stamp) <= idle_nanos);
+        if dropped > 0
+            && let Some(pacer) = &self.uplink_pacer
+        {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(dropped);
+        }
     }
 }
 
@@ -1058,16 +1088,16 @@ fn answer_hello(
     for auth in auths {
         ok |= crate::proxy::constant_time_eq(auth.as_bytes(), hello.auth);
     }
-    // Each direction negotiates the lesser of this server's configured rate and the peer's advertisement; an unconfigured direction echoes the advertisement as before.
-    let send_bps = if brutal_up > 0 {
-        brutal_up.min(hello.recv_bps)
-    } else {
-        hello.recv_bps
+    // Each direction negotiates the lesser of this server's configured rate and the peer's advertisement; a zero advertisement means none given, so the server's own cap stands alone instead of disarming the direction.
+    let send_bps = match (brutal_up, hello.recv_bps) {
+        (0, peer) => peer,
+        (own, 0) => own,
+        (own, peer) => own.min(peer),
     };
-    let recv_bps = if brutal_down > 0 {
-        brutal_down.min(hello.send_bps)
-    } else {
-        hello.send_bps
+    let recv_bps = match (brutal_down, hello.send_bps) {
+        (0, peer) => peer,
+        (own, 0) => own,
+        (own, peer) => own.min(peer),
     };
     let mut reply = Vec::with_capacity(20);
     if wire::encode_server_hello(
@@ -1254,17 +1284,30 @@ fn udp_reader(
         {
             break;
         }
+        // Every exit below drops this reply undelivered: refund its charge like the send failures further down.
+        let refund_charged = |pacer: &Option<Arc<Mutex<crate::hysteria::Pacer>>>| {
+            if let Some(pacer) = pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(n);
+            }
+        };
         let Ok(mut conn) = shared.lock() else {
+            refund_charged(&pacer);
             break;
         };
         if stop.load(Ordering::Relaxed) || conn.is_closed() {
+            refund_charged(&pacer);
             break;
         }
         let Some(max) = conn.dgram_max_writable_len() else {
+            refund_charged(&pacer);
             break;
         };
         packet = packet.wrapping_add(1);
         let Some(host) = host_of(from.ip(), &mut host_room) else {
+            refund_charged(&pacer);
             continue;
         };
         let message = UdpMessage {
@@ -1277,14 +1320,26 @@ fn udp_reader(
             payload: &buf[..n],
         };
         let Ok(fragments) = wire::fragments_udp(&message, max) else {
+            refund_charged(&pacer);
             break;
         };
+        let mut accepted = 0usize;
         for frag in fragments {
             wire.clear();
             wire::encode_udp_unchecked(&frag, &mut wire);
-            let _ = conn.dgram_send(&wire);
+            if conn.dgram_send(&wire).is_ok() {
+                accepted += frag.payload.len();
+            }
         }
         crate::quic::flush_egress(&mut conn, sock);
+        if accepted < n
+            && let Some(pacer) = &pacer
+        {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(n - accepted);
+        }
     }
 }
 
@@ -1353,15 +1408,16 @@ fn relay_datagrams(
         let Ok(message) = wire::decode_udp(&data) else {
             continue;
         };
-        // Per-fragment uplink charge without sleeping under the lane lock: an unaffordable fragment is shed whole (refunding any partial take). The uplink bucket, never the downlink `peer_pacer`: directions must not starve or bypass each other.
+        // Per-fragment uplink charge without sleeping under the lane lock: an unaffordable fragment is shed whole (refunding any partial take). The uplink bucket, never the downlink `peer_pacer`: directions must not starve or bypass each other. An empty fragment still costs one token.
+        let charged = message.payload.len().max(1);
         if let Some(pacer) = &lane.uplink_pacer {
             let taken = {
                 let mut bucket = pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bucket.try_reserve_partial(message.payload.len())
+                bucket.try_reserve_partial(charged)
             };
-            if taken < message.payload.len() {
+            if taken < charged {
                 if taken > 0 {
                     pacer
                         .lock()
@@ -1385,7 +1441,7 @@ fn relay_datagrams(
                     pacer
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(message.payload.len());
+                        .refund(charged);
                 }
                 continue;
             };
@@ -1416,9 +1472,17 @@ fn relay_datagrams(
                     });
                     if let Some(peer) = peer.filter(|_| !blocked) {
                         flow.assocs.flush(at);
-                        let _ = flow
+                        if flow
                             .target
-                            .send_to(message.payload, target_addr(&flow.target, peer));
+                            .send_to(message.payload, target_addr(&flow.target, peer))
+                            .is_err()
+                            && let Some(pacer) = &lane.uplink_pacer
+                        {
+                            pacer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .refund(message.payload.len());
+                        }
                     } else if peer.is_none()
                         && !blocked
                         && flow.assocs.waiting < MAX_PENDING_DATAGRAMS
@@ -1457,7 +1521,7 @@ fn relay_datagrams(
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(message.payload.len());
+                    .refund(charged);
             }
             continue;
         }
@@ -1479,7 +1543,7 @@ fn relay_datagrams(
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(charged);
                     }
                     continue;
                 }
@@ -1511,7 +1575,7 @@ fn relay_datagrams(
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(message.payload.len());
+                    .refund(charged);
             }
             continue;
         };
@@ -1534,7 +1598,22 @@ fn relay_datagrams(
             }
             Ok(_) => {}
             Err(_) => {
+                // The pending entry dies with its queued datagrams undelivered: refund their charges.
+                let queued: usize = pending
+                    .assocs
+                    .list
+                    .iter()
+                    .map(|assoc| assoc.waiting.bytes())
+                    .sum();
                 lane.pending.remove(&session);
+                if queued > 0
+                    && let Some(pacer) = &lane.uplink_pacer
+                {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(queued);
+                }
             }
         }
     }
@@ -1571,7 +1650,11 @@ fn resolve_udp_peer(host: &str, port: u16) -> Option<SocketAddr> {
     .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next())
 }
 
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn resolve_pending(
     lane: Arc<Mutex<UdpLane>>,
     shared: Arc<Mutex<QuicheConnection>>,
@@ -1589,7 +1672,22 @@ fn resolve_pending(
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
+            // The queued datagrams die with the pending entry: refund their uplink charges.
+            let queued: usize = lane.pending[&session]
+                .assocs
+                .list
+                .iter()
+                .map(|assoc| assoc.waiting.bytes())
+                .sum();
             lane.pending.remove(&session);
+            if queued > 0
+                && let Some(pacer) = &lane.uplink_pacer
+            {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(queued);
+            }
         }
         resolving.release();
         resume_lane(&lane);
@@ -1600,7 +1698,21 @@ fn resolve_pending(
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
+            let queued: usize = lane.pending[&session]
+                .assocs
+                .list
+                .iter()
+                .map(|assoc| assoc.waiting.bytes())
+                .sum();
             lane.pending.remove(&session);
+            if queued > 0
+                && let Some(pacer) = &lane.uplink_pacer
+            {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(queued);
+            }
         }
         resolving.release();
         resume_lane(&lane);
@@ -1633,10 +1745,19 @@ fn resolve_pending(
     }
     if !flow.assocs.list.is_empty() {
         flow.assocs.list[0].dest = Some(peer);
+        let uplink = guard.uplink_pacer.clone();
         flow.assocs.drain(0, |payload| {
-            let _ = flow
+            if flow
                 .target
-                .send_to(payload, target_addr(&flow.target, peer));
+                .send_to(payload, target_addr(&flow.target, peer))
+                .is_err()
+                && let Some(pacer) = &uplink
+            {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(payload.len());
+            }
         });
     }
     guard.flows.insert(session, flow);
@@ -1684,6 +1805,7 @@ fn resolve_dest(
     let Ok(mut lane) = handle.lock() else {
         return;
     };
+    let uplink = lane.uplink_pacer.clone();
     if let Some(flow) = lane.flows.get_mut(&session)
         && flow.generation == generation
         && let Some(at) = flow.assocs.find(&host, port)
@@ -1692,12 +1814,30 @@ fn resolve_dest(
         if let Some(peer) = peer.filter(|_| !blocked) {
             flow.assocs.list[at].dest = Some(peer);
             flow.assocs.drain(at, |payload| {
-                let _ = flow
+                if flow
                     .target
-                    .send_to(payload, target_addr(&flow.target, peer));
+                    .send_to(payload, target_addr(&flow.target, peer))
+                    .is_err()
+                    && let Some(pacer) = &uplink
+                {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(payload.len());
+                }
             });
         } else {
+            // The queued datagrams are evicted undelivered: refund their charges.
+            let queued = flow.assocs.list[at].waiting.bytes();
             flow.assocs.evict(at);
+            if queued > 0
+                && let Some(pacer) = &uplink
+            {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(queued);
+            }
         }
     }
     resolving.release_in(&mut lane);
@@ -1717,18 +1857,22 @@ fn resolve_dest(
 /// Arm the lane's downlink pacer at the accepted hello's negotiated send rate (the lesser of this server's upload cap and the client's advertised receive rate).
 fn arm_peer_pacer(inbound: &mut Inbound, brutal_up: u64) {
     let uplink_rate = inbound.negotiated_recv_bps;
+    // A zero peer advertisement leaves this server's own cap standing (never a disarmed, unpaced direction).
     let effective = match (brutal_up, inbound.peer_recv_bps) {
         (0, peer) => peer,
-        (_, 0) => 0,
+        (own, 0) => own,
         (own, peer) => own.min(peer),
     };
     let pacer =
         (effective > 0).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(effective))));
-    if let Ok(mut lane) = inbound.udp.lock() {
-        lane.peer_pacer = pacer;
-        lane.uplink_pacer = (uplink_rate > 0)
-            .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(uplink_rate))));
-    }
+    // Poison recovery like every other lane lock in this codebase: a poisoned mutex must not silently leave the lane unpaced forever.
+    let mut lane = inbound
+        .udp
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lane.peer_pacer = pacer;
+    lane.uplink_pacer =
+        (uplink_rate > 0).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(uplink_rate))));
 }
 
 fn authenticate(

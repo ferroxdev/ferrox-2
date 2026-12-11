@@ -2736,6 +2736,8 @@ impl Stream {
     }
 
     fn read_stream(&mut self, conn: &mut QuicheConnection) -> Result<(), String> {
+        // Per-call byte budget: a peer streaming non-capsule frames forever would otherwise spin this loop (and the caller's deadline) without ever returning.
+        let mut budget = CAPSULE_CAP.saturating_mul(16);
         loop {
             // One byte over the cap distinguishes "filled it exactly" from "there is more".
             let room = CAPSULE_CAP - self.buf.len() + 1;
@@ -2744,7 +2746,11 @@ impl Stream {
                     self.done = fin;
                     break;
                 }
-                Ok((_, fin)) => {
+                Ok((read, fin)) => {
+                    budget = budget.saturating_sub(read);
+                    if budget == 0 {
+                        return Err("masque: stream flood exceeds the read budget".to_owned());
+                    }
                     if self.buf.len() > CAPSULE_CAP {
                         return Err("masque: stream buffer exceeds the capsule cap".to_owned());
                     }
@@ -2806,6 +2812,10 @@ impl Stream {
                 _ => Owned::Other,
             };
             self.pending.push(owned);
+        }
+        // The pending queue is drained by the caller per poll turn, but a peer feeding tiny capsules within one read must not grow it without bound while the caller's deadline goes unobserved.
+        if self.pending.len() > 1024 {
+            return Err("masque: capsule flood exceeds the pending cap".to_owned());
         }
         if self.capsule_at > 0 {
             self.capsules.drain(..self.capsule_at);

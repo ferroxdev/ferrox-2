@@ -714,11 +714,19 @@ impl Resolver {
     pub(crate) fn lookup(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, false).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
+        let (want4, want6) = self.strategy.families();
         Self::prefer_bootstrap(name, found, || {
             if from_hosts || in_lookup() {
                 None
             } else {
-                Self::bootstrap_resolve(name)
+                // The bootstrap substitute obeys the same family strategy as configured answers: a useIP4 policy never dials a bootstrap IPv6 (and vice versa).
+                Self::bootstrap_resolve(name).and_then(|(ips, ttl)| {
+                    let kept: Vec<IpAddr> = ips
+                        .into_iter()
+                        .filter(|ip| if ip.is_ipv4() { want4 } else { want6 })
+                        .collect();
+                    (!kept.is_empty()).then_some((kept, ttl))
+                })
             }
         })
     }

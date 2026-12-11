@@ -902,11 +902,20 @@ impl Pacer {
         }
     }
 
+    /// The burst this bucket may accrue while idle: one second of its rate (floor one small burst), not an absolute cap — an absolute 262144 ceiling throttled a 100 MB/s negotiated lane to ~52 MB/s through the 5 ms pacing cycle and let an 8 kB/s bucket idle-accrue a 32 s burst.
+    fn burst_cap(&self) -> f64 {
+        if self.rate <= 0.0 {
+            262_144.0
+        } else {
+            self.rate.max(8192.0)
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(262_144.0);
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst_cap());
     }
 
     /// How long a read of `n` bytes must wait for tokens; peeking deducts nothing, so a retry after waiting charges once. `Some` is the deficit. Test-only since reads reserve atomically.
@@ -931,7 +940,7 @@ impl Pacer {
     /// Return bytes a reserved send did not accept.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn refund(&mut self, n: usize) {
-        self.tokens = (self.tokens + n as f64).min(262_144.0);
+        self.tokens = (self.tokens + n as f64).min(self.burst_cap());
     }
 
     /// Reserve up to `n` bytes, returning how many were actually taken (all of them when the bucket covers `n`): a writer at a tiny rate still makes progress token-by-token instead of waiting for a whole quantum to accrue.
@@ -1026,9 +1035,8 @@ impl Flow {
         self.session.rx_pacer.clone_from(&session.rx_pacer);
         self.session.tx_pacer.clone_from(&session.tx_pacer);
         self.write_pacer.clone_from(&session.tx_pacer);
-        self.pacer = session.rx_pacer.clone().or_else(|| {
-            (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
-        });
+        // The session's one shared bucket, never a per-flow mint: a flow-local bucket at the same rate would aggregate to N×ccRx across N flows. (`connect` arms the pair atomically, so a missing bucket stays missing.)
+        self.pacer.clone_from(&session.rx_pacer);
         self
     }
 
@@ -1374,9 +1382,7 @@ fn open_flow_with_reply(
         peer_fin: false,
         meter: crate::stats::Meter::default(),
         drain: None,
-        pacer: session.rx_pacer.clone().or_else(|| {
-            (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
-        }),
+        pacer: session.rx_pacer.clone(),
         write_pacer: session.tx_pacer.clone(),
     })
 }
@@ -2825,19 +2831,33 @@ fn udp_reader(
         {
             break;
         }
+        // Every exit below drops this reply undelivered: its charge is refunded like the send failures further down, or exits between pacing and sending leak tokens for traffic that never left.
+        let refund_charged = |pacer: &Option<Arc<Mutex<Pacer>>>| {
+            if let Some(pacer) = pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(n);
+            }
+        };
         if stop.load(Ordering::Relaxed) {
+            refund_charged(&pacer);
             break;
         }
         let Ok(mut conn) = shared.lock() else {
+            refund_charged(&pacer);
             break;
         };
         if !reply_allowed(stop, &conn) {
+            refund_charged(&pacer);
             break;
         }
         let Some(max) = conn.dgram_max_writable_len() else {
+            refund_charged(&pacer);
             break;
         };
         let Some(address) = address_of(wire_addr(from), &mut address_room) else {
+            refund_charged(&pacer);
             continue;
         };
         packet = packet.wrapping_add(1);
@@ -2850,14 +2870,31 @@ fn udp_reader(
             payload: &buf[..n],
         };
         let Ok(fragments) = hysteria::fragments_udp_allow_empty(&message, max) else {
+            if let Some(pacer) = &pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(n);
+            }
             break;
         };
+        let mut accepted = 0usize;
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
-            let _ = conn.dgram_send(&wire);
+            if conn.dgram_send(&wire).is_ok() {
+                accepted += frag.payload.len();
+            }
         }
         crate::quic::flush_egress(&mut conn, sock);
+        if let Some(pacer) = &pacer
+            && accepted < n
+        {
+            pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refund(n - accepted);
+        }
     }
 }
 
@@ -3096,7 +3133,8 @@ fn take_reply_classified<'a>(
 /// Pace one completed datagram at the session's advertised `ccRx`: sleep in slices off every lock, `false` when the association stopped mid-wait (the datagram is dropped with the lane).
 pub(crate) fn pace_datagram(session: &Session, n: usize, stop: &AtomicBool) -> bool {
     match &session.rx_pacer {
-        Some(pacer) => pace_with(pacer, n, stop),
+        // An empty datagram still costs one token: a zero-cost packet flood must not spin the reader unpaced.
+        Some(pacer) => pace_with(pacer, n.max(1), stop),
         None => true,
     }
 }
@@ -3147,6 +3185,8 @@ fn client_reader(
         while let Some(data) = recv_one(session.shared.as_ref(), |conn| conn.dgram_recv_buf().ok())
         {
             let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
+                // Undecodable garbage is charged its wire size before the drop: an uncharged flood must pace the loop that discards it, not run at line rate.
+                let _ = pace_datagram(session, data.len(), stop);
                 continue;
             };
             // Charge per fragment at decode: incomplete-fragment floods are paced too, not only completed messages.
@@ -3163,7 +3203,7 @@ fn client_reader(
                             pacer
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .refund(message.payload.len());
+                                .refund(message.payload.len().max(1));
                         }
                         None
                     }
@@ -3173,10 +3213,15 @@ fn client_reader(
             };
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-            if crate::proxy::send_to_two(relay, front, tail, src).is_ok()
-                && let Ok(mut stamp) = last_reply.lock()
-            {
-                *stamp = Instant::now();
+            if crate::proxy::send_to_two(relay, front, tail, src).is_ok() {
+                if let Ok(mut stamp) = last_reply.lock() {
+                    *stamp = Instant::now();
+                }
+            } else if let Some(pacer) = &session.rx_pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(payload.len());
             }
         }
     }
@@ -3228,15 +3273,16 @@ fn relay_datagrams(
         let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
             continue;
         };
-        // Charge the negotiated peer rate per fragment without sleeping under the connection lock: an unaffordable fragment is shed whole (UDP semantics; the sender retries), a partly affordable one is refunded.
+        // Charge the negotiated peer rate per fragment without sleeping under the connection lock: an unaffordable fragment is shed whole (UDP semantics; the sender retries), a partly affordable one is refunded. An empty fragment still costs one token.
+        let charged = message.payload.len().max(1);
         if let Some(pacer) = &inbound.rx_pacer {
             let taken = {
                 let mut bucket = pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bucket.try_reserve_partial(message.payload.len())
+                bucket.try_reserve_partial(charged)
             };
-            if taken < message.payload.len() {
+            if taken < charged {
                 if taken > 0 {
                     pacer
                         .lock()
@@ -3266,7 +3312,7 @@ fn relay_datagrams(
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(charged);
                     }
                     continue;
                 }
@@ -3279,7 +3325,7 @@ fn relay_datagrams(
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(charged);
                     }
                     continue;
                 }
@@ -3288,7 +3334,7 @@ fn relay_datagrams(
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(charged);
                     }
                     continue;
                 };
@@ -3299,7 +3345,7 @@ fn relay_datagrams(
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(charged);
                     }
                     continue;
                 };
@@ -3317,17 +3363,17 @@ fn relay_datagrams(
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 });
-                // A completed datagram dropped here (blocked, or no target peer for its address) was never delivered: refund its fragment charge like the vacant-session drops above, or repeat drops drain the bucket for traffic that never flowed.
-                let refund = |inbound: &Inbound| {
+                // A completed datagram dropped here (blocked, or no target peer for its address) was never delivered: refund the assembled payload's charge (the sum of its fragments' charges), like the vacant-session drops above, or repeat drops drain the bucket for traffic that never flowed.
+                let refund = |inbound: &Inbound, len: usize| {
                     if let Some(pacer) = &inbound.rx_pacer {
                         pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(message.payload.len());
+                            .refund(len);
                     }
                 };
                 if blocked {
-                    refund(inbound);
+                    refund(inbound, payload.len());
                 } else if let Some(peer) = target_peer(address) {
                     if !flow.mapped && peer.is_ipv6() {
                         // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
@@ -3340,10 +3386,10 @@ fn relay_datagrams(
                     {
                         flow.last = now;
                     } else {
-                        refund(inbound);
+                        refund(inbound, payload.len());
                     }
                 } else {
-                    refund(inbound);
+                    refund(inbound, payload.len());
                 }
             }
             Ok(None) => {}
@@ -3368,11 +3414,11 @@ fn relay_datagrams(
                     }
                     inbound.udp.insert(session, opened);
                 } else if let Some(pacer) = &inbound.rx_pacer {
-                    // The reopen failed, so the datagram the retire held for it never left: refund its charge.
+                    // The reopen failed, so the datagram the retire held for it never left: refund its (assembled) charge.
                     pacer
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(message.payload.len());
+                        .refund(payload.len());
                 }
             }
         }
@@ -3555,7 +3601,7 @@ fn auth_exchange(
         // Pace this client's downlink at the lesser advertised receive rate (either side advertising none leaves the other's rate, or no cap).
         let effective = match (inbound.cc_rx, peer_cc_rx.unwrap_or(0)) {
             (0, peer) => peer,
-            (_, 0) => 0,
+            (own, 0) => own,
             (own, peer) => own.min(peer),
         };
         inbound.peer_pacer = (effective > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
@@ -4206,6 +4252,29 @@ mod tests {
             bucket.wait_for(start, 8_000),
             Some(Duration::from_secs(1)),
             "the next second-sized chunk waits a second"
+        );
+    }
+
+    /// The idle burst accrues to one second of the bucket's own rate, not an absolute 262144: a slow bucket cannot idle-accrue a 32-second burst, and a fast bucket is not ceilinged at ~52 MB/s by the refill cap.
+    #[test]
+    fn a_bucket_refills_to_one_second_of_its_own_rate() {
+        let start = Instant::now();
+        let mut slow = Pacer::new(8_000);
+        slow.commit(8_000);
+        let wait = slow
+            .wait_for(start + Duration::from_secs(60), 262_144)
+            .expect("a 262144-byte chunk still waits at 8 kB/s");
+        assert!(
+            wait > Duration::from_secs(30) && wait < Duration::from_secs(33),
+            "after 60 idle seconds the burst is ~1 s of tokens, not 262144: {wait:?}"
+        );
+        let mut fast = Pacer::new(100_000_000);
+        fast.commit(262_144);
+        // Elapsed measured from the bucket's own construction instant, so the refill lands a hair under 10 MB; the old absolute cap waited ~97 ms here.
+        let wait = fast.wait_for(start + Duration::from_millis(100), 10_000_000);
+        assert!(
+            wait.is_none_or(|wait| wait < Duration::from_millis(1)),
+            "100 ms at 100 MB/s refills ~10 MB of tokens, past any absolute cap: {wait:?}"
         );
     }
 
@@ -5456,81 +5525,84 @@ mod tests {
     /// The server's uplink bucket paces at its own `brutalUp`, never at the downlink hint it answers (`cc_rx`): with only `brutalUp` set the bucket exists, and with both set the directions keep their own rates.
     #[test]
     fn the_uplink_bucket_paces_at_brutal_up_not_the_downlink_hint() {
-        let (mut client, mut server, client_addr, server_addr) = cover_pair();
-        let mut block = Vec::new();
-        hysteria::build_auth_request("secret", 10_000_000, "", &mut block);
-        let mut frame = Vec::new();
-        frames::quic_varint(&mut frame, frames::H3_HEADERS);
-        frames::quic_varint(&mut frame, block.len() as u64);
-        frame.extend_from_slice(&block);
-        client
-            .stream_send(AUTH_STREAM, &frame, true)
-            .expect("sends the auth request");
-        let mut up = Unfilled::<MAX_DATAGRAM>::new();
-        while let Ok((n, _)) = client.send(up.as_mut()) {
-            server
-                .recv(
-                    &mut up.as_mut()[..n],
-                    quiche::RecvInfo {
-                        from: client_addr,
-                        to: server_addr,
-                    },
+        // A zero peer advertisement leaves the server's own downlink cap standing (never an unpaced direction).
+        for advertised in [10_000_000u64, 0] {
+            let (mut client, mut server, client_addr, server_addr) = cover_pair();
+            let mut block = Vec::new();
+            hysteria::build_auth_request("secret", advertised, "", &mut block);
+            let mut frame = Vec::new();
+            frames::quic_varint(&mut frame, frames::H3_HEADERS);
+            frames::quic_varint(&mut frame, block.len() as u64);
+            frame.extend_from_slice(&block);
+            client
+                .stream_send(AUTH_STREAM, &frame, true)
+                .expect("sends the auth request");
+            let mut up = Unfilled::<MAX_DATAGRAM>::new();
+            while let Ok((n, _)) = client.send(up.as_mut()) {
+                server
+                    .recv(
+                        &mut up.as_mut()[..n],
+                        quiche::RecvInfo {
+                            from: client_addr,
+                            to: server_addr,
+                        },
+                    )
+                    .expect("drives the server");
+            }
+            let shared = Arc::new(Mutex::new(server));
+            let sock = Arc::new(crate::quic::Datagram::plain(
+                std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"),
+            ));
+            let mut inbound = Inbound {
+                conn: Arc::clone(&shared),
+                client_cid: vec![3u8; 8],
+                initial_dcid: vec![4u8; 8],
+                source_ids: Vec::new(),
+                standing: Standing::Pending,
+                settings_sent: false,
+                settings_done: false,
+                auth_buf: Vec::new(),
+                auth_fin: false,
+                wakes: Driver::new(),
+                udp: HashMap::new(),
+                cc_rx: 10_000_000,
+                brutal_up: 65_536,
+                peer_pacer: None,
+                rx_pacer: None,
+                plan: None,
+            };
+            let auths = vec!["secret".to_owned()];
+            let masq = Masquerade::NotFound;
+            let outcome = {
+                let mut conn = shared.lock().expect("locks");
+                auth_exchange(
+                    &sock,
+                    &mut conn,
+                    None,
+                    &auths,
+                    &mut inbound,
+                    client_addr,
+                    &masq,
+                    &mut Vec::new(),
                 )
-                .expect("drives the server");
+            };
+            assert!(
+                matches!(outcome, Some(Auth::Ok)),
+                "the auth exchange succeeds"
+            );
+            let uplink = inbound.rx_pacer.as_ref().expect("uplink bucket armed");
+            assert_eq!(
+                uplink.lock().expect("bucket").rate,
+                65_536.0,
+                "the uplink bucket paces at brutalUp"
+            );
+            let downlink = inbound.peer_pacer.as_ref().expect("downlink bucket armed");
+            assert_eq!(
+                downlink.lock().expect("bucket").rate,
+                10_000_000.0,
+                "the downlink bucket keeps the negotiated hint rate (advertised {advertised})"
+            );
         }
-        let shared = Arc::new(Mutex::new(server));
-        let sock = Arc::new(crate::quic::Datagram::plain(
-            std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"),
-        ));
-        let mut inbound = Inbound {
-            conn: Arc::clone(&shared),
-            client_cid: vec![3u8; 8],
-            initial_dcid: vec![4u8; 8],
-            source_ids: Vec::new(),
-            standing: Standing::Pending,
-            settings_sent: false,
-            settings_done: false,
-            auth_buf: Vec::new(),
-            auth_fin: false,
-            wakes: Driver::new(),
-            udp: HashMap::new(),
-            cc_rx: 10_000_000,
-            brutal_up: 65_536,
-            peer_pacer: None,
-            rx_pacer: None,
-            plan: None,
-        };
-        let auths = vec!["secret".to_owned()];
-        let masq = Masquerade::NotFound;
-        let outcome = {
-            let mut conn = shared.lock().expect("locks");
-            auth_exchange(
-                &sock,
-                &mut conn,
-                None,
-                &auths,
-                &mut inbound,
-                client_addr,
-                &masq,
-                &mut Vec::new(),
-            )
-        };
-        assert!(
-            matches!(outcome, Some(Auth::Ok)),
-            "the auth exchange succeeds"
-        );
-        let uplink = inbound.rx_pacer.as_ref().expect("uplink bucket armed");
-        assert_eq!(
-            uplink.lock().expect("bucket").rate,
-            65_536.0,
-            "the uplink bucket paces at brutalUp"
-        );
-        let downlink = inbound.peer_pacer.as_ref().expect("downlink bucket armed");
-        assert_eq!(
-            downlink.lock().expect("bucket").rate,
-            10_000_000.0,
-            "the downlink bucket keeps the negotiated hint rate"
-        );
     }
 
     #[test]

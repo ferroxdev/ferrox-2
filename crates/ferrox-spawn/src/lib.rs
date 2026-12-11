@@ -235,13 +235,40 @@ pub(crate) mod android {
         Ok(merged)
     }
 
+    /// The raw errno without constructing an `io::Error` (allocation): the vfork child must only call async-signal-safe operations until exec, and after a failed exec it may not unwind either.
+    fn errno_raw() -> i32 {
+        #[cfg(target_os = "android")]
+        {
+            unsafe { *libc::__errno() }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { *libc::__errno_location() }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { *libc::__error() }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+        {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(127)
+        }
+    }
+
     fn spawn(
         argv: &[String],
         env_pairs: &[String],
         tun_fd: jint,
         capture: bool,
+        started: &std::sync::atomic::AtomicI32,
     ) -> Result<(i32, i32), i32> {
         if argv.is_empty() {
+            return Err(-1);
+        }
+        // A handed-over tunnel fd must be a live fd at or above 3 before any fork: 0/1/2 would alias the child's stdio, and a dead number could be reused by our own pipes below.
+        if tun_fd >= 0 && (tun_fd < 3 || unsafe { libc::fcntl(tun_fd, libc::F_GETFD) } < 0) {
             return Err(-1);
         }
         let c_argv = pure::c_strings(argv).map_err(|_| -1)?;
@@ -262,12 +289,25 @@ pub(crate) mod android {
         // Exec verdict pipe: the child writes its errno here when execve fails; a successful exec closes the write end (O_CLOEXEC) and the parent's read hits EOF. The parent therefore never reports a pid for a binary that never ran.
         let Some((err_read, err_write)) = make_pipe() else {
             if capture {
-                unsafe { libc::close(read_fd) };
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
             }
             return Err(-1);
         };
         let null_fd = if capture {
-            unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) }
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            if fd < 0 {
+                unsafe {
+                    libc::close(err_read);
+                    libc::close(err_write);
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(-1);
+            }
+            fd
         } else {
             -1
         };
@@ -306,9 +346,7 @@ pub(crate) mod android {
                     }
                 }
                 libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                let errno = std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(127);
+                let errno = errno_raw();
                 let bytes = errno.to_ne_bytes();
                 let mut off = 0usize;
                 while off < bytes.len() {
@@ -319,9 +357,7 @@ pub(crate) mod android {
                     );
                     if n > 0 {
                         off += n as usize;
-                    } else if n < 0
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                    {
+                    } else if n < 0 && errno_raw() == libc::EINTR {
                         continue;
                     } else {
                         break;
@@ -329,6 +365,10 @@ pub(crate) mod android {
                 }
                 libc::_exit(127);
             }
+        }
+        // Record the fork so a panic anywhere below reaches a guard that kills and reaps this pid instead of stranding it.
+        if pid > 0 {
+            started.store(pid, std::sync::atomic::Ordering::Relaxed);
         }
         unsafe { libc::close(err_write) };
         if null_fd >= 0 {
@@ -516,7 +556,23 @@ pub(crate) mod android {
             return -1;
         };
         sweep_log_fds();
-        match spawn(&argv, &env_pairs, tun_fd, true) {
+        let started = std::sync::atomic::AtomicI32::new(-1);
+        // A panic inside `spawn` after vfork must kill and reap the forked child here: returning the bare -1 fallback signal would leave it running while Kotlin launches a second engine beside it.
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spawn(&argv, &env_pairs, tun_fd, true, &started)
+        }));
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(_) => {
+                let pid = started.load(std::sync::atomic::Ordering::Relaxed);
+                if pid > 0 {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    let _ = wait_pid(pid, true);
+                }
+                return -1;
+            }
+        };
+        match spawned {
             Ok((pid, read_fd)) => {
                 // The child already exec'd: a panic here must not fall through to the entry wrapper's bare -1 with the child left running (Kotlin would launch a second engine beside it).
                 let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -539,23 +595,33 @@ pub(crate) mod android {
         }
     }
 
+    /// Close and forget one engine's log read end (after its death is confirmed).
+    fn close_log_fd(pid: i32) {
+        if let Some(fd) = log_fds().remove(&pid) {
+            unsafe { libc::close(fd) };
+        }
+    }
+
     fn stop_inner(_env: JNIEnv, _this: JClass, pid: jint) -> jboolean {
         if pid <= 0 {
             return 1;
         }
         // Only a child this process still owns may be signalled: a recycled pid is not ours to kill.
         if wait_pid(pid, false) != 0 {
+            close_log_fd(pid);
             return 1;
         }
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..80 {
             if wait_pid(pid, false) != 0 {
+                close_log_fd(pid);
                 return 1;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         unsafe { libc::kill(pid, libc::SIGKILL) };
         wait_pid(pid, true);
+        close_log_fd(pid);
         1
     }
 
@@ -563,8 +629,21 @@ pub(crate) mod android {
         if pid <= 0 {
             return 0;
         }
-        // Only a child this process still owns counts as running; a recycled pid is not the engine.
-        u8::from(wait_pid(pid, false) == 0)
+        // Peek without consuming: `waitpid(WNOHANG)` here would reap the child and steal the exit status a `Process`-based caller's wait must observe. `WNOWAIT` reports the exited child while leaving it reapable; only a child this process still owns counts as the engine.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let peeked = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if peeked != 0 {
+            return 0;
+        }
+        let exited = info.si_signo == libc::SIGCHLD && unsafe { info.si_pid() } == pid;
+        u8::from(!exited)
     }
 
     fn run_command_inner(
@@ -591,8 +670,26 @@ pub(crate) mod android {
         let budget = Duration::from_millis(u64::try_from(timeout_ms.max(1)).unwrap_or(1));
         let deadline = Instant::now() + budget;
         // Spawn failure (the command never ran) returns null with no exception: the Kotlin side falls back to its process launch only for this signal, never for a command that ran and failed.
-        let Ok((pid, read_fd)) = spawn(&argv, &env_pairs, -1, true) else {
-            return std::ptr::null_mut();
+        let started = std::sync::atomic::AtomicI32::new(-1);
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spawn(&argv, &env_pairs, -1, true, &started)
+        }));
+        let (pid, read_fd) = match spawned {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return std::ptr::null_mut(),
+            Err(_) => {
+                // A panic after vfork: kill and reap the forked child, then throw — the bare-null fallback would re-run a command that may already have run.
+                let pid = started.load(std::sync::atomic::Ordering::Relaxed);
+                if pid > 0 {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    let _ = wait_pid(pid, true);
+                }
+                let _ = env.throw_new(
+                    "java/lang/Exception",
+                    "command aborted after start; not retried",
+                );
+                return std::ptr::null_mut();
+            }
         };
         // From here the command has started: a panic must throw (never the bare-null fallback signal, which would re-run it) after killing and reaping the child.
         let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -678,10 +775,11 @@ pub(crate) mod android {
         _this: JClass,
         pid: jint,
     ) -> jint {
-        std::panic::catch_unwind(|| log_fds().remove(&pid).unwrap_or(-1)).unwrap_or(-1)
+        // Peek, do not remove: the entry stays owned by the map until `nativeCloseFd` (adopt failure) or `stop`/`sweep` retires it, so `nativeCloseFd` can tell handed-out fds from arbitrary caller-supplied numbers.
+        std::panic::catch_unwind(|| log_fds().get(&pid).copied().unwrap_or(-1)).unwrap_or(-1)
     }
 
-    /// Close a raw fd this shim handed out (for the adopt-failure path, where no `FileDescriptor` wrapper exists).
+    /// Close a raw fd this shim handed out (for the adopt-failure path, where no `FileDescriptor` wrapper exists). Fds the map does not currently own are ignored, never closed.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeCloseFd(
         _env: JNIEnv,
@@ -689,7 +787,24 @@ pub(crate) mod android {
         fd: jint,
     ) {
         let _ = std::panic::catch_unwind(|| {
-            if fd >= 0 {
+            if fd < 0 {
+                return;
+            }
+            let owned = {
+                let mut map = log_fds();
+                match map
+                    .iter()
+                    .find(|(_, held)| **held == fd)
+                    .map(|(pid, _)| *pid)
+                {
+                    Some(pid) => {
+                        map.remove(&pid);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if owned {
                 unsafe { libc::close(fd) };
             }
         });

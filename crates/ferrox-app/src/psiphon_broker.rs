@@ -648,9 +648,10 @@ impl Client {
         result
     }
 
-    /// Apply the offer's absolute deadline to the transport.
+    /// Apply the offer's absolute deadline to the transport (clearing any stale one a failed relay left behind).
     fn refresh_offer_timeout(&mut self) -> Result<(), String> {
         let Some(deadline) = self.offer_deadline else {
+            self.transport.set_deadline(None);
             return Ok(());
         };
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
@@ -679,7 +680,9 @@ impl Client {
         packet: &[u8],
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        let cap = Instant::now() + self.relay_timeout;
+        let cap = Instant::now()
+            .checked_add(self.relay_timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_hours(100 * 365 * 24));
         self.transport.set_timeout(self.relay_timeout);
         self.transport.set_deadline(Some(deadline.min(cap)));
         self.relay_packet_reply(connection_id, packet)
@@ -707,11 +710,8 @@ impl Client {
     fn session_request(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
         let round_trip_id = random::<32>();
         let round_trip = record_pair(SESSION_ROUND_TRIP, &round_trip_id, request)?;
-        let result = self.session_round_trip(&round_trip, round_trip_id);
-        if result.is_err() {
-            self.session = None;
-        }
-        result
+        // The session is retained across reply failures (a corrupt/replayed front packet must not force a re-handshake the reference never does); only a transport failure — where our sending nonce may have been consumed unseen — drops it, inside `session_round_trip`.
+        self.session_round_trip(&round_trip, round_trip_id)
     }
 
     /// Complete one session round trip, reusing the established session if there is one.
@@ -725,7 +725,14 @@ impl Client {
         } else {
             let payload = self.send_packet(round_trip)?;
             self.refresh_offer_timeout()?;
-            let reply = self.transport.round_trip(&payload)?;
+            let reply = match self.transport.round_trip(&payload) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    // Our sending nonce may have been consumed unseen: the streams cannot be trusted to resync, so the session goes.
+                    self.session = None;
+                    return Err(error);
+                }
+            };
             match self.receive_packet(&reply, &payload)? {
                 ReceivedPacket::Plain(plain) => plain,
                 ReceivedPacket::Reset => {
@@ -756,65 +763,74 @@ impl Client {
     }
 
     fn handshake(&mut self, first_request: &[u8]) -> Result<Vec<u8>, String> {
-        let broker_public = broker_curve25519(&self.broker.public_key)?;
-        let session_id = random::<32>();
-        let prologue = encode_prologue(&session_id);
-        let params: snow::params::NoiseParams = NOISE_PARAMS
-            .parse()
-            .map_err(|error| format!("psiphon broker: noise parameters: {error}"))?;
-        let mut noise = snow::Builder::new(params)
-            .local_private_key(&self.static_secret)
-            .map_err(|error| format!("psiphon broker: noise key: {error}"))?
-            .remote_public_key(&broker_public)
-            .map_err(|error| format!("psiphon broker: noise peer: {error}"))?
-            .prologue(&prologue)
-            .map_err(|error| format!("psiphon broker: noise prologue: {error}"))?
-            .build_initiator()
-            .map_err(|error| format!("psiphon broker: noise initiator: {error}"))?;
-        let send_secret = derive(&self.root, CLIENT_SEND_CONTEXT)?;
-        let receive_secret = derive(&self.root, CLIENT_RECEIVE_CONTEXT)?;
-        let send = Aes256Gcm::new_from_slice(&send_secret)
-            .map_err(|_| "psiphon broker: send key".to_owned())?;
-        let receive = Aes256Gcm::new_from_slice(&receive_secret)
-            .map_err(|_| "psiphon broker: receive key".to_owned())?;
-        let mut buffer = vec![0u8; MAX_MESSAGE];
-        let length = noise
-            .write_message(&[], &mut buffer)
-            .map_err(|error| format!("psiphon broker: noise e: {error}"))?;
-        let first = wrap_session_packet(session_id, 0, &buffer[..length], &send)?;
-        self.refresh_offer_timeout()?;
-        let reply = self.transport.round_trip(&first)?;
-        let packet = unwrap_session_packet(&reply, &receive, false)?;
-        if packet.session_id != session_id || packet.nonce != 0 {
-            return Err("psiphon broker: handshake session or nonce mismatch".to_owned());
-        }
-        let length = noise
-            .read_message(&packet.payload, &mut buffer)
-            .map_err(|error| format!("psiphon broker: noise ee: {error}"))?;
-        if length != 0 {
-            return Err("psiphon broker: unexpected handshake payload".to_owned());
-        }
-        let length = noise
-            .write_message(first_request, &mut buffer)
-            .map_err(|error| format!("psiphon broker: noise s: {error}"))?;
-        let third = wrap_session_packet(session_id, 0, &buffer[..length], &send)?;
-        self.refresh_offer_timeout()?;
-        let reply = self.transport.round_trip(&third)?;
-        let transport = noise
-            .into_transport_mode()
-            .map_err(|error| format!("psiphon broker: noise transport: {error}"))?;
-        self.session = Some(Session {
-            id: session_id,
-            send,
-            receive,
-            noise: transport,
-        });
-        match self.receive_packet(&reply, &third)? {
-            ReceivedPacket::Plain(plain) => Ok(plain),
-            ReceivedPacket::Reset => {
-                Err("psiphon broker: session reset during handshake".to_owned())
+        // One restart when the broker resets us mid-handshake (evicted between legs): the established path already repeats transparently on a verified reset, and a fresh session id makes the retry safe.
+        for attempt in 0..2 {
+            let broker_public = broker_curve25519(&self.broker.public_key)?;
+            let session_id = random::<32>();
+            let prologue = encode_prologue(&session_id);
+            let params: snow::params::NoiseParams = NOISE_PARAMS
+                .parse()
+                .map_err(|error| format!("psiphon broker: noise parameters: {error}"))?;
+            let mut noise = snow::Builder::new(params)
+                .local_private_key(&self.static_secret)
+                .map_err(|error| format!("psiphon broker: noise key: {error}"))?
+                .remote_public_key(&broker_public)
+                .map_err(|error| format!("psiphon broker: noise peer: {error}"))?
+                .prologue(&prologue)
+                .map_err(|error| format!("psiphon broker: noise prologue: {error}"))?
+                .build_initiator()
+                .map_err(|error| format!("psiphon broker: noise initiator: {error}"))?;
+            let send_secret = derive(&self.root, CLIENT_SEND_CONTEXT)?;
+            let receive_secret = derive(&self.root, CLIENT_RECEIVE_CONTEXT)?;
+            let send = Aes256Gcm::new_from_slice(&send_secret)
+                .map_err(|_| "psiphon broker: send key".to_owned())?;
+            let receive = Aes256Gcm::new_from_slice(&receive_secret)
+                .map_err(|_| "psiphon broker: receive key".to_owned())?;
+            let mut buffer = vec![0u8; MAX_MESSAGE];
+            let length = noise
+                .write_message(&[], &mut buffer)
+                .map_err(|error| format!("psiphon broker: noise e: {error}"))?;
+            let first = wrap_session_packet(session_id, 0, &buffer[..length], &send)?;
+            self.refresh_offer_timeout()?;
+            let reply = self.transport.round_trip(&first)?;
+            let packet = unwrap_session_packet(&reply, &receive, false)?;
+            if packet.session_id != session_id || packet.nonce != 0 {
+                return Err("psiphon broker: handshake session or nonce mismatch".to_owned());
+            }
+            let length = noise
+                .read_message(&packet.payload, &mut buffer)
+                .map_err(|error| format!("psiphon broker: noise ee: {error}"))?;
+            if length != 0 {
+                return Err("psiphon broker: unexpected handshake payload".to_owned());
+            }
+            // Sized like `send_packet`: the shared MAX_MESSAGE buffer cannot hold a near-maximum first request plus Noise overhead.
+            let mut third_buffer = vec![0u8; first_request.len() + 1024];
+            let length = noise
+                .write_message(first_request, &mut third_buffer)
+                .map_err(|error| format!("psiphon broker: noise s: {error}"))?;
+            let third = wrap_session_packet(session_id, 0, &third_buffer[..length], &send)?;
+            self.refresh_offer_timeout()?;
+            let reply = self.transport.round_trip(&third)?;
+            let transport = noise
+                .into_transport_mode()
+                .map_err(|error| format!("psiphon broker: noise transport: {error}"))?;
+            self.session = Some(Session {
+                id: session_id,
+                send,
+                receive,
+                noise: transport,
+            });
+            match self.receive_packet(&reply, &third)? {
+                ReceivedPacket::Plain(plain) => return Ok(plain),
+                ReceivedPacket::Reset if attempt == 0 => {
+                    self.session = None;
+                }
+                ReceivedPacket::Reset => {
+                    return Err("psiphon broker: session reset during handshake".to_owned());
+                }
             }
         }
+        Err("psiphon broker: session reset during handshake".to_owned())
     }
 
     fn send_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -846,6 +862,14 @@ impl Client {
             } else {
                 Err("psiphon broker: unverified session reset".to_owned())
             };
+        }
+        // Resync the receiver nonce from the authenticated packet header (the reference's SetNonce): a reply lost or corrupted in transit advanced the broker's sending nonce past ours, and a replayed packet (nonce behind ours) is refused instead of being opened twice.
+        let expected = session.noise.receiving_nonce();
+        if packet.nonce < expected {
+            return Err("psiphon broker: replayed session packet".to_owned());
+        }
+        if packet.nonce > expected {
+            session.noise.set_receiving_nonce(packet.nonce);
         }
         let mut plain = vec![0u8; packet.payload.len() + 1024];
         let length = session
@@ -2179,6 +2203,7 @@ mod tests {
         signing_seed: [u8; 32],
         reset_next: Arc<AtomicBool>,
         forge_next: Arc<AtomicBool>,
+        corrupt_next: Arc<AtomicBool>,
         handshakes: Arc<AtomicUsize>,
     }
 
@@ -2200,13 +2225,20 @@ mod tests {
                 signing_seed,
                 reset_next: Arc::new(AtomicBool::new(false)),
                 forge_next: Arc::new(AtomicBool::new(false)),
+                corrupt_next: Arc::new(AtomicBool::new(false)),
                 handshakes: Arc::new(AtomicUsize::new(0)),
             }
         }
 
-        fn reply(&self, session_id: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+        fn reply(
+            &self,
+            session_id: &[u8; 32],
+            payload: &[u8],
+            nonce: u64,
+        ) -> Result<Vec<u8>, String> {
             let packet = Value::Map(vec![
                 (Value::UInt(1), Value::Bytes(session_id.to_vec())),
+                (Value::UInt(2), Value::UInt(nonce)),
                 (Value::UInt(3), Value::Bytes(payload.to_vec())),
             ]);
             let record = record(SESSION_PACKET, &packet)?;
@@ -2262,17 +2294,27 @@ mod tests {
                 let length = noise.write_message(&[], &mut buffer).unwrap();
                 self.session_id = Some(packet.session_id);
                 self.noise = Some(noise);
-                return self.reply(&packet.session_id, &buffer[..length]);
+                return self.reply(&packet.session_id, &buffer[..length], 0);
             }
-            let mut noise = self.noise.take().unwrap();
-            let length = noise.read_message(&packet.payload, &mut buffer).unwrap();
+            let length = match self.noise.take() {
+                Some(mut noise) => {
+                    let length = noise.read_message(&packet.payload, &mut buffer).unwrap();
+                    self.transport = Some(noise.into_transport_mode().unwrap());
+                    length
+                }
+                None => self
+                    .transport
+                    .as_mut()
+                    .unwrap()
+                    .read_message(&packet.payload, &mut buffer)
+                    .unwrap(),
+            };
             let request = decode_record(&buffer[..length])?;
             let round_trip_id = request
                 .value
                 .get(1)
                 .and_then(Value::bytes)
                 .ok_or_else(|| "missing round trip ID".to_owned())?;
-            self.transport = Some(noise.into_transport_mode().unwrap());
             let response = record(
                 CLIENT_OFFER_RESPONSE,
                 &Value::Map(vec![
@@ -2292,13 +2334,20 @@ mod tests {
                     (Value::UInt(2), Value::Bytes(response)),
                 ]),
             )?;
+            let sending = self.transport.as_mut().unwrap().sending_nonce();
             let length = self
                 .transport
                 .as_mut()
                 .unwrap()
                 .write_message(&round_trip, &mut buffer)
                 .unwrap();
-            self.reply(&packet.session_id, &buffer[..length])
+            let mut reply = self.reply(&packet.session_id, &buffer[..length], sending)?;
+            if self.corrupt_next.swap(false, Ordering::SeqCst)
+                && let Some(last) = reply.last_mut()
+            {
+                *last ^= 1;
+            }
+            Ok(reply)
         }
     }
 
@@ -2423,6 +2472,34 @@ mod tests {
             handshakes.load(Ordering::SeqCst),
             1,
             "a forged reset must not trigger a retry handshake"
+        );
+    }
+
+    /// A corrupted reply (front-flipped byte) fails that offer but must not drop the Noise session: the next offer resyncs the receiver nonce from the packet header and completes on the same handshake.
+    #[test]
+    fn a_corrupted_reply_keeps_the_session_and_resyncs() {
+        let root = [7u8; 32];
+        let seed = [11u8; 32];
+        let (broker, secret) = seeded_broker(root, seed);
+        let mock = MockBroker::signed(root, secret, seed);
+        let corrupt = Arc::clone(&mock.corrupt_next);
+        let handshakes = Arc::clone(&mock.handshakes);
+        let mut client = Client::new(broker, Box::new(mock), [5u8; 32]).unwrap();
+        assert_eq!(
+            offer(&mut client).expect("first offer").answer_sdp,
+            "answer"
+        );
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        corrupt.store(true, Ordering::SeqCst);
+        assert!(offer(&mut client).is_err(), "the corrupted reply fails");
+        assert_eq!(
+            offer(&mut client).expect("next offer resyncs").answer_sdp,
+            "answer"
+        );
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            1,
+            "no second handshake after a corrupted reply"
         );
     }
 
