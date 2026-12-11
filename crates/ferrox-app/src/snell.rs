@@ -6679,7 +6679,8 @@ mod math_order11_record_cost {
             b"probe-psk".to_vec(),
             true,
         );
-        let mut out = Vec::with_capacity(expected.iter().map(Vec::len).max().unwrap_or(0));
+        let mut out =
+            Vec::with_capacity(expected.iter().map(Vec::len).max().unwrap_or(0) + TAG_LEN);
         let ptr = out.as_ptr();
         let cap = out.capacity();
         for want in &expected {
