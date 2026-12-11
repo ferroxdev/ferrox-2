@@ -2218,8 +2218,7 @@ pub(crate) fn bind_datagram_workers(
     for _ in 0..count {
         match bind_worker_socket(address, count > 1) {
             Ok(sock) => socks.push(armed_lane(sock, true)),
-            // A refused share (or a sibling that cannot take the port) leaves the sockets already
-            // bound serving; a first refusal falls back to the single plain socket bind_datagram makes.
+            // A refused share keeps the sockets already bound serving; a first refusal falls back to one plain bind.
             Err(error) => {
                 if socks.is_empty() {
                     let plain = bind_worker_socket(address, false).map_err(|_| error)?;
@@ -2240,6 +2239,8 @@ fn worker_sockets(address: &str, workers: usize) -> usize {
             return workers;
         }
     }
+    #[cfg(not(unix))]
+    let _ = (address, workers);
     1
 }
 
@@ -2252,6 +2253,8 @@ fn bind_worker_socket(address: &str, share: bool) -> std::io::Result<UdpSocket> 
             return crate::sockopt::bind_datagram_sharing(flow.as_deref(), address);
         }
     }
+    #[cfg(not(unix))]
+    let _ = share;
     crate::sockopt::bind_datagram(flow.as_deref(), address)
 }
 

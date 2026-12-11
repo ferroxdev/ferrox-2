@@ -44,6 +44,7 @@ const MAX_TUIC_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
 /// QUIC reactor workers an inbound spreads its peers across, so a flow's four-tuple keeps it on
 /// one while a concurrent burst lands on several cores.
+#[cfg(unix)]
 const MAX_TUIC_SERVER_WORKERS: usize = 32;
 
 /// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
@@ -1675,6 +1676,7 @@ fn users(inbound: &Json) -> Vec<User> {
     users
 }
 
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(crate) fn serve_inbound(
     address: &str,
     inbound: &Json,
