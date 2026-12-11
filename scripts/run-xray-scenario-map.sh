@@ -72,6 +72,10 @@ run_pattern() {
 # the timeout is read first. A family whose binary panicked for any other reason is not one
 # that ran out of it: go runs a package's tests in one process, so a panic ends the family
 # and every later test of that file reports nothing.
+launcher_missing() {
+  [[ "$1" == 3 ]]
+}
+
 family_verdict() {
   local log="$1" pass="$2" fail="$3" absent="$4" total="$5"
   if ((absent > 0)); then
@@ -156,6 +160,11 @@ run_selftest() {
       failures=1
     fi
   done
+  # A missing launcher witness is an infrastructure result, distinct from a test verdict.
+  if ! launcher_missing 3 || launcher_missing 0 || launcher_missing 1 || launcher_missing 124; then
+    echo "::error::$self self-test: the launcher-witness result is not distinct from a test verdict"
+    failures=1
+  fi
   return "$failures"
 }
 
@@ -309,6 +318,10 @@ while IFS= read -r spec; do
   fi
   status=0
   (cd "$dir" && FERROX_BINARY="$binary" bounded "$remaining" bash "$workspace/scripts/xray-scenarios.sh" "$suite") >"$log" 2>&1 || status=$?
+  if launcher_missing "$status"; then
+    echo "::error::$self: family $family never ran a launcher witness, so the map cannot prove Ferrox ran" >&2
+    exit 1
+  fi
   budget_cut=0
   if ((status == 124)); then
     budget_cut=1

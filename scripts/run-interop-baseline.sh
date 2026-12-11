@@ -45,12 +45,11 @@ pin_field() {
   echo
 } >"$report"
 
-if ! cargo build --locked -q -p ferrox-app 2>/dev/null; then
+workspace="$PWD"
+if ! cargo build --locked -q --target-dir "$workspace/target" -p ferrox-app 2>/dev/null; then
   echo "::error::ferrox-app does not build in this workspace"
   exit 1
 fi
-
-workspace="$PWD"
 for name in xray-rust; do
   if [[ "$filter" != "all" && "$filter" != "$name" ]]; then
     continue

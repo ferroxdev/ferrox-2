@@ -233,6 +233,7 @@ def measured_command(cmd, env, log_dir, name, timeout):
     peak_rss = 0
     cpu_start = None
     cpu_last = None
+    timed_out = False
     while proc.poll() is None:
         try:
             peak_rss = max(peak_rss, int(next(
@@ -258,18 +259,20 @@ def measured_command(cmd, env, log_dir, name, timeout):
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 pass
-            stdout.close()
-            stderr.close()
-            fail(f"{name} did not finish inside {timeout}s")
+            timed_out = True
+            break
         time.sleep(0.02)
     stdout.close()
     stderr.close()
-    return {
+    record = {
         "seconds": round(time.monotonic() - start, 3),
         "cpu_millis": round((cpu_last - cpu_start) * CPU_TICK_MS) if cpu_start is not None and cpu_last is not None else None,
         "rss_mib": round(peak_rss / 1024.0, 2) if peak_rss else None,
-        "exit": proc.returncode,
+        "exit": None if timed_out else proc.returncode,
     }
+    if timed_out:
+        record["note"] = f"{name} did not finish inside {timeout}s"
+    return record
 
 
 def wait_socks(port, proc, timeout=45):
@@ -604,10 +607,10 @@ def main():
     for tool in ("openssl", "curl"):
         if not have(tool):
             fail(f"{tool} is not on PATH")
-    ferrox = pathlib.Path(args.ferrox_app)
-    bench = pathlib.Path(args.ferrox_bench)
-    aether = pathlib.Path(args.aether)
-    adapter = pathlib.Path(args.adapter)
+    ferrox = pathlib.Path(args.ferrox_app).resolve()
+    bench = pathlib.Path(args.ferrox_bench).resolve()
+    aether = pathlib.Path(args.aether).resolve()
+    adapter = pathlib.Path(args.adapter).resolve()
     if not ferrox.is_file():
         fail(f"no ferrox-app at {ferrox}")
     if not bench.is_file():
@@ -703,7 +706,8 @@ def main():
                 registers = measured_command(cmd, env, out / "logs", "register-ferrox", 180)
                 registrations.append({"provenance": provenance, **registers})
                 if registers["exit"] != 0:
-                    registrations[-1]["note"] = (out / "logs" / "register-ferrox.stderr.log").read_text()[-800:]
+                    registrations[-1].setdefault(
+                        "note", (out / "logs" / "register-ferrox.stderr.log").read_text()[-800:])
                     continue
                 identity = read_json(identities / "identity-masque.json")
                 edge_pin = (identity.get("masque") or {}).get("publicKey")
@@ -716,7 +720,8 @@ def main():
                 registers = measured_command(cmd, env, out / "logs", "register-aether", 180)
                 registrations.append({"provenance": provenance, **registers})
                 if registers["exit"] != 0:
-                    registrations[-1]["note"] = (out / "logs" / "register-aether.stderr.log").read_text()[-800:]
+                    registrations[-1].setdefault(
+                        "note", (out / "logs" / "register-aether.stderr.log").read_text()[-800:])
                     continue
                 with identity_path.open("rb") as handle:
                     toml_identity = tomllib.load(handle)

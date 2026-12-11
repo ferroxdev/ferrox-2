@@ -20,9 +20,10 @@ selftest() {
   stub="$(mktemp)"
   printf '#!/usr/bin/env bash\necho ferrox-stub\n' >"$stub"
   chmod +x "$stub"
-  for shape in spawns:0 silent:1; do
+  for shape in spawns:0 fails:1 silent:3; do
     case "${shape%%:*}" in
       spawns) suite="tmp=\$(mktemp -d); go build -o=\$tmp/x ./main && test \"\$(\$tmp/x)\" = ferrox-stub" ;;
+      fails) suite="tmp=\$(mktemp -d); go build -o=\$tmp/x ./main && \$tmp/x >/dev/null; exit 1" ;;
       silent) suite="true" ;;
     esac
     verdict=0
@@ -105,6 +106,6 @@ status=0
 bash -c "$suite" || status=$?
 if [[ ! -e "$marker" ]]; then
   echo "::error::xray-scenarios: the suite never ran what its own build produced, so nothing ran against Ferrox"
-  exit 1
+  exit 3
 fi
 exit "$status"

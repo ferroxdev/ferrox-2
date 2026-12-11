@@ -5,6 +5,13 @@
 # throw-away namespaces and removes them.
 set -eu
 
+# Every tun device, route and sysctl this runner touches belongs to a disposable
+# network namespace, so setup and cleanup can never alter or delete the caller's.
+if [[ "${FERROX_TUN_RAW_ISOLATED:-}" != 1 ]]; then
+    exec env FERROX_TUN_RAW_ISOLATED=1 unshare --net -- bash "$0" "$@"
+fi
+ip link set lo up
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR=${OUT_DIR:-"$ROOT/tun-raw-results"}
 mkdir -p "$OUT_DIR"
@@ -263,7 +270,7 @@ PY
 import json, math, sys
 try:
     d = json.load(open(sys.argv[1]))
-    total = d.get("end", {}).get("sum") or {}
+    total = d.get("end", {}).get("sum_received") or {}
     bits = float(total["bits_per_second"])
     lost = total.get("lost_percent")
 except Exception as error:

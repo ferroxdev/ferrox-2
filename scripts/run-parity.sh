@@ -36,6 +36,8 @@ verify_checkout() {
   have="$(GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" rev-parse HEAD 2>/dev/null)" || \
     fail "upstream/$name has no readable HEAD; re-run scripts/fetch-upstream.sh"
   [[ "$have" == "$rev" ]] || fail "upstream/$name is at $have, not the pinned $rev"
+  [[ -z "$(GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" status --porcelain --untracked-files=no 2>/dev/null)" ]] || \
+    fail "upstream/$name has uncommitted changes; a binary built from it would not be the pin"
 }
 
 exe_suffix() {
