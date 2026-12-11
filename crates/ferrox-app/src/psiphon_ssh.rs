@@ -62,6 +62,8 @@ pub(crate) struct KeepAlive {
     pub(crate) padding_max: usize,
     pub(crate) inactive: Duration,
     pub(crate) timeout: Duration,
+    pub(crate) probe_inactive: Duration,
+    pub(crate) probe_timeout: Duration,
 }
 
 impl KeepAlive {
@@ -2206,6 +2208,9 @@ struct Inner {
     region: Option<String>,
     fronting_provider_id: Option<String>,
     handshake: OnceLock<HandshakeState>,
+    keepalive: Option<KeepAlive>,
+    probe: Mutex<bool>,
+    probe_wake: Condvar,
 }
 
 struct ChannelState {
@@ -2644,6 +2649,9 @@ impl Session {
             region: server.region.clone(),
             fronting_provider_id: server.fronting_provider_id.clone(),
             handshake: initial_handshake_cell(web_api, handshake),
+            keepalive,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let read_inner = Arc::clone(&inner);
         crate::psiphon::dial_thread("psiphon-ssh")
@@ -2993,6 +3001,17 @@ impl Session {
         self.inner.idle()
     }
 
+    /// Whether this session has been read-inactive long enough to probe before reuse.
+    #[must_use]
+    pub(crate) fn probe_due(&self) -> bool {
+        self.inner.probe_due()
+    }
+
+    /// Confirm liveness now instead of waiting out the periodic window.
+    pub(crate) fn signal_probe(&self) {
+        self.inner.signal_probe();
+    }
+
     /// The session's age, frozen at close.
     #[must_use]
     pub(crate) fn age(&self) -> Duration {
@@ -3129,51 +3148,97 @@ fn close_flusher(inner: &Weak<Inner>) {
     }
 }
 
-/// Refresh NAT and tunnel liveness with a jittered `keepalive@openssh.com`,
-/// closing the session when the server misses the reply deadline.
+/// Refresh NAT and tunnel liveness with a jittered `keepalive@openssh.com`, closing the session on a missed reply; a probe signal fires one with the reference's shorter timeout.
 fn ssh_keepalive(inner: &Weak<Inner>, config: KeepAlive) {
+    let mut next = Instant::now() + config.period();
     loop {
-        std::thread::sleep(config.period());
         let Some(inner) = inner.upgrade() else {
             return;
-        };
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-        if inner.idle() < config.inactive {
-            continue;
-        }
-        let deadline = Instant::now() + config.timeout;
-        let Ok(_request) = lock_until(&inner.request_lock, deadline) else {
-            continue;
         };
         if inner.closed.load(Ordering::Acquire) || inner.api_timed_out.load(Ordering::Acquire) {
             return;
         }
-        let padding = config.padding();
-        let mut request = Vec::with_capacity(64 + padding);
-        request.push(MSG_GLOBAL_REQUEST);
-        put_str(&mut request, b"keepalive@openssh.com");
-        request.push(1);
-        let at = request.len();
-        request.resize(at + padding, 0);
-        if getrandom::fill(&mut request[at..]).is_err() {
+        let wait = next.saturating_duration_since(Instant::now());
+        let mut signalled = false;
+        let mut timed_out = false;
+        {
+            let mut probe = lock(&inner.probe);
+            // Check the flag before waiting: a signal that arrived before this loop reached the condvar must not be lost.
+            if !*probe {
+                let (guard, timeout) = inner
+                    .probe_wake
+                    .wait_timeout(probe, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                probe = guard;
+                timed_out = timeout.timed_out();
+            }
+            if *probe {
+                *probe = false;
+                signalled = true;
+            }
+        }
+        if inner.closed.load(Ordering::Acquire) {
             return;
         }
-        let (reply, wait) = mpsc::channel();
-        *lock(&inner.pending_request) = Some(reply);
-        if inner.send_until(&request, Some(deadline)).is_err() {
-            inner.close();
-            return;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        // Either reply proves the peer answered; only silence closes the session.
-        if wait.recv_timeout(remaining).is_err() {
-            let _ = lock(&inner.pending_request).take();
-            inner.close();
-            return;
+        if signalled {
+            // A probe pushes out the next periodic keepalive, as the reference timer reset does.
+            if matches!(
+                send_keepalive(&inner, config.probe_timeout, config.padding()),
+                KeepAliveSend::Failed
+            ) {
+                inner.close();
+                return;
+            }
+            next = Instant::now() + config.period();
+        } else if timed_out {
+            if inner.idle() >= config.inactive
+                && matches!(
+                    send_keepalive(&inner, config.timeout, config.padding()),
+                    KeepAliveSend::Failed
+                )
+            {
+                inner.close();
+                return;
+            }
+            next = Instant::now() + config.period();
         }
     }
+}
+
+enum KeepAliveSend {
+    Done,
+    Failed,
+}
+
+/// Send one keepalive and wait for either reply; only silence fails the session.
+fn send_keepalive(inner: &Inner, timeout: Duration, padding: usize) -> KeepAliveSend {
+    let deadline = Instant::now() + timeout;
+    let Ok(_request) = lock_until(&inner.request_lock, deadline) else {
+        return KeepAliveSend::Done;
+    };
+    if inner.closed.load(Ordering::Acquire) || inner.api_timed_out.load(Ordering::Acquire) {
+        return KeepAliveSend::Done;
+    }
+    let mut request = Vec::with_capacity(64 + padding);
+    request.push(MSG_GLOBAL_REQUEST);
+    put_str(&mut request, b"keepalive@openssh.com");
+    request.push(1);
+    let at = request.len();
+    request.resize(at + padding, 0);
+    if getrandom::fill(&mut request[at..]).is_err() {
+        return KeepAliveSend::Done;
+    }
+    let (reply, wait) = mpsc::channel();
+    *lock(&inner.pending_request) = Some(reply);
+    if inner.send_until(&request, Some(deadline)).is_err() {
+        return KeepAliveSend::Failed;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if wait.recv_timeout(remaining).is_err() {
+        let _ = lock(&inner.pending_request).take();
+        return KeepAliveSend::Failed;
+    }
+    KeepAliveSend::Done
 }
 
 impl Inner {
@@ -3340,6 +3405,18 @@ impl Inner {
         Duration::from_millis(now.saturating_sub(self.last_read.load(Ordering::Relaxed)))
     }
 
+    /// Whether a read-inactive session should confirm liveness with a keepalive probe.
+    fn probe_due(&self) -> bool {
+        self.keepalive
+            .is_some_and(|keepalive| self.idle() >= keepalive.probe_inactive)
+    }
+
+    /// Ask the keepalive thread to confirm liveness now, as a port-forward failure does.
+    fn signal_probe(&self) {
+        *lock(&self.probe) = true;
+        self.probe_wake.notify_all();
+    }
+
     /// The clock a burst update needs, or `None` when the monitor is disabled.
     fn burst_started(&self) -> Option<Instant> {
         self.burst_enabled.then(Instant::now)
@@ -3372,6 +3449,7 @@ impl Inner {
         }
         let age = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.closed_at.store(age, Ordering::Relaxed);
+        self.probe_wake.notify_all();
         if let Ok(burst) = self.burst.lock()
             && let Some(metrics) = burst.metrics()
         {
@@ -6559,6 +6637,10 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                     state.fail(&format!("psiphon ssh refused the channel: {description}"));
                 }
             }
+            // A refused port forward on a read-inactive session probes the tunnel, as the reference does.
+            if reason != CHANNEL_REJECT_SPLIT_TUNNEL && inner.probe_due() {
+                inner.signal_probe();
+            }
             Dispatch::Recycle(packet.buffer)
         }
         MSG_CHANNEL_WINDOW_ADJUST => {
@@ -7643,6 +7725,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let session = Session {
             inner: Arc::clone(&inner),
@@ -7830,6 +7915,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let state = Arc::new(ChannelState {
             local: 1,
@@ -7925,6 +8013,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let state = Arc::new(ChannelState {
             local: 1,
@@ -8002,6 +8093,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(ChannelState {
@@ -8107,6 +8201,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let state = Arc::new(ChannelState {
             local: 1,
@@ -8208,6 +8305,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         assert!(matches!(
             dispatch(
@@ -8264,6 +8364,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let state = Arc::new(ChannelState {
             local: 1,
@@ -8356,6 +8459,9 @@ mod tests {
             region: None,
             fronting_provider_id: None,
             handshake: HandshakeState::default().into(),
+            keepalive: None,
+            probe: Mutex::new(false),
+            probe_wake: Condvar::new(),
         });
         let state = Arc::new(ChannelState {
             local: 1,
@@ -8983,6 +9089,8 @@ mod tests {
             padding_max: 0,
             inactive: Duration::from_millis(0),
             timeout: Duration::from_secs(2),
+            probe_inactive: Duration::from_millis(0),
+            probe_timeout: Duration::from_secs(2),
         };
         let keepalive = std::thread::spawn(move || ssh_keepalive(&weak, config));
         for _ in 0..200 {
@@ -9013,6 +9121,45 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_signal_fires_before_the_periodic_window() {
+        let (session, inner, shutdown_peer, local) = test_session_with_peer();
+        let _keep = (&shutdown_peer, &local);
+        let weak = Arc::downgrade(&inner);
+        let config = KeepAlive {
+            period_min: Duration::from_secs(3_600),
+            period_max: Duration::from_secs(3_600),
+            padding_min: 0,
+            padding_max: 0,
+            inactive: Duration::from_secs(3_600),
+            timeout: Duration::from_secs(2),
+            probe_inactive: Duration::from_millis(0),
+            probe_timeout: Duration::from_secs(2),
+        };
+        let keepalive = std::thread::spawn(move || ssh_keepalive(&weak, config));
+        session.signal_probe();
+        for _ in 0..200 {
+            if lock(&inner.pending_request).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            lock(&inner.pending_request).is_some(),
+            "a probe fired instead of waiting out the periodic window"
+        );
+        dispatch(
+            &inner,
+            Packet {
+                buffer: vec![MSG_REQUEST_FAILURE],
+                start: 0,
+                end: 1,
+            },
+        );
+        inner.close();
+        keepalive.join().expect("keepalive thread");
+    }
+
+    #[test]
     /// Every drawn period and padding stays inside the configured bounds.
     fn the_keepalive_window_stays_inside_its_bounds() {
         let keepalive = KeepAlive {
@@ -9022,6 +9169,8 @@ mod tests {
             padding_max: 5,
             inactive: Duration::from_millis(1),
             timeout: Duration::from_millis(1),
+            probe_inactive: Duration::from_millis(1),
+            probe_timeout: Duration::from_millis(1),
         };
         for _ in 0..1_000 {
             let period = keepalive.period();

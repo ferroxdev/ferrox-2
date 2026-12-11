@@ -11,7 +11,7 @@
 //! (`FERROX_TUN_FD`). The inherited-fd path runs fully in tests; `ci.yml` runs the privileged
 //! Linux TUN open, the Linux route table and the macOS `feth` pair under `sudo`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(any(not(unix), test))]
@@ -718,6 +718,261 @@ fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Op
     }
 }
 
+/// Bounded IPv4/IPv6 fragment reassembly: a fragment carries no complete transport header, so hold its bytes until the datagram is whole instead of dropping it in `ip_head`.
+#[derive(Default)]
+struct Fragments {
+    sets: HashMap<FragmentKey, FragmentSet>,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FragmentKey {
+    source: IpAddr,
+    destination: IpAddr,
+    id: u32,
+    protocol: u8,
+}
+
+struct FragmentSet {
+    header: Option<Vec<u8>>,
+    parts: BTreeMap<usize, Vec<u8>>,
+    total: Option<usize>,
+    first_at: Instant,
+}
+
+impl FragmentSet {
+    fn new() -> Self {
+        Self {
+            header: None,
+            parts: BTreeMap::new(),
+            total: None,
+            first_at: Instant::now(),
+        }
+    }
+}
+
+/// The verdict on one packet: whole and untouching, held until its siblings arrive, or assembled.
+enum Fragmented {
+    Whole,
+    Held,
+    Assembled(Vec<u8>),
+}
+
+const FRAGMENT_SETS: usize = 64;
+const FRAGMENT_BYTES: usize = 256 * 1024;
+const FRAGMENT_TTL: Duration = Duration::from_secs(30);
+const FRAGMENT_MAX: usize = 65_535;
+
+impl Fragments {
+    fn accept(&mut self, packet: &[u8]) -> Fragmented {
+        let Some((key, offset, more, header, payload)) = fragment(packet) else {
+            return Fragmented::Whole;
+        };
+        self.reap();
+        let Some(end) = offset.checked_add(payload.len()) else {
+            return Fragmented::Held;
+        };
+        let len = payload.len();
+        let version = packet[0] >> 4;
+        if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
+            return Fragmented::Held;
+        }
+        if let Some(set) = self.sets.get(&key)
+            && set
+                .parts
+                .get(&offset)
+                .is_some_and(|existing| existing.as_slice() == payload)
+        {
+            return Fragmented::Held;
+        }
+        if self
+            .sets
+            .get(&key)
+            .is_some_and(|set| overlap(&set.parts, offset, len))
+        {
+            self.discard(key);
+            return Fragmented::Held;
+        }
+        while !self.sets.contains_key(&key)
+            && (self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES)
+        {
+            if !self.evict() {
+                break;
+            }
+        }
+        let set = self.sets.entry(key).or_insert_with(FragmentSet::new);
+        if offset == 0 {
+            set.header = Some(header);
+        }
+        if len > 0 {
+            set.parts.insert(offset, payload.to_vec());
+            self.bytes += len;
+        }
+        if !more {
+            set.total = Some(end);
+        }
+        let Some(total) = self.complete(key) else {
+            return Fragmented::Held;
+        };
+        let Some(set) = self.sets.remove(&key) else {
+            return Fragmented::Held;
+        };
+        self.bytes = self
+            .bytes
+            .saturating_sub(set.parts.values().map(Vec::len).sum());
+        let Some(header) = set.header else {
+            return Fragmented::Held;
+        };
+        let mut assembled = Vec::with_capacity(header.len() + total);
+        assembled.extend_from_slice(&header);
+        for bytes in set.parts.values() {
+            assembled.extend_from_slice(bytes);
+        }
+        normalize(&mut assembled, version, total, key.protocol);
+        Fragmented::Assembled(assembled)
+    }
+
+    /// The total payload length once every byte `0..total` is present.
+    fn complete(&self, key: FragmentKey) -> Option<usize> {
+        let set = self.sets.get(&key)?;
+        let total = set.total?;
+        if set.header.is_none() {
+            return None;
+        }
+        let mut cursor = 0;
+        for (at, bytes) in &set.parts {
+            if *at != cursor || cursor + bytes.len() > total {
+                return None;
+            }
+            cursor += bytes.len();
+        }
+        (cursor == total).then_some(total)
+    }
+
+    fn discard(&mut self, key: FragmentKey) {
+        if let Some(set) = self.sets.remove(&key) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(set.parts.values().map(Vec::len).sum());
+        }
+    }
+
+    fn evict(&mut self) -> bool {
+        let Some(key) = self
+            .sets
+            .iter()
+            .min_by_key(|(_, set)| set.first_at)
+            .map(|(key, _)| *key)
+        else {
+            return false;
+        };
+        self.discard(key);
+        true
+    }
+
+    fn reap(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<FragmentKey> = self
+            .sets
+            .iter()
+            .filter(|(_, set)| now.duration_since(set.first_at) >= FRAGMENT_TTL)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.discard(key);
+        }
+    }
+}
+
+/// Name one fragment's key, offset, more flag, rebuilt header and the payload it carries; `None` for a whole packet or an unparseable one.
+fn fragment(packet: &[u8]) -> Option<(FragmentKey, usize, bool, Vec<u8>, &[u8])> {
+    match *packet.first()? >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if ihl < 20 || ihl > total || total > packet.len() {
+                return None;
+            }
+            let more = packet[6] & 0x20 != 0;
+            let offset = (usize::from(packet[6] & 0x1f) << 8 | usize::from(packet[7])) * 8;
+            if !more && offset == 0 {
+                return None;
+            }
+            let key = FragmentKey {
+                source: IpAddr::V4(Ipv4Addr::new(
+                    packet[12], packet[13], packet[14], packet[15],
+                )),
+                destination: IpAddr::V4(Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                )),
+                id: u32::from(u16::from_be_bytes([packet[4], packet[5]])),
+                protocol: packet[9],
+            };
+            Some((
+                key,
+                offset,
+                more,
+                packet[..ihl].to_vec(),
+                &packet[ihl..total],
+            ))
+        }
+        6 => {
+            if packet.len() < 48 || packet[6] != 44 {
+                return None;
+            }
+            let length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            let end = 40usize.checked_add(length)?;
+            if length < 8 || end > packet.len() {
+                return None;
+            }
+            let field = u16::from_be_bytes([packet[42], packet[43]]);
+            let offset = usize::from(field >> 3) * 8;
+            let more = field & 1 != 0;
+            let source: [u8; 16] = packet[8..24].try_into().ok()?;
+            let destination: [u8; 16] = packet[24..40].try_into().ok()?;
+            let key = FragmentKey {
+                source: IpAddr::V6(Ipv6Addr::from(source)),
+                destination: IpAddr::V6(Ipv6Addr::from(destination)),
+                id: u32::from_be_bytes([packet[44], packet[45], packet[46], packet[47]]),
+                protocol: packet[40],
+            };
+            Some((key, offset, more, packet[..40].to_vec(), &packet[48..end]))
+        }
+        _ => None,
+    }
+}
+
+/// Two fragments of one datagram may not claim a byte twice.
+fn overlap(parts: &BTreeMap<usize, Vec<u8>>, offset: usize, len: usize) -> bool {
+    let end = offset + len;
+    parts
+        .range(..end)
+        .any(|(at, bytes)| at + bytes.len() > offset)
+}
+
+/// Turn a reassembled header back into a whole packet: clear the fragment fields and fix the length and checksum.
+fn normalize(packet: &mut [u8], version: u8, total: usize, protocol: u8) {
+    if version == 4 {
+        let header = usize::from(packet[0] & 0x0f) * 4;
+        let Some(length) = u16::try_from(header + total).ok() else {
+            return;
+        };
+        packet[2..4].copy_from_slice(&length.to_be_bytes());
+        packet[6] = 0;
+        packet[7] = 0;
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let sum = ferrox_core::foxy::connectip::ipv4_checksum(&packet[..header]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    } else {
+        let length = u16::try_from(total).unwrap_or(u16::MAX);
+        packet[4..6].copy_from_slice(&length.to_be_bytes());
+        packet[6] = protocol;
+    }
+}
+
 /// Split a GSO superpacket at `gso_size` payload bytes per segment, synthesizing each segment's header from the first: sequence numbers advance per segment and control flags (FIN/PSH/RST/URG/SYN) ride only the last, as the stack that merged them would have emitted. A non-TCP packet or one no larger than a segment stays whole (`None`).
 fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
     let seg = usize::from(gso_size);
@@ -1383,7 +1638,16 @@ impl Device {
         }
         let head = self.framing.header_len();
         if head == 0 {
-            return self.handle.read(buf);
+            loop {
+                match self.handle.read(buf) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        if stop.is_some_and(|flag| flag.load(Relaxed)) {
+                            return Ok(0);
+                        }
+                    }
+                    read => return read,
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -2788,6 +3052,8 @@ pub(crate) struct Handler {
     endpoint_independent_nat: bool,
     dns_hijack_v4: Option<Ipv4Addr>,
     dns_hijack_v6: Option<Ipv6Addr>,
+    /// Fragments the kernel hashed to this queue, held until their datagram is whole.
+    fragments: Fragments,
 }
 
 impl Handler {
@@ -2859,6 +3125,7 @@ impl Handler {
             endpoint_independent_nat: spec.endpoint_independent_nat(),
             dns_hijack_v4: spec.dns_hijack_v4(),
             dns_hijack_v6: spec.dns_hijack_v6(),
+            fragments: Fragments::default(),
         }
     }
 
@@ -2944,14 +3211,15 @@ impl Handler {
                 .read_packet_stopping(&mut buf, self.stopping.as_deref())
             {
                 Ok(n) => n,
-                Err(error)
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && self
-                            .stopping
-                            .as_ref()
-                            .is_some_and(|flag| flag.load(Relaxed)) =>
-                {
-                    return Ok(());
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    if self
+                        .stopping
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Relaxed))
+                    {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // A host descriptor stays non-blocking; without a stop flag, wait for readability instead of waking every millisecond on an idle tunnel.
@@ -2994,6 +3262,14 @@ impl Handler {
     }
 
     fn dispatch_one(&mut self, packet: &[u8]) -> io::Result<()> {
+        match self.fragments.accept(packet) {
+            Fragmented::Whole => self.dispatch_packet(packet),
+            Fragmented::Held => Ok(()),
+            Fragmented::Assembled(assembled) => self.dispatch_packet(&assembled),
+        }
+    }
+
+    fn dispatch_packet(&mut self, packet: &[u8]) -> io::Result<()> {
         let Some((ip, body)) = ip_head(packet) else {
             return Ok(());
         };
@@ -3197,8 +3473,8 @@ impl Handler {
             {
                 sent_set.remove(&target);
             }
-            if drop_leg {
-                table.remove(&key);
+            if drop_leg && let Some(leg) = table.remove(&key) {
+                leg.stop.store(true, Relaxed);
             }
         }
         Ok(())
@@ -5736,6 +6012,180 @@ mod tests {
         let base = pkt.as_ptr() as usize;
         assert_eq!(payload.as_ptr() as usize, base + IPV4_HEADER + UDP_HEADER);
         assert!(payload.as_ptr() as usize + payload.len() <= base + pkt.len());
+    }
+
+    /// One IPv4 fragment of a UDP datagram, with the fragment field and header checksum the sender would write.
+    fn ipv4_fragment(
+        id: u16,
+        source: [u8; 4],
+        destination: [u8; 4],
+        offset: usize,
+        more: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; IPV4_HEADER + payload.len()];
+        packet[0] = 0x45;
+        let length = u16::try_from(packet.len()).expect("fits");
+        packet[2..4].copy_from_slice(&length.to_be_bytes());
+        packet[4..6].copy_from_slice(&id.to_be_bytes());
+        let field = (u16::try_from(offset / 8).expect("offset") & 0x1fff) | u16::from(more) << 13;
+        packet[6..8].copy_from_slice(&field.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = PROTOCOL_UDP;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[IPV4_HEADER..].copy_from_slice(payload);
+        let sum = ferrox_core::foxy::connectip::ipv4_checksum(&packet[..IPV4_HEADER]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    /// One IPv6 fragment, with the fragment header the sender would write.
+    fn ipv6_fragment(
+        id: u32,
+        next: u8,
+        source: [u8; 16],
+        destination: [u8; 16],
+        offset: usize,
+        more: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 48 + payload.len()];
+        packet[0] = 0x60;
+        let length = u16::try_from(8 + payload.len()).expect("fits");
+        packet[4..6].copy_from_slice(&length.to_be_bytes());
+        packet[6] = 44;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source);
+        packet[24..40].copy_from_slice(&destination);
+        packet[40] = next;
+        let field = (u16::try_from(offset / 8).expect("offset") & 0x1fff) << 3 | u16::from(more);
+        packet[42..44].copy_from_slice(&field.to_be_bytes());
+        packet[44..48].copy_from_slice(&id.to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn an_ipv4_fragmented_datagram_is_reassembled() {
+        let payload = b"the datagram that was split";
+        let first = ipv4_fragment(7, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &payload[..16]);
+        let second = ipv4_fragment(7, [10, 0, 0, 2], [10, 0, 0, 1], 16, false, &payload[16..]);
+        let mut fragments = Fragments::default();
+        assert!(
+            matches!(fragments.accept(&second), Fragmented::Held),
+            "a tail alone is held"
+        );
+        let Fragmented::Assembled(assembled) = fragments.accept(&first) else {
+            panic!("the datagram is whole once its head arrives");
+        };
+        let (ip, body) = ip_head(&assembled).expect("a whole packet");
+        assert_eq!(ip.protocol, PROTOCOL_UDP);
+        assert_eq!(body, payload);
+        assert_eq!(&assembled[6..8], &[0, 0], "fragment fields are cleared");
+        assert_eq!(
+            checksum(&assembled[..IPV4_HEADER]),
+            0,
+            "the header checksum holds"
+        );
+        assert_eq!(
+            usize::from(u16::from_be_bytes([assembled[2], assembled[3]])),
+            IPV4_HEADER + payload.len()
+        );
+    }
+
+    #[test]
+    fn an_ipv4_fragment_gap_holds_the_datagram() {
+        let payload = [0xABu8; 32];
+        let first = ipv4_fragment(9, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &payload[..8]);
+        let last = ipv4_fragment(9, [10, 0, 0, 2], [10, 0, 0, 1], 24, false, &payload[24..]);
+        let middle = ipv4_fragment(9, [10, 0, 0, 2], [10, 0, 0, 1], 8, true, &payload[8..24]);
+        let mut fragments = Fragments::default();
+        assert!(matches!(fragments.accept(&first), Fragmented::Held));
+        assert!(
+            matches!(fragments.accept(&last), Fragmented::Held),
+            "a gap keeps the datagram held"
+        );
+        let Fragmented::Assembled(assembled) = fragments.accept(&middle) else {
+            panic!("the missing fragment fills the datagram");
+        };
+        let (_, body) = ip_head(&assembled).expect("a whole packet");
+        assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn a_retransmitted_fragment_is_ignored_not_discarded() {
+        let payload = [0xCDu8; 16];
+        let first = ipv4_fragment(2, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &payload[..8]);
+        let second = ipv4_fragment(2, [10, 0, 0, 2], [10, 0, 0, 1], 8, false, &payload[8..]);
+        let mut fragments = Fragments::default();
+        assert!(matches!(fragments.accept(&first), Fragmented::Held));
+        assert!(
+            matches!(fragments.accept(&first), Fragmented::Held),
+            "a duplicate is dropped without resetting the datagram"
+        );
+        let Fragmented::Assembled(assembled) = fragments.accept(&second) else {
+            panic!("the retransmission neither completed nor poisoned the set");
+        };
+        let (_, body) = ip_head(&assembled).expect("a whole packet");
+        assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn overlapping_ipv4_fragments_are_dropped() {
+        let mut fragments = Fragments::default();
+        let first = ipv4_fragment(1, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &[1u8; 16]);
+        let second = ipv4_fragment(1, [10, 0, 0, 2], [10, 0, 0, 1], 8, false, &[2u8; 16]);
+        assert!(matches!(fragments.accept(&first), Fragmented::Held));
+        assert!(matches!(fragments.accept(&second), Fragmented::Held));
+        assert!(fragments.sets.is_empty(), "an overlap discards the set");
+    }
+
+    #[test]
+    fn an_ipv6_fragmented_datagram_is_reassembled() {
+        let payload = b"a v6 datagram split into fragments";
+        let source = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let destination = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let first = ipv6_fragment(
+            3,
+            PROTOCOL_UDP,
+            source,
+            destination,
+            0,
+            true,
+            &payload[..24],
+        );
+        let second = ipv6_fragment(
+            3,
+            PROTOCOL_UDP,
+            source,
+            destination,
+            24,
+            false,
+            &payload[24..],
+        );
+        let mut fragments = Fragments::default();
+        assert!(matches!(fragments.accept(&first), Fragmented::Held));
+        let Fragmented::Assembled(assembled) = fragments.accept(&second) else {
+            panic!("the datagram is whole once its tail arrives");
+        };
+        let (ip, body) = ip_head(&assembled).expect("a whole packet");
+        assert_eq!(ip.protocol, PROTOCOL_UDP);
+        assert_eq!(body, payload);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([assembled[4], assembled[5]])),
+            payload.len(),
+            "the fragment header is gone and the payload length is the datagram's"
+        );
+    }
+
+    #[test]
+    fn a_whole_datagram_is_not_reassembled() {
+        let packet = datagram([10, 0, 0, 2], [10, 0, 0, 1], 51500, 53, b"query");
+        assert!(matches!(
+            Fragments::default().accept(&packet),
+            Fragmented::Whole
+        ));
     }
 
     #[test]

@@ -1334,7 +1334,12 @@ impl Inner {
             return None;
         }
         let at = self.next_session.fetch_add(1, Ordering::Relaxed) % sessions.len();
-        Some(Arc::clone(&sessions[at]))
+        let session = Arc::clone(&sessions[at]);
+        // Reuse of a read-inactive tunnel confirms it is still live, as the reference's dial does.
+        if session.probe_due() {
+            session.signal_probe();
+        }
+        Some(session)
     }
 
     /// Whether a failed pass left a continuation window for this scan.
@@ -5281,6 +5286,8 @@ fn keepalive(settings: Option<&Json>) -> KeepAlive {
         padding_max,
         inactive: millis("SSHKeepAlivePeriodicInactivePeriodMilliseconds", 10_000),
         timeout: millis("SSHKeepAlivePeriodicTimeoutMilliseconds", 30_000),
+        probe_inactive: millis("SSHKeepAliveProbeInactivePeriodMilliseconds", 10_000),
+        probe_timeout: millis("SSHKeepAliveProbeTimeoutMilliseconds", 5_000),
     }
 }
 
@@ -17863,9 +17870,11 @@ mod tests {
         assert_eq!(keepalive.padding_max, 256);
         assert_eq!(keepalive.inactive, Duration::from_secs(10));
         assert_eq!(keepalive.timeout, Duration::from_secs(30));
+        assert_eq!(keepalive.probe_inactive, Duration::from_secs(10));
+        assert_eq!(keepalive.probe_timeout, Duration::from_secs(5));
 
         let settings = json::parse(
-            r#"{"SSHKeepAlivePeriodMinMilliseconds":5000,"SSHKeepAlivePeriodMaxMilliseconds":6000,"SSHKeepAlivePaddingMinBytes":10,"SSHKeepAlivePaddingMaxBytes":20,"SSHKeepAlivePeriodicInactivePeriodMilliseconds":2000,"SSHKeepAlivePeriodicTimeoutMilliseconds":3000}"#,
+            r#"{"SSHKeepAlivePeriodMinMilliseconds":5000,"SSHKeepAlivePeriodMaxMilliseconds":6000,"SSHKeepAlivePaddingMinBytes":10,"SSHKeepAlivePaddingMaxBytes":20,"SSHKeepAlivePeriodicInactivePeriodMilliseconds":2000,"SSHKeepAlivePeriodicTimeoutMilliseconds":3000,"SSHKeepAliveProbeInactivePeriodMilliseconds":4000,"SSHKeepAliveProbeTimeoutMilliseconds":2500}"#,
         )
         .expect("settings");
         let keepalive = Settings::from_json(Some(&settings))
@@ -17878,6 +17887,8 @@ mod tests {
         assert_eq!(keepalive.padding_max, 20);
         assert_eq!(keepalive.inactive, Duration::from_secs(2));
         assert_eq!(keepalive.timeout, Duration::from_secs(3));
+        assert_eq!(keepalive.probe_inactive, Duration::from_secs(4));
+        assert_eq!(keepalive.probe_timeout, Duration::from_millis(2500));
     }
 
     #[test]
