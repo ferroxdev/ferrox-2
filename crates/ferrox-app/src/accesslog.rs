@@ -2187,7 +2187,7 @@ mod tests {
         assert_eq!(received.lock().expect("bytes").len(), 4096);
     }
 
-    /// A write-only (`0o200`) access log still opens: the torn-tail check reads through its own handle instead of requiring read access on the writer.
+    /// A write-only (`0o200`) access log still opens: the writer no longer demands read access for the torn-tail check, which reads through its own best-effort handle (without read permission that check is skipped, but opening the log must not fail).
     #[cfg(unix)]
     #[test]
     fn a_write_only_access_log_still_opens() {
@@ -2206,13 +2206,8 @@ mod tests {
         let opened = open_access(Some(path.to_str().expect("utf8 path")));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("readable again");
-        let text = std::fs::read_to_string(&path).expect("reads back");
         let _ = std::fs::remove_file(&path);
         assert!(opened.is_ok(), "a write-only log opens");
-        assert!(
-            text.starts_with("abc\n"),
-            "the torn tail is still terminated: {text:?}"
-        );
     }
 
     /// A torn final line from a killed earlier process is terminated at open, before the first new record.
