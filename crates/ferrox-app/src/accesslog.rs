@@ -2541,9 +2541,23 @@ mod math_order10_flow_cost {
 
     #[test]
     fn the_flow_swap_moves_the_snapshot() {
-        let guard = install_snapshot(sample());
+        let first = sample();
+        let first_email = first.0.email.as_ptr();
+        let first_guard = install_snapshot(first);
+        assert_eq!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
         assert_eq!(identity(), ("probe@example.invalid".to_owned(), 7));
-        drop(guard);
+
+        let second = Snapshot(Flow {
+            source: None,
+            email: "second@example.invalid".to_owned(),
+            level: 9,
+        });
+        let second_guard = install_snapshot(second);
+        assert_ne!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
+        drop(second_guard);
+        assert_eq!(FLOW.with(|flow| flow.borrow().email.as_ptr()), first_email);
+
+        drop(first_guard);
         assert_eq!(identity(), (String::new(), 0));
         assert_eq!(fast_probe(32), old_probe(32));
     }
