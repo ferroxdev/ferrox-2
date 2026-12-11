@@ -42,6 +42,10 @@ const MAX_ASSOCIATIONS_PER_SESSION: usize = 256;
 const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_TUIC_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
+/// Concurrent flows a lane carries before a dial opens another. A duplex transfer's two directions
+/// serialize on one connection's single pump, so spreading a concurrent burst across lanes is what
+/// lets the pumps use more than one core.
+const FLOWS_PER_LANE: usize = 2;
 const MAX_RESOLVING_PER_SESSION: usize = 32;
 const MAX_RESOLVE_PAYLOADS: usize = 4;
 const RESOLVE_QUEUE: usize = 256;
@@ -349,7 +353,8 @@ impl Drop for Lane {
 }
 
 /// How a caller picks a lane: a fresh connection, any live lane, or a live lane with bidi stream
-/// credit so concurrent TCP flows multiplex onto one connection instead of opening one apiece.
+/// credit so concurrent TCP flows share a connection's pump, opening another only once a lane
+/// already carries its share of flows.
 #[derive(Clone, Copy)]
 enum LaneWant {
     #[cfg(test)]
@@ -374,8 +379,8 @@ impl TuicOut {
         self.lease(LaneWant::Shared)
     }
 
-    /// A TCP flow takes a live lane with stream credit, so concurrent flows share one connection's
-    /// pump rather than opening a connection each.
+    /// A TCP flow takes the least-loaded live lane with stream credit, opening a connection of its
+    /// own once every lane already carries its share so a concurrent burst's pumps run on separate cores.
     fn lane_flow(&self) -> Option<LaneLease> {
         self.lease(LaneWant::Flow)
     }
@@ -427,11 +432,23 @@ impl TuicOut {
                 .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
                 .map(Arc::clone),
             LaneWant::Shared => pool.iter().find(|lane| live(lane)).map(Arc::clone),
-            LaneWant::Flow => pool
-                .iter()
-                .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
-                .min_by_key(|lane| lane.leases.load(Ordering::Acquire))
-                .map(Arc::clone),
+            LaneWant::Flow => {
+                let best = pool
+                    .iter()
+                    .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
+                    .min_by_key(|lane| lane.leases.load(Ordering::Acquire));
+                match best {
+                    // Every live lane is already carrying its share, so a new flow opens a connection of its own rather than queueing behind one pump.
+                    Some(lane)
+                        if lane.leases.load(Ordering::Acquire) >= FLOWS_PER_LANE
+                            && pool.len() < LANES_PER_KEY =>
+                    {
+                        None
+                    }
+                    Some(lane) => Some(Arc::clone(lane)),
+                    None => None,
+                }
+            }
         };
         if let Some(lane) = pick {
             lane.leases.fetch_add(1, Ordering::AcqRel);
