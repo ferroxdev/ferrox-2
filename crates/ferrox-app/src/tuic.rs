@@ -350,7 +350,9 @@ impl Drop for Lane {
 
 /// How a caller picks a lane: a fresh connection, any live lane, or a live lane with bidi stream
 /// credit so concurrent TCP flows multiplex onto one connection instead of opening one apiece.
+#[derive(Clone, Copy)]
 enum LaneWant {
+    #[cfg(test)]
     Fresh,
     Shared,
     Flow,
@@ -361,6 +363,7 @@ impl TuicOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
+    #[cfg(test)]
     fn lane(&self) -> Option<LaneLease> {
         self.lease(LaneWant::Fresh)
     }
@@ -418,6 +421,7 @@ impl TuicOut {
             })
         };
         let pick = match want {
+            #[cfg(test)]
             LaneWant::Fresh => pool
                 .iter()
                 .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
