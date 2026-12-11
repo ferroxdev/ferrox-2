@@ -5951,13 +5951,6 @@ impl QuicStream {
         self
     }
 
-    /// A client lane waits for the connection lock its driver holds for one batch instead of
-    /// treating the contention as a full window and sleeping a relay poll.
-    pub(crate) fn with_blocking_send(mut self) -> Self {
-        self.blocking_send = true;
-        self
-    }
-
     /// A lone client lane has no other lane to yield to, so it waits the send quantum; a pooled
     /// lane keeps the relay's turn, where the other lanes and workers are already contending.
     pub(crate) fn with_lone_lane(mut self, lone: bool) -> Self {
