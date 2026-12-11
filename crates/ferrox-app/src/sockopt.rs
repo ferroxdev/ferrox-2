@@ -1367,6 +1367,44 @@ pub(crate) fn bind_datagram_at(
     Ok(UdpSocket::from(socket))
 }
 
+/// Bind a datagram socket that shares `address` with its sibling workers, so the kernel spreads
+/// each peer's flow across them. Only Unix has `SO_REUSEPORT`; elsewhere the caller binds once.
+#[cfg(unix)]
+pub(crate) fn bind_datagram_sharing(
+    options: Option<&SocketOptions>,
+    address: &str,
+) -> io::Result<UdpSocket> {
+    let mut refused = None;
+    for addr in resolve_bind_addrs(address)? {
+        match bind_datagram_at_sharing(options, addr) {
+            Ok(sock) => return Ok(sock),
+            Err(error) => refused = Some(error),
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{address} resolves to nothing"),
+        )
+    }))
+}
+
+/// The sharing bind once the family is known: `SO_REUSEPORT` before the bind, so a sibling can
+/// take the same port and the kernel load-balances the flows by their four-tuple.
+#[cfg(unix)]
+fn bind_datagram_at_sharing(
+    options: Option<&SocketOptions>,
+    addr: SocketAddr,
+) -> io::Result<UdpSocket> {
+    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(options) = options {
+        options.apply_to_datagram(&socket, addr)?;
+    }
+    platform::set_int(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    socket.bind(&SockAddr::from(addr))?;
+    Ok(UdpSocket::from(socket))
+}
+
 /// A bound datagram listener named by text, with `v6only` set before the bind.
 pub(crate) fn bind_datagram_inbound_address(
     options: Option<&SocketOptions>,

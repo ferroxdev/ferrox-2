@@ -42,6 +42,9 @@ const MAX_ASSOCIATIONS_PER_SESSION: usize = 256;
 const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_TUIC_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
+/// QUIC reactor workers an inbound spreads its peers across, so a flow's four-tuple keeps it on
+/// one while a concurrent burst lands on several cores.
+const MAX_TUIC_SERVER_WORKERS: usize = 32;
 
 /// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
 /// connection's single pump, so a burst spreads across lanes to use more than one core; a
@@ -1697,20 +1700,19 @@ pub(crate) fn serve_inbound(
         eprintln!("unreadable tuic identity in {path}: serves nothing");
         return false;
     };
-    let Ok(socket) = quic::bind_datagram(address) else {
+    #[cfg(unix)]
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MAX_TUIC_SERVER_WORKERS);
+    #[cfg(not(unix))]
+    let workers = 1;
+    let Ok(socks) = quic::bind_datagram_workers(address, workers) else {
         eprintln!("tuic inbound in {path} cannot bind {address}: serves nothing");
         return false;
     };
-    let Ok(local) = socket.local_addr() else {
+    let Ok(local) = socks[0].local_addr() else {
         return false;
     };
-    let Some(mut template) = quic::tls_config(&identity) else {
-        eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
-        return false;
-    };
-    if !quic::tune_without_early_data(&mut template, wire::ALPN) {
-        return false;
-    }
     let setting = |name: &str| {
         inbound
             .get("settings")
@@ -1722,46 +1724,73 @@ pub(crate) fn serve_inbound(
     let heartbeat = setting("heartbeat").unwrap_or(HEARTBEAT);
     let auth_timeout = setting("auth_timeout").unwrap_or(AUTH_TIMEOUT);
     let udp_timeout = setting("udp_timeout").unwrap_or(UDP_IDLE);
-    if let Some(name) = inbound
+    let cc = inbound
         .get("settings")
         .and_then(|node| {
             node.get("congestion_control")
                 .or_else(|| node.get("congestionControl"))
         })
         .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    if let Some(name) = cc
+        && !matches!(name, "cubic" | "new_reno" | "reno" | "bbr")
     {
-        if !matches!(name, "cubic" | "new_reno" | "reno" | "bbr") {
-            eprintln!("tuic congestion_control `{name}` is not carried");
-            return false;
-        }
-        if template.set_cc_algorithm_name(quiche_cc(name)).is_err() {
-            eprintln!("tuic congestion_control `{name}` is not carried");
-            return false;
-        }
+        eprintln!("tuic congestion_control `{name}` is not carried");
+        return false;
     }
-    template.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
-    if inbound.get("settings").is_some_and(|node| {
+    let zero_rtt = inbound.get("settings").is_some_and(|node| {
         bool_field(node, "zero_rtt_handshake") || bool_field(node, "zeroRttHandshake")
-    }) {
-        template.enable_early_data();
+    });
+    let build = || -> Option<quiche::Config> {
+        let mut template = quic::tls_config(&identity)?;
+        if !quic::tune_without_early_data(&mut template, wire::ALPN) {
+            return None;
+        }
+        if let Some(name) = cc {
+            template.set_cc_algorithm_name(quiche_cc(name)).ok()?;
+        }
+        template.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
+        if zero_rtt {
+            template.enable_early_data();
+        }
+        Some(template)
+    };
+    if build().is_none() {
+        eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
+        return false;
     }
     let signal = stop.as_ref().map(|stop| stop.shared());
     let meter = proxy::inbound_meter(inbound);
+    let mut handles = Vec::with_capacity(socks.len());
+    for sock in socks {
+        let Some(template) = build() else {
+            return false;
+        };
+        let users = users.clone();
+        let signal = signal.clone();
+        let meter = meter.clone();
+        let plan = plan.clone();
+        let sock = Arc::new(Datagram::plain(sock));
+        handles.push(thread::spawn(move || {
+            run(
+                sock,
+                local,
+                users,
+                template,
+                freedom,
+                heartbeat,
+                auth_timeout,
+                udp_timeout,
+                meter,
+                signal,
+                plan,
+            );
+        }));
+    }
     thread::spawn(move || {
-        run(
-            Arc::new(Datagram::plain(socket)),
-            local,
-            users,
-            template,
-            freedom,
-            heartbeat,
-            auth_timeout,
-            udp_timeout,
-            meter,
-            signal,
-            plan,
-        );
+        for handle in handles {
+            let _ = handle.join();
+        }
         if let Some(stop) = stop {
             stop.mark_closed();
         }
