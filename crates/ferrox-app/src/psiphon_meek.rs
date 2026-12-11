@@ -1516,9 +1516,18 @@ impl MeekHttp {
 
     /// Send one request body and return the response body.
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        // One-shot callers (tactics fetches) buffer the reply: bound it at the padded wire cap the streaming path already accepts, not the 1 MiB general cap a legitimate reply can exceed.
+        self.round_trip_bounded(body, 8 * 1024 * 1024)
+    }
+
+    /// Send one request body and return the response body, refusing a reply past `max_body` payload bytes (broker packets are single records, so their transport binds far below the one-shot cap instead of buffering up to it).
+    pub(crate) fn round_trip_bounded(
+        &mut self,
+        body: &[u8],
+        max_body: usize,
+    ) -> Result<Vec<u8>, String> {
         let mut reply = Vec::new();
-        // One-shot callers (tactics fetches, broker packets) buffer the reply: bound it at the padded wire cap the streaming path already accepts, not the 1 MiB general cap a legitimate reply can exceed.
-        self.round_trip_into(body, &mut reply, 8 * 1024 * 1024)?;
+        self.round_trip_into(body, &mut reply, max_body)?;
         Ok(reply)
     }
 
@@ -2760,6 +2769,37 @@ mod tests {
         let reply = http.round_trip(b"hi").expect("the buffered reply lands");
         assert_eq!(reply.len(), body_len);
         assert!(reply.iter().all(|byte| *byte == b'y'));
+        server.join().expect("server");
+    }
+
+    /// A bounded buffered reply refuses past its cap instead of buffering to the one-shot bound (the broker transport's packet-sized limit).
+    #[test]
+    fn a_bounded_buffered_reply_refuses_past_its_cap() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n")
+                .expect("head");
+            let _ = stream.write_all(&vec![b'z'; 2048]);
+            stream.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        assert!(
+            http.round_trip_bounded(b"hi", 1024).is_err(),
+            "a 2048-byte reply past the 1024 cap is refused, not buffered"
+        );
         server.join().expect("server");
     }
 

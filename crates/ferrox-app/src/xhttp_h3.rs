@@ -1600,7 +1600,7 @@ impl H3Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn connect_windowed_by(
         peer: SocketAddr,
         server_name: &str,
@@ -1682,6 +1682,13 @@ impl H3Client {
             if !ferrox_core::tls::verify_cert_pinned(&chain, &tls.cert_pins, server_name) {
                 return None;
             }
+        }
+        if !tls.verify_names.is_empty()
+            && !conn
+                .peer_cert()
+                .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &tls.verify_names))
+        {
+            return None;
         }
         quic::send_h3_opening(&mut conn, &sock);
         let conn = Arc::new(Mutex::new(conn));

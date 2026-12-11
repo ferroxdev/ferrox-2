@@ -2375,6 +2375,104 @@ mod tests {
         );
     }
 
+    /// SIGKILL mid-flood loses only the bounded tail (channel queue + in-flight line + the record being formatted), never a spliced or reordered prefix. The child half of this test re-executes the same test binary under env vars, records numbered lines as fast as the sink accepts them, and counts returns in a second file; the parent kills it and compares.
+    #[cfg(unix)]
+    #[test]
+    fn a_sigkill_loses_only_the_queued_tail() {
+        use std::io::Write as _;
+        let log_env = std::env::var_os("FERROX_A50_SIGKILL_LOG");
+        let count_env = std::env::var_os("FERROX_A50_SIGKILL_COUNT");
+        if let (Some(log), Some(count)) = (log_env, count_env) {
+            let log_buf = std::path::PathBuf::from(log);
+            install(&access_root(&log_buf)).expect("child installs");
+            let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+            let mut counts = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(count)
+                .expect("count file");
+            let mut n: u64 = 0;
+            loop {
+                record(
+                    Some(source),
+                    true,
+                    &format!("198.51.100.7:{}", 40_000 + n),
+                    None,
+                    "",
+                    "",
+                );
+                n += 1;
+                let _ = writeln!(counts, "{n}");
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-access-sigkill-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("creates the log directory");
+        let log = dir.join("access.log");
+        let count_path = dir.join("count.txt");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "accesslog::tests::a_sigkill_loses_only_the_queued_tail",
+                "--nocapture",
+            ])
+            .env("FERROX_A50_SIGKILL_LOG", &log)
+            .env("FERROX_A50_SIGKILL_COUNT", &count_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("child spawns");
+        // Wait until the child is actually recording, then let the flood run briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = std::fs::read_to_string(&count_path)
+                .is_ok_and(|text| text.lines().next().is_some_and(|line| !line.is_empty()));
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never recorded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        child.kill().expect("sigkill");
+        let _ = child.wait();
+        let text = std::fs::read_to_string(&log).expect("reads back");
+        let reported: u64 = std::fs::read_to_string(&count_path)
+            .expect("count reads back")
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .next_back()
+            .expect("a count landed");
+        let mut complete: Vec<&str> = text.split('\n').collect();
+        // The final segment is either the torn tail (no trailing newline) or the empty remainder after it; neither is a complete line.
+        complete.pop();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!complete.is_empty(), "some lines landed whole");
+        for (index, line) in complete.iter().enumerate() {
+            let port = line
+                .split_whitespace()
+                .nth(3)
+                .and_then(|dest| dest.rsplit(':').next())
+                .and_then(|port| port.parse::<u64>().ok());
+            assert_eq!(
+                port,
+                Some(40_000 + index as u64),
+                "the landed prefix is sequential with no splice at line {index}: {line:?}"
+            );
+        }
+        let lost = reported.saturating_sub(complete.len() as u64);
+        assert!(
+            lost <= 12,
+            "SIGKILL lost {lost} records past the landed prefix (queue + in-flight bound)"
+        );
+    }
+
     /// A torn final line from a killed earlier process is terminated at open, before the first new record.
     #[test]
     fn a_torn_tail_from_a_dead_process_is_terminated_at_open() {

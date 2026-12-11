@@ -514,13 +514,10 @@ fn rate_limit(node: &Json) -> Option<ferrox_core::tls::RateLimit> {
 }
 
 fn as_uint(node: &Json) -> Option<u64> {
-    if let Json::Num(n) = node
-        && *n >= 0.0
-        && n.fract() == 0.0
-    {
-        return u64::try_from(*n as i64).ok();
-    }
-    None
+    // Exact i64 range only: a saturated float cast would silently inflate rate limits to i64::MAX.
+    node.as_i64()
+        .filter(|value| *value >= 0)
+        .map(|value| value as u64)
 }
 
 /// Xray fills the eight bytes from the front and zero-pads the tail, so `a8` is `a8 00 ...`, never `00 ... a8`. An empty string is the all-zero short id.
@@ -702,10 +699,10 @@ pub(crate) fn reality_mldsa(node: &Json, server: bool) -> Result<bool, String> {
 }
 
 fn as_whole(node: &Json) -> Option<u64> {
-    match node {
-        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
-        _ => None,
-    }
+    // Exact i64 range only: `1e30 as u64` saturates to u64::MAX, which would turn a REALITY time-skew bound into forever.
+    node.as_i64()
+        .filter(|value| *value >= 0)
+        .map(|value| value as u64)
 }
 
 pub(crate) fn inbound_tls_identity(
@@ -1134,8 +1131,7 @@ pub(crate) fn hysteria_tls_roots(
         .and_then(|settings| settings.get("tlsSettings"));
     if tls
         .and_then(|tls| tls.get("pinnedPeerCertSha256"))
-        .and_then(Json::as_str)
-        .is_some_and(|pin| !pin.trim().is_empty())
+        .is_some_and(|pin| !matches!(pin, Json::Str(text) if text.trim().is_empty()))
     {
         return Err(
             "tlsSettings pinnedPeerCertSha256 is not carried by a hysteria outbound".to_owned(),
@@ -1458,6 +1454,7 @@ fn hex_slice(text: &str, out: &mut [u8]) -> Result<(), u8> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn outbound_tls(
     outbound: &Json,
     address: &str,
@@ -1490,13 +1487,17 @@ pub(crate) fn outbound_tls(
         server_name = ferrox_core::evasion::mixed_case_name(&server_name);
     }
     let alpn = tls_alpn(tls);
-    // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin.
-    let cert_pins = tls
-        .and_then(|s| s.get("pinnedPeerCertSha256"))
-        .and_then(Json::as_str)
-        .map(cert_pinned_peer_cert_sha256)
-        .transpose()?
-        .unwrap_or_default();
+    // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin, and a non-string pin field refuses instead of widening trust to the system roots.
+    let cert_pins = match tls.and_then(|s| s.get("pinnedPeerCertSha256")) {
+        Some(Json::Str(text)) => cert_pinned_peer_cert_sha256(text)?,
+        Some(_) => {
+            return Err(
+                "tlsSettings pinnedPeerCertSha256 is not a string; the outbound is refused"
+                    .to_owned(),
+            );
+        }
+        None => Vec::new(),
+    };
     let system_only = !matches!(
         tls.and_then(|s| s.get("disableSystemRoot")),
         Some(Json::Bool(true))
@@ -1779,6 +1780,13 @@ pub(crate) fn stream_reality(
     if server_name.is_empty() {
         return None;
     }
+    // A present-but-malformed ML-DSA-65 verify key refuses the REALITY config instead of silently dropping the leaf binding (other carriers guard via `reality_mldsa`; this constructor is where xdrive's transport reality is built).
+    let mldsa65_verify = match reality.get("mldsa65Verify") {
+        None => None,
+        Some(Json::Str(text)) if text.is_empty() => None,
+        Some(Json::Str(text)) => Some(key_n::<1952>(text)?),
+        Some(_) => return None,
+    };
     Some(Arc::new(ferrox_core::tls::RealityClientConfig {
         server_name,
         public_key: reality
@@ -1797,11 +1805,7 @@ pub(crate) fn stream_reality(
             .unwrap_or("chrome")
             .to_owned(),
         key_log: tls_master_key_log(Some(reality)),
-        mldsa65_verify: reality
-            .get("mldsa65Verify")
-            .and_then(Json::as_str)
-            .filter(|key| !key.is_empty())
-            .and_then(key_n::<1952>),
+        mldsa65_verify,
     }))
 }
 
@@ -3347,7 +3351,11 @@ fn single_range(conf: Option<&Json>, key: &str) -> Option<ferrox_core::finalmask
 pub(crate) fn int32_range(value: &Json) -> Option<ferrox_core::finalmask::Range> {
     use ferrox_core::finalmask::Range;
     match value {
-        Json::Num(n) if n.fract() == 0.0 => Some(Range::ordered(*n as i64, *n as i64)),
+        // Exact range only: a saturating float cast would turn an astronomically large delay into i64::MAX ms of sleep.
+        Json::Num(n) if n.fract() == 0.0 && value.as_i64().is_some() => {
+            let value = value.as_i64()?;
+            Some(Range::ordered(value, value))
+        }
         Json::Str(text) => range_text(text),
         _ => None,
     }

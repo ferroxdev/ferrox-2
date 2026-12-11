@@ -201,13 +201,20 @@ pub fn start(
     let recent = Arc::new(Mutex::new(Vec::<String>::new()));
     let tun_ready_flag = Arc::new(AtomicBool::new(false));
     let tun_failed_flag = Arc::new(AtomicBool::new(false));
-    spawn_pumps(
+    // A pump that never starts can never latch the TUN-ready line: fail promptly naming the cause instead of burning the whole ready timeout on a dead pipe.
+    if let Err(error) = spawn_pumps(
         &mut child,
         events,
         &recent,
         &tun_ready_flag,
         &tun_failed_flag,
-    );
+    ) {
+        terminate(&mut child);
+        kill_group(&mut child);
+        let _ = child.wait();
+        cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+        return Err(format!("cannot start engine log pumps: {error}"));
+    }
     let needs_tun_line = settings.tun && matches!(kind, EngineKind::Ferrox);
 
     let ready_timeout = if settings.tun {
@@ -483,7 +490,7 @@ fn spawn_pumps(
     recent: &Arc<Mutex<Vec<String>>>,
     ready: &Arc<AtomicBool>,
     failed: &Arc<AtomicBool>,
-) {
+) -> std::io::Result<()> {
     if let Some(stdout) = child.stdout.take() {
         pump(
             stdout,
@@ -492,7 +499,7 @@ fn spawn_pumps(
             false,
             Some(Arc::clone(ready)),
             Some(Arc::clone(failed)),
-        );
+        )?;
     }
     if let Some(stderr) = child.stderr.take() {
         pump(
@@ -502,8 +509,9 @@ fn spawn_pumps(
             true,
             None,
             Some(Arc::clone(failed)),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
@@ -533,7 +541,7 @@ fn pump<R: std::io::Read + Send + 'static>(
     stderr: bool,
     ready: Option<Arc<AtomicBool>>,
     failed: Option<Arc<AtomicBool>>,
-) {
+) -> std::io::Result<()> {
     thread::Builder::new()
         .name("ferrox-engine-log".to_owned())
         .spawn(move || {
@@ -572,7 +580,7 @@ fn pump<R: std::io::Read + Send + 'static>(
                 }
             }
         })
-        .ok();
+        .map(|_| ())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -839,6 +847,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A grandchild inheriting stdout must not hang the bounded-output caller past its deadline: readers detach on timeout instead of joining forever.
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_returns_promptly_when_a_grandchild_holds_stdout() {
+        use super::output_bounded;
+        use std::time::Duration;
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 30 & echo done"]);
+        let started = std::time::Instant::now();
+        let out = output_bounded(&mut command, Duration::from_millis(300), 1024)
+            .expect("the bounded call returns");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "returned promptly instead of hanging on the grandchild-held pipe: {:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success(), "the exited shell succeeded");
     }
 
     /// A benign pre-up warning (`tun inbound: … unavailable …, using the userspace stack`) must not latch failure past the ready line that follows it.

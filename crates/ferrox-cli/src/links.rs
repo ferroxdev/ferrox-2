@@ -56,6 +56,38 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     (bits < 6).then_some(out)
 }
 
+/// Split a link's hostport the way Go's `SplitHostPort` does: brackets name an IPv6 host (`[::1]:443`, `[::1]`), one colon splits host/port, and anything else (no colon, or several in a bare IPv6 literal) is the host at the default port. An explicit port must be 1..=65535.
+fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), String> {
+    let parse_port = |text: &str| -> Result<u16, String> {
+        let port: u16 = text
+            .parse()
+            .map_err(|_| format!("`{text}` is not a port; nothing was started."))?;
+        if port == 0 {
+            return Err(format!("`{text}` is not a port; nothing was started."));
+        }
+        Ok(port)
+    };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((inside, "")) => Ok((inside.to_owned(), default_port)),
+            Some((inside, after)) => match after.strip_prefix(':') {
+                Some(text) => Ok((inside.to_owned(), parse_port(text)?)),
+                None => Err(format!(
+                    "`{hostport}` is not a host:port; nothing was started."
+                )),
+            },
+            None => Err(format!(
+                "`{hostport}` is not a host:port; nothing was started."
+            )),
+        };
+    }
+    if hostport.matches(':').count() == 1 {
+        let (host, text) = hostport.split_once(':').expect("one colon counted");
+        return Ok((host.to_owned(), parse_port(text)?));
+    }
+    Ok((hostport.to_owned(), default_port))
+}
+
 fn split(link: &str) -> Result<Share, String> {
     let (scheme, rest) = link
         .split_once("://")
@@ -63,42 +95,30 @@ fn split(link: &str) -> Result<Share, String> {
     let before_hash = rest.split_once('#').map_or(rest, |(body, _)| body);
     let (before_query, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
     let (userinfo, hostport) = before_query.rsplit_once('@').unwrap_or(("", before_query));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((host, text)) => (
-            host,
-            text.parse::<u16>()
-                .map_err(|_| format!("`{text}` is not a port; nothing was started."))?,
-        ),
-        None => (
-            hostport,
-            match scheme.to_ascii_lowercase().as_str() {
-                "snell" | "ss2022" | "shadowsocks" if !userinfo.is_empty() => 8388,
-                "ss" if !userinfo.is_empty() => 8388,
-                "ss" | "ss2022" | "shadowsocks" => 0,
-                "wg" | "wireguard" => 51820,
-                "socks" | "socks5" | "socks5h" => 1080,
-                "http" => 80,
-                "ssh" => 22,
-                _ => 443,
-            },
-        ),
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "snell" | "ss2022" | "shadowsocks" if !userinfo.is_empty() => 8388,
+        "ss" if !userinfo.is_empty() => 8388,
+        "ss" | "ss2022" | "shadowsocks" => 0,
+        "wg" | "wireguard" => 51820,
+        "socks" | "socks5" | "socks5h" => 1080,
+        "http" => 80,
+        "ssh" => 22,
+        _ => 443,
     };
+    // Bracket-aware host/port split: `[v6]:port`, `[v6]`, one `host:port`, or a bare host (including an unbracketed IPv6 literal, which keeps the scheme's default port instead of losing its last segment to a port parse).
+    let (host, port) = split_host_port(hostport, default_port)?;
     // A legacy `ss://` link carries the whole method:password@host:port body in base64 with no `@`.
-    let (userinfo, host) = if userinfo.is_empty()
+    let legacy = userinfo.is_empty()
         && matches!(
             scheme.to_ascii_lowercase().as_str(),
             "ss" | "shadowsocks" | "ss2022"
         )
-        && port == 0
-    {
-        (hostport, "")
+        && port == 0;
+    let (userinfo, host) = if legacy {
+        (hostport.to_owned(), String::new())
     } else {
-        (userinfo, host)
+        (userinfo.to_owned(), host)
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -111,8 +131,8 @@ fn split(link: &str) -> Result<Share, String> {
         );
     }
     Ok(Share {
-        userinfo: percent_decode(userinfo),
-        host: host.to_owned(),
+        userinfo: percent_decode(&userinfo),
+        host,
         port,
         params,
     })
@@ -374,7 +394,8 @@ fn vmess(link: &str) -> Result<Value, String> {
                 .or_else(|| port.as_str().and_then(|s| s.parse().ok()))
         })
         .and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(0);
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "a vmess link port is not a port; nothing was started.".to_owned())?;
     let net = text("net");
     let mut stream = json!({
         "network": if net.is_empty() { "tcp" } else { net },
@@ -473,12 +494,8 @@ fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default();
         let (credentials, hostport) = decoded.rsplit_once('@').unwrap_or(("", ""));
-        let (host, port) = hostport.rsplit_once(':').unwrap_or(("", "0"));
-        (
-            credentials.to_owned(),
-            host.to_owned(),
-            port.parse::<u16>().unwrap_or(0),
-        )
+        let (host, port) = split_host_port(hostport, 8388)?;
+        (credentials.to_owned(), host, port)
     } else {
         let decoded = decode_base64(share.userinfo.trim())
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -534,6 +551,9 @@ fn hysteria_outbound(share: &Share, version: u8) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allowinsecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
     if let Some(obfs) = get(share, "obfs") {
         tls["obfs"] = Value::String(obfs.to_owned());
     }
@@ -575,6 +595,9 @@ fn tuic_outbound(share: &Share) -> Value {
     if truthy(get(share, "allow_insecure").or_else(|| get(share, "insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
     json!({
         "protocol": "tuic",
         "settings": settings,
@@ -589,6 +612,9 @@ fn anytls_outbound(share: &Share) -> Value {
     let mut tls = json!({"serverName": sni});
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
     }
     let mut settings = json!({
         "servers": [{
@@ -727,6 +753,9 @@ fn naive_outbound(share: &Share) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
     json!({
         "protocol": "naive",
         "settings": {
@@ -772,18 +801,34 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
     }
     if let Some(reserved) = get(share, "reserved") {
-        settings["peers"][0]["reserved"] = json!(
-            reserved
-                .split(',')
-                .filter_map(|part| part.trim().parse::<u64>().ok())
-                .collect::<Vec<_>>()
-        );
+        // Every part must be a byte: dropping invalid parts would shift the remaining bytes' positions in the WireGuard reserved field.
+        let mut bytes = Vec::new();
+        for part in reserved.split(',') {
+            let byte: u64 = part.trim().parse().map_err(|_| {
+                "a wg link reserved entry is not a byte; nothing was started.".to_owned()
+            })?;
+            if byte > 255 {
+                return Err(
+                    "a wg link reserved entry is not a byte; nothing was started.".to_owned(),
+                );
+            }
+            bytes.push(byte);
+        }
+        settings["peers"][0]["reserved"] = json!(bytes);
     }
     if let Some(allowed) = get(share, "allowedips") {
         settings["peers"][0]["allowedIPs"] =
             json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
     }
-    if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
+    if let Some(mtu_text) = get(share, "mtu") {
+        let mtu: u16 = mtu_text.parse().map_err(|_| {
+            "a wg link mtu is not a port-sized number; nothing was started.".to_owned()
+        })?;
+        if mtu == 0 {
+            return Err(
+                "a wg link mtu is not a port-sized number; nothing was started.".to_owned(),
+            );
+        }
         settings["mtu"] = json!(mtu);
     }
     if let Some(keepalive) = get(share, "persistentkeepalive")

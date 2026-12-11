@@ -1851,14 +1851,22 @@ impl Inner {
             .clone()
             .unwrap_or_default();
         let started = Arc::clone(&self.upgrade_started);
-        thread::spawn(move || match download_upgrade(&job, &version) {
-            Ok(false) => started.store(false, Ordering::Release),
-            Ok(true) => {}
-            Err(why) => {
-                eprintln!("psiphon: upgrade: {why}");
-                started.store(false, Ordering::Release);
-            }
-        });
+        // A refused spawn must not abort the process (panic=abort in release) nor wedge the latch: hand it back so a later session retries the upgrade.
+        let started_on_error = Arc::clone(&started);
+        if crate::psiphon::dial_thread("psiphon-upgrade")
+            .spawn(move || match download_upgrade(&job, &version) {
+                Ok(false) => started.store(false, Ordering::Release),
+                Ok(true) => {}
+                Err(why) => {
+                    eprintln!("psiphon: upgrade: {why}");
+                    started.store(false, Ordering::Release);
+                }
+            })
+            .is_err()
+        {
+            eprintln!("psiphon: upgrade thread spawn refused");
+            started_on_error.store(false, Ordering::Release);
+        }
     }
 
     /// Start the dynamic server list fetch off an established tunnel, at most one in flight.
@@ -2791,8 +2799,16 @@ fn packet_tunnel_downstream(
 
 #[allow(clippy::needless_pass_by_value)]
 fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { break };
+    // A transient accept failure (fd exhaustion under a connection flood) must not retire the listener for the lane's life: retry in slices until shutdown, as the TUN and front accept loops do.
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            let Some(inner) = inner.upgrade() else { break };
+            if inner.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        };
         let Some(inner) = inner.upgrade() else { break };
         if inner.stopping.load(Ordering::Acquire) {
             break;

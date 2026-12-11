@@ -2283,6 +2283,11 @@ fn attempt(
         &mut config,
     )
     .map_err(|error| format!("masque: cannot open a connection: {error}"))?;
+    if let Some(list) = tls.ech_config_list.as_deref() {
+        conn.as_mut()
+            .set_ech_config_list(list)
+            .map_err(|error| format!("masque: ECH config rejected: {error}"))?;
+    }
     quic::drive_handshake_by(&mut conn, sock, local, ESTABLISH_TIMEOUT)
         .ok_or("the QUIC handshake did not finish")?;
     verify_edge(spec, &conn)?;
@@ -2410,18 +2415,27 @@ fn verify_edge(spec: &ClientSpec, conn: &QuicheConnection) -> Result<(), String>
             Err("masque warp: the edge public key does not match".to_owned())
         };
     }
-    if tls.cert_pins.is_empty() {
+    if tls.cert_pins.is_empty() && tls.verify_names.is_empty() {
         return Ok(());
     }
     let chain: Vec<Vec<u8>> = match conn.peer_cert_chain() {
         Some(chain) => chain.iter().map(|cert| cert.to_vec()).collect(),
         None => conn.peer_cert().map_or_default(|cert| vec![cert.to_vec()]),
     };
-    if ferrox_core::tls::verify_cert_pinned(&chain, &tls.cert_pins, &tls.server_name) {
-        Ok(())
-    } else {
-        Err("masque: the edge certificate does not match the pins".to_owned())
+    if !tls.cert_pins.is_empty()
+        && !ferrox_core::tls::verify_cert_pinned(&chain, &tls.cert_pins, &tls.server_name)
+    {
+        return Err("masque: the edge certificate does not match the pins".to_owned());
     }
+    if !tls.verify_names.is_empty() {
+        let leaf = chain.first().map_or(&[][..], Vec::as_slice);
+        if !ferrox_core::tls::cert_matches_names(leaf, &tls.verify_names) {
+            return Err(
+                "masque: the edge certificate does not match the configured names".to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn open_h3(conn: &mut QuicheConnection, spec: &ClientSpec) -> Result<(), String> {
