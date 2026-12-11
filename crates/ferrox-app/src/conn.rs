@@ -1964,6 +1964,19 @@ impl Connection {
         }
     }
 
+    /// The fused codec this connection carries, so a lane can decode its records without a thread
+    /// blocked on the socket for each direction.
+    pub(crate) fn codec(&self) -> Option<&std::sync::Arc<crate::shadowtls::CodecStream>> {
+        match self {
+            Connection::Codec { codec, .. } => Some(codec),
+            Connection::Metered(metered) => metered.inner.codec(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => inner.codec(),
+            Connection::Tcp(_) | Connection::Masked(_) => None,
+            #[cfg(any(unix, windows))]
+            Connection::Unix(_) => None,
+        }
+    }
+
     /// Relay a fused v3 codec's decoded records straight into `to`, returning the payload bytes
     /// moved, so the read leg skips the relay's byte copy; v1 and v2 keep the copy. A meter is
     /// charged the same payload it would have counted through `read`.
