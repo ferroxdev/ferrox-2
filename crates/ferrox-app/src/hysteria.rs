@@ -801,15 +801,9 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
     // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
     if !dial.verify_names.is_empty()
-        && !conn.peer_cert().is_some_and(|cert| {
-            ferrox_core::tls::cert_matches_names(
-                {
-                    let leaf: &[u8] = &cert;
-                    leaf
-                },
-                &dial.verify_names,
-            )
-        })
+        && !conn
+            .peer_cert()
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(&*cert, &dial.verify_names))
     {
         return None;
     }
