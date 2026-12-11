@@ -765,7 +765,14 @@ const FRAGMENT_MAX: usize = 65_535;
 
 impl Fragments {
     fn accept(&mut self, packet: &[u8]) -> Fragmented {
-        let Some((key, offset, more, header, payload)) = fragment(packet) else {
+        let Some(Fragment {
+            key,
+            offset,
+            more,
+            header,
+            payload,
+        }) = fragment(packet)
+        else {
             return Fragmented::Whole;
         };
         self.reap();
@@ -836,9 +843,7 @@ impl Fragments {
     fn complete(&self, key: FragmentKey) -> Option<usize> {
         let set = self.sets.get(&key)?;
         let total = set.total?;
-        if set.header.is_none() {
-            return None;
-        }
+        set.header.as_ref()?;
         let mut cursor = 0;
         for (at, bytes) in &set.parts {
             if *at != cursor || cursor + bytes.len() > total {
@@ -884,8 +889,17 @@ impl Fragments {
     }
 }
 
-/// Name one fragment's key, offset, more flag, rebuilt header and the payload it carries; `None` for a whole packet or an unparseable one.
-fn fragment(packet: &[u8]) -> Option<(FragmentKey, usize, bool, Vec<u8>, &[u8])> {
+/// One parsed fragment: its key, the payload offset and more flag, the rebuilt header, and the bytes it carries.
+struct Fragment<'a> {
+    key: FragmentKey,
+    offset: usize,
+    more: bool,
+    header: Vec<u8>,
+    payload: &'a [u8],
+}
+
+/// Name one fragment; `None` for a whole packet or an unparseable one.
+fn fragment(packet: &[u8]) -> Option<Fragment<'_>> {
     match *packet.first()? >> 4 {
         4 => {
             if packet.len() < 20 {
@@ -911,13 +925,13 @@ fn fragment(packet: &[u8]) -> Option<(FragmentKey, usize, bool, Vec<u8>, &[u8])>
                 id: u32::from(u16::from_be_bytes([packet[4], packet[5]])),
                 protocol: packet[9],
             };
-            Some((
+            Some(Fragment {
                 key,
                 offset,
                 more,
-                packet[..ihl].to_vec(),
-                &packet[ihl..total],
-            ))
+                header: packet[..ihl].to_vec(),
+                payload: &packet[ihl..total],
+            })
         }
         6 => {
             if packet.len() < 48 || packet[6] != 44 {
@@ -939,7 +953,13 @@ fn fragment(packet: &[u8]) -> Option<(FragmentKey, usize, bool, Vec<u8>, &[u8])>
                 id: u32::from_be_bytes([packet[44], packet[45], packet[46], packet[47]]),
                 protocol: packet[40],
             };
-            Some((key, offset, more, packet[..40].to_vec(), &packet[48..end]))
+            Some(Fragment {
+                key,
+                offset,
+                more,
+                header: packet[..40].to_vec(),
+                payload: &packet[48..end],
+            })
         }
         _ => None,
     }

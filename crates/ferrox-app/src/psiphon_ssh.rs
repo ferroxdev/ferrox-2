@@ -6957,6 +6957,9 @@ fn test_channel_with_window(payloads: &[&[u8]], window: u32) -> Channel {
         region: None,
         fronting_provider_id: None,
         handshake: HandshakeState::default().into(),
+        keepalive: None,
+        probe: Mutex::new(false),
+        probe_wake: Condvar::new(),
     });
     let state = Arc::new(ChannelState {
         local: 1,
