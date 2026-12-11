@@ -172,7 +172,7 @@ culprit() {
   local binary="$1"; shift
   local keep="$out" names done missing name filter skip selected skipped full
   local exact=0 next="" test_threads=""
-  local -a filters=() test_args=() test_filters=() skip_filters=() kept=() group_threads=()
+  local -a filters=() test_args=() test_filters=() skip_filters=() kept=() group_threads=() list_cmd=()
   [[ -x "$binary" ]] || return 1
   for arg in "$@"; do
     if [[ -n "$next" ]]; then
@@ -199,7 +199,12 @@ culprit() {
       *) test_filters+=("$arg") ;;
     esac
   done
-  names=$("$binary" --list --format terse 2>/dev/null | sed -n 's/: test$//p')
+  if command -v timeout >/dev/null 2>&1; then
+    list_cmd=(timeout -k 5s "${probe}s")
+  elif command -v gtimeout >/dev/null 2>&1; then
+    list_cmd=(gtimeout -k 5s "${probe}s")
+  fi
+  names=$("${list_cmd[@]+"${list_cmd[@]}"}" "$binary" --list --format terse 2>/dev/null | sed -n 's/: test$//p')
   [[ -n "$names" ]] || return 1
   if ((${#test_filters[@]} || ${#skip_filters[@]})); then
     while IFS= read -r name; do
@@ -279,7 +284,7 @@ last_binary() {
 }
 
 selftest_run() {
-  local fake="$PWD/target/ci/watch-selftest-fake-abcd" want got probes
+  local fake="$PWD/target/ci/watch-selftest-fake-abcd" want got probes blocking verdict=0
   mkdir -p target/ci
   probes="target/ci/watch-selftest-probes.txt"
   cat >"$fake" <<'EOF'
@@ -409,6 +414,20 @@ EOF
   ((STALLED == 1 && SECONDS - started >= 8)) || {
     echo "selftest: a silent build was cut before its bootstrap limit" >&2; return 1; }
   echo "selftest: ok   patient while it builds, strict once a test is running"
+  if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+    blocking="$(mktemp)"
+    printf '#!/usr/bin/env bash\nsleep 600\n' >"$blocking"
+    chmod +x "$blocking"
+    probe=1
+    started=$SECONDS
+    culprit "$blocking" >/dev/null 2>&1 || verdict=$?
+    rm -f "$blocking"
+    ((SECONDS - started < 6 && verdict == 1)) || {
+      echo "selftest: a binary that blocks on --list was not cut before the probe walk" >&2; return 1; }
+    echo "selftest: ok   --list enumeration is bounded, so a blocking binary cannot stall the watcher"
+  else
+    echo "note: no timeout on $(uname -s), so bounded enumeration is only proven on a Linux runner"
+  fi
   rm -f "$fake" "$out" "${out}.stall" "$probes" target/ci/watch-selftest-*.log
   return 0
 }
@@ -435,7 +454,9 @@ if ((STALLED == 1)); then
   echo "::error::$* stalled: nothing was written for $quiet s, so the log ends where it stopped"
   binary="$(last_binary "$out")"
   if [[ -n "$binary" ]]; then
-    name="$(culprit "$binary" ${libtest_args[@]+"${libtest_args[@]}"})"
+    culprit "$binary" ${libtest_args[@]+"${libtest_args[@]}"} >"$out.culprit" 2>/dev/null
+    name="$(cat "$out.culprit" 2>/dev/null || true)"
+    rm -f "$out.culprit"
     if [[ "$name" == *" "* ]]; then
       echo "STALLED IN the group run together: $name (each returns alone; the deadlock is in what they share)"
     elif [[ -n "$name" ]]; then

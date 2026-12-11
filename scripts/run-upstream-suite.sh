@@ -182,7 +182,7 @@ while IFS=$'\t' read -r name repo rev enabled suite binary seam path harness; do
   fi
   echo "RUNNING: $name @ $rev against Ferrox binary $binary via $via"
   echo "  suite: $suite"
-  if ! cargo build --locked -q -p "$binary" 2>/dev/null; then
+  if ! cargo build --locked -q --target-dir "$workspace/target" -p "$binary" 2>/dev/null; then
     echo "::error::$name: Ferrox binary $binary does not build in this workspace"
     status=1
     continue

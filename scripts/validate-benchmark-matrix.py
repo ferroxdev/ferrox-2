@@ -82,10 +82,14 @@ def load_json(path):
     """Parsed JSON or a recorded failure."""
     try:
         with open(path) as handle:
-            return json.load(handle)
+            doc = json.load(handle)
     except (OSError, ValueError) as exc:
         fail(f"unreadable JSON {path}: {exc}")
         return None
+    if not isinstance(doc, dict):
+        fail(f"{path}: JSON is not an object")
+        return None
+    return doc
 
 
 def check_cell(path):
@@ -122,14 +126,23 @@ def check_repeat_digests(path, doc):
     their own digest; they must all agree with each other and the header.
     """
     runs_dir = Path(path).parent / "runs"
+    claimed = sum(len(engine.get("runs") or []) for engine in doc.get("engines", []))
+    results = sorted(runs_dir.glob("*/result.json")) if runs_dir.is_dir() else []
+    if claimed and len(results) < claimed:
+        fail(
+            f"{path}: {claimed} repeat(s) claimed but {len(results)} run digest "
+            "file(s) present"
+        )
+        return
     if not runs_dir.is_dir():
         return
     by_engine = {}
-    for result in sorted(runs_dir.glob("*/result.json")):
+    for result in results:
         entry = load_json(result)
         if entry is None:
             continue
         digest = entry.get("engine_sha256")
+        check(bool(digest), f"{result}: no engine_sha256 digest")
         name = None
         for part in result.parent.name.split("-run"):
             name = part
@@ -280,11 +293,13 @@ def check_manifest(results, cells):
                     engine["binary_sha256"]
                 )
     manifest = results.get("manifest", [])
+    labels = set()
     for line in manifest:
         if not line.startswith("engine "):
             continue
         parts = line.split()
         label = parts[1].rstrip(":") if len(parts) > 1 else "?"
+        labels.add(label)
         digest = None
         for part in parts[2:]:
             if part.startswith("sha256="):
@@ -296,6 +311,11 @@ def check_manifest(results, cells):
             headers[label] == {digest},
             f"manifest engine {label} digest {digest} disagrees with the "
             f"cell headers {sorted(headers[label])}",
+        )
+    for label in headers:
+        check(
+            label in labels,
+            f"measured engine {label} has no manifest digest",
         )
 
 
@@ -643,8 +663,48 @@ def selftest():
                    {"s": {"engines": [{"name": "xray-core",
                                       "binary_sha256": "def"}]}})
     assert any("disagrees" in failure for failure in failures), failures
+    failures = []
+    check_manifest({"manifest": ["engine xray-core: /x sha256=abc"]},
+                   {"s": {"engines": [{"name": "ferrox",
+                                      "binary_sha256": "123"}]}})
+    assert any("no manifest digest" in failure for failure in failures), failures
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "cell.json"
+        path.write_text("[]")
+        failures = []
+        assert load_json(path) is None
+        assert any("not an object" in failure for failure in failures), failures
+        failures = []
+        check_repeat_digests(
+            path, {"engines": [{"name": "ferrox", "runs": [{"x": 1}]}]})
+        assert any("claimed" in failure for failure in failures), failures
+        failures = []
+        check_inventory([], Path(tmp) / "missing")
+        assert any("does not exist" in failure for failure in failures), failures
+        empty = Path(tmp) / "cells"
+        empty.mkdir()
+        failures = []
+        check_inventory([], empty)
+        assert any("both empty" in failure for failure in failures), failures
+    failures = []
     print("validate-benchmark-matrix: selftest ok")
     return 0
+
+
+def check_inventory(reported, cells):
+    """The results and the cells directory must describe the same non-empty set."""
+    if not cells.is_dir():
+        fail(f"cells directory {cells} does not exist")
+        return
+    on_disk = {path.parent.name for path in cells.glob("*/cell.json")}
+    if not reported and not on_disk:
+        fail("the results and cells directory are both empty; that is not a completed matrix")
+    check(
+        set(reported) == on_disk,
+        "matrix-results.json scenario inventory disagrees with the cells "
+        f"directory (missing {sorted(on_disk - set(reported))}, "
+        f"extra {sorted(set(reported) - on_disk)})",
+    )
 
 
 def main(argv=None):
@@ -673,16 +733,7 @@ def main(argv=None):
         len(reported) == len(set(reported)),
         "matrix-results.json repeats a scenario id",
     )
-    on_disk = {
-        path.parent.name
-        for path in Path(args.cells).glob("*/cell.json")
-    }
-    check(
-        set(reported) == on_disk,
-        "matrix-results.json scenario inventory disagrees with the cells "
-        f"directory (missing {sorted(on_disk - set(reported))}, "
-        f"extra {sorted(set(reported) - on_disk)})",
-    )
+    check_inventory(reported, Path(args.cells))
     cells = {}
     for scenario in results_doc.get("scenarios", []):
         cell = check_cell(Path(args.cells) / scenario["id"] / "cell.json")
