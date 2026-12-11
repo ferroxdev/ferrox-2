@@ -2801,16 +2801,13 @@ fn packet_tunnel_downstream(
 fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
     // A transient accept failure (fd exhaustion under a connection flood) must not retire the listener for the lane's life: retry in slices until shutdown, as the TUN and front accept loops do.
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(_) => {
-                let Some(inner) = inner.upgrade() else { break };
-                if inner.stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-                continue;
+        let Ok((stream, _)) = listener.accept() else {
+            let Some(inner) = inner.upgrade() else { break };
+            if inner.stopping.load(Ordering::Acquire) {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
         };
         let Some(inner) = inner.upgrade() else { break };
         if inner.stopping.load(Ordering::Acquire) {

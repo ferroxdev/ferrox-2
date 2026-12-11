@@ -504,10 +504,9 @@ impl TuicOut {
         // The configured names are a contract on every path (pins, insecure, CA): a leaf answering none of them refuses the lane before any auth frame is sent.
         if !self.verify_names.is_empty() {
             let leaf = conn.peer_cert();
-            if !leaf
-                .as_ref()
-                .is_some_and(|cert| ferrox_core::tls::cert_matches_names(&cert, &self.verify_names))
-            {
+            if !leaf.as_ref().is_some_and(|cert| {
+                ferrox_core::tls::cert_matches_names(cert.as_slice(), &self.verify_names)
+            }) {
                 return None;
             }
         }
