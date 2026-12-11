@@ -31,6 +31,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import os
 import random
 import statistics
@@ -193,7 +194,7 @@ def run_values(cell, engine, metric):
             out = []
             for run in entry.get("runs", []):
                 value = run.get(metric)
-                if isinstance(value, (int, float)):
+                if isinstance(value, (int, float)) and math.isfinite(value):
                     out.append(value)
             return out
     return []
@@ -203,7 +204,7 @@ def ceiling_values(cell):
     """Harness ceiling samples for one cell, MiB/s, in repeat order."""
     values = []
     for value in cell.get("harness_ceilings_mib_s", []):
-        if isinstance(value, (int, float)) and value > 0:
+        if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
             values.append(value)
     return values
 
@@ -477,13 +478,14 @@ def setup_chart(cells, setup_index, path, foot):
     draw(right, [total])
     left.set_title("per stage", fontsize=10, loc="left")
     right.set_title("total", fontsize=10, loc="left")
-    fig.legend(
-        ncol=len(present),
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.98),
-        frameon=False,
-        fontsize=8,
-    )
+    if present:
+        fig.legend(
+            ncol=len(present),
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.98),
+            frameon=False,
+            fontsize=8,
+        )
     fig.text(0.5, 0.01, foot, ha="center", fontsize=7, color="#777777")
     fig.tight_layout(rect=(0, 0.06, 1, 0.93))
     fig.savefig(path, dpi=150, bbox_inches="tight")
@@ -2011,8 +2013,11 @@ def update_readme(readme_path, results, charts_dir, runner, made=None):
         sys.exit(f"unreadable README {readme_path}: {exc}")
     start = "<!-- benchmark-matrix:start -->"
     end = "<!-- benchmark-matrix:end -->"
-    if start not in text or end not in text:
+    start_at, end_at = text.find(start), text.find(end)
+    if start_at == -1 or end_at == -1:
         sys.exit("README has no benchmark-matrix markers")
+    if start_at >= end_at:
+        sys.exit("README benchmark-matrix markers are out of order")
     section = matrix_markdown(results, img, made)
     before, _, rest = text.partition(start)
     area, _, after = rest.partition(end)
@@ -2097,9 +2102,12 @@ def main(argv=None):
         )
         results["previous_date"] = previous.get("date", "the previous run")
         results["change_threshold"] = args.change_threshold
+    try:
+        text = json.dumps(results, indent=2, sort_keys=True, allow_nan=False)
+    except ValueError as exc:
+        sys.exit(f"refusing to write non-finite results: {exc}")
     with open(args.results, "w") as handle:
-        json.dump(results, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+        handle.write(text + "\n")
     write_table_files(input_dir, results)
 
     bulk = sorted(s for s in cells if "setup" not in s)

@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.."
 source scripts/lib-shared-target.sh
 shared="$(ferrox_shared_target)"
 apply=0
+mode_set=0
 hours=48
 hours_set=0
 reset_days=0
@@ -29,8 +30,8 @@ lean_age=60
 lean_age_set=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --apply) apply=1; shift ;;
-    --dry-run) apply=0; shift ;;
+    --apply) apply=1; mode_set=1; shift ;;
+    --dry-run) apply=0; mode_set=1; shift ;;
     --lean) lean=1; shift ;;
     --lean-age) lean_age="${2:?--lean-age wants minutes}"; lean_age_set=1; shift 2 ;;
     --older-than) hours="${2:?--older-than wants hours}"; hours_set=1; shift 2 ;;
@@ -81,7 +82,7 @@ floor_met() {
 # A free-space floor is a request to act, not a dry run: reclaim the oldest
 # sessions and the idlest clones until the volume has room again.
 if [[ $ensure_free -gt 0 ]]; then
-  apply=1
+  [[ $mode_set -eq 1 ]] || apply=1
   if [[ $hours_set -eq 0 ]]; then
     hours=1
     minutes=60
@@ -119,14 +120,24 @@ reclaim() {
 # The age and liveness checks are observations. Reservation makes the removal
 # the only possible writer, and moving the tree first keeps the reserved Cargo
 # lock inode inside what gets deleted.
+target_recent() {
+  local dir="$1" age="$2"
+  [[ -n "$age" ]] || return 1
+  [[ -n "$(find "$dir" -type f -mmin "-$age" ! -name .cargo-lock ! -name .cargo-build-lock -print -quit 2>/dev/null)" ]]
+}
 reclaim_locked() {
-  local target="$1" victim="$2" stage
+  local target="$1" victim="$2" age="${3:-}" stage
   if [[ $apply != 1 || ! -d "$target" ]]; then
     reclaim "$victim"
     return
   fi
   if ! ferrox_target_reserve "$target"; then
     printf 'keep %s (target lock is busy)\n' "$victim"
+    return
+  fi
+  if target_recent "$victim" "$age"; then
+    ferrox_target_unreserve
+    printf 'keep %s (touched while reserving)\n' "$victim"
     return
   fi
   stage="$(dirname "$victim")/.$(basename "$victim").gc.$$"
@@ -161,7 +172,7 @@ prune_sessions() {
       return 0
     fi
     if [[ -n "$session" ]]; then
-      reclaim_locked "$target" "$session"
+      reclaim_locked "$target" "$session" "$age"
       if floor_met; then
         return 0
       fi
@@ -221,7 +232,7 @@ reset_idle_targets() {
     ferrox_target_idle "$path/target" || continue
     recent="$(find "$path/target" -type f -mmin "-$age" ! -name .cargo-lock ! -name .cargo-build-lock -print -quit 2>/dev/null)"
     if [[ -z "$recent" ]]; then
-      reclaim_locked "$path/target" "$path/target"
+      reclaim_locked "$path/target" "$path/target" "$age"
     fi
   done <<< "$worktrees"
 }
@@ -240,7 +251,7 @@ lean_worktrees() {
       [[ -d "$path/target/$part" ]] || continue
       recent="$(find "$path/target/$part" -type f -mmin "-$age" ! -name .cargo-lock ! -name .cargo-build-lock -print -quit 2>/dev/null)"
       [[ -n "$recent" ]] && continue
-      reclaim_locked "$path/target" "$path/target/$part"
+      reclaim_locked "$path/target" "$path/target/$part" "$age"
       if [[ $ensure_free -gt 0 ]] && (( $(free_kib "$top") >= ensure_free * 1048576 )); then
         return 0
       fi
@@ -264,9 +275,10 @@ reclaim_temp_forges() {
       "$top"/*) continue ;;
     esac
     is_registered_worktree "$dir" && continue
+    [[ -e "$dir/.ferrox-managed" ]] || continue
     [[ -e "$dir/.git" ]] || continue
     ferrox_target_idle "$dir/target" || continue
-    reclaim_locked "$dir/target" "$dir"
+    reclaim_locked "$dir/target" "$dir" "$age"
     if floor_met; then
       return 0
     fi
