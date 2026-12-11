@@ -6803,7 +6803,7 @@ mod tests {
         );
         let mut upper = DomainMatcher::new();
         upper
-            .add(DomainKind::Regex, lower_arc("^BLOCKED\\.test$"))
+            .add(DomainKind::Regex, Arc::from("^BLOCKED\\.test$"))
             .expect("a regexp");
         upper.finish().expect("a finished table");
         assert!(

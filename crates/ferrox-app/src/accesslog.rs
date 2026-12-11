@@ -2450,9 +2450,8 @@ mod tests {
             .next_back()
             .expect("a count landed");
         let mut complete: Vec<&str> = text.split('\n').collect();
-        if !text.ends_with('\n') {
-            complete.pop();
-        }
+        // The final segment is either the torn tail (no trailing newline) or the empty remainder after it; neither is a complete line.
+        complete.pop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!complete.is_empty(), "some lines landed whole");
         for (index, line) in complete.iter().enumerate() {
