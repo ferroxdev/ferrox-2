@@ -1454,6 +1454,7 @@ fn hex_slice(text: &str, out: &mut [u8]) -> Result<(), u8> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn outbound_tls(
     outbound: &Json,
     address: &str,

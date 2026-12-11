@@ -2429,8 +2429,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let ready = std::fs::read_to_string(&count_path)
-                .map(|text| text.lines().next().is_some_and(|line| !line.is_empty()))
-                .unwrap_or(false);
+                .is_ok_and(|text| text.lines().next().is_some_and(|line| !line.is_empty()));
             if ready {
                 break;
             }
@@ -2448,7 +2447,7 @@ mod tests {
             .expect("count reads back")
             .lines()
             .filter_map(|line| line.trim().parse().ok())
-            .last()
+            .next_back()
             .expect("a count landed");
         let mut complete: Vec<&str> = text.split('\n').collect();
         if !text.ends_with('\n') {

@@ -4979,7 +4979,7 @@ mod tests {
             (x_cert.der().to_vec(), leaf.der().to_vec())
         };
         let name = rustls::pki_types::ServerName::try_from("tls.test".to_owned()).expect("name");
-        let mut check = |ca: bool| {
+        let check = |ca: bool| {
             let (x_der, leaf_der) = mint(ca);
             let pin: [u8; 32] = sha2::Sha256::digest(&x_der).into();
             let verifier = CertPinned {

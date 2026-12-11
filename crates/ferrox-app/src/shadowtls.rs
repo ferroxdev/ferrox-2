@@ -1578,10 +1578,15 @@ fn listable_strings(value: Option<&Json>) -> Vec<String> {
 
 /// Pin strings as the reference carries them: one string, or an array of strings. Any other shape (a number where a digest belongs) refuses instead of reading as an empty pin list and widening trust to system roots.
 fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, String> {
+    if let Some(Json::Str(text)) = value
+        && !text.is_empty()
+    {
+        return Ok(vec![text.clone()]);
+    }
+    if matches!(value, None | Some(Json::Str(_))) {
+        return Ok(Vec::new());
+    }
     match value {
-        None => Ok(Vec::new()),
-        Some(Json::Str(text)) if !text.is_empty() => Ok(vec![text.clone()]),
-        Some(Json::Str(_)) => Ok(Vec::new()),
         Some(Json::Arr(items)) => items
             .iter()
             .map(|item| {
@@ -1591,7 +1596,7 @@ fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, 
                     .ok_or_else(|| format!("shadowtls {field} entries must be strings"))
             })
             .collect(),
-        Some(_) => Err(format!(
+        _ => Err(format!(
             "shadowtls {field} is not a string or array of strings"
         )),
     }

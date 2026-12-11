@@ -2803,13 +2803,14 @@ fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
-            Err(_) => match inner.upgrade() {
-                Some(inner) if !inner.stopping.load(Ordering::Acquire) => {
-                    std::thread::sleep(Duration::from_millis(80));
-                    continue;
+            Err(_) => {
+                let Some(inner) = inner.upgrade() else { break };
+                if inner.stopping.load(Ordering::Acquire) {
+                    break;
                 }
-                _ => break,
-            },
+                std::thread::sleep(Duration::from_millis(80));
+                continue;
+            }
         };
         let Some(inner) = inner.upgrade() else { break };
         if inner.stopping.load(Ordering::Acquire) {

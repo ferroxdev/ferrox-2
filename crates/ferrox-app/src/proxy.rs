@@ -51669,9 +51669,10 @@ fn find_hysteria_outbound(root: &Json) -> Option<HysteriaOut> {
         // ECH and verify-names ride the same TLS settings the generic QUIC carrier honours: a config naming them must not silently lose them on this lane.
         let (ech, verify_names) = match crate::config::quic_ech_config(outbound, &address) {
             Ok(ech) => {
-                let names = crate::config::outbound_tls(outbound, &address)
-                    .map(|tls| tls.verify_names.clone())
-                    .unwrap_or_default();
+                let names = match crate::config::outbound_tls(outbound, &address) {
+                    Ok(tls) => tls.verify_names.clone(),
+                    Err(_) => std::sync::Arc::default(),
+                };
                 (ech, names)
             }
             Err(why) => {

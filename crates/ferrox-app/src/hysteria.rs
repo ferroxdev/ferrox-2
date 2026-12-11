@@ -40,7 +40,7 @@ pub(crate) struct Dial {
     pub(crate) port: u16,
     pub(crate) config: hysteria::Config,
     pub(crate) roots: Option<ferrox_core::tls::Anchors>,
-    /// The ECH config list for the QUIC ClientHello, when the outbound's TLS settings carry one; applied fail-closed at connect.
+    /// The ECH config list for the QUIC `ClientHello`, when the outbound's TLS settings carry one; applied fail-closed at connect.
     pub(crate) ech: Option<Arc<[u8]>>,
     /// `verifyPeerCertByName` entries checked against the leaf after the handshake, before any auth frame.
     pub(crate) verify_names: Arc<[String]>,
@@ -801,9 +801,9 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
     // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
     if !dial.verify_names.is_empty()
-        && !conn.peer_cert().is_some_and(|cert| {
-            ferrox_core::tls::cert_matches_names(cert.as_ref(), &dial.verify_names)
-        })
+        && !conn
+            .peer_cert()
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(&cert, &dial.verify_names))
     {
         return None;
     }
