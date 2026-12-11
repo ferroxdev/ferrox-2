@@ -40495,7 +40495,7 @@ fn relay_codec(
         .or_else(|| target_write.codec())
         .cloned()
         && codec.can_lane()
-        && lane_pool::start()
+        && lane_pool::start_codec()
     {
         relay_codec_lanes(client_read, target_write, target_read, client_write);
         return;
@@ -40547,7 +40547,7 @@ fn relay_codec_lanes(
     client_write: Connection,
 ) {
     for connection in [&client_read, &target_read, &target_write, &client_write] {
-        let _ = connection.set_read_timeout(Some(crate::budgets::CODEC_READ));
+        let _ = connection.set_read_timeout(Some(crate::budgets::CODEC_POLL));
         let _ = connection.set_write_timeout(Some(crate::budgets::CODEC_POLL));
     }
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -40575,7 +40575,7 @@ fn relay_codec_lanes(
         copy.reply_idle = forward_stall;
         Box::new(move || copy.step(&first))
     };
-    lane_pool::submit(
+    lane_pool::submit_codec(
         forward,
         Box::new({
             let flow = Arc::clone(&flow);
@@ -40598,7 +40598,7 @@ fn relay_codec_lanes(
         copy.reply_idle = reply_stall;
         Box::new(move || copy.step(&second))
     };
-    lane_pool::submit(
+    lane_pool::submit_codec(
         reply,
         Box::new({
             let flow = Arc::clone(&flow);
@@ -42093,6 +42093,10 @@ pub(crate) mod lane_pool {
 
     static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
 
+    /// The codec legs run on their own pool: a v3 detour must keep as many flows in flight as the
+    /// thread pair it replaced, and their decode/encode state must not queue behind a plain relay.
+    static CODEC_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+
     static PROXY_PEER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Called once by a process whose config dials a proxy peer, before its first flow.
@@ -43331,6 +43335,26 @@ pub(crate) mod lane_pool {
 
     pub(crate) fn submit(step: Step, complete: Complete) {
         submit_to(&pool(), step, complete);
+    }
+
+    /// A codec lane's pool width: eight workers per core, capped at the widest cell's flows, so a
+    /// 64-flow detour keeps every leg in flight instead of rotating eight lanes across the set.
+    fn codec_lanes() -> usize {
+        std::thread::available_parallelism().map_or(16, |cores| {
+            cores.get().saturating_mul(8).clamp(RELAY_LANES, 64)
+        })
+    }
+
+    fn codec_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(CODEC_POOL.get_or_init(|| spawn_pool_with(codec_lanes(), None)))
+    }
+
+    pub(crate) fn start_codec() -> bool {
+        start_in(&codec_pool())
+    }
+
+    pub(crate) fn submit_codec(step: Step, complete: Complete) {
+        submit_to(&codec_pool(), step, complete);
     }
 
     fn mux_pool() -> std::sync::Arc<Pool> {
