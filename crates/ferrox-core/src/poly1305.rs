@@ -344,6 +344,13 @@ fn add_three_normalized(a: &[u32; 5], b: &[u32; 5], c: &[u32; 5]) -> [u32; 5] {
     ]
 }
 
+/// Poly1305 one-time authenticator.
+///
+/// The 32-byte key authenticates exactly one message. A second message under
+/// the same key reveals the key and lets an attacker forge tags, so derive a
+/// fresh key per message (for example from the `ChaCha20` block-zero key) rather
+/// than reusing one. A clone shares that one message: finishing two clones under
+/// one key is a second message.
 #[derive(Clone)]
 pub struct Poly1305 {
     r0: u64,
@@ -366,6 +373,8 @@ impl core::fmt::Debug for Poly1305 {
 }
 
 impl Poly1305 {
+    /// Start a message under `key`, which authenticates this message only; see [`Poly1305`].
+    /// Clones of this state carry the same one-time key and do not begin a second message.
     #[must_use]
     pub fn new(key: &[u8; 32]) -> Self {
         let w0 = u64::from_le_bytes([
@@ -437,6 +446,8 @@ impl Poly1305 {
         self.held = 0;
     }
 
+    /// Finish the message and return its tag. Do not start a second message under the same key,
+    /// including by finishing a clone with a different continuation.
     #[must_use]
     pub fn finish(mut self) -> [u8; 16] {
         if self.held > 0 {
@@ -1214,6 +1225,9 @@ pub fn tag_via_26_bit_horner(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// One-shot Poly1305 tag of `data` under `key`.
+///
+/// `key` is one-time; a second message under the same key forges tags. See [`Poly1305`].
 #[must_use]
 pub fn tag(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
     let mut state = Poly1305::new(key);

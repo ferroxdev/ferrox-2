@@ -20,7 +20,12 @@ impl Lanes for S4 {
     const LANES: usize = 4;
 
     #[inline]
-    fn from_lanes(words: &[u32]) -> Self {
+    unsafe fn from_lanes(words: &[u32]) -> Self {
+        assert_eq!(
+            words.len(),
+            Self::LANES,
+            "lane load needs the register's words"
+        );
         Self(unsafe { _mm_loadu_si128(words.as_ptr().cast()) })
     }
 

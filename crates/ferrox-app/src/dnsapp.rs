@@ -570,6 +570,10 @@ impl Resolver {
             }
         }
         if servers.is_empty() {
+            // An empty dns block silently meaning "system resolver" surprises operators whose names then leave in cleartext outside any tunnel: say so once at install.
+            eprintln!(
+                "dns: no servers configured; using the local system resolver (names are not tunnelled)"
+            );
             servers.push(Server {
                 transport: Transport::Local,
                 endpoint: None,

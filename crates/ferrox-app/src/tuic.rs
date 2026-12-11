@@ -87,6 +87,8 @@ pub(crate) struct TuicOut {
     cc: Option<String>,
     roots: Option<Anchors>,
     cert_pins: Arc<[[u8; 32]]>,
+    verify_names: Arc<[String]>,
+    ech: Option<Arc<[u8]>>,
     insecure: bool,
     heartbeat: Duration,
     lanes: Mutex<HashMap<LaneKey, Vec<Arc<Lane>>>>,
@@ -485,6 +487,9 @@ impl TuicOut {
             &mut config,
         )
         .ok()?;
+        if let Some(list) = self.ech.as_deref() {
+            conn.as_mut().set_ech_config_list(list).ok()?;
+        }
         if self.zero_rtt
             && let Ok(session) = self.session.lock()
             && let Some(blob) = session.as_deref()
@@ -495,6 +500,16 @@ impl TuicOut {
         let early = self.zero_rtt && conn.is_in_early_data();
         if !early {
             quic::drive_handshake(&mut conn, &socket, local)?;
+        }
+        // The configured names are a contract on every path (pins, insecure, CA): a leaf answering none of them refuses the lane before any auth frame is sent.
+        if !self.verify_names.is_empty() {
+            let leaf = conn.peer_cert();
+            if !leaf
+                .as_ref()
+                .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &self.verify_names))
+            {
+                return None;
+            }
         }
         let socket = Arc::new(socket);
         let conn = Arc::new(Mutex::new(conn));
@@ -1562,6 +1577,8 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<TuicOut>, String> {
         cc,
         roots: Some(tls.roots.clone()),
         cert_pins: Arc::clone(&tls.cert_pins),
+        verify_names: Arc::clone(&tls.verify_names),
+        ech: tls.ech_config_list.clone(),
         insecure: tls.insecure,
         heartbeat,
         lanes: Mutex::new(HashMap::new()),
@@ -3095,6 +3112,8 @@ mod tests {
             cc: None,
             roots: Some(Arc::from(roots)),
             cert_pins: Arc::new([]),
+            verify_names: Arc::default(),
+            ech: None,
             insecure: false,
             heartbeat: Duration::from_secs(30),
             lanes: Mutex::new(HashMap::new()),

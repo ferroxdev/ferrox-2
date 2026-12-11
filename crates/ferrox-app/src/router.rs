@@ -979,12 +979,21 @@ impl Balancer {
     }
 
     fn random_index(&self, count: usize) -> usize {
+        // CAS loop: a load/xorshift/store pair lets two concurrent picks draw the same index and lose an advancement, hot-spotting one outbound.
         let mut state = self.seed.load(Ordering::Relaxed);
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        self.seed.store(state, Ordering::Relaxed);
-        (state % count as u64) as usize
+        loop {
+            let mut next = state;
+            next ^= next << 13;
+            next ^= next >> 7;
+            next ^= next << 17;
+            match self
+                .seed
+                .compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return (next % count as u64) as usize,
+                Err(current) => state = current,
+            }
+        }
     }
 
     /// The tags the strategy draws from, best first: the qualified nodes the baselines and the
@@ -4601,7 +4610,7 @@ impl DomainMatcher {
         full && self.substr.is_empty() && self.regex.is_empty() && self.adguard.is_empty()
     }
 
-    pub(crate) fn matches(&self, host: &str, lower: &str) -> bool {
+    pub(crate) fn matches(&self, _host: &str, lower: &str) -> bool {
         #[cfg(test)]
         DOMAIN_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
         let lower = lower.trim_end_matches('.');
@@ -4621,7 +4630,7 @@ impl DomainMatcher {
         if self.ac.as_ref().is_some_and(|ac| ac.is_match(lower)) {
             return true;
         }
-        if self.regex.iter().any(|regex| regex.is_match(host)) {
+        if self.regex.iter().any(|regex| regex.is_match(lower)) {
             return true;
         }
         self.adguard.iter().any(|set| set.matches_adguard(lower))
@@ -4954,14 +4963,22 @@ fn add_port_pieces(set: &mut PortSet, text: &str, field: &str) -> Result<(), Str
             continue;
         }
         let resolved;
+        let mut from_env = false;
         let piece = match piece.strip_prefix("env:") {
             Some(name) => {
+                from_env = true;
                 resolved = std::env::var(name).unwrap_or_default();
                 resolved.trim()
             }
             None => piece,
         };
         if piece.is_empty() {
+            // An unset/empty env port refuses the config (the reference errors composing the range) instead of silently building a rule that can never match.
+            if from_env {
+                return Err(format!(
+                    "routing {field} env port in `{text}` is unset or empty"
+                ));
+            }
             continue;
         }
         let (from, to) = match piece.split_once('-') {
@@ -4970,9 +4987,7 @@ fn add_port_pieces(set: &mut PortSet, text: &str, field: &str) -> Result<(), Str
         };
         let from = parse_port(from, field)?;
         let to = parse_port(to, field)?;
-        if from > to {
-            return Err(format!("routing {field} range `{piece}` counts down"));
-        }
+        // An inverted range simply never contains a port (the reference loads it); pushing it verbatim keeps `contains` exact without inventing a match.
         set.ranges.push((from, to));
     }
     Ok(())
@@ -6771,6 +6786,96 @@ mod tests {
         assert_eq!(
             probes, 4,
             "one probe at each of the three labels and one for the full name"
+        );
+    }
+
+    /// Regexp rules match the lowercased name like every other matcher class (the reference lowercases the input once for all matchers): a mixed-case flow domain still hits a lowercase pattern, and an uppercase pattern does not match a lowered name.
+    #[test]
+    fn a_regexp_rule_matches_the_lowercased_name() {
+        let mut matcher = DomainMatcher::new();
+        matcher
+            .add(DomainKind::Regex, lower_arc("^blocked\\.test$"))
+            .expect("a regexp");
+        matcher.finish().expect("a finished table");
+        assert!(
+            matcher.matches("Blocked.Test", "blocked.test"),
+            "a mixed-case flow domain hits the lowercase regexp"
+        );
+        let mut upper = DomainMatcher::new();
+        upper
+            .add(DomainKind::Regex, Arc::from("^BLOCKED\\.test$"))
+            .expect("a regexp");
+        upper.finish().expect("a finished table");
+        assert!(
+            !upper.matches("blocked.test", "blocked.test"),
+            "an uppercase pattern does not match the lowered name"
+        );
+    }
+
+    /// An unset `env:` port refuses the rule instead of building a never-matching set; an inverted range loads and simply never contains a port.
+    #[test]
+    fn port_env_and_inverted_ranges_follow_the_reference() {
+        // SAFETY: the name is unique to this test and removed only here.
+        unsafe { std::env::remove_var("FERROX_TEST_PORTS_UNSET_XYZ") };
+        let mut set = PortSet::default();
+        assert!(
+            add_port_pieces(&mut set, "env:FERROX_TEST_PORTS_UNSET_XYZ", "port").is_err(),
+            "an unset env port refuses"
+        );
+        let mut inverted = PortSet::default();
+        add_port_pieces(&mut inverted, "443-80", "port").expect("an inverted range loads");
+        inverted.finish();
+        assert!(
+            !inverted.contains(443),
+            "an inverted range contains nothing"
+        );
+        assert!(!inverted.contains(80), "an inverted range contains nothing");
+    }
+
+    /// Concurrent random picks each advance the seed exactly once (CAS loop): two barrier-released picks land both advancements instead of drawing the same index twice.
+    #[test]
+    fn concurrent_random_picks_each_advance_the_seed() {
+        use std::sync::{Arc, Barrier};
+        let balancer = Arc::new(Balancer {
+            tag: "test".to_owned(),
+            selectors: Vec::new(),
+            strategy: Strategy::Random,
+            fallback: None,
+            index: std::sync::atomic::AtomicUsize::new(0),
+            seed: std::sync::atomic::AtomicU64::new(1),
+            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            forced: std::sync::Mutex::new(None),
+        });
+        let advance = |state: u64| {
+            let mut next = state;
+            next ^= next << 13;
+            next ^= next >> 7;
+            next ^= next << 17;
+            next
+        };
+        let expected = advance(advance(1));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let balancer = Arc::clone(&balancer);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                balancer.random_index(1usize << 62)
+            }));
+        }
+        let picks: Vec<usize> = handles
+            .into_iter()
+            .map(|h| h.join().expect("pick"))
+            .collect();
+        assert_ne!(
+            picks[0], picks[1],
+            "concurrent picks draw different indices"
+        );
+        assert_eq!(
+            balancer.seed.load(std::sync::atomic::Ordering::Relaxed),
+            expected,
+            "both advancements landed"
         );
     }
 

@@ -14,22 +14,14 @@ static LANES: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 #[derive(Clone, Copy)]
 pub(crate) struct Z16(__m512i);
 
-impl core::fmt::Debug for Z16 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut v = [0u32; 16];
-        unsafe { _mm512_storeu_si512(v.as_mut_ptr().cast(), self.0) };
-        f.debug_tuple("Z16").field(&v).finish()
-    }
-}
-
 impl Wide16 for Z16 {
     #[inline]
-    fn broadcast(word: u32) -> Self {
+    unsafe fn broadcast(word: u32) -> Self {
         Self(unsafe { _mm512_set1_epi32(super::as_i32_bits(word)) })
     }
 
     #[inline]
-    fn lanes() -> Self {
+    unsafe fn lanes() -> Self {
         Self(unsafe { _mm512_loadu_si512(LANES.as_ptr().cast()) })
     }
 
@@ -73,8 +65,7 @@ impl Wide16 for Z16 {
     }
 
     #[inline]
-    fn xor_lo32(self, dst: &mut [u8]) {
-        debug_assert_eq!(dst.len(), 32, "the one-time key is two rows");
+    fn xor_lo32(self, dst: &mut [u8; 32]) {
         unsafe {
             let p: *mut __m256i = dst.as_mut_ptr().cast();
             let low = _mm512_castsi512_si256(self.0);
@@ -83,8 +74,7 @@ impl Wide16 for Z16 {
     }
 
     #[inline]
-    fn xor_store(self, dst: &mut [u8]) {
-        debug_assert_eq!(dst.len(), 64, "a block is sixteen words");
+    fn xor_store(self, dst: &mut [u8; 64]) {
         unsafe {
             let p: *mut __m512i = dst.as_mut_ptr().cast();
             _mm512_storeu_si512(p, _mm512_xor_si512(_mm512_loadu_si512(p), self.0));
@@ -92,9 +82,7 @@ impl Wide16 for Z16 {
     }
 
     #[inline]
-    fn xor_store_from(self, src: &[u8], dst: &mut [u8]) {
-        debug_assert_eq!(src.len(), 64, "a block is sixteen words");
-        debug_assert_eq!(dst.len(), 64, "a block is sixteen words");
+    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]) {
         unsafe {
             let s = _mm512_loadu_si512(src.as_ptr().cast());
             let p: *mut __m512i = dst.as_mut_ptr().cast();
@@ -112,14 +100,11 @@ pub(crate) unsafe fn xor_blocks(
     head: Option<&mut [u8; 32]>,
     buf: &mut [u8],
 ) -> u32 {
-    wide_blocks::<Z16>(
-        key,
-        nonce,
-        start,
-        head,
-        buf,
-        |k, n, ctr, head, buf| unsafe { super::avx2::xor_blocks(k, n, ctr, head, buf) },
-    )
+    unsafe {
+        wide_blocks::<Z16>(key, nonce, start, head, buf, |k, n, ctr, head, buf| {
+            super::avx2::xor_blocks(k, n, ctr, head, buf)
+        })
+    }
 }
 
 #[target_feature(enable = "avx512f,avx2")]
@@ -131,17 +116,17 @@ pub(crate) unsafe fn xor_blocks_from(
     src: &[u8],
     dst: &mut [u8],
 ) -> u32 {
-    super::wide::wide_blocks_from::<Z16>(
-        key,
-        nonce,
-        start,
-        head,
-        src,
-        dst,
-        |k, n, ctr, head, src, dst| unsafe {
-            super::avx2::xor_blocks_from(k, n, ctr, head, src, dst)
-        },
-    )
+    unsafe {
+        super::wide::wide_blocks_from::<Z16>(
+            key,
+            nonce,
+            start,
+            head,
+            src,
+            dst,
+            |k, n, ctr, head, src, dst| super::avx2::xor_blocks_from(k, n, ctr, head, src, dst),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -179,8 +164,9 @@ mod tests {
 
                 let our_blocks =
                     unsafe { xor_blocks(&key, &nonce, start, Some(&mut our_key), &mut ours) };
-                let their_blocks =
-                    xor_ladder::<avx2::A8>(&key, &nonce, start, Some(&mut their_key), &mut theirs);
+                let their_blocks = unsafe {
+                    xor_ladder::<avx2::A8>(&key, &nonce, start, Some(&mut their_key), &mut theirs)
+                };
 
                 assert_eq!(ours, theirs, "ciphertext at {len} bytes from {start}");
                 assert_eq!(
@@ -215,8 +201,9 @@ mod tests {
             let mut theirs = plain;
             // The remainder handler writes nothing, so a whole number of passes leaves the buffers comparable byte for byte.
             let our_blocks =
-                wide_blocks::<Z16>(&key, &nonce, 0, None, &mut ours, |_, _, _, _, _| 0);
-            let their_blocks = xor_ladder::<avx2::A8>(&key, &nonce, 0, None, &mut theirs);
+                unsafe { wide_blocks::<Z16>(&key, &nonce, 0, None, &mut ours, |_, _, _, _, _| 0) };
+            let their_blocks =
+                unsafe { xor_ladder::<avx2::A8>(&key, &nonce, 0, None, &mut theirs) };
             assert_eq!(ours, theirs, "the pass's own blocks at {len} bytes");
             assert_eq!(
                 our_blocks, their_blocks,

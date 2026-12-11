@@ -236,7 +236,7 @@ impl Front {
                     upstream_port,
                     kind,
                     Arc::clone(&credentials),
-                ));
+                )?);
             }
         }
         Ok(Self {
@@ -328,7 +328,7 @@ fn accept_loop(
     upstream_port: u16,
     kind: Kind,
     credentials: Arc<Option<FrontCredentials>>,
-) -> JoinHandle<()> {
+) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(match kind {
             Kind::Socks => "ferrox-front-socks".to_owned(),
@@ -344,39 +344,40 @@ fn accept_loop(
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
-                        accepts.fetch_add(1, Ordering::Relaxed);
                         let meter = Arc::clone(&meter);
                         let credentials = Arc::clone(&credentials);
-                        let accepts = Arc::clone(&accepts);
-                        let _ = thread::Builder::new()
-                            .name("ferrox-front-flow".to_owned())
-                            .stack_size(512 * 1024)
-                            .spawn(move || {
-                                let _guard = AcceptGuard(accepts);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-                                let _ = match kind {
-                                    Kind::Socks => serve_socks(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                    Kind::Http => serve_http(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                    Kind::Mixed => serve_mixed(
-                                        stream,
-                                        upstream_port,
-                                        &meter,
-                                        (*credentials).as_ref(),
-                                    ),
-                                };
-                            });
+                        let held = Arc::clone(&accepts);
+                        spawn_counted(&accepts, move || {
+                            thread::Builder::new()
+                                .name("ferrox-front-flow".to_owned())
+                                .stack_size(512 * 1024)
+                                .spawn(move || {
+                                    let _guard = AcceptGuard(held);
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_nodelay(true);
+                                    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+                                    let _ = match kind {
+                                        Kind::Socks => serve_socks(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                        Kind::Http => serve_http(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                        Kind::Mixed => serve_mixed(
+                                            stream,
+                                            upstream_port,
+                                            &meter,
+                                            (*credentials).as_ref(),
+                                        ),
+                                    };
+                                })
+                        });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(80));
@@ -385,7 +386,19 @@ fn accept_loop(
                 }
             }
         })
-        .expect("spawn front accept loop")
+}
+
+/// Admit one flow thread against the accepts counter: the increment lands before the spawn and is handed back on spawn failure (the closure — and its decrementing guard — never exists then), so transient spawn refusals cannot leak the counter to a permanent `MAX_FLOWS` refusal.
+fn spawn_counted(
+    accepts: &AtomicUsize,
+    spawn: impl FnOnce() -> io::Result<JoinHandle<()>>,
+) -> bool {
+    accepts.fetch_add(1, Ordering::Relaxed);
+    let spawned = spawn().is_ok();
+    if !spawned {
+        accepts.fetch_sub(1, Ordering::Relaxed);
+    }
+    spawned
 }
 
 #[derive(Clone, Debug)]
@@ -804,9 +817,9 @@ fn pump(
     result
 }
 
-fn pump_loop(
-    from: &mut TcpStream,
-    to: &mut TcpStream,
+fn pump_loop<R: std::io::Read, W: std::io::Write>(
+    from: &mut R,
+    to: &mut W,
     counters: &Counters,
     meter: &Meter,
     up: bool,
@@ -819,13 +832,37 @@ fn pump_loop(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        let bytes = read as u64;
-        if up {
-            meter.add_up(counters, bytes);
-        } else {
-            meter.add_down(counters, bytes);
+        // Meter only bytes the write actually accepted: counting before the write overstates delivered traffic exactly when the peer dies mid-flow.
+        let mut written = 0usize;
+        while written < read {
+            match to.write(&buffer[written..read]) {
+                Ok(0) => {
+                    add_metered(meter, counters, up, written as u64);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "front write accepted nothing",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    add_metered(meter, counters, up, written as u64);
+                    return Err(error);
+                }
+            }
         }
-        to.write_all(&buffer[..read])?;
+        add_metered(meter, counters, up, written as u64);
+    }
+}
+
+fn add_metered(meter: &Meter, counters: &Counters, up: bool, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    if up {
+        meter.add_up(counters, bytes);
+    } else {
+        meter.add_down(counters, bytes);
     }
 }
 
@@ -833,6 +870,79 @@ fn pump_loop(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A spawn refusal hands the accepts increment back (the guard closure never exists), so transient failures cannot leak the counter to a permanent `MAX_FLOWS` refusal.
+    #[test]
+    fn a_failed_flow_spawn_hands_the_counter_back() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        assert!(
+            !spawn_counted(&accepts, || {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }),
+            "the failed spawn reports false"
+        );
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            0,
+            "the increment was handed back"
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let held = Arc::clone(&accepts);
+        assert!(
+            spawn_counted(&accepts, || {
+                thread::Builder::new().spawn(move || {
+                    let _guard = AcceptGuard(held);
+                    let _ = rx.recv();
+                })
+            }),
+            "the successful spawn reports true"
+        );
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "the live flow holds its count"
+        );
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while accepts.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            0,
+            "the guard hands it back on exit"
+        );
+    }
+
+    /// Bytes are metered only once the write accepts them: a failed write counts nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_meters_nothing() {
+        let (mut from_read, mut from_write) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let (to_read, mut to_write) = std::os::unix::net::UnixStream::pair().expect("pair");
+        drop(to_read);
+        from_write.write_all(b"hello").expect("queues");
+        from_write
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
+        let meter = Meter::default();
+        let counters = Counters::default();
+        let mut buffer = [0u8; 64];
+        let result = pump_loop(
+            &mut from_read,
+            &mut to_write,
+            &counters,
+            &meter,
+            true,
+            &mut buffer,
+        );
+        assert!(result.is_err(), "the write to the closed peer fails");
+        assert_eq!(
+            meter.totals().0,
+            0,
+            "nothing was delivered, nothing is metered"
+        );
+    }
 
     #[test]
     fn an_http_connect_flow_forwards_pipelined_bytes() {

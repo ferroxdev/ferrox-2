@@ -213,12 +213,16 @@ fn connect(dial: &Dial) -> Option<Session> {
 fn read_response(flow: &mut Flow) -> Option<bool> {
     let deadline = Instant::now() + crate::quic::HANDSHAKE_TIMEOUT;
     let mut head = Vec::new();
+    let mut appended_paid = 0usize;
     let mut buf = [0u8; 64];
     loop {
         if let Ok((response, used)) = wire::decode_server_response(&head) {
             let ok = response.ok;
             flow.backlog = head;
             flow.at = used;
+            flow.backlog_paid = appended_paid
+                .saturating_sub(used)
+                .min(flow.backlog.len() - flow.at);
             return Some(ok);
         }
         if head.len() > HEAD_CAP || Instant::now() >= deadline {
@@ -226,7 +230,10 @@ fn read_response(flow: &mut Flow) -> Option<bool> {
         }
         match flow.read_step(&mut buf) {
             Ok(Some(0)) | Err(_) => return None,
-            Ok(Some(n)) => head.extend_from_slice(&buf[..n]),
+            Ok(Some(n)) => {
+                appended_paid += n;
+                head.extend_from_slice(&buf[..n]);
+            }
             Ok(None) => {}
         }
     }
@@ -1133,6 +1140,8 @@ fn send_hello(conn: &mut QuicheConnection, reply: &[u8]) -> Option<Vec<u8>> {
 
 fn read_request(flow: &mut Flow, deadline: Instant) -> Option<(bool, String, u16)> {
     let prefix = flow.at;
+    let paid_at_take = flow.backlog_paid;
+    let mut appended_paid = 0usize;
     let mut head = std::mem::take(&mut flow.backlog);
     let mut room = Unfilled::<4096>::new();
     loop {
@@ -1141,6 +1150,9 @@ fn read_request(flow: &mut Flow, deadline: Instant) -> Option<(bool, String, u16
                 let request = (request.udp, request.host.to_owned(), request.port);
                 flow.backlog = head;
                 flow.at = prefix + used;
+                flow.backlog_paid = (paid_at_take + appended_paid)
+                    .saturating_sub(used)
+                    .min(flow.backlog.len() - flow.at);
                 return Some(request);
             }
             Err(ferrox_core::hysteria::RequestError::Invalid) => return None,
@@ -1151,6 +1163,7 @@ fn read_request(flow: &mut Flow, deadline: Instant) -> Option<(bool, String, u16
                 match flow.read_step(room.as_mut()) {
                     Ok(Some(0)) | Err(_) => return None,
                     Ok(Some(n)) => {
+                        appended_paid += n;
                         head.extend_from_slice(&room.as_mut()[..n]);
                     }
                     Ok(None) => {
@@ -2480,6 +2493,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let stale = server_of(&dial(65011));
         let target = server_of(&dial(65012));
@@ -2729,6 +2744,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         assert!(
             client_config(&dial(true), &[]).is_some(),
@@ -2754,6 +2771,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: None,
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let bbr = ferrox_core::hysteria::QuicParams {
             bbr_profile: ferrox_core::hysteria::BbrProfile::Aggressive,
@@ -3046,6 +3065,8 @@ mod tests {
                 ..ferrox_core::hysteria::Config::default()
             },
             roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
         };
         let session = connect(&dial).expect("connects");
         let (_flow, udp_session) =

@@ -3,7 +3,7 @@
     reason = "lane primitives are only sound inside the caller's target_feature function"
 )]
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -12,12 +12,12 @@ mod x86v;
 
 use aes_gcm::aead::AeadInOut as _;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 const SHORT_MIN: usize = 256;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 const SHORT_MAX: usize = 512;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
 fn in_short_band(len: usize) -> bool {
     (SHORT_MIN..=SHORT_MAX).contains(&len)
@@ -663,11 +663,17 @@ pub(crate) fn powers<V: Lanes>(rk: &[V; 11]) -> [(V, V); 4] {
     [pair(h0), pair(h1), pair(h2), pair(h3)]
 }
 
+/// AES-128-GCM.
+///
+/// Every seal with a given key must use a nonce never before used with that
+/// key; reusing one leaks the authentication key. Rekeying with the same key
+/// does not reset this requirement, and a fresh key does not make an old nonce
+/// safe within its lifetime.
 pub struct Aes128Gcm {
     inner: Inner,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 struct ArmState {
     engine: arm::Engine,
     short: aes_gcm::Aes128Gcm,
@@ -678,7 +684,7 @@ enum Inner {
     X86V(Box<x86v::Engine>),
     #[cfg(target_arch = "x86_64")]
     X86(Box<x86::Engine>),
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     Arm(Box<ArmState>),
     Crate(Box<aes_gcm::Aes128Gcm>),
 }
@@ -700,13 +706,16 @@ pub fn has_hardware_support() -> bool {
             && std::is_x86_feature_detected!("pclmulqdq")
             && std::is_x86_feature_detected!("ssse3")
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         std::arch::is_aarch64_feature_detected!("aes")
             && std::arch::is_aarch64_feature_detected!("pmull")
             && std::arch::is_aarch64_feature_detected!("neon")
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         false
     }
@@ -731,7 +740,7 @@ impl Aes128Gcm {
                 inner: Inner::X86(engine),
             };
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if has_hardware_support() {
             let engine = unsafe { arm::Engine::new(key) };
             let short =
@@ -754,7 +763,7 @@ impl Aes128Gcm {
             Inner::X86V(e) => unsafe { e.rekey(key) },
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.rekey(key) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => {
                 unsafe { e.engine.rekey(key) };
                 e.short =
@@ -774,7 +783,7 @@ impl Aes128Gcm {
             Inner::X86V(_) => "vaes-256 + vpclmulqdq, fused 8-block, deferred reduction",
             #[cfg(target_arch = "x86_64")]
             Inner::X86(_) => "aes-ni + pclmulqdq, fused 4-block, deferred reduction",
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(..) => "armv8 aes + pmull, fused outside the 256..=512 B band, crate in it",
             Inner::Crate(_) => "aes-gcm 0.11 (crate fallback)",
         }
@@ -796,7 +805,7 @@ impl Aes128Gcm {
             Inner::X86V(e) => unsafe { e.seal(nonce, aad, buf) },
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.seal(nonce, aad, buf) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => {
                 if in_short_band(buf.len()) {
                     e.short
@@ -839,7 +848,7 @@ impl Aes128Gcm {
             Inner::X86V(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => {
                 if in_short_band(src.len()) {
                     e.short
@@ -895,7 +904,7 @@ impl Aes128Gcm {
             Inner::X86(e) => unsafe {
                 e.seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
             },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => unsafe {
                 e.engine
                     .seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
@@ -935,7 +944,7 @@ impl Aes128Gcm {
             Inner::X86V(e) => unsafe { e.open(nonce, aad, buf, tag) },
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.open(nonce, aad, buf, tag) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => {
                 if in_short_band(buf.len()) {
                     e.short
@@ -1407,11 +1416,17 @@ pub(crate) fn open_impl_256<V: Lanes>(
     Some(buf.len())
 }
 
+/// AES-256-GCM.
+///
+/// Every seal with a given key must use a nonce never before used with that
+/// key; reusing one leaks the authentication key. Rekeying with the same key
+/// does not reset this requirement, and a fresh key does not make an old nonce
+/// safe within its lifetime.
 pub struct Aes256Gcm {
     inner: Inner256,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 struct ArmState256 {
     engine: arm::Engine256,
     short: aes_gcm::Aes256Gcm,
@@ -1422,7 +1437,7 @@ enum Inner256 {
     X86V(Box<x86v::Engine256>),
     #[cfg(target_arch = "x86_64")]
     X86(Box<x86::Engine256>),
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     Arm(Box<ArmState256>),
     Crate(Box<aes_gcm::Aes256Gcm>),
 }
@@ -1461,7 +1476,7 @@ impl Aes256Gcm {
                 inner: Inner256::X86(engine),
             };
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if std::arch::is_aarch64_feature_detected!("aes")
             && std::arch::is_aarch64_feature_detected!("pmull")
             && std::arch::is_aarch64_feature_detected!("neon")
@@ -1487,7 +1502,7 @@ impl Aes256Gcm {
             Inner256::X86V(e) => unsafe { e.rekey(key) },
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.rekey(key) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(e) => {
                 unsafe { e.engine.rekey(key) };
                 e.short =
@@ -1507,7 +1522,7 @@ impl Aes256Gcm {
             Inner256::X86V(_) => "vaes-256 + vpclmulqdq, fused 8-block, deferred reduction",
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(_) => "aes-ni + pclmulqdq, fused 4-block, deferred reduction",
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(..) => {
                 "armv8 aes + pmull, fused outside the 256..=512 B band, crate in it"
             }
@@ -1531,7 +1546,7 @@ impl Aes256Gcm {
             Inner256::X86V(e) => unsafe { e.seal(nonce, aad, buf) },
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.seal(nonce, aad, buf) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(e) => {
                 if in_short_band(buf.len()) {
                     e.short
@@ -1574,7 +1589,7 @@ impl Aes256Gcm {
             Inner256::X86V(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(e) => {
                 if in_short_band(src.len()) {
                     e.short
@@ -1629,7 +1644,7 @@ impl Aes256Gcm {
             Inner256::X86(e) => unsafe {
                 e.seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
             },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(e) => {
                 if in_short_band(src.len()) {
                     for (d, s) in dst.iter_mut().zip(src) {
@@ -1689,7 +1704,7 @@ impl Aes256Gcm {
             Inner256::X86V(e) => unsafe { e.open(nonce, aad, buf, tag) },
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.open(nonce, aad, buf, tag) },
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner256::Arm(e) => {
                 if in_short_band(buf.len()) {
                     e.short
@@ -1937,6 +1952,26 @@ mod tests {
         }
     }
 
+    /// Sealing over genuinely uninitialized storage must leave no byte unwritten, over a whole group and a partial block.
+    #[test]
+    fn sealing_into_uninit_writes_every_byte_of_a_group_and_a_partial_block() {
+        let engine = Aes128Gcm::new(&[0x6du8; 16]);
+        let nonce = [0x9eu8; 12];
+        for &len in &[0usize, 1, 64, 65, 128, 133, 256, 512, 515, 1024, 1033] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(41).wrapping_add(3))
+                .collect();
+            let mut want = plain.clone();
+            let want_tag = engine.seal_in_place(&nonce, b"aad", &mut want);
+            let mut dst = vec![std::mem::MaybeUninit::uninit(); len];
+            let tag = engine.seal_from_uninit(&nonce, b"aad", &plain, &mut dst);
+            assert_eq!(tag, want_tag, "len {len}");
+            // SAFETY: seal_from_uninit wrote every byte of the destination.
+            let written = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) };
+            assert_eq!(written, want, "len {len}");
+        }
+    }
+
     #[test]
     fn a_forged_tag_is_refused_and_nothing_is_decrypted() {
         let key = [0x11u8; 16];
@@ -2101,6 +2136,26 @@ mod tests_aes256 {
         }
         if cfg!(not(miri)) {
             assert!(checked > 900, "the native sweep is dense, not a sample");
+        }
+    }
+
+    /// Sealing over genuinely uninitialized storage must leave no byte unwritten, over a whole group and a partial block.
+    #[test]
+    fn sealing_256_into_uninit_writes_every_byte_of_a_group_and_a_partial_block() {
+        let engine = Aes256Gcm::new(&[0x6du8; 32]);
+        let nonce = [0x9eu8; 12];
+        for &len in &[0usize, 1, 64, 65, 128, 133, 256, 512, 515, 1024, 1033] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(41).wrapping_add(3))
+                .collect();
+            let mut want = plain.clone();
+            let want_tag = engine.seal_in_place(&nonce, b"aad", &mut want);
+            let mut dst = vec![std::mem::MaybeUninit::uninit(); len];
+            let tag = engine.seal_from_uninit(&nonce, b"aad", &plain, &mut dst);
+            assert_eq!(tag, want_tag, "len {len}");
+            // SAFETY: seal_from_uninit wrote every byte of the destination.
+            let written = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) };
+            assert_eq!(written, want, "len {len}");
         }
     }
 

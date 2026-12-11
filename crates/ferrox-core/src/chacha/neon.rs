@@ -46,7 +46,12 @@ fn rot_chunks<const N: i32>(v: uint32x4_t) -> uint32x4_t {
 impl Lanes for N4 {
     const LANES: usize = 4;
 
-    fn from_lanes(words: &[u32]) -> Self {
+    unsafe fn from_lanes(words: &[u32]) -> Self {
+        assert_eq!(
+            words.len(),
+            Self::LANES,
+            "lane load needs the register's words"
+        );
         Self(unsafe { vld1q_u32(words.as_ptr()) })
     }
 

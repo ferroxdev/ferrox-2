@@ -22,8 +22,8 @@ impl core::fmt::Debug for U4 {
 impl Lanes for U4 {
     const LANES: usize = 4;
 
-    fn from_lanes(words: &[u32]) -> Self {
-        let w: [u32; 4] = words[..4].try_into().expect("U4 needs 4 lanes");
+    unsafe fn from_lanes(words: &[u32]) -> Self {
+        let w: [u32; 4] = words.try_into().expect("U4 needs exactly 4 lanes");
         Self(w)
     }
 
