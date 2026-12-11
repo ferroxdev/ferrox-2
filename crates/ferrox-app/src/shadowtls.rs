@@ -831,12 +831,49 @@ impl Writer {
             None => self.io.write_all(chunks),
         }
     }
+
+    /// Frame every record of a batch into one `writev`, so a bulk leg issues one syscall per read
+    /// instead of one per record; the body still comes straight from the caller, never staged. The
+    /// masked path keeps the per-record write because it must XOR a copy.
+    fn write_batched(&mut self, buf: &[u8]) -> io::Result<()> {
+        const BATCH: usize = 64 * 1024;
+        for batch in buf.chunks(BATCH) {
+            let records = batch.len().div_ceil(MAX_PLAIN);
+            self.scratch.clear();
+            self.scratch.reserve(records * (5 + TAG));
+            for chunk in batch.chunks(MAX_PLAIN) {
+                let Some(framing) =
+                    encode_record(self.version, &mut self.write, &mut self.v2_sum, chunk)?
+                else {
+                    return self.io.write_all(batch);
+                };
+                self.scratch.extend_from_slice(&framing.header);
+                self.scratch
+                    .extend_from_slice(&framing.tag[..framing.tag_len]);
+            }
+            let frames = &self.scratch;
+            let mut parts = Vec::with_capacity(2 * records);
+            let mut at = 0;
+            for chunk in batch.chunks(MAX_PLAIN) {
+                let end = at + 5 + TAG;
+                parts.push(IoSlice::new(&frames[at..end]));
+                parts.push(IoSlice::new(chunk));
+                at = end;
+            }
+            write_vectored_all(&mut self.io, &mut parts)?;
+        }
+        Ok(())
+    }
 }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        for chunk in buf.chunks(MAX_PLAIN) {
-            self.write_record(chunk)?;
+        if self.version == Version::V3 && !self.io.has_mask() && buf.len() > MAX_PLAIN {
+            self.write_batched(buf)?;
+        } else {
+            for chunk in buf.chunks(MAX_PLAIN) {
+                self.write_record(chunk)?;
+            }
         }
         Ok(buf.len())
     }
@@ -3241,6 +3278,52 @@ mod tests {
         assert_eq!(first.len() - 5, MAX_PLAIN);
         let second = read_frame(&mut server).unwrap();
         assert_eq!(second.len() - 5, 1);
+    }
+
+    #[test]
+    fn a_batched_write_frames_the_same_records_as_one_by_one() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let key = || {
+            let mut hash = context(password);
+            hash.update(&random);
+            hash.update(b"S");
+            hash
+        };
+        let payload: Vec<u8> = (0..2 * MAX_PLAIN).map(|i| (i % 251) as u8).collect();
+
+        let (client, mut server) = tcp_pair();
+        let mut batched = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(key()),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        batched.write_all(&payload).unwrap();
+        batched.flush().unwrap();
+
+        let (one_client, mut one_server) = tcp_pair();
+        let mut one = Writer {
+            io: one_client,
+            version: Version::V3,
+            write: Some(key()),
+            v2_sum: None,
+            scratch: Vec::new(),
+        };
+        for chunk in payload.chunks(MAX_PLAIN) {
+            one.write_all(chunk).unwrap();
+        }
+        one.flush().unwrap();
+
+        let batched_frames: Vec<_> = (0..2).map(|_| read_frame(&mut server).unwrap()).collect();
+        let one_frames: Vec<_> = (0..2)
+            .map(|_| read_frame(&mut one_server).unwrap())
+            .collect();
+        assert_eq!(
+            batched_frames, one_frames,
+            "one writev must frame the same records and chain the same tags"
+        );
     }
 
     #[test]

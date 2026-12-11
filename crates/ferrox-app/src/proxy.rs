@@ -40502,7 +40502,7 @@ fn codec_copy(mut src: &Connection, mut dst: &Connection) {
         let _ = dst.shutdown(Shutdown::Write);
         return;
     }
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = [0u8; 64 * 1024];
     loop {
         match src.read(&mut buffer) {
             Ok(0) => break,
