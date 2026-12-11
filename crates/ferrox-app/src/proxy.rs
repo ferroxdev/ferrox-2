@@ -40130,13 +40130,7 @@ fn relay_handoff_with(
     };
     // A fused v3 codec decodes resumably on a lane; v1/v2 keep the blocking pair-thread copy.
     if target_write.is_codec() || client_write.is_codec() {
-        relay_codec(
-            client_read,
-            target_write,
-            target_read,
-            client_write,
-            answer,
-        );
+        relay_codec(client_read, target_write, target_read, client_write, answer);
         return;
     }
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
@@ -40491,9 +40485,9 @@ fn relay_codec(
     #[cfg(any(unix, windows))]
     if answer.is_none()
         && let Some(codec) = client_read
-        .codec()
-        .or_else(|| target_write.codec())
-        .cloned()
+            .codec()
+            .or_else(|| target_write.codec())
+            .cloned()
         && codec.can_lane()
         && lane_pool::start_codec()
     {
