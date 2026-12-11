@@ -547,12 +547,20 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
         at: 0,
         pending_end: 0,
         remaining: 0,
+        head: [0; 5],
+        head_at: 0,
+        body_at: 0,
+        filling: false,
     };
     let writer = Writer {
         io: raw_write,
         version: Version::V2,
         write: None,
         v2_sum: Some([0; V2_TAG]),
+        head: [0; 5 + V2_TAG],
+        head_len: 0,
+        head_at: 0,
+        body_len: 0,
         scratch: Vec::new(),
     };
     Ok(Connection::Codec {
