@@ -348,22 +348,36 @@ impl Drop for Lane {
     }
 }
 
+/// How a caller picks a lane: a fresh connection, any live lane, or a live lane with bidi stream
+/// credit so concurrent TCP flows multiplex onto one connection instead of opening one apiece.
+enum LaneWant {
+    Fresh,
+    Shared,
+    Flow,
+}
+
 impl TuicOut {
     pub(crate) fn edge(&self) -> Option<SocketAddr> {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
     fn lane(&self) -> Option<LaneLease> {
-        self.lease(false)
+        self.lease(LaneWant::Fresh)
     }
 
     /// A UDP association shares the key's first live lane: datagrams from several associations do
-    /// not block one another, so one connection carries them where a flow would take a lane of its own.
+    /// not block one another.
     fn lane_shared(&self) -> Option<LaneLease> {
-        self.lease(true)
+        self.lease(LaneWant::Shared)
     }
 
-    fn lease(&self, shared: bool) -> Option<LaneLease> {
+    /// A TCP flow takes a live lane with stream credit, so concurrent flows share one connection's
+    /// pump rather than opening a connection each.
+    fn lane_flow(&self) -> Option<LaneLease> {
+        self.lease(LaneWant::Flow)
+    }
+
+    fn lease(&self, want: LaneWant) -> Option<LaneLease> {
         let options = proxy::dial_options();
         let source = proxy::flow_source().ok()?;
         let key = (source, options.clone());
@@ -394,12 +408,30 @@ impl TuicOut {
             }
         }
         let pool = held.entry(key).or_default();
-        if let Some(lane) = pool
-            .iter()
-            .find(|lane| (shared || lane.leases.load(Ordering::Acquire) == 0) && live(lane))
-        {
+        let credit = |lane: &Arc<Lane>| {
+            lane.conn.lock().map_or(0, |conn| {
+                if lane_established(&conn, lane) {
+                    conn.peer_streams_left_bidi()
+                } else {
+                    0
+                }
+            })
+        };
+        let pick = match want {
+            LaneWant::Fresh => pool
+                .iter()
+                .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
+                .map(Arc::clone),
+            LaneWant::Shared => pool.iter().find(|lane| live(lane)).map(Arc::clone),
+            LaneWant::Flow => pool
+                .iter()
+                .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
+                .min_by_key(|lane| lane.leases.load(Ordering::Acquire))
+                .map(Arc::clone),
+        };
+        if let Some(lane) = pick {
             lane.leases.fetch_add(1, Ordering::AcqRel);
-            return Some(LaneLease(Arc::clone(lane)));
+            return Some(LaneLease(lane));
         }
         if pool.len() < LANES_PER_KEY {
             let lane = self.connect_lane(source, options)?;
@@ -530,16 +562,14 @@ impl TuicOut {
     }
 
     pub(crate) fn dial(&self, client: &Connection, target: &Destination) {
-        let Some(lane) = self.lane() else {
+        let Some(lane) = self.lane_flow() else {
             return;
         };
         let mut header = Vec::new();
         if !encode_destination(target, &mut header) {
             return;
         }
-        let single = self.lanes.lock().map_or(true, |lanes| {
-            lanes.values().map(Vec::len).sum::<usize>() <= 1
-        });
+        let single = lane.leases.load(Ordering::Acquire) <= 1;
         let deadline = Instant::now() + crate::budgets::dial();
         let Ok(mut next) = lane.next_bidi.lock() else {
             return;
