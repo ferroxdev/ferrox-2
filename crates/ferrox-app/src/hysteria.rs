@@ -803,7 +803,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     if !dial.verify_names.is_empty()
         && !conn
             .peer_cert()
-            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(&*cert, &dial.verify_names))
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
     {
         return None;
     }

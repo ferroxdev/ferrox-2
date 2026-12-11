@@ -330,8 +330,8 @@ pub fn verify_cert_pinned(
 
 /// Whether a leaf certificate answers any of `names` (the `verifyPeerCertByName` contract for lanes whose library exposes no verifier hook): exact case-insensitive match, or a one-label wildcard pattern (`*.suffix` covers exactly one label). Trailing dots are insignificant.
 #[must_use]
-pub fn cert_matches_names(leaf: &[u8], names: &[String]) -> bool {
-    let presented = certificate_names(leaf, false);
+pub fn cert_matches_names(leaf: impl AsRef<[u8]>, names: &[String]) -> bool {
+    let presented = certificate_names(leaf.as_ref(), false);
     names.iter().any(|pattern| {
         let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
         presented.iter().any(|name| {
