@@ -40547,7 +40547,7 @@ fn relay_codec_lanes(
     client_write: Connection,
 ) {
     for connection in [&client_read, &target_read, &target_write, &client_write] {
-        let _ = connection.set_read_timeout(Some(crate::budgets::CODEC_POLL));
+        let _ = connection.set_read_timeout(Some(crate::budgets::CODEC_READ));
         let _ = connection.set_write_timeout(Some(crate::budgets::CODEC_POLL));
     }
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
