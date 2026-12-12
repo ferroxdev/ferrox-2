@@ -12239,16 +12239,6 @@ pub(crate) fn resolve_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     resolve_name(host, port, false)
 }
 
-/// A shutdown-aware lookup: the caller's stop ends the wait, so a listener close is not held by a slow resolver.
-pub(crate) fn resolve_endpoint_watching(
-    host: &str,
-    port: u16,
-    stop: Option<&AtomicBool>,
-) -> Option<SocketAddr> {
-    resolve_name_watching(host, port, false, stop)
-}
-
-/// A client-requested destination: the configured resolver is authoritative, so its private/filtered/no answer stands — never the bootstrap set's public answer substituted (`resolve_endpoint`'s edge semantics). With no resolver installed the bounded system answer is the only one there is.
 pub(crate) fn resolve_client_endpoint_watching(
     host: &str,
     port: u16,
@@ -84602,6 +84592,7 @@ mod tests {
         hysteria_client_once();
     }
 
+    #[allow(clippy::too_many_lines, reason = "one scripted client/server exchange")]
     fn hysteria_client_once() {
         let echo_port = echo_loop();
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");

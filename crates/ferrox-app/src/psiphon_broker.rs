@@ -2263,6 +2263,7 @@ mod tests {
     impl Transport for MockBroker {
         fn set_timeout(&mut self, _timeout: Duration) {}
 
+        #[allow(clippy::too_many_lines, reason = "one scripted broker exchange")]
         fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
             let packet = unwrap_session_packet(body, &self.receive, true)?;
             if self.resets_left.load(Ordering::SeqCst) > 0

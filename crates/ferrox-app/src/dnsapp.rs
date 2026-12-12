@@ -715,6 +715,12 @@ impl Resolver {
         Self::prefer_bootstrap(name, found, || self.bootstrap_substitute(name, from_hosts))
     }
 
+    fn family_filtered(ips: Vec<IpAddr>, want4: bool, want6: bool) -> Vec<IpAddr> {
+        ips.into_iter()
+            .filter(|ip| if ip.is_ipv4() { want4 } else { want6 })
+            .collect()
+    }
+
     /// The bootstrap substitute both lookup flavours may take: obeyed the same family strategy as configured answers (a useIP4 policy never dials a bootstrap IPv6, and vice versa), never for hosts answers or nested lookups, and never when the operator disabled fallback.
     fn bootstrap_substitute(&self, name: &str, from_hosts: bool) -> Option<(Vec<IpAddr>, u32)> {
         if from_hosts || in_lookup() || self.disable_fallback {
@@ -722,10 +728,7 @@ impl Resolver {
         }
         let (want4, want6) = self.strategy.families();
         Self::bootstrap_resolve(name).and_then(|(ips, ttl)| {
-            let kept: Vec<IpAddr> = ips
-                .into_iter()
-                .filter(|ip| if ip.is_ipv4() { want4 } else { want6 })
-                .collect();
+            let kept = Self::family_filtered(ips, want4, want6);
             (!kept.is_empty()).then_some((kept, ttl))
         })
     }
@@ -1778,7 +1781,6 @@ impl Resolver {
             .any(|server| !matches!(server.transport, Transport::Local | Transport::Fake))
     }
 
-    /// Raw SRV/TXT records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
     /// Whether a DoQ server's tag routing would carry this query through a non-freedom outbound: DoQ dials the endpoint directly (no routed-lane seam exists for it), so a routed tag must fail closed instead of silently bypassing the tunnel the operator configured.
     fn doq_must_fail_closed(endpoint: &Endpoint, server: &Server, force_local: bool) -> bool {
         // `local_dial` is forced true for every DoQ server at parse (the reference dials DoQ directly), so it cannot distinguish an operator's explicit direct choice from the default: only an explicit tag routing away from plain freedom fails closed.
@@ -1795,6 +1797,7 @@ impl Resolver {
         }
     }
 
+    /// Raw `SRV`/`TXT` records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn query_records(&self, name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
         let _guard = LookupGuard::enter();
@@ -3246,6 +3249,29 @@ mod resolver_tests {
     }
 
     #[test]
+    /// The bootstrap substitute obeys the same family strategy as configured answers, on both lookup flavours: a useIP4 policy never dials a bootstrap IPv6 (and vice versa).
+    #[test]
+    fn a_bootstrap_substitute_respects_the_family_strategy() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            Resolver::family_filtered(vec![v4, v6], true, false),
+            vec![v4]
+        );
+        assert_eq!(
+            Resolver::family_filtered(vec![v4, v6], false, true),
+            vec![v6]
+        );
+        assert_eq!(
+            Resolver::family_filtered(vec![v4, v6], true, true),
+            vec![v4, v6]
+        );
+        assert!(
+            Resolver::family_filtered(vec![v6], true, false).is_empty(),
+            "a v6-only bootstrap answer under useIP4 yields nothing, never a v6 dial"
+        );
+    }
+
     fn a_private_answer_for_a_public_name_yields_to_the_bootstrap() {
         let hijack: IpAddr = "10.10.34.36".parse().unwrap();
         let global: IpAddr = "192.0.2.34".parse().unwrap();
