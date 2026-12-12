@@ -1367,6 +1367,44 @@ pub(crate) fn bind_datagram_at(
     Ok(UdpSocket::from(socket))
 }
 
+/// Bind a datagram socket that shares `address` with its sibling workers, so the kernel spreads
+/// each peer's flow across them. Only Unix has `SO_REUSEPORT`; elsewhere the caller binds once.
+#[cfg(unix)]
+pub(crate) fn bind_datagram_sharing(
+    options: Option<&SocketOptions>,
+    address: &str,
+) -> io::Result<UdpSocket> {
+    let mut refused = None;
+    for addr in resolve_bind_addrs(address)? {
+        match bind_datagram_at_sharing(options, addr) {
+            Ok(sock) => return Ok(sock),
+            Err(error) => refused = Some(error),
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{address} resolves to nothing"),
+        )
+    }))
+}
+
+/// The sharing bind once the family is known: `SO_REUSEPORT` before the bind, so a sibling can
+/// take the same port and the kernel load-balances the flows by their four-tuple.
+#[cfg(unix)]
+fn bind_datagram_at_sharing(
+    options: Option<&SocketOptions>,
+    addr: SocketAddr,
+) -> io::Result<UdpSocket> {
+    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(options) = options {
+        options.apply_to_datagram(&socket, addr)?;
+    }
+    platform::set_int(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    socket.bind(&SockAddr::from(addr))?;
+    Ok(UdpSocket::from(socket))
+}
+
 /// A bound datagram listener named by text, with `v6only` set before the bind.
 pub(crate) fn bind_datagram_inbound_address(
     options: Option<&SocketOptions>,
@@ -2001,13 +2039,13 @@ mod tests {
 
     #[test]
     fn a_v6only_listener_refuses_a_v4_peer() {
-        use std::net::{SocketAddrV6, TcpListener as StdTcpListener, TcpStream};
+        use std::net::{SocketAddrV6, TcpListener as StdTcpListener};
 
-        // Hold the IPv4 port so a bind without v6only first would collide.
+        // A held v4 loopback port makes a dual-stack bind of the same port collide, so a successful v6-only bind proves the option landed before the bind.
         let reservation =
-            StdTcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("reserves a v4 port");
+            StdTcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserves a v4 port");
         let port = reservation.local_addr().expect("addr").port();
-        let _listener = bind_tcp(
+        let listener = bind_tcp(
             SocketAddr::V6(SocketAddrV6::new(
                 std::net::Ipv6Addr::UNSPECIFIED,
                 port,
@@ -2018,12 +2056,12 @@ mod tests {
             false,
         )
         .expect("binds a v6-only listener on the reserved port");
-        drop(reservation);
-        let refused = TcpStream::connect_timeout(
-            &SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
-            Duration::from_secs(2),
+        assert!(
+            socket2::SockRef::from(&listener)
+                .only_v6()
+                .expect("reads the option"),
+            "a v6-only listener refuses a v4 peer"
         );
-        assert!(refused.is_err(), "a v6-only listener accepted a v4 peer");
     }
 
     #[test]

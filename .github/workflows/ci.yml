@@ -78,9 +78,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           WANT: ${{ inputs.macos }}
         run: |
-          matrix='[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"windows x86_64","os":"windows-latest"}]'
+          matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"windows x86_64","os":"windows-latest"}]}'
           if [[ "$MACOS" == "true" || ( "$EVENT" == "workflow_dispatch" && "$WANT" == "true" ) ]]; then
-            matrix='[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"macos aarch64","os":"macos-latest"},{"name":"windows x86_64","os":"windows-latest"}]'
+            matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"macos aarch64","os":"macos-latest"},{"name":"windows x86_64","os":"windows-latest"}]}'
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
