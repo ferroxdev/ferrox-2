@@ -348,19 +348,19 @@ impl Gcm {
         Ok(Self { cipher, iv })
     }
 
-    fn seal(&mut self, length: &[u8; 4], body: &mut [u8]) -> [u8; 16] {
+    fn seal(&mut self, length: [u8; 4], body: &mut [u8]) -> [u8; 16] {
         let tag = match &self.cipher {
-            GcmAes::Aes128(cipher) => cipher.seal_in_place(&self.iv, length, body),
-            GcmAes::Aes256(cipher) => cipher.seal_in_place(&self.iv, length, body),
+            GcmAes::Aes128(cipher) => cipher.seal_in_place(&self.iv, &length, body),
+            GcmAes::Aes256(cipher) => cipher.seal_in_place(&self.iv, &length, body),
         };
         self.advance();
         tag
     }
 
-    fn open(&mut self, length: &[u8; 4], body: &mut [u8], tag: &[u8; 16]) -> bool {
+    fn open(&mut self, length: [u8; 4], body: &mut [u8], tag: &[u8; 16]) -> bool {
         let opened = match &self.cipher {
-            GcmAes::Aes128(cipher) => cipher.open_in_place(&self.iv, length, body, tag).is_some(),
-            GcmAes::Aes256(cipher) => cipher.open_in_place(&self.iv, length, body, tag).is_some(),
+            GcmAes::Aes128(cipher) => cipher.open_in_place(&self.iv, &length, body, tag).is_some(),
+            GcmAes::Aes256(cipher) => cipher.open_in_place(&self.iv, &length, body, tag).is_some(),
         };
         self.advance();
         opened
@@ -551,7 +551,7 @@ impl PacketWriter {
             let (length, body) = self.scratch[..self.packet_len].split_at_mut(4);
             let mut length_bytes = [0u8; 4];
             length_bytes.copy_from_slice(length);
-            let tag = gcm.seal(&length_bytes, body);
+            let tag = gcm.seal(length_bytes, body);
             self.sequence = self.sequence.wrapping_add(1);
             self.scratch.extend_from_slice(&tag);
             return self.io.write_all(&self.scratch);
@@ -682,10 +682,8 @@ impl PacketReader {
         if taken < self.block {
             self.io.read_exact(&mut buffer[taken..self.block])?;
         }
-        if !etm {
-            if let Some(cipher) = self.cipher.as_mut() {
-                cipher.apply(&mut buffer[..self.block]);
-            }
+        if !etm && let Some(cipher) = self.cipher.as_mut() {
+            cipher.apply(&mut buffer[..self.block]);
         }
         let length = u32::from_be_bytes(
             buffer[..4]
@@ -762,7 +760,7 @@ impl PacketReader {
         let total = length
             .checked_add(4)
             .ok_or_else(|| truncated("packet too long"))?;
-        if length < 5 || total < 16 || total > MAX_PACKET {
+        if length < 5 || !(16..=MAX_PACKET).contains(&total) {
             return Err(truncated("invalid ssh packet length"));
         }
         let framed = total + 16;
@@ -783,7 +781,7 @@ impl PacketReader {
             .gcm
             .as_mut()
             .ok_or_else(|| truncated("the ssh cipher is not active"))?
-            .open(&length_bytes, &mut head[4..], &tag);
+            .open(length_bytes, &mut head[4..], &tag);
         if !opened {
             return Err(truncated("ssh packet mac mismatch"));
         }
@@ -1246,7 +1244,7 @@ mod tests {
         let negotiated = negotiate(&server, &algorithms()).expect("negotiates");
         assert_eq!(negotiated.write_cipher, "aes128-gcm@openssh.com");
         assert_eq!(negotiated.read_cipher, "aes128-gcm@openssh.com");
-        assert!(negotiated.write_mac.is_empty());
-        assert!(negotiated.read_mac.is_empty());
+        assert_eq!(negotiated.write_mac, "");
+        assert_eq!(negotiated.read_mac, "");
     }
 }

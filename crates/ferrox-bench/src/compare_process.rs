@@ -1548,6 +1548,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "tuic",
     "shadowtls",
     "snell",
+    "ssh",
 ];
 
 fn protocol_of(scenario: &str) -> Option<&str> {
