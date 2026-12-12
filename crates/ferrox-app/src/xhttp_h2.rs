@@ -989,6 +989,9 @@ pub(crate) struct H2Conn {
     goaway: AtomicBool,
     /// The peer's GOAWAY cutoff: requests above it were explicitly not processed.
     goaway_last: AtomicU32,
+    /// The highest client-initiated stream id the server half has admitted: a new HEADERS at or
+    /// below it reuses a closed stream and is a connection error, never a resurrection.
+    inbound_high: AtomicU32,
     refused: AtomicBool,
     /// The client half's transport: a client pumps frames on demand from its reader or a writer
     /// waiting for credit, so one thread owns the session and no parser thread outlives it.
@@ -3158,6 +3161,10 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
     }
     match kind {
         T_HEADERS => {
+            if sid == 0 {
+                conn.refuse(E_PROTOCOL);
+                return false;
+            }
             let mut block = body;
             let mut start = 0;
             let mut end = block.len();
@@ -3286,6 +3293,10 @@ fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bo
         if done {
             conn.retire(sid);
         }
+    } else {
+        // A response head on a stream this client never opened (or already retired) is a stream
+        // error, not silence: the peer is told, and no state is resurrected for it.
+        conn.reset_stream_code(sid, E_PROTOCOL);
     }
     true
 }
@@ -3410,6 +3421,7 @@ impl H2Client {
             open_gate: Mutex::new(()),
             goaway: AtomicBool::new(false),
             goaway_last: AtomicU32::new(u32::MAX),
+            inbound_high: AtomicU32::new(0),
             refused: AtomicBool::new(false),
             client_read: Some(Mutex::new(Box::new(read))),
             client_partial: Mutex::new(PartialFrame::default()),
@@ -4453,6 +4465,7 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
                     open_gate: Mutex::new(()),
                     goaway: AtomicBool::new(false),
                     goaway_last: AtomicU32::new(u32::MAX),
+                    inbound_high: AtomicU32::new(0),
                     refused: AtomicBool::new(false),
                     client_read: None,
                     client_partial: Mutex::new(PartialFrame::default()),
@@ -4675,6 +4688,10 @@ fn control_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: &[u8]) -> O
 /// own buffer the queued chunk: flow control counts the whole payload, the Pad Length octet and the
 /// padding included (RFC 7540 6.9), as the reference's take of `f.Length` does.
 fn queue_data(conn: &H2Conn, flags: u8, sid: u32, mut body: Vec<u8>) -> bool {
+    if sid == 0 {
+        conn.refuse(E_PROTOCOL);
+        return false;
+    }
     let wire_len = body.len();
     if flags & F_PADDED != 0 {
         let Some(&pad) = body.first() else {
@@ -4794,7 +4811,20 @@ fn pump_frame(
     match kind {
         T_HEADERS => {
             if sid == 0 || sid.is_multiple_of(2) {
-                return true;
+                conn.refuse(E_PROTOCOL);
+                return false;
+            }
+            let attached = conn
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&sid);
+            if !attached {
+                let prior = conn.inbound_high.fetch_max(sid, Ordering::SeqCst);
+                if sid <= prior {
+                    conn.refuse(E_PROTOCOL);
+                    return false;
+                }
             }
             let mut block = body;
             let mut start = 0;
@@ -4873,6 +4903,10 @@ fn pump_frame(
             true
         }
         T_DATA => {
+            if sid == 0 {
+                conn.refuse(E_PROTOCOL);
+                return false;
+            }
             // The credit is the frame's wire length, taken before the in-place cut that makes the frame's own buffer the queued chunk: flow control counts the whole DATA payload, the Pad Length octet and the Padding included (RFC 7540 6.9), as the reference's take of `f.Length` does.
             let wire_len = body.len();
             if flags & F_PADDED != 0 {
@@ -7416,6 +7450,7 @@ mod tests {
             open_gate: Mutex::new(()),
             goaway: AtomicBool::new(false),
             goaway_last: AtomicU32::new(u32::MAX),
+            inbound_high: AtomicU32::new(0),
             refused: AtomicBool::new(false),
             client_read: Some(Mutex::new(read)),
             client_partial: Mutex::new(PartialFrame::default()),
@@ -7546,6 +7581,83 @@ mod tests {
         assert!(
             !client_frame(&conn, T_CONT, F_END_HEADERS, 1, vec![0x8d]),
             "a bare CONTINUATION ends the connection"
+        );
+        assert!(conn.refused.load(Ordering::SeqCst));
+    }
+
+    /// A request head on stream zero or on the server-initiated (even) space is a connection
+    /// error, not a frame to drop: the client never opens those ids (RFC 9113 5.1.1).
+    #[test]
+    fn a_request_head_on_even_or_zero_stream_refuses_the_connection() {
+        struct Silent;
+        impl H2Service for Silent {
+            fn open(
+                &self,
+                _conn: &Arc<H2Conn>,
+                _sid: u32,
+                _block: &[u8],
+                _end_stream: bool,
+            ) -> bool {
+                true
+            }
+        }
+        for sid in [0, 2] {
+            let (conn, _written, _) = bare_conn();
+            let mut frag = None;
+            assert!(
+                !pump_frame(
+                    &conn,
+                    &Silent,
+                    T_HEADERS,
+                    F_END_HEADERS,
+                    sid,
+                    vec![0x88],
+                    &mut frag
+                ),
+                "stream {sid}"
+            );
+            assert!(conn.refused.load(Ordering::SeqCst), "stream {sid}");
+        }
+    }
+
+    /// A new request head at or below the highest admitted client id reuses a closed stream:
+    /// refused as a connection error instead of resurrecting the id.
+    #[test]
+    fn a_reused_request_stream_id_refuses_the_connection() {
+        struct Silent;
+        impl H2Service for Silent {
+            fn open(
+                &self,
+                _conn: &Arc<H2Conn>,
+                _sid: u32,
+                _block: &[u8],
+                _end_stream: bool,
+            ) -> bool {
+                true
+            }
+        }
+        let (conn, _written, _) = bare_conn();
+        let mut frag = None;
+        assert!(pump_frame(
+            &conn,
+            &Silent,
+            T_HEADERS,
+            F_END_HEADERS,
+            3,
+            vec![0x88],
+            &mut frag
+        ));
+        assert!(
+            !pump_frame(
+                &conn,
+                &Silent,
+                T_HEADERS,
+                F_END_HEADERS,
+                3,
+                vec![0x88],
+                &mut frag
+            ),
+            "a reused id is not a new stream"
         );
         assert!(conn.refused.load(Ordering::SeqCst));
     }
@@ -8102,6 +8214,7 @@ mod tests {
             open_gate: Mutex::new(()),
             goaway: AtomicBool::new(false),
             goaway_last: AtomicU32::new(u32::MAX),
+            inbound_high: AtomicU32::new(0),
             refused: AtomicBool::new(false),
             client_read: None,
             client_partial: Mutex::new(PartialFrame::default()),

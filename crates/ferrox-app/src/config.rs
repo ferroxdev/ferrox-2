@@ -11,12 +11,13 @@ pub(crate) fn inbound_reality_config(
         return None;
     }
     let reality = settings.get("realitySettings")?;
+    // Present-but-malformed policy fields refuse the config instead of silently reading as absent (a typo must not quietly drop the time window, version gate, or short-id list the operator believes is set).
     let short_ids: Vec<[u8; 8]> = reality
         .get("shortIds")?
         .as_arr()?
         .iter()
-        .filter_map(|item| item.as_str().and_then(short_id))
-        .collect();
+        .map(|item| item.as_str().and_then(short_id))
+        .collect::<Option<Vec<_>>>()?;
     if short_ids.is_empty() {
         return None;
     }
@@ -24,42 +25,62 @@ pub(crate) fn inbound_reality_config(
         .get("serverNames")?
         .as_arr()?
         .iter()
-        .filter_map(|item| item.as_str())
-        .map(str::to_owned)
-        .collect();
+        .map(|item| match item.as_str() {
+            Some(text) if !text.is_empty() => Some(text.to_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
     if server_names.is_empty() {
         return None;
     }
+    let max_time_skew = match reality.get("maxTimeDiff") {
+        None => None,
+        Some(node) => match as_whole(node) {
+            Some(0) => None,
+            Some(millis) => Some(Duration::from_millis(millis)),
+            None => return None,
+        },
+    };
+    let client_ver_field = |name: &str| -> Option<Option<[u8; 3]>> {
+        match reality.get(name) {
+            None => Some(None),
+            Some(node) => node.as_str().and_then(client_ver).map(Some),
+        }
+    };
+    let min_client_ver = client_ver_field("minClientVer")?;
+    let max_client_ver = client_ver_field("maxClientVer")?;
+    let xver = match reality.get("xver") {
+        None => 0,
+        Some(node) => match as_uint(node).and_then(|n| u8::try_from(n).ok()) {
+            Some(value) => value,
+            None => return None,
+        },
+    };
+    let limit_field = |name: &str| -> Option<Option<ferrox_core::tls::RateLimit>> {
+        match reality.get(name) {
+            None => Some(None),
+            Some(Json::Obj(_)) => rate_limit(reality.get(name).expect("present")).map(Some),
+            Some(_) => None,
+        }
+    };
+    let limit_fallback_upload = limit_field("limitFallbackUpload")?;
+    let limit_fallback_download = limit_field("limitFallbackDownload")?;
     Some(ferrox_core::tls::RealityServerConfig {
         private_key: reality.get("privateKey")?.as_str().and_then(key32)?,
         short_ids,
         server_names,
-        max_time_skew: reality
-            .get("maxTimeDiff")
-            .and_then(as_whole)
-            .filter(|millis| *millis > 0)
-            .map(Duration::from_millis),
-        min_client_ver: reality
-            .get("minClientVer")
-            .and_then(Json::as_str)
-            .and_then(client_ver),
-        max_client_ver: reality
-            .get("maxClientVer")
-            .and_then(Json::as_str)
-            .and_then(client_ver),
-        limit_fallback_upload: reality.get("limitFallbackUpload").and_then(rate_limit),
-        limit_fallback_download: reality.get("limitFallbackDownload").and_then(rate_limit),
+        max_time_skew,
+        min_client_ver,
+        max_client_ver,
+        limit_fallback_upload,
+        limit_fallback_download,
         dest: reality
             .get("target")
             .or_else(|| reality.get("dest"))
             .and_then(Json::as_str)
             .filter(|d| !d.is_empty())
             .map(str::to_owned),
-        xver: reality
-            .get("xver")
-            .and_then(as_uint)
-            .and_then(|n| u8::try_from(n).ok())
-            .unwrap_or(0),
+        xver,
         show: reality.get("show").and_then(Json::as_bool).unwrap_or(false),
         mldsa65_seed: reality
             .get("mldsa65Seed")
@@ -1404,6 +1425,15 @@ pub(crate) fn quic_ech_config(
         .filter(|s| !s.is_empty())
         .unwrap_or(address);
     tls_ech_config(tls, server_name)
+}
+
+/// The `verifyPeerCertByName` entries a Hysteria carrier's TLS settings name: checked against the
+/// leaf after the QUIC handshake on every carrier dial, as the direct hysteria outbound checks them.
+pub(crate) fn hysteria_verify_names(outbound: &Json, address: &str) -> std::sync::Arc<[String]> {
+    outbound_tls(outbound, address).map_or_else(
+        |_| std::sync::Arc::default(),
+        |tls| tls.verify_names.clone(),
+    )
 }
 
 fn tls_version(settings: Option<&Json>, key: &str) -> Option<u16> {
@@ -4522,6 +4552,69 @@ mod tests {
     }
 
     #[test]
+    fn malformed_reality_policy_fields_refuse_the_config() {
+        let server = |settings: &str| {
+            crate::json::parse(&format!(
+                "{{\"streamSettings\":{{\"security\":\"reality\",\"realitySettings\":{{{settings}}}}}}}"
+            ))
+            .expect("a server")
+        };
+        let base = "\"privateKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"shortIds\":[\"\"],\"serverNames\":[\"www.example.com\"]";
+        for (extra, because) in [
+            (",\"maxTimeDiff\":-5", "a negative time window"),
+            (
+                ",\"maxTimeDiff\":\"90000\"",
+                "a time window spelled as text",
+            ),
+            (
+                ",\"minClientVer\":\"26.10.999\"",
+                "a version part past a byte",
+            ),
+            (",\"maxClientVer\":\"abc\"", "a version that is not numeric"),
+            (",\"xver\":999", "an xver past a byte"),
+            (
+                ",\"limitFallbackUpload\":\"fast\"",
+                "a rate limit that is not an object",
+            ),
+        ] {
+            assert!(
+                inbound_reality_config(&server(&format!("{base}{extra}"))).is_none(),
+                "{because} refuses instead of reading as absent"
+            );
+        }
+        for (settings, because) in [
+            (
+                "\"privateKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"shortIds\":[\"zz\"],\"serverNames\":[\"www.example.com\"]",
+                "a short id that is not hex",
+            ),
+            (
+                "\"privateKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"shortIds\":[],\"serverNames\":[\"www.example.com\"]",
+                "an empty short id list",
+            ),
+            (
+                "\"privateKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"shortIds\":[\"\"],\"serverNames\":[\"\"]",
+                "an empty server name",
+            ),
+            (
+                "\"privateKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"shortIds\":[\"\"],\"serverNames\":[]",
+                "an empty server name list",
+            ),
+        ] {
+            assert!(
+                inbound_reality_config(&server(settings)).is_none(),
+                "{because} refuses"
+            );
+        }
+        let valid = inbound_reality_config(&server(&format!(
+            "{base},\"maxTimeDiff\":90000,\"minClientVer\":\"26.10.10\",\"xver\":2"
+        )))
+        .expect("the well-formed policy reads");
+        assert_eq!(valid.max_time_skew, Some(Duration::from_secs(90)));
+        assert_eq!(valid.min_client_ver, Some([26, 10, 10]));
+        assert_eq!(valid.xver, 2);
+    }
+
+    #[test]
     fn reality_reads_the_references_aliases_and_empty_short_id() {
         let inbound = crate::json::parse(
             r#"{"streamSettings":{"security":"reality","realitySettings":{"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","target":"cover.test:443","shortIds":[""],"serverNames":["www.example.com"]}}}"#,
@@ -6949,6 +7042,19 @@ mod tests {
             identity.cipher_suites.contains(&0xc02b),
             "the configured TLS 1.2 suite reaches the identity"
         );
+    }
+
+    #[test]
+    fn a_hysteria_carrier_carries_its_verify_names() {
+        let outbound = crate::json::parse(
+            r#"{"streamSettings": {"security": "tls", "tlsSettings": {"serverName": "tls.test", "verifyPeerCertByName": "a.example, b.example ,"}}}"#,
+        )
+        .expect("parses");
+        let names = hysteria_verify_names(&outbound, "tls.test");
+        assert_eq!(names[..], ["a.example".to_owned(), "b.example".to_owned()]);
+        let bare =
+            crate::json::parse(r#"{"streamSettings": {"security": "tls"}}"#).expect("parses");
+        assert!(hysteria_verify_names(&bare, "tls.test").is_empty());
     }
 
     #[test]

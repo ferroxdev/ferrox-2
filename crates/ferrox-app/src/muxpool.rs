@@ -1017,18 +1017,36 @@ impl Manager {
     }
 
     fn pick(&self) -> Option<Arc<Carrier>> {
+        {
+            let mut carriers = self.carriers.lock().ok()?;
+            carriers.retain(|carrier| !carrier.dead());
+            for carrier in carriers.iter() {
+                if carrier.accepts() {
+                    return Some(Arc::clone(carrier));
+                }
+            }
+            if carriers.len() >= MAX_CARRIERS {
+                return None;
+            }
+        }
+        // Dial outside the carriers lock: a handshake taken under it stalls every other pick
+        // (and every reserve behind it) on this manager for the dial's whole duration.
+        let uplink = (self.open)()?;
+        let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
         let mut carriers = self.carriers.lock().ok()?;
-        carriers.retain(|carrier| !carrier.dead());
-        for carrier in carriers.iter() {
-            if carrier.accepts() {
-                return Some(Arc::clone(carrier));
+        carriers.retain(|held| !held.dead());
+        for held in carriers.iter() {
+            if held.accepts() {
+                // Another thread's carrier took the slot while we dialled; retire ours rather
+                // than leaking its demux thread on a read nobody will close.
+                carrier.retire();
+                return Some(Arc::clone(held));
             }
         }
         if carriers.len() >= MAX_CARRIERS {
+            carrier.retire();
             return None;
         }
-        let uplink = (self.open)()?;
-        let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
         carriers.push(Arc::clone(&carrier));
         drop(carriers);
         self.ensure_monitor();

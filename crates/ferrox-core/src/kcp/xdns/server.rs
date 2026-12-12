@@ -105,7 +105,11 @@ impl XdnsServer {
     ///
     /// The server is closed, or the read timed out.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some((packet, addr)) = state.reads.pop_front() {
                 let len = packet.len().min(buf.len());
@@ -154,7 +158,11 @@ impl XdnsServer {
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.closed = true;
             state.recs.clear();
             state.reads.clear();
@@ -162,7 +170,10 @@ impl XdnsServer {
         }
         self.shared.frag.close();
         self.shared.send.clear();
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in handles.drain(..) {
             let _ = handle.join();
         }
@@ -203,7 +214,10 @@ impl Shared {
     }
 
     fn push_rec(&self, rec: Rec) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed || state.recs.len() >= REC_BACKLOG {
             return false;
         }
@@ -336,7 +350,10 @@ impl Shared {
         } else {
             packet.extend_from_slice(&decoded[12..n]);
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -352,7 +369,10 @@ impl Shared {
             let rec = if let Some(rec) = next.take() {
                 rec
             } else {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 while state.recs.is_empty() && !state.closed {
                     state = self.cv.wait(state).unwrap();
                 }
@@ -384,7 +404,10 @@ impl Shared {
                 }
                 let mut preempted = false;
                 let mut woke = false;
-                let mut state = self.state.lock().unwrap();
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
                     if state.closed {
                         return;

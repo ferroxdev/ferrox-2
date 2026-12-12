@@ -220,6 +220,11 @@ impl Fragment {
             || delays.iter().any(|delay| delay.low < 0)
             || max_split.low < 0
             || lengths.last()?.low <= 0
+            // A window the counter can never satisfy (inverted, or from=0 with more than the hello-only shape) would silently cut nothing or everything: refuse instead of arming a dead mask. `(0,0)` (all writes) and `(0,1)` (hello only) stay.
+            || (packets_from == 0 && packets_to > 1)
+            || packets_from > packets_to
+            // Delay draws are sleeps: cap them so a fabricated range cannot park a dial thread effectively forever (legit fragment delays are millisecond-scale).
+            || delays.iter().any(|delay| delay.high > 60_000)
         {
             return None;
         }
@@ -1572,6 +1577,19 @@ impl Chain {
         chain
     }
 
+    /// The same chain with every fragment stage's waits bounded by `deadline`: the stages a
+    /// handshake carries inherit its clock instead of sleeping their delays out past it.
+    #[must_use]
+    pub fn with_deadline(self, deadline: Arc<dyn Deadline>) -> Self {
+        let mut chain = self;
+        for stage in &mut chain.stages {
+            if let Stage::Fragment(fragment) = stage {
+                *fragment = fragment.clone().with_deadline(Arc::clone(&deadline));
+            }
+        }
+        chain
+    }
+
     /// One more codec stage.
     pub fn push_sudoku(&mut self, stage: Sudoku) {
         self.stages.push(Stage::Sudoku(stage));
@@ -2559,6 +2577,34 @@ mod tests {
         let (widths, message) = records(&wire.bytes);
         assert_eq!(widths, vec![11, 37]);
         assert_eq!(message, whole[HEADER..]);
+    }
+
+    #[test]
+    fn a_chain_deadline_arms_every_fragment_stage() {
+        let clock = Arc::new(TestDeadline::new(Duration::from_millis(20)));
+        let mut chain = Chain::default();
+        chain.push(
+            Fragment::new(
+                0,
+                1,
+                vec![range(11, 11), range(37, 37)],
+                vec![range(1000, 1000)],
+                range(24, 24),
+            )
+            .expect("valid"),
+        );
+        let mut opened = chain.with_deadline(clock.clone()).open(MaskRole::Client);
+        let whole = hello(48);
+        let mut wire = Wire::default();
+        assert_eq!(
+            opened
+                .write
+                .write(&mut wire, &whole)
+                .expect_err("the chain clock expires")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(clock.waited(), Duration::from_millis(20));
     }
 
     #[test]

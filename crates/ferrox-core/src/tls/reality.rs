@@ -959,11 +959,39 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHello, TlsError> {
     };
     let mut has_tls13 = false;
     let mut key_share = None;
+    // One parse must be authoritative: a duplicated server_name/key_share/supported_versions makes authenticate() and the handshake disagree on which value counts, so refuse the hello outright.
+    let mut seen_name = false;
+    let mut seen_tls13 = false;
+    let mut seen_share = false;
     for (kind, ext) in extensions(body, at, ext_len) {
         match kind {
-            0x0000 => hello.server_name = server_name_at(body, ext),
-            0x002b => has_tls13 = offers_tls13(ext),
-            0x0033 => key_share = x25519_share(ext),
+            0x0000 => {
+                if seen_name {
+                    return Err(TlsError::Other(
+                        "reality: duplicate server_name extension".to_owned(),
+                    ));
+                }
+                seen_name = true;
+                hello.server_name = server_name_at(body, ext);
+            }
+            0x002b => {
+                if seen_tls13 {
+                    return Err(TlsError::Other(
+                        "reality: duplicate supported_versions extension".to_owned(),
+                    ));
+                }
+                seen_tls13 = true;
+                has_tls13 = offers_tls13(ext);
+            }
+            0x0033 => {
+                if seen_share {
+                    return Err(TlsError::Other(
+                        "reality: duplicate key_share extension".to_owned(),
+                    ));
+                }
+                seen_share = true;
+                key_share = x25519_share(ext);
+            }
             _ => {}
         }
     }
@@ -2196,6 +2224,12 @@ impl<S: Stream> Session13<S> {
                     self.inbuf.drain(..5 + len);
                     if self.hs.len() >= 4 {
                         let len = u24(&self.hs[1..4]).unwrap_or(usize::MAX);
+                        // The Finished body must be exactly the expected length: reject a fabricated oversized length at the header instead of buffering up to 16 MiB of peer bytes first.
+                        if len != self.expected_finished.len() {
+                            return Err(TlsError::Other(
+                                "reality: client Finished has the wrong length".to_owned(),
+                            ));
+                        }
                         if self.hs.len() < 4 + len {
                             return Ok(false);
                         }
@@ -2584,6 +2618,36 @@ mod tests {
         let len = u32::try_from(body.len() - 4).unwrap();
         body[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
         body
+    }
+
+    #[test]
+    fn a_duplicated_server_name_extension_refuses_the_hello() {
+        let mut hello = hello_body(&[7u8; 32], &[9u8; 32], SNI);
+        assert!(parse_client_hello(&hello).is_ok(), "the plain hello parses");
+        let sni_ext = tlv_header(0x0000, &name_list(SNI));
+        let at = hello
+            .windows(sni_ext.len())
+            .position(|window| window == sni_ext.as_slice())
+            .expect("the sni extension is present");
+        hello.splice(at..at, sni_ext.iter().copied());
+        let dup_len = u16::try_from(sni_ext.len()).unwrap();
+        let ext_len_at = at - 2;
+        let ext_len = u16::from_be_bytes([hello[ext_len_at], hello[ext_len_at + 1]]);
+        hello[ext_len_at..ext_len_at + 2].copy_from_slice(
+            &ext_len
+                .checked_add(dup_len)
+                .expect("lengths fit")
+                .to_be_bytes(),
+        );
+        let hs_len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) + u32::from(dup_len);
+        hello[1..4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        let refused = parse_client_hello(&hello)
+            .err()
+            .expect("a duplicated extension refuses the hello");
+        assert!(
+            matches!(&refused, TlsError::Other(msg) if msg.contains("duplicate server_name")),
+            "the refusal names the duplication: {refused:?}"
+        );
     }
 
     #[test]

@@ -343,10 +343,13 @@ fn connection(
 ) {
     let deadline = Deadline::default();
     deadline.arm(Instant::now() + HANDSHAKE);
-    let io = Connection::from(stream).with_mask_role(
-        spec.tcp_mask.as_ref(),
-        ferrox_core::finalmask::MaskRole::Server,
-    );
+    // The mask's fragment stages wait against this handshake clock on the server side too.
+    let mask = spec
+        .tcp_mask
+        .as_ref()
+        .map(|chain| chain.with_deadline(Arc::new(deadline.clone())));
+    let io = Connection::from(stream)
+        .with_mask_role(mask.as_ref(), ferrox_core::finalmask::MaskRole::Server);
     let io = DeadlineStream::new(io, deadline.clone());
     let cap = handshake_cap(&deadline);
     let Ok(mut tls) = ferrox_core::tls::accept(identity, io) else {
@@ -942,14 +945,16 @@ impl Client {
         let _ = tcp.set_write_timeout(Some(HANDSHAKE));
         let deadline = Deadline::default();
         deadline.arm(Instant::now() + HANDSHAKE);
+        // The mask's own fragment stages wait against the handshake clock too, not only the TLS cut in front of them.
+        let mask = mask.map(|chain| chain.with_deadline(Arc::new(deadline.clone())));
         let cut = tls_config.fragment.as_ref().map(|fragment| {
             let fragment = fragment.clone().with_deadline(Arc::new(deadline.clone()));
-            mask.map_or_else(
+            mask.as_ref().map_or_else(
                 || ferrox_core::finalmask::Chain::default().with_front(&fragment),
                 |chain| chain.with_front(&fragment),
             )
         });
-        let mask = cut.as_ref().or(mask);
+        let mask = cut.as_ref().or(mask.as_ref());
         let tcp =
             Connection::from(tcp).with_mask_role(mask, ferrox_core::finalmask::MaskRole::Client);
         let tcp = handshake_stream_at(tcp, deadline.clone());
@@ -1738,7 +1743,12 @@ impl Session {
 
     /// A field block after the request head is a trailer: decode it to keep HPACK state, and end the request when it closes.
     fn headers(&mut self, wire: &mut Wire, flags: u8, id: u32, body: &[u8]) {
-        if id == 0 {
+        if id == 0 || id.is_multiple_of(2) {
+            self.protocol_error(wire);
+            return;
+        }
+        if self.request.is_none() && id <= self.last_stream {
+            // A new stream at or below the highest seen id reuses a refused or closed one.
             self.protocol_error(wire);
             return;
         }
@@ -3228,6 +3238,28 @@ mod tests {
             1,
             "PROTOCOL_ERROR"
         );
+    }
+
+    #[test]
+    fn headers_on_an_even_stream_refuse_the_connection() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+        let mut wire = Wire {
+            stream: Box::new(Recorder {
+                out: Arc::clone(&out),
+                writes,
+            }),
+            pending: Vec::new(),
+            init: 0,
+            at: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        let block = h2::block_encode(&[(":method", "CONNECT")]);
+        session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 2, &block);
+        assert!(session.end, "an even stream id is a connection error");
+        assert!(session.request.is_none(), "no request was accepted");
     }
 
     struct Recorder {

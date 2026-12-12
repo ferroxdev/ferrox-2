@@ -4183,6 +4183,7 @@ impl SnellOut {
         relay: &UdpSocket,
         associate: Option<&Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
         let _ = relay.set_read_timeout(Some(crate::budgets::RELAY_IDLE));
         let associate = match associate {
@@ -4201,14 +4202,26 @@ impl SnellOut {
         let mut pinned: Option<SocketAddr> = None;
         let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let mut buf = proxy::udp_buffer();
+        let idle = crate::budgets::udp_idle();
+        let mut last = Instant::now();
         loop {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                break;
+            }
             if associate.is_some_and(|control| control.idle_pending() && proxy::peer_left(control))
             {
                 break;
             }
             let (n, src) = match relay.recv_from(&mut buf) {
                 Ok(packet) => packet,
-                Err(ref e) if proxy::is_timeout(e) => continue,
+                Err(ref e) if proxy::is_timeout(e) => {
+                    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                        || last.elapsed() >= idle
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 Err(_) => break,
             };
             if let Some(pin) = pinned {
@@ -4225,6 +4238,7 @@ impl SnellOut {
             let Some((dest, payload)) = proxy::parse_socks_udp_dest(&buf[..n]) else {
                 continue;
             };
+            last = Instant::now();
             let tunnel = match &lane {
                 Some(t) => Arc::clone(t),
                 None => match self.open_packet_tunnel(relay, &client_addr) {
@@ -6179,7 +6193,7 @@ mod tests {
         let relay_addr = relay.local_addr().unwrap();
         let lane_out = Arc::clone(&out);
         let lane_relay = relay.try_clone().unwrap();
-        std::thread::spawn(move || lane_out.serve_udp(&lane_relay, None, None));
+        std::thread::spawn(move || lane_out.serve_udp(&lane_relay, None, None, None));
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -6218,7 +6232,7 @@ mod tests {
         let relay_addr = relay.local_addr().unwrap();
         let lane_out = Arc::clone(&out);
         let lane_relay = relay.try_clone().unwrap();
-        std::thread::spawn(move || lane_out.serve_udp(&lane_relay, None, None));
+        std::thread::spawn(move || lane_out.serve_udp(&lane_relay, None, None, None));
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(10)))

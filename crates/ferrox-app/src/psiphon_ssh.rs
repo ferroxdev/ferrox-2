@@ -2883,7 +2883,13 @@ impl Session {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err("psiphon ssh is closed".to_owned());
         }
-        let local = self.inner.next_channel.fetch_add(1, Ordering::Relaxed);
+        // Never allocate the sentinel itself (it means "no remote") and never overwrite a live channel on wrap: skip the sentinel, refuse on collision.
+        let local = loop {
+            let candidate = self.inner.next_channel.fetch_add(1, Ordering::Relaxed);
+            if candidate != NO_CHANNEL {
+                break candidate;
+            }
+        };
         let state = Arc::new(ChannelState {
             local,
             remote: AtomicU32::new(NO_CHANNEL),
@@ -2907,7 +2913,12 @@ impl Session {
         });
         let (tx, rx) = mpsc::channel();
         *lock(&state.open) = Some(tx);
-        lock(&self.inner.channels).insert(local, Arc::clone(&state));
+        if lock(&self.inner.channels)
+            .insert(local, Arc::clone(&state))
+            .is_some()
+        {
+            return Err("psiphon ssh channel id collision".to_owned());
+        }
 
         let payload = channel_open_payload(channel_type, local, channel_window, extra);
         if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
@@ -6600,6 +6611,10 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 let _ = inner.send(&channel_close(remote));
                 return Dispatch::Recycle(packet.buffer);
             };
+            // A duplicate/late confirmation must not retarget the channel, reset its remote window credit, or shrink its packet size: only the first confirmation counts.
+            if state.remote.load(Ordering::Acquire) != NO_CHANNEL {
+                return Dispatch::Recycle(packet.buffer);
+            }
             if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
                 eprintln!("psiphon: ssh channel confirmed local {local} remote {remote}");
             }
@@ -6628,6 +6643,12 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             let reason = take_u32(body, &mut at).unwrap_or(0);
             let description = take_str(body, &mut at)
                 .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
+            // A late failure after confirmation must not remove the live channel.
+            if by_local(inner, local)
+                .is_some_and(|state| state.remote.load(Ordering::Acquire) != NO_CHANNEL)
+            {
+                return Dispatch::Recycle(packet.buffer);
+            }
             if let Some(state) = lock(&inner.channels).remove(&local) {
                 if reason == CHANNEL_REJECT_SPLIT_TUNNEL {
                     state.split_tunnel();
@@ -6679,6 +6700,14 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             };
             let compact = (data_len < CHANNEL_PACKET as usize / 4).then(|| data.to_vec());
             let mut recv = lock(&state.recv);
+            // Data before confirmation, or after EOF/close, is a protocol violation: fail the channel instead of delivering out-of-order bytes to the client sink.
+            if state.remote.load(Ordering::Acquire) == NO_CHANNEL || recv.eof || recv.closed {
+                drop(recv);
+                lock(&inner.channels).remove(&local);
+                inner.close_channel(&state);
+                state.fail("psiphon ssh peer sent data out of channel order");
+                return Dispatch::Recycle(packet.buffer);
+            }
             let allowance = u64::from(state.window) + u64::from(CHANNEL_PACKET);
             if recv.queued.saturating_add(data_len as u64) > allowance {
                 drop(recv);
@@ -8162,6 +8191,77 @@ mod tests {
         let mut out = [0u8; 2];
         channel.read_exact(&mut out).expect("read");
         assert_eq!(&out, b"hi");
+
+        // A duplicate confirmation must not retarget the channel, restore spent window credit, or shrink its packet size.
+        let mut dupe = vec![MSG_CHANNEL_OPEN_CONFIRMATION];
+        put_u32(&mut dupe, 1);
+        put_u32(&mut dupe, 9);
+        put_u32(&mut dupe, u32::MAX);
+        put_u32(&mut dupe, 1);
+        let end = dupe.len();
+        assert!(matches!(
+            dispatch(
+                &inner,
+                Packet {
+                    buffer: dupe,
+                    start: 0,
+                    end
+                }
+            ),
+            Dispatch::Recycle(_)
+        ));
+        assert_eq!(
+            channel.state.remote.load(Ordering::Acquire),
+            2,
+            "the first confirmation still owns the channel"
+        );
+        assert_eq!(
+            *lock(&channel.state.remote_window),
+            u64::from(DEFAULT_CHANNEL_WINDOW),
+            "spent window credit is not restored by a duplicate"
+        );
+        assert_eq!(
+            channel.state.remote_packet.load(Ordering::Acquire),
+            CHANNEL_PACKET,
+            "the packet size is not shrunk by a duplicate"
+        );
+
+        // Data after EOF is dropped and fails the channel instead of being delivered past the half-close.
+        let mut eof = vec![MSG_CHANNEL_EOF];
+        put_u32(&mut eof, 1);
+        let end = eof.len();
+        assert!(matches!(
+            dispatch(
+                &inner,
+                Packet {
+                    buffer: eof,
+                    start: 0,
+                    end
+                }
+            ),
+            Dispatch::Recycle(_)
+        ));
+        let mut late = vec![MSG_CHANNEL_DATA];
+        put_u32(&mut late, 1);
+        put_str(&mut late, b"late");
+        let end = late.len();
+        assert!(matches!(
+            dispatch(
+                &inner,
+                Packet {
+                    buffer: late,
+                    start: 0,
+                    end
+                }
+            ),
+            Dispatch::Recycle(_)
+        ));
+        let mut tail = [0u8; 4];
+        assert_eq!(
+            channel.read(&mut tail).expect("read at eof"),
+            0,
+            "post-EOF bytes never reach the reader"
+        );
     }
 
     #[test]

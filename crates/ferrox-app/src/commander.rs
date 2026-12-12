@@ -564,6 +564,10 @@ impl Api {
                     }
                 }
                 h2::T_PING => {
+                    if body.len() != 8 {
+                        goaway(&mut stream, h2::E_FRAME_SIZE, last_id);
+                        return;
+                    }
                     if flags & h2::F_ACK == 0
                         && !h2::write_frame(&mut stream, h2::T_PING, h2::F_ACK, 0, &body)
                     {
@@ -895,20 +899,17 @@ impl Api {
         };
         match self.dispatch(&call.path, request) {
             Ok(answer) => {
-                let head = [(":status", "200"), ("content-type", "application/grpc")];
-                let block = h2::block_encode(&head);
-                if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
-                    return false;
-                }
-                let mut framed = Vec::with_capacity(answer.len() + 5);
-                framed.push(0);
-                framed.extend_from_slice(&(answer.len() as u32).to_be_bytes());
-                framed.extend_from_slice(&answer);
+                // Enforce the held-response budget on the answer's size before framing copies it: the check after allocation cannot bound peak memory.
                 let buffered: usize = responses
                     .values()
                     .map(|response| response.framed.capacity())
                     .sum();
-                if buffered.saturating_add(framed.capacity()) > API_HELD {
+                if buffered.saturating_add(answer.len() + 5) > API_HELD {
+                    let head = [(":status", "200"), ("content-type", "application/grpc")];
+                    let block = h2::block_encode(&head);
+                    if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+                        return false;
+                    }
                     let trailers = h2::block_encode(&[
                         ("grpc-status", "8"),
                         ("grpc-message", "response budget exhausted"),
@@ -925,6 +926,15 @@ impl Api {
                     flow.close(id);
                     return true;
                 }
+                let head = [(":status", "200"), ("content-type", "application/grpc")];
+                let block = h2::block_encode(&head);
+                if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+                    return false;
+                }
+                let mut framed = Vec::with_capacity(answer.len() + 5);
+                framed.push(0);
+                framed.extend_from_slice(&(answer.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&answer);
                 let trailers = h2::block_encode(&[("grpc-status", "0")]);
                 responses.insert(
                     id,
@@ -1273,14 +1283,7 @@ impl Api {
             stop.stop();
             crate::proxy::wake_listener(stop, address);
         }
-        for (stop, address) in &stops {
-            if !stop.wait_closed() {
-                return Err((
-                    13,
-                    format!("inbound `{tag}` listener at {address} did not close"),
-                ));
-            }
-        }
+        // Remove the entry once stops are issued: a listener that never confirms closed must not leave a zombie the API still lists (and whose tag stays refused) after the stops already fired.
         if let Ok(mut state) = self.state.lock() {
             state.inbounds.retain(|entry| entry.tag != tag);
         }
@@ -1289,6 +1292,14 @@ impl Api {
         }
         if let Ok(runtime) = self.runtime() {
             runtime.forget_server_inbound(&tag);
+        }
+        for (stop, address) in &stops {
+            if !stop.wait_closed() {
+                return Err((
+                    13,
+                    format!("inbound `{tag}` listener at {address} did not close"),
+                ));
+            }
         }
         Ok(Vec::new())
     }

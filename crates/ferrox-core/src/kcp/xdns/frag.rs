@@ -46,12 +46,20 @@ impl FragManager {
         total: u8,
         data: &[u8],
     ) -> usize {
-        if total < 2 || *self.closed.lock().unwrap() {
+        if total < 2
+            || *self
+                .closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return 0;
         }
         let now = Instant::now();
         let key = FragKey { client, frag };
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, entry| now <= entry.deadline);
         if !entries.contains_key(&key) {
             if entries.len() >= FRAG_COUNT
@@ -98,7 +106,13 @@ impl FragManager {
     }
 
     pub(super) fn close(&self) {
-        *self.closed.lock().unwrap() = true;
-        self.entries.lock().unwrap().clear();
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }

@@ -2567,7 +2567,8 @@ impl Session {
         if seq < st.next_seq || st.packets.contains_key(&seq) {
             return true;
         }
-        if st.packets.len() >= cap {
+        // The in-order head packet is exempt from the buffered cap: admitting it drains the whole buffer, so refusing it would kill a session whose stream is already complete.
+        if st.packets.len() >= cap && seq != st.next_seq {
             return false;
         }
         st.packets.insert(seq, payload);
@@ -7966,6 +7967,23 @@ mod tests {
         assert!(
             !session.push_packet(30, vec![30], 30),
             "the thirty-first is refused"
+        );
+        close_session(&session);
+    }
+
+    /// The in-order head packet is admitted even at the cap: refusing it would kill a session whose stream is already complete in the buffer.
+    #[test]
+    fn a_full_packet_heap_still_admits_the_head_packet() {
+        let session = get_or_create_session("heap-head-test");
+        for seq in 1..=30u64 {
+            assert!(
+                session.push_packet(seq, vec![seq as u8], 30),
+                "reordered fill"
+            );
+        }
+        assert!(
+            session.push_packet(0, vec![0], 30),
+            "the head packet drains the heap instead of being refused"
         );
         close_session(&session);
     }
