@@ -437,6 +437,17 @@ def convert(document):
         outbound["password"] = server["password"]
         if "congestion_control" in server:
             outbound["congestion_control"] = server["congestion_control"]
+    elif protocol == "ssh":
+        server = _first(settings.get("servers"), "`servers`")
+        outbound["server"] = server["address"]
+        outbound["server_port"] = server["port"]
+        for field in (
+            "user", "password", "private_key", "private_key_path",
+            "private_key_passphrase", "host_key", "host_key_algorithms",
+            "client_version", "cipher", "mac", "kex_algorithm",
+        ):
+            if server.get(field):
+                outbound[field] = server[field]
     elif protocol == "hysteria":
         if settings.get("version") != 1:
             raise ValueError("sing-box at this pin carries only Hysteria v1 here")

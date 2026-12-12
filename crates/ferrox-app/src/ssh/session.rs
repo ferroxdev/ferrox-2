@@ -32,9 +32,11 @@ const OPEN_BUDGET: Duration = Duration::from_secs(10);
 /// The window this side grants the server per channel: two megabytes, adjusted at half.
 const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
 /// The largest payload the server may send in one `CHANNEL_DATA`.
-const LOCAL_MAX_PACKET: u32 = 32 * 1024;
+const LOCAL_MAX_PACKET: u32 = 128 * 1024;
 /// The largest `CHANNEL_DATA` payload this side sends in one packet.
 const MAX_SEND: usize = 32 * 1024;
+/// How many received buffers the reader reuses instead of allocating a fresh one per packet.
+const RECYCLE_BUFFERS: usize = 8;
 
 pub(crate) struct SshOut {
     config: Arc<SshConfig>,
@@ -137,7 +139,8 @@ impl Session {
         let _ = raw.set_read_timeout(Some(budget));
         let _ = raw.set_write_timeout(Some(budget));
         let mut writer = PacketWriter::new(writer_io);
-        let mut reader = PacketReader::new(reader_io);
+        let recycle = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = PacketReader::new(reader_io, Arc::clone(&recycle));
         writer.send_identification(&config.client_version).ok()?;
         let server_version = read_banner(&mut reader).ok()?;
         let context = KexContext {
@@ -158,6 +161,7 @@ impl Session {
             io: raw,
             alive: AtomicBool::new(true),
             channels: Mutex::new(HashMap::new()),
+            recycle,
         });
         let session = Arc::new(Self {
             transport: Arc::clone(&transport),
@@ -254,9 +258,18 @@ struct Transport {
     io: Connection,
     alive: AtomicBool,
     channels: Mutex<HashMap<u32, Arc<ChannelState>>>,
+    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Transport {
+    fn recycle_buffer(&self, buffer: Vec<u8>) {
+        if let Ok(mut pool) = self.recycle.lock()
+            && pool.len() < RECYCLE_BUFFERS
+        {
+            pool.push(buffer);
+        }
+    }
+
     fn send(&self, payload: &[u8]) -> io::Result<()> {
         let result = match self.writer.lock() {
             Ok(mut writer) => writer.send(payload),
@@ -349,12 +362,19 @@ struct ChannelInner {
     remote_window: u32,
     remote_max_packet: u32,
     window_in: u32,
-    data: VecDeque<Vec<u8>>,
+    data: VecDeque<Chunk>,
     consumed: u32,
     eof: bool,
     closed: bool,
     eof_sent: bool,
     close_sent: bool,
+}
+
+/// One received `CHANNEL_DATA` payload kept in the reader's own buffer, not copied out.
+struct Chunk {
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
 }
 
 impl ChannelState {
@@ -433,16 +453,35 @@ impl Read for SshChannel {
             return Ok(0);
         }
         let armed = self.state.armed.load(Ordering::Relaxed);
+        let transport = self.state.transport.upgrade();
         loop {
             let mut inner = self.state.inner.lock().map_err(poison)?;
-            if let Some(front) = inner.data.front_mut() {
-                let take = front.len().min(buf.len());
-                buf[..take].copy_from_slice(&front[..take]);
-                if take == front.len() {
-                    inner.data.pop_front();
-                } else {
-                    front.drain(..take);
+            let mut take = 0;
+            while take < buf.len() {
+                let moved = {
+                    let Some(front) = inner.data.front_mut() else {
+                        break;
+                    };
+                    let len = front.end - front.start;
+                    let n = len.min(buf.len() - take);
+                    buf[take..take + n]
+                        .copy_from_slice(&front.buffer[front.start..front.start + n]);
+                    front.start += n;
+                    (n, len, front.start == front.end)
+                };
+                take += moved.0;
+                if moved.2
+                    && let Some(chunk) = inner.data.pop_front()
+                    && let Some(transport) = &transport
+                {
+                    // The reader drops the pool lock before taking the channel.
+                    transport.recycle_buffer(chunk.buffer);
                 }
+                if moved.0 < moved.1 || take == buf.len() {
+                    break;
+                }
+            }
+            if take > 0 {
                 inner.consumed = inner.consumed.saturating_add(take as u32);
                 let remote = inner.remote_id;
                 let opened = inner.opened;
@@ -457,7 +496,7 @@ impl Read for SshChannel {
                 drop(inner);
                 if adjust > 0
                     && opened
-                    && let Some(transport) = self.state.transport.upgrade()
+                    && let Some(transport) = &transport
                 {
                     transport.window_adjust(remote, adjust);
                 }
@@ -541,8 +580,19 @@ impl LaneWrite for SshChannel {
         }
     }
 
-    fn wait_room(&mut self, _turn: Duration) {
-        std::thread::sleep(budgets::RELAY_POLL);
+    fn wait_room(&mut self, turn: Duration) {
+        let Ok(inner) = self.state.inner.lock() else {
+            return;
+        };
+        if inner.remote_window > 0 || inner.closed || inner.failed.is_some() {
+            return;
+        }
+        drop(
+            self.state
+                .ready
+                .wait_timeout(inner, turn)
+                .map(|(inner, _)| inner),
+        );
     }
 }
 
@@ -630,13 +680,56 @@ fn read_loop(
             }
             continue;
         }
-        let keep = dispatch(transport, &packet);
-        reader.recycle(packet.into_buffer());
+        let (keep, leftover) = if packet.kind() == Some(MSG_CHANNEL_DATA) {
+            queue_channel_data(transport, packet)
+        } else {
+            let keep = dispatch(transport, &packet);
+            (keep, Some(packet.into_buffer()))
+        };
+        if let Some(buffer) = leftover {
+            reader.recycle(buffer);
+        }
         if !keep {
             break;
         }
     }
     transport.shutdown();
+}
+
+fn queue_channel_data(transport: &Transport, packet: Packet) -> (bool, Option<Vec<u8>>) {
+    let body = packet.body();
+    let mut at = 0;
+    let (Ok(local), Ok(data)) = (take_u32(body, &mut at), take_str(body, &mut at)) else {
+        return (true, Some(packet.into_buffer()));
+    };
+    let Ok(length) = u32::try_from(data.len()) else {
+        return (false, Some(packet.into_buffer()));
+    };
+    if length > LOCAL_MAX_PACKET {
+        return (false, Some(packet.into_buffer()));
+    }
+    let Some(state) = channel(transport, local) else {
+        return (true, Some(packet.into_buffer()));
+    };
+    let Ok(mut inner) = state.inner.lock() else {
+        return (true, Some(packet.into_buffer()));
+    };
+    if inner.closed || inner.eof || length == 0 {
+        drop(inner);
+        state.ready.notify_all();
+        return (true, Some(packet.into_buffer()));
+    }
+    if length > inner.window_in {
+        drop(inner);
+        state.ready.notify_all();
+        return (false, Some(packet.into_buffer()));
+    }
+    inner.window_in -= length;
+    let (buffer, start, end) = packet.into_channel_data(length as usize);
+    inner.data.push_back(Chunk { buffer, start, end });
+    drop(inner);
+    state.ready.notify_all();
+    (true, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -710,39 +803,6 @@ fn dispatch(transport: &Transport, packet: &Packet) -> bool {
                     inner.remote_window = inner.remote_window.saturating_add(extra);
                 }
                 state.ready.notify_all();
-            }
-            true
-        }
-        MSG_CHANNEL_DATA => {
-            let mut at = 0;
-            let (Ok(local), Ok(data)) = (take_u32(body, &mut at), take_str(body, &mut at)) else {
-                return true;
-            };
-            let Ok(length) = u32::try_from(data.len()) else {
-                return false;
-            };
-            if length > LOCAL_MAX_PACKET {
-                return false;
-            }
-            if let Some(state) = channel(transport, local) {
-                let overran = match state.inner.lock() {
-                    Ok(mut inner) => {
-                        if inner.closed || inner.eof || length == 0 {
-                            false
-                        } else if length > inner.window_in {
-                            true
-                        } else {
-                            inner.window_in -= length;
-                            inner.data.push_back(data.to_vec());
-                            false
-                        }
-                    }
-                    Err(_) => false,
-                };
-                state.ready.notify_all();
-                if overran {
-                    return false;
-                }
             }
             true
         }
@@ -1066,12 +1126,25 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
     if let Some(password) = password {
         methods.push(AuthMethod::Password(password));
     }
-    for text in key_texts {
-        methods.push(AuthMethod::Key(
-            PrivateKey::parse(text.as_bytes())
-                .map_err(|error| format!("ssh outbound private key: {error}"))?,
-        ));
-    }
+    let keys = match key_texts
+        .iter()
+        .map(|text| PrivateKey::parse(text.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            let joined = if key_texts.len() > 1 {
+                PrivateKey::parse(key_texts.join("\n").as_bytes()).ok()
+            } else {
+                None
+            };
+            match joined {
+                Some(key) => vec![key],
+                None => return Err(format!("ssh outbound private key: {error}")),
+            }
+        }
+    };
+    methods.extend(keys.into_iter().map(AuthMethod::Key));
     let host_keys = strings("host_key", field("host_key"), false)?;
     let pins = if host_keys.is_empty() {
         Vec::new()
