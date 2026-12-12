@@ -177,7 +177,7 @@ pub struct Fragment {
     /// The hello this stage already cut; decoy records before it spend no slot, and handshake
     /// records after it (a `KeyUpdate`) are not mistaken for a second hello.
     hello_done: bool,
-    /// The octets still to come of a handshake record whose head already went out uncut; shaping
+    /// The octets not yet accepted of a handshake record whose head went out uncut; shaping
     /// resumes only past them, so a continuation is never read as a hello of its own.
     hello_skip: usize,
     ent: Entropy,
@@ -315,11 +315,13 @@ impl Fragment {
                 return raw.write(p);
             }
             if self.hello_skip > 0 {
-                self.hello_skip = self.hello_skip.saturating_sub(p.len());
-                return raw.write(p);
+                return self.write_forwarded(raw, p);
             }
             let Some(record_len) = Self::hello_shape(p) else {
                 self.forward_unshaped(p);
+                if self.hello_skip > 0 {
+                    return self.write_forwarded(raw, p);
+                }
                 return raw.write(p);
             };
             if record_len != HEADER || p.len() == HEADER {
@@ -505,6 +507,13 @@ impl Fragment {
             }
             let Some(record_len) = Self::hello_shape(rest) else {
                 self.forward_unshaped(rest);
+                if self.hello_skip > 0 {
+                    return match self.write_forwarded(raw, rest) {
+                        Ok(written) => Ok(done + written),
+                        Err(_) if done > 0 => Ok(done),
+                        Err(error) => Err(error),
+                    };
+                }
                 return match raw.write(rest) {
                     Ok(written) => Ok(done + written),
                     Err(_) if done > 0 => Ok(done),
@@ -621,13 +630,29 @@ impl Fragment {
             if p.first() == Some(&HANDSHAKE) {
                 self.hello_done = true;
             }
-        } else if p[0] == HANDSHAKE && p.len() > HEADER {
-            let declared = HEADER + usize::from(u16::from_be_bytes([p[3], p[4]]));
-            self.hello_skip = declared.saturating_sub(p.len());
-            if self.hello_skip == 0 {
-                self.hello_done = true;
-            }
+            return;
         }
+        if p[0] != HANDSHAKE {
+            return;
+        }
+        let declared = HEADER + usize::from(u16::from_be_bytes([p[3], p[4]]));
+        // The five-octet head alone already names the boundary; an empty record is a decoy, not the hello.
+        if declared > HEADER {
+            self.hello_skip = declared;
+        }
+    }
+
+    /// Forward the rest of a hello whose head went out unshaped, advancing the declared boundary
+    /// only by the octets the sink takes so a short write resumes inside the record, not before it.
+    fn write_forwarded<W: Write>(&mut self, raw: &mut W, p: &[u8]) -> io::Result<usize> {
+        let taken = raw.write(p)?;
+        if taken >= self.hello_skip {
+            self.hello_skip = 0;
+            self.hello_done = true;
+        } else {
+            self.hello_skip -= taken;
+        }
+        Ok(taken)
     }
 
     /// The `tlshello` mode: the first handshake record, once every record of it has arrived, becomes
@@ -2919,22 +2944,23 @@ mod tests {
 
     #[test]
     fn a_delay_flushes_the_lower_stage_before_it_waits() {
-        struct Counting {
-            flushes: usize,
+        struct Order {
+            events: Vec<u8>,
             bytes: usize,
         }
-        impl Write for Counting {
+        impl Write for Order {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.events.push(b'w');
                 self.bytes += buf.len();
                 Ok(buf.len())
             }
             fn flush(&mut self) -> io::Result<()> {
-                self.flushes += 1;
+                self.events.push(b'f');
                 Ok(())
             }
         }
-        let mut sink = Counting {
-            flushes: 0,
+        let mut sink = Order {
+            events: Vec::new(),
             bytes: 0,
         };
         let mut gathered = Gathered {
@@ -2944,8 +2970,8 @@ mod tests {
         };
         flush_gathered(&mut sink, &mut gathered, None).expect("flushes");
         assert_eq!(
-            sink.flushes, 1,
-            "the lower stage is flushed before the delay is applied"
+            sink.events, b"wf",
+            "the record reaches the stage before the flush that precedes the delay"
         );
         assert_eq!(sink.bytes, 6, "the record reaches the stage once");
     }
@@ -3419,6 +3445,68 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_hello_counts_only_the_octets_the_sink_takes() {
+        let mut mask =
+            Fragment::new(0, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let whole = hello(40);
+        let split = HEADER + 10;
+        let mut wire = Wire::default();
+        assert_eq!(
+            mask.write(&mut wire, &whole[..split]).expect("writes"),
+            split,
+            "the head and ten body octets go out uncut"
+        );
+        wire.takes = 2;
+        assert_eq!(
+            mask.write(&mut wire, &whole[split..]).expect("writes"),
+            2,
+            "a socket under pressure takes two of the forwarded body"
+        );
+        wire.takes = 0;
+        let at = split + 2;
+        assert_eq!(
+            mask.write(&mut wire, &whole[at..]).expect("writes"),
+            whole.len() - at
+        );
+        let update = [0x16, 3, 3, 0, 4, 1, 2, 3, 4];
+        assert_eq!(
+            mask.write(&mut wire, &update).expect("writes"),
+            update.len()
+        );
+        assert_eq!(
+            wire.bytes,
+            [&whole[..], &update[..]].concat(),
+            "a record after the fully forwarded hello is never re-headed"
+        );
+    }
+
+    #[test]
+    fn a_header_only_forwarded_hello_tracks_its_body() {
+        let mut mask =
+            Fragment::new(0, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let whole = hello(40);
+        let mut wire = Wire::default();
+        assert_eq!(
+            mask.write(&mut wire, &whole[..HEADER]).expect("writes"),
+            HEADER
+        );
+        assert_eq!(
+            mask.write(&mut wire, &whole[HEADER..]).expect("writes"),
+            whole.len() - HEADER
+        );
+        let update = [0x16, 3, 3, 0, 4, 1, 2, 3, 4];
+        assert_eq!(
+            mask.write(&mut wire, &update).expect("writes"),
+            update.len()
+        );
+        assert_eq!(
+            wire.bytes,
+            [&whole[..], &update[..]].concat(),
+            "the five-octet head names the boundary the body must reach"
+        );
+    }
+
+    #[test]
     fn a_max_split_of_one_bounds_a_name_cut_to_one_record() {
         let mut mask = Fragment::new(0, 1, vec![range(3, 3)], vec![range(0, 0)], range(1, 1))
             .expect("valid")
@@ -3545,16 +3633,23 @@ mod tests {
         assert_eq!(wire.bytes, short);
         wire.bytes.clear();
         // A record whose body is still arriving is forwarded to its declared end, continuation and all.
+        // A fresh mask, because the short header above already closed the hello slot.
+        let mut body_mask =
+            Fragment::new(0, 1, vec![range(11, 11)], vec![range(0, 0)], range(24, 24))
+                .expect("valid");
         let split = hello(60);
         let partial = split[..HEADER + 20].to_vec();
         assert_eq!(
-            mask.write(&mut wire, &partial).expect("writes"),
+            body_mask.write(&mut wire, &partial).expect("writes"),
             partial.len()
         );
         assert_eq!(wire.bytes, partial);
         wire.bytes.clear();
         let again = hello(60);
-        assert_eq!(mask.write(&mut wire, &again).expect("writes"), again.len());
+        assert_eq!(
+            body_mask.write(&mut wire, &again).expect("writes"),
+            again.len()
+        );
         assert_eq!(
             wire.bytes, again,
             "a continuation is finished as it came, never re-headed"
@@ -3562,7 +3657,7 @@ mod tests {
         wire.bytes.clear();
         let update = [0x16, 3, 3, 0, 4, 1, 2, 3, 4];
         assert_eq!(
-            mask.write(&mut wire, &update).expect("writes"),
+            body_mask.write(&mut wire, &update).expect("writes"),
             update.len()
         );
         assert_eq!(

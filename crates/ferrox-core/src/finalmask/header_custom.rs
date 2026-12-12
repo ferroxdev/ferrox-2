@@ -50,12 +50,18 @@ pub enum ExprArg {
     Expr(Expr),
 }
 
-/// The three configured lists, validated as the reference's loader validates them.
-#[derive(Debug, Clone, Default)]
-pub struct HeaderCustom {
+/// The immutable sequences a mask runs, shared by every connection it opens.
+#[derive(Debug, Default)]
+struct Sequences {
     clients: Vec<Sequence>,
     servers: Vec<Sequence>,
     errors: Vec<Sequence>,
+}
+
+/// The three configured lists, validated as the reference's loader validates them.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderCustom {
+    sequences: Arc<Sequences>,
     state: Arc<Mutex<StateStore>>,
 }
 
@@ -88,9 +94,11 @@ impl HeaderCustom {
             }
         }
         Some(Self {
-            clients,
-            servers,
-            errors,
+            sequences: Arc::new(Sequences {
+                clients,
+                servers,
+                errors,
+            }),
             state: Arc::default(),
         })
     }
@@ -313,37 +321,50 @@ impl HeaderRun {
         T: Read + Write,
         F: Fn() -> Duration,
     {
-        let mut ctx = Context::new(self.local, self.remote, std::mem::take(&mut self.vars));
+        let mut ctx = Context::new(
+            self.role,
+            self.local,
+            self.remote,
+            std::mem::take(&mut self.vars),
+        );
+        let sequences = &self.mask.sequences;
         match self.role {
             MaskRole::Client => {
                 let mut answered = 0usize;
-                for sequence in &self.mask.clients {
+                for sequence in &sequences.clients {
+                    ctx.direction(MaskRole::Client);
                     write_sequence(raw, sequence, &mut ctx)?;
-                    if let Some(server) = self.mask.servers.get(answered) {
+                    if let Some(server) = sequences.servers.get(answered) {
+                        ctx.direction(MaskRole::Server);
                         read_sequence(raw, server, &mut ctx)?;
                         answered += 1;
                     }
                 }
-                while let Some(server) = self.mask.servers.get(answered) {
+                while let Some(server) = sequences.servers.get(answered) {
+                    ctx.direction(MaskRole::Server);
                     read_sequence(raw, server, &mut ctx)?;
                     answered += 1;
                 }
             }
             MaskRole::Server => {
                 let mut answered = 0usize;
-                for (index, sequence) in self.mask.clients.iter().enumerate() {
+                for (index, sequence) in sequences.clients.iter().enumerate() {
+                    ctx.direction(MaskRole::Client);
                     if let Err(error) = read_sequence(raw, sequence, &mut ctx) {
-                        if let Some(failure) = self.mask.errors.get(index) {
+                        if let Some(failure) = sequences.errors.get(index) {
+                            ctx.direction(MaskRole::Server);
                             let _ = write_sequence(raw, failure, &mut ctx);
                         }
                         return Err(error);
                     }
-                    if let Some(server) = self.mask.servers.get(answered) {
+                    if let Some(server) = sequences.servers.get(answered) {
+                        ctx.direction(MaskRole::Server);
                         write_sequence(raw, server, &mut ctx)?;
                         answered += 1;
                     }
                 }
-                while let Some(server) = self.mask.servers.get(answered) {
+                while let Some(server) = sequences.servers.get(answered) {
+                    ctx.direction(MaskRole::Server);
                     write_sequence(raw, server, &mut ctx)?;
                     answered += 1;
                 }
@@ -360,14 +381,46 @@ impl HeaderRun {
 struct Context {
     vars: HashMap<String, Vec<u8>>,
     metadata: HashMap<String, Value>,
+    role: MaskRole,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
 }
 
 impl Context {
-    fn new(local: Option<SocketAddr>, remote: Option<SocketAddr>, vars: Vars) -> Self {
+    fn new(
+        role: MaskRole,
+        local: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
+        vars: Vars,
+    ) -> Self {
         let mut metadata = HashMap::new();
         load_metadata(&mut metadata, "local", local);
         load_metadata(&mut metadata, "remote", remote);
-        Self { vars, metadata }
+        Self {
+            vars,
+            metadata,
+            role,
+            local,
+            remote,
+        }
+    }
+
+    /// Point `src_*` and `dst_*` at the sequence's sender and receiver, so the peer that writes a
+    /// sequence and the peer that reads it evaluate the same expression to the same octets.
+    fn direction(&mut self, sender: MaskRole) {
+        for key in ["src_port_u16", "dst_port_u16", "src_ip4_u32", "dst_ip4_u32"] {
+            self.metadata.remove(key);
+        }
+        let (client, server) = match self.role {
+            MaskRole::Client => (self.local, self.remote),
+            MaskRole::Server => (self.remote, self.local),
+        };
+        let (src, dst) = match sender {
+            MaskRole::Client => (client, server),
+            MaskRole::Server => (server, client),
+        };
+        load_alias(&mut self.metadata, "src", src);
+        load_alias(&mut self.metadata, "dst", dst);
     }
 }
 
@@ -397,35 +450,34 @@ fn load_metadata(dst: &mut HashMap<String, Value>, prefix: &str, addr: Option<So
     let Some(addr) = addr else {
         return;
     };
-    let port = u64::from(addr.port());
-    dst.insert(format!("{prefix}_port"), Value::U64(port));
-    match prefix {
-        "remote" => {
-            dst.insert("src_port_u16".to_owned(), Value::U64(port));
-        }
-        "local" => {
-            dst.insert("dst_port_u16".to_owned(), Value::U64(port));
-        }
-        _ => {}
-    }
-    let ip = addr.ip();
-    let v4 = match ip {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(ip) => ip.to_ipv4_mapped(),
-    };
-    let Some(v4) = v4 else {
+    dst.insert(format!("{prefix}_port"), Value::U64(u64::from(addr.port())));
+    let Some(v4) = ip4(addr) else {
         return;
     };
     let value = u64::from(u32::from(v4));
     dst.insert(format!("{prefix}_ip4_u32"), Value::U64(value));
-    match prefix {
-        "remote" => {
-            dst.insert("src_ip4_u32".to_owned(), Value::U64(value));
-        }
-        "local" => {
-            dst.insert("dst_ip4_u32".to_owned(), Value::U64(value));
-        }
-        _ => {}
+}
+
+/// The wire-direction names carry the port as a `u16`; the address is the same big-endian word.
+fn load_alias(dst: &mut HashMap<String, Value>, prefix: &str, addr: Option<SocketAddr>) {
+    let Some(addr) = addr else {
+        return;
+    };
+    dst.insert(
+        format!("{prefix}_port_u16"),
+        Value::U64(u64::from(addr.port())),
+    );
+    let Some(v4) = ip4(addr) else {
+        return;
+    };
+    let value = u64::from(u32::from(v4));
+    dst.insert(format!("{prefix}_ip4_u32"), Value::U64(value));
+}
+
+fn ip4(addr: SocketAddr) -> Option<std::net::Ipv4Addr> {
+    match addr.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped(),
     }
 }
 
@@ -857,6 +909,16 @@ mod tests {
         Item::default()
     }
 
+    fn be16_metadata(name: &str) -> Item {
+        Item {
+            transform: Some(Expr {
+                op: "be16".to_owned(),
+                args: vec![ExprArg::Metadata(name.to_owned())],
+            }),
+            ..Item::default()
+        }
+    }
+
     fn mask(clients: Item, servers: Item) -> HeaderCustom {
         HeaderCustom::new(
             vec![Sequence {
@@ -1071,7 +1133,7 @@ mod tests {
 
     #[test]
     fn expressions_pack_and_slice_the_values_the_sequences_carry() {
-        let ctx = Context::new(None, None, Vars::default());
+        let ctx = Context::new(MaskRole::Client, None, None, Vars::default());
         let expr = Expr {
             op: "concat".to_owned(),
             args: vec![
@@ -1110,7 +1172,7 @@ mod tests {
 
     #[test]
     fn measured_lengths_evaluate_the_same_arguments_the_sender_did() {
-        let ctx = Context::new(None, None, Vars::default());
+        let ctx = Context::new(MaskRole::Client, None, None, Vars::default());
 
         let truncate = Expr {
             op: "truncate".to_owned(),
@@ -1141,7 +1203,7 @@ mod tests {
     #[test]
     fn a_length_a_peer_could_measure_differently_is_refused() {
         let local: SocketAddr = "127.0.0.1:1".parse().expect("local");
-        let ctx = Context::new(Some(local), None, Vars::default());
+        let ctx = Context::new(MaskRole::Client, Some(local), None, Vars::default());
         let metadata_length = ExprArg::Expr(Expr {
             op: "add".to_owned(),
             args: vec![
@@ -1187,10 +1249,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_names_the_ports_of_the_socket_the_handshake_rides() {
+    fn metadata_names_the_ports_the_sequence_sends_from_and_to() {
         let local: SocketAddr = "127.0.0.1:1234".parse().expect("local");
         let remote: SocketAddr = "127.0.0.2:5678".parse().expect("remote");
-        let ctx = Context::new(Some(local), Some(remote), Vars::default());
         let expr = Expr {
             op: "concat".to_owned(),
             args: vec![
@@ -1204,18 +1265,79 @@ mod tests {
                 }),
             ],
         };
+        let mut client = Context::new(MaskRole::Client, Some(local), Some(remote), Vars::default());
+        client.direction(MaskRole::Client);
         assert_eq!(
-            evaluate_expr(&expr, &ctx)
+            evaluate_expr(&expr, &client)
                 .expect("evaluates")
                 .bytes()
                 .expect("bytes"),
-            vec![0x16, 0x2E, 0x04, 0xD2]
+            vec![0x04, 0xD2, 0x16, 0x2E],
+            "a client sequence sends from the client to the server"
+        );
+        let mut server = Context::new(MaskRole::Server, Some(remote), Some(local), Vars::default());
+        server.direction(MaskRole::Client);
+        assert_eq!(
+            evaluate_expr(&expr, &server)
+                .expect("evaluates")
+                .bytes()
+                .expect("bytes"),
+            vec![0x04, 0xD2, 0x16, 0x2E],
+            "the server sees the same client sequence the client sent"
+        );
+    }
+
+    #[test]
+    fn a_client_sequence_uses_the_client_port_on_both_peers() {
+        let header = mask(be16_metadata("src_port_u16"), item());
+        let client: SocketAddr = "127.0.0.1:1234".parse().expect("client");
+        let server: SocketAddr = "127.0.0.2:5678".parse().expect("server");
+        let mut client_run =
+            header.open(MaskRole::Client, Some(client), Some(server), Duration::ZERO);
+        let mut wire = Wire::new(Vec::new());
+        client_run
+            .handshake(&mut wire, Duration::ZERO)
+            .expect("the client writes the sequence");
+        assert_eq!(wire.output, 1234u16.to_be_bytes());
+        let mut server_run =
+            header.open(MaskRole::Server, Some(server), Some(client), Duration::ZERO);
+        server_run
+            .handshake(&mut Wire::new(wire.output), Duration::ZERO)
+            .expect("the server accepts the same client sequence");
+    }
+
+    #[test]
+    fn a_server_sequence_uses_the_client_destination_on_both_peers() {
+        let header = mask(item(), be16_metadata("dst_port_u16"));
+        let client: SocketAddr = "127.0.0.1:1234".parse().expect("client");
+        let server: SocketAddr = "127.0.0.2:5678".parse().expect("server");
+        let mut server_run =
+            header.open(MaskRole::Server, Some(server), Some(client), Duration::ZERO);
+        let mut wire = Wire::new(Vec::new());
+        server_run
+            .handshake(&mut wire, Duration::ZERO)
+            .expect("the server writes the sequence");
+        assert_eq!(wire.output, 1234u16.to_be_bytes());
+        let mut client_run =
+            header.open(MaskRole::Client, Some(client), Some(server), Duration::ZERO);
+        client_run
+            .handshake(&mut Wire::new(wire.output), Duration::ZERO)
+            .expect("the client accepts the same server sequence");
+    }
+
+    #[test]
+    fn an_opened_run_shares_the_validated_configuration() {
+        let header = mask(item(), item());
+        let run = header.open(MaskRole::Client, None, None, Duration::ZERO);
+        assert!(
+            Arc::ptr_eq(&run.mask.sequences, &header.sequences),
+            "opening a connection must not copy the configured sequences"
         );
     }
 
     #[test]
     fn a_width_overflow_is_an_error_not_a_wrap() {
-        let ctx = Context::new(None, None, Vars::default());
+        let ctx = Context::new(MaskRole::Client, None, None, Vars::default());
         let expr = Expr {
             op: "xor16".to_owned(),
             args: vec![ExprArg::U64(0x1_0000), ExprArg::U64(1)],
