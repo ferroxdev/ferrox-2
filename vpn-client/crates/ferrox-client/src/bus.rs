@@ -189,11 +189,11 @@ pub fn channel() -> (ClientHandle, CommandReceiver) {
 /// has closed its window does not stop the engine from shutting down cleanly.
 #[derive(Clone, Debug)]
 pub struct EventSink {
-    tx: Sender<Event>,
+    tx: std::sync::mpsc::SyncSender<Event>,
 }
 
 impl EventSink {
-    pub fn new(tx: Sender<Event>) -> Self {
+    pub fn new(tx: std::sync::mpsc::SyncSender<Event>) -> Self {
         Self { tx }
     }
 

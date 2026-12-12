@@ -2866,6 +2866,47 @@ mod tests {
         assert!(recorded, "a record during reinstall returns promptly");
         assert!(installed, "install over a parked writer completes bounded");
     }
+
+    /// A wedged sink degrades to dropped lines, not parked producers: once the queue is full, further records return promptly (bounded wait) instead of blocking their flow threads behind the stuck writer forever.
+    #[test]
+    fn records_return_promptly_when_the_sink_queue_is_full() {
+        let _guard = crate::stats::test_lock();
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let mut slot = sink_slot();
+            if let Some(old) = slot.take() {
+                old.shutdown();
+            }
+            *slot = spawn_writer_sink(SinkWriter::Other(Box::new(BlockingWriter {
+                gate: std::sync::Arc::clone(&gate),
+            })));
+        }
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        // Park the writer with the first record, then fill the bounded channel behind it.
+        record(Some(source), true, &"198.51.100.7:443", None, "", "");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                record(Some(source), true, &"198.51.100.7:443", None, "", "");
+            }
+            let _ = done_tx.send(());
+        });
+        let completed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok();
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
+        shutdown();
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        assert!(
+            completed,
+            "records behind a wedged sink return instead of parking forever"
+        );
+    }
 }
 
 #[cfg(test)]
