@@ -2641,9 +2641,10 @@ mod tests {
         );
         let hs_len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) + u32::from(dup_len);
         hello[1..4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
-        let refused = parse_client_hello(&hello)
-            .err()
-            .expect("a duplicated extension refuses the hello");
+        let refused = match parse_client_hello(&hello) {
+            Err(error) => error,
+            Ok(_) => panic!("a duplicated extension refuses the hello"),
+        };
         assert!(
             matches!(&refused, TlsError::Other(msg) if msg.contains("duplicate server_name")),
             "the refusal names the duplication: {refused:?}"
@@ -3756,7 +3757,7 @@ mod tests {
         );
     }
 
-    /// A Finished handshake header claiming far more than the expected verify_data length is
+    /// A Finished handshake header claiming far more than the expected `verify_data` length is
     /// refused at the header: before the length gate, the session buffered peer bytes toward
     /// the claimed length (up to the record cap) waiting for a body that need never arrive.
     #[cfg_attr(miri, ignore = "reaches ring's CPUID FFI through the record KDF")]
@@ -3785,8 +3786,8 @@ mod tests {
         // Handshake header: Finished (20) claiming 4096 bytes, body actually 8.
         let mut plain = vec![20u8, 0x00, 0x10, 0x00];
         plain.extend_from_slice(&[0xabu8; 8]);
-        let mut sealed = Vec::new();
-        record::seal13(&mut sealer, 23, &plain, &mut sealed).expect("seals the record");
+        let mut record_bytes = Vec::new();
+        record::seal13(&mut sealer, 23, &plain, &mut record_bytes).expect("seals the record");
 
         let mut session = Session13 {
             io: Null,
@@ -3798,7 +3799,7 @@ mod tests {
             client_hs: Some(Direction::tls13(suite, &secret)),
             read_key: None,
             write_key: None,
-            inbuf: sealed,
+            inbuf: record_bytes,
             hs: Vec::new(),
             plain: Vec::new(),
             plain_at: 0,
@@ -3807,10 +3808,10 @@ mod tests {
             reply_update: false,
             eof: false,
         };
-        let refused = session
-            .read_finished()
-            .err()
-            .expect("the oversized length is refused, not waited out");
+        let refused = match session.read_finished() {
+            Err(error) => error,
+            Ok(_) => panic!("the oversized length is refused, not waited out"),
+        };
         assert!(
             matches!(&refused, TlsError::Other(msg) if msg.contains("wrong length")),
             "the refusal names the length: {refused:?}"
