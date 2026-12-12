@@ -582,7 +582,7 @@ impl StreamOut {
         }
     }
 
-    /// Whether this carrier admits the sid into `session`: an h3 session belongs to the connection that opened it.
+    /// Whether this carrier admits the sid into `session`: a live h3 session is shared, because a client may open its upload and its downlink on separate connections.
     fn claim(&self, session: &Session, sid: &str) -> bool {
         match self {
             Self::H2(_) => true,
@@ -2161,7 +2161,7 @@ pub(crate) struct Session {
     state: Mutex<SessionState>,
     cv: Condvar,
     id: String,
-    /// The h3 connection that opened this session: a sid from any other one is refused.
+    /// The first h3 connection to carry this sid: its death ends the session unless another connection is still reading it.
     owner: Mutex<Option<std::sync::Weak<crate::quic::ConnectionToken>>>,
 }
 
@@ -2473,14 +2473,11 @@ pub(crate) fn session_is_carried(id: &str) -> bool {
     sessions().lock().expect("sessions lock").contains_key(id)
 }
 
-/// Binds a session to the h3 connection that opened it: a sid another connection already owns is refused, and the owner's death ends what it opened.
+/// Binds the session to the first h3 connection that carries its sid: a later connection of the same client shares it, because xray's packet-up puts the upload and the downlink on separate connections.
 fn claim_session(session: &Session, sid: &str, owner: &Arc<crate::quic::ConnectionToken>) -> bool {
     let mut held = session.owner.lock().expect("owner lock");
-    if let Some(existing) = held.as_ref().and_then(std::sync::Weak::upgrade) {
-        return Arc::ptr_eq(&existing, owner);
-    }
     if held.is_some() {
-        return false;
+        return true;
     }
     let token = Arc::downgrade(owner);
     *held = Some(token.clone());
@@ -2490,17 +2487,20 @@ fn claim_session(session: &Session, sid: &str, owner: &Arc<crate::quic::Connecti
     true
 }
 
-/// Ends a session only while the connection that opened it is still the recorded owner: a sid a
-/// new connection claimed after the old session ended is not the dead connection's to end.
+/// Ends a session when the connection that opened it dies, unless another connection is still
+/// reading it: a shared downlink outlives the short-lived upload connection, and a sid a new
+/// session claimed after the old one ended is not the dead owner's to end.
 fn end_session_of(id: &str, token: &std::sync::Weak<crate::quic::ConnectionToken>) {
     let mut sessions = sessions().lock().expect("sessions lock");
     let owned = sessions.get(id).is_some_and(|session| {
-        session
-            .owner
-            .lock()
-            .expect("owner lock")
-            .as_ref()
-            .is_some_and(|held| std::ptr::eq(held.as_ptr(), token.as_ptr()))
+        let busy = session.state.lock().expect("session lock").readers > 0;
+        !busy
+            && session
+                .owner
+                .lock()
+                .expect("owner lock")
+                .as_ref()
+                .is_some_and(|held| std::ptr::eq(held.as_ptr(), token.as_ptr()))
     });
     let carried = if owned { sessions.remove(id) } else { None };
     drop(sessions);
@@ -2509,7 +2509,7 @@ fn end_session_of(id: &str, token: &std::sync::Weak<crate::quic::ConnectionToken
     }
 }
 
-/// An h2 connection owns the sessions its streams opened, so its death can end them; a bare H1 request has no carrier to bind to. An h3 sid from a foreign connection is refused before anything is answered.
+/// An h2 connection owns the sessions its streams opened, so its death can end them; a bare H1 request has no carrier to bind to. A live h3 session is shared across connections, because a client may split its upload and its downlink.
 fn bound_session(sid: &str, stream: Option<&StreamOut>, downlink: bool) -> Option<Arc<Session>> {
     let session = get_or_create_session(sid);
     if downlink && session.state.lock().expect("session lock").readers > 0 {
