@@ -3690,31 +3690,32 @@ impl WarpOut {
         relay: &std::net::UdpSocket,
         associate: Option<&crate::conn::Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
         match self.lane() {
             Lane::WireGuard => {
                 if let Some(wireguard) = &self.wireguard {
-                    wireguard.serve_udp(relay, associate, peer);
+                    wireguard.serve_udp(relay, associate, peer, cancel);
                 }
             }
             Lane::Masque => {
                 if let Some(masque) = &self.masque {
-                    masque.serve_udp(relay, associate, peer);
+                    masque.serve_udp(relay, associate, peer, cancel);
                 }
             }
             Lane::Gool => {
                 if let Some(gool) = self.next_shard(&self.gool) {
-                    gool.inner.serve_udp(relay, associate, peer);
+                    gool.inner.serve_udp(relay, associate, peer, cancel);
                 }
             }
             Lane::GoolClassic => {
                 if let Some(classic) = self.next_shard(&self.gool_classic) {
-                    classic.inner.serve_udp(relay, associate, peer);
+                    classic.inner.serve_udp(relay, associate, peer, cancel);
                 }
             }
             Lane::Mim => {
                 if let Some(mim) = &self.mim {
-                    mim.inner.serve_udp(relay, associate, peer);
+                    mim.inner.serve_udp(relay, associate, peer, cancel);
                 }
             }
         }

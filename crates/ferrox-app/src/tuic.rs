@@ -658,7 +658,11 @@ impl TuicOut {
         relay: &UdpSocket,
         associate: Option<&Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return;
+        }
         let Some(lane) = self.lane_shared() else {
             return;
         };
@@ -719,6 +723,7 @@ impl TuicOut {
                 break;
             }
             if cancelled.load(Ordering::Relaxed)
+                || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
                 || (!watch_started && associate.is_some_and(proxy::peer_left))
             {
                 break;

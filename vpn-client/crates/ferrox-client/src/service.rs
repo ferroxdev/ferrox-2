@@ -1019,13 +1019,18 @@ impl Service {
             self.subscription_sender = Some(tx.clone());
             tx
         };
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("ferrox-subscription".to_owned())
             .spawn(move || {
                 let result = fetch_subscription(&subscription);
                 let _ = tx.send((subscription.id, result));
-            })
-            .ok();
+            });
+        if let Err(error) = spawned {
+            // No result will ever arrive on the shared channel: clear it so the drain completes instead of waiting forever, and tell the operator.
+            self.subscription_sender = None;
+            self.subscription_results = None;
+            self.toast(ToastLevel::Error, format!("subscription update: {error}"));
+        }
     }
 
     fn apply_subscription_result(&mut self, id: u64, result: Result<Vec<Profile>, String>) {
@@ -1128,7 +1133,7 @@ impl Service {
             .filter(|port| *port != 0);
         let (tx, rx) = mpsc::channel();
         self.latency_results = Some(rx);
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("ferrox-latency".to_owned())
             .spawn(move || {
                 for profile in targets {
@@ -1140,8 +1145,11 @@ impl Service {
                     let ms = latency::measure(&profile, &settings, through);
                     let _ = tx.send((profile.id, ms));
                 }
-            })
-            .ok();
+            });
+        if let Err(error) = spawned {
+            self.latency_results = None;
+            self.toast(ToastLevel::Error, format!("latency check: {error}"));
+        }
     }
 
     fn update_settings(&mut self, settings: Settings) {
@@ -1401,12 +1409,16 @@ impl Service {
     fn fetch_lane_regions(&self, kind: LaneKind) {
         let settings = self.store.settings.clone();
         let events = self.events.clone();
-        let _ = thread::Builder::new()
+        let err_events = events.clone();
+        let spawned = thread::Builder::new()
             .name("ferrox-lane-regions".to_owned())
             .spawn(move || match config::lane_regions(kind, &settings) {
                 Ok(regions) => events.emit(Event::LaneRegions { kind, regions }),
                 Err(error) => events.emit(Event::Error(error)),
             });
+        if let Err(error) = spawned {
+            err_events.emit(Event::Error(format!("lane regions: {error}")));
+        }
     }
 
     fn set_tun(&mut self, on: bool) {

@@ -2397,7 +2397,7 @@ fn parse_addr_header(buf: &[u8]) -> Option<(SocketAddr, usize)> {
     let target = match body {
         crate::proxy::AddrBody::V4(ip) => SocketAddr::new(std::net::IpAddr::V4(ip.into()), port),
         crate::proxy::AddrBody::V6(ip) => SocketAddr::new(std::net::IpAddr::V6(ip.into()), port),
-        crate::proxy::AddrBody::Domain(host) => crate::proxy::resolve_endpoint(host, port)?,
+        crate::proxy::AddrBody::Domain(host) => crate::proxy::resolve_client_endpoint(host, port)?,
     };
     Some((target, used))
 }

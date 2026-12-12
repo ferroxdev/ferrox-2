@@ -21,6 +21,12 @@ use std::time::Duration;
 
 const BUFFER: usize = 16 * 1024;
 const MAX_FLOWS: usize = 2048;
+
+// Test seam: name the listener kind whose accept spawn `Front::start` should refuse, so the cleanup path (stop + join the loops already running) is exercisable without exhausting real threads.
+#[cfg(test)]
+thread_local! {
+    static FAIL_ACCEPT_KIND: std::cell::Cell<Option<Kind>> = const { std::cell::Cell::new(None) };
+}
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER_POOL: usize = 64;
 
@@ -222,13 +228,19 @@ impl Front {
         let meter = Arc::new(Meter::default());
         let accepts = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(3);
+        let mut spawn_error: Option<io::Error> = None;
         for (listener, kind) in [
             (socks, Kind::Socks),
             (http, Kind::Http),
             (mixed, Kind::Mixed),
         ] {
             if let Some((listener, _)) = listener {
-                threads.push(accept_loop(
+                #[cfg(test)]
+                if FAIL_ACCEPT_KIND.with(std::cell::Cell::get) == Some(kind) {
+                    spawn_error = Some(io::Error::other("accept spawn failed (test seam)"));
+                    break;
+                }
+                match accept_loop(
                     listener,
                     Arc::clone(&stop),
                     Arc::clone(&meter),
@@ -236,8 +248,22 @@ impl Front {
                     upstream_port,
                     kind,
                     Arc::clone(&credentials),
-                )?);
+                ) {
+                    Ok(handle) => threads.push(handle),
+                    Err(error) => {
+                        spawn_error = Some(error);
+                        break;
+                    }
+                }
             }
+        }
+        // A failed accept spawn must not leak the loops already running: dropping their handles detaches them with `stop` still false, holding the bound ports forever. Stop and join them before returning the error.
+        if let Some(error) = spawn_error {
+            stop.store(true, Ordering::SeqCst);
+            for handle in threads {
+                let _ = handle.join();
+            }
+            return Err(error);
         }
         Ok(Self {
             socks_port,
@@ -285,7 +311,7 @@ impl Drop for Front {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Socks,
     Http,
@@ -570,6 +596,9 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
         Duration::from_secs(4),
     )?;
     stream.set_nodelay(true)?;
+    // The upstream handshake is bounded: whatever owns the engine port may accept TCP and never speak SOCKS, and an unbounded read would park this flow thread (holding an accepts slot) forever.
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(&[5, 1, 0])?;
     let mut reply = [0u8; 2];
     read_exact_into(&mut stream, &mut reply)?;
@@ -608,6 +637,9 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
         }
         _ => {}
     }
+    // Handshake done: the relay pumps block without a deadline from here.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
     Ok(stream)
 }
 
@@ -621,6 +653,7 @@ fn serve_http(
     let mut head = Vec::with_capacity(1024);
     let mut extra = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut complete = false;
     while head.len() < 64 * 1024 {
         let read = client.read(&mut buf)?;
         if read == 0 {
@@ -633,8 +666,16 @@ fn serve_http(
                 extra.extend_from_slice(&head[end..]);
                 head.truncate(end);
             }
+            complete = true;
             break;
         }
+    }
+    // A head that fills the cap without its terminator is not a complete request: parsing and relaying the truncation as if whole would forward a mutilated request line/headers upstream.
+    if !complete {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP head exceeded 64 KiB without a terminator",
+        ));
     }
     let text = String::from_utf8_lossy(&head);
     if let Some(credentials) = credentials {
@@ -775,6 +816,7 @@ fn relay(
     let mut upstream_write = upstream;
     let up_meter = Arc::clone(meter);
     let up_counters = Arc::clone(&counters);
+    let client_read_wake = client_write.try_clone()?;
     let up = thread::Builder::new()
         .name("ferrox-front-up".to_owned())
         .stack_size(512 * 1024)
@@ -789,6 +831,16 @@ fn relay(
             let _ = upstream_write.shutdown(Shutdown::Write);
             moved
         });
+    // A failed up-spawn must fail the flow loudly: proceeding down-only leaves the client with a success reply already sent and its upload direction silently unpumped until timeout.
+    let up_handle = match up {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = client_write.shutdown(Shutdown::Both);
+            let _ = upstream_read.shutdown(Shutdown::Both);
+            meter.end(id);
+            return Err(error);
+        }
+    };
     let moved_down = pump(
         &mut upstream_read,
         &mut client_write,
@@ -797,9 +849,9 @@ fn relay(
         false,
     );
     let _ = client_write.shutdown(Shutdown::Write);
-    if let Ok(handle) = up {
-        let _ = handle.join();
-    }
+    // Wake the up pump's read on the client socket before joining: without it the join waits out the client's remaining handshake timeout (30 s) after the downstream already ended.
+    let _ = client_read_wake.shutdown(Shutdown::Read);
+    let _ = up_handle.join();
     meter.end(id);
     moved_down
 }
@@ -870,6 +922,120 @@ fn add_metered(meter: &Meter, counters: &Counters, up: bool, bytes: u64) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A failed second accept spawn stops and joins the loop already running: dropping its handle would detach it holding the bound port forever.
+    #[test]
+    fn a_failed_accept_spawn_releases_the_bound_ports() {
+        let probe = |prior: Option<u16>| loop {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe binds");
+            let port = listener.local_addr().expect("addr").port();
+            drop(listener);
+            if prior != Some(port) {
+                break port;
+            }
+        };
+        let socks_port = probe(None);
+        let http_port = probe(Some(socks_port));
+        FAIL_ACCEPT_KIND.with(|cell| cell.set(Some(Kind::Http)));
+        let result = Front::start(
+            Listeners {
+                socks: Some(socks_port),
+                http: Some(http_port),
+                mixed: None,
+            },
+            false,
+            1,
+            None,
+        );
+        FAIL_ACCEPT_KIND.with(|cell| cell.set(None));
+        assert!(result.is_err(), "the refused spawn fails the start");
+        assert!(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, socks_port)).is_ok(),
+            "the first listener's port is released, not held by a detached loop"
+        );
+        assert!(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, http_port)).is_ok(),
+            "the refused listener's port is released"
+        );
+    }
+
+    /// An upstream that accepts TCP and never speaks SOCKS fails the handshake at the timeout instead of parking the flow thread (and its accepts slot) forever.
+    #[test]
+    fn a_silent_upstream_fails_the_socks_handshake_promptly() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let mut accepted = listener.accept().expect("accepts").0;
+            let mut sink = [0u8; 64];
+            // Hold the connection open without ever answering the greeting.
+            let _ = accepted.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = accepted.read(&mut sink);
+            thread::sleep(Duration::from_secs(30));
+        });
+        let target = Target::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        let started = std::time::Instant::now();
+        let result = socks_connect(port, &target);
+        assert!(result.is_err(), "the silent upstream fails the handshake");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the failure lands at the handshake timeout, not when the peer eventually closes"
+        );
+    }
+
+    /// A head that fills the 64 KiB cap without its terminator is refused, not parsed and relayed as if complete.
+    #[test]
+    fn an_http_head_past_the_cap_without_a_terminator_is_refused() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let meter = Arc::new(Meter::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let outcome = serve_http(stream, 1, &meter, None);
+            let _ = done_tx.send(outcome.map_err(|error| error.kind()));
+        });
+        let mut client = TcpStream::connect(addr).expect("connects");
+        // A well-formed CONNECT line padded past the cap with no terminator: the truncated head must be refused, not parsed-and-relayed as if complete (which would dial with the truncated authority).
+        let mut wire = b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n".to_vec();
+        while wire.len() < 70 * 1024 {
+            wire.extend_from_slice(b"X-Pad: aaaa\r\n");
+        }
+        let _ = client.write_all(&wire);
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve_http returns promptly");
+        assert_eq!(
+            outcome,
+            Err(io::ErrorKind::InvalidData),
+            "the truncated head is refused"
+        );
+    }
+
+    /// When the upstream ends the flow, relay returns promptly even though the client stays open and silent: the up pump is woken by a read shutdown instead of blocking the join on the client's read.
+    #[test]
+    fn relay_returns_promptly_when_the_upstream_ends() {
+        fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            let client = TcpStream::connect(addr).expect("connects");
+            let (accepted, _) = listener.accept().expect("accepts");
+            (client, accepted)
+        }
+        let (client_end, relay_client) = pair();
+        let (relay_upstream, upstream_end) = pair();
+        drop(upstream_end);
+        let meter = Arc::new(Meter::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let outcome = relay(relay_client, relay_upstream, "test".to_owned(), &meter);
+            let _ = done_tx.send(outcome.map_err(|error| error.kind()));
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "relay returns promptly instead of joining a parked up pump"
+        );
+        drop(client_end);
+    }
 
     /// A spawn refusal hands the accepts increment back (the guard closure never exists), so transient failures cannot leak the counter to a permanent `MAX_FLOWS` refusal.
     #[test]

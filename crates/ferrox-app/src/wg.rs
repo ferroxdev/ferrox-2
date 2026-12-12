@@ -444,10 +444,14 @@ impl WireGuardOut {
         relay: &UdpSocket,
         associate: Option<&Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if let Some(kernel) = &self.kernel {
-            self.serve_udp_kernel(kernel, relay, associate, peer);
+            self.serve_udp_kernel(kernel, relay, associate, peer, cancel);
             return;
         }
         if !wg_stack::client_udp(
@@ -459,6 +463,7 @@ impl WireGuardOut {
             peer,
             &|host, port| self.destinations(&Destination::Name(host.to_owned(), port)),
             WG_HEADER_SIZE,
+            cancel,
         ) {
             eprintln!("wireguard: the UDP relay port is already in use");
         }
@@ -555,6 +560,7 @@ impl WireGuardOut {
         relay: &UdpSocket,
         associate: Option<&Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
         let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let winner: Arc<Mutex<HashMap<KernelLaneKey, (SocketAddr, Instant)>>> =
@@ -575,7 +581,9 @@ impl WireGuardOut {
             while let Ok(closed_key) = closed_rx.try_recv() {
                 uplinks.remove(&closed_key);
             }
-            if associate.is_some_and(crate::proxy::peer_left) {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                || associate.is_some_and(crate::proxy::peer_left)
+            {
                 break;
             }
             let (n, src) = match relay.recv_from(&mut buf) {
