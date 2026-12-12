@@ -37,6 +37,8 @@ pub struct Engine {
     stop_path: PathBuf,
     stopped: AtomicBool,
     recent: Arc<Mutex<Vec<String>>>,
+    pumps: Vec<std::thread::JoinHandle<()>>,
+    pump_live: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -103,6 +105,8 @@ impl Engine {
             kill_group(&mut self.child);
         }
         let _ = self.child.wait();
+        self.pump_live.store(false, Ordering::SeqCst);
+        reap_pumps(std::mem::take(&mut self.pumps), Duration::from_secs(1));
         let _ = fs::remove_file(&self.stop_path);
         let _ = fs::remove_file(&self.config_path);
     }
@@ -206,19 +210,24 @@ pub fn start(
     let tun_ready_flag = Arc::new(AtomicBool::new(false));
     let tun_failed_flag = Arc::new(AtomicBool::new(false));
     // A pump that never starts can never latch the TUN-ready line: fail promptly naming the cause instead of burning the whole ready timeout on a dead pipe.
-    if let Err(error) = spawn_pumps(
+    let pump_live = Arc::new(AtomicBool::new(true));
+    let mut pumps = match spawn_pumps(
         &mut child,
         events,
         &recent,
         &tun_ready_flag,
         &tun_failed_flag,
+        &pump_live,
     ) {
-        terminate(&mut child);
-        kill_group(&mut child);
-        let _ = child.wait();
-        cleanup_run_files(&stop_path, &config_path, helper.as_ref());
-        return Err(format!("cannot start engine log pumps: {error}"));
-    }
+        Ok(handles) => handles,
+        Err(error) => {
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            return Err(format!("cannot start engine log pumps: {error}"));
+        }
+    };
     let needs_tun_line = settings.tun && matches!(kind, EngineKind::Ferrox);
 
     let ready_timeout = if settings.tun {
@@ -231,6 +240,8 @@ pub fn start(
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent_tail(&recent);
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
             cleanup_run_files(&stop_path, &config_path, helper.as_ref());
             return Err(format!(
                 "the engine exited before serving ({status}){}{tail}",
@@ -243,6 +254,8 @@ pub fn start(
                 terminate(&mut child);
                 kill_group(&mut child);
                 let _ = child.wait();
+                pump_live.store(false, Ordering::SeqCst);
+                reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
                 cleanup_run_files(&stop_path, &config_path, helper.as_ref());
                 let tail = recent_tail(&recent);
                 return Err(format!(
@@ -264,6 +277,8 @@ pub fn start(
         {
             // A squatter bound to the port ahead of the child satisfies this probe while the child dies on bind: only trust the answer while the child is still alive.
             if let Ok(Some(status)) = child.try_wait() {
+                pump_live.store(false, Ordering::SeqCst);
+                reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
                 cleanup_run_files(&stop_path, &config_path, helper.as_ref());
                 return Err(format!("the engine exited before serving ({status})"));
             }
@@ -273,6 +288,8 @@ pub fn start(
             terminate(&mut child);
             kill_group(&mut child);
             let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
             cleanup_run_files(&stop_path, &config_path, helper.as_ref());
             let tail = recent_tail(&recent);
             return Err(format!(
@@ -311,6 +328,8 @@ pub fn start(
         stop_path,
         stopped: AtomicBool::new(false),
         recent,
+        pumps,
+        pump_live,
     })
 }
 
@@ -494,28 +513,50 @@ fn spawn_pumps(
     recent: &Arc<Mutex<Vec<String>>>,
     ready: &Arc<AtomicBool>,
     failed: &Arc<AtomicBool>,
-) -> std::io::Result<()> {
+    live: &Arc<AtomicBool>,
+) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+    let mut handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        pump(
+        handles.push(pump(
             stdout,
             events.clone(),
             Arc::clone(recent),
             false,
             Some(Arc::clone(ready)),
             Some(Arc::clone(failed)),
-        )?;
+            Arc::clone(live),
+        )?);
     }
     if let Some(stderr) = child.stderr.take() {
-        pump(
+        match pump(
             stderr,
             events.clone(),
             Arc::clone(recent),
             true,
             None,
             Some(Arc::clone(failed)),
-        )?;
+            Arc::clone(live),
+        ) {
+            Ok(handle) => handles.push(handle),
+            Err(error) => {
+                reap_pumps(handles, Duration::from_secs(1));
+                return Err(error);
+            }
+        }
     }
-    Ok(())
+    Ok(handles)
+}
+
+/// Join finished pumps within a bounded budget; anything still running after it is detached with its live gate already cleared by the caller, so it emits nothing further.
+fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    loop {
+        handles.retain(|handle| !handle.is_finished());
+        if handles.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
@@ -545,7 +586,8 @@ fn pump<R: std::io::Read + Send + 'static>(
     stderr: bool,
     ready: Option<Arc<AtomicBool>>,
     failed: Option<Arc<AtomicBool>>,
-) -> std::io::Result<()> {
+    gate: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("ferrox-engine-log".to_owned())
         .spawn(move || {
@@ -571,20 +613,22 @@ fn pump<R: std::io::Read + Send + 'static>(
                             }
                             lines.push(text.clone());
                         }
-                        events.log(
-                            if stderr {
-                                LogLevel::Warn
-                            } else {
-                                LogLevel::Info
-                            },
-                            "engine",
-                            text,
-                        );
+                        // A pump outliving its engine (grandchild holding the pipe) must not emit into a successor's log stream: the live gate closes at stop/reap.
+                        if gate.load(Ordering::Relaxed) {
+                            events.log(
+                                if stderr {
+                                    LogLevel::Warn
+                                } else {
+                                    LogLevel::Info
+                                },
+                                "engine",
+                                text,
+                            );
+                        }
                     }
                 }
             }
         })
-        .map(|_| ())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -870,6 +914,60 @@ mod tests {
             started.elapsed()
         );
         assert!(out.status.success(), "the exited shell succeeded");
+    }
+
+    /// A pump whose grandchild outlives the leader must not log into a successor's stream after reap: the live gate closes at reap and the bounded join does not hang on the held pipe.
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_pump_does_not_log_after_its_engine_stops() {
+        use std::os::unix::process::CommandExt as _;
+        use std::time::Duration;
+        let (sink, rx) = crate::bus::event_channel();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "(sleep 1; echo late-stale) & echo ready; exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn().expect("spawn");
+        let recent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(AtomicBool::new(true));
+        let mut handles = super::spawn_pumps(&mut child, &sink, &recent, &ready, &failed, &live)
+            .expect("pumps spawn");
+        let saw_ready = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut found = false;
+            while std::time::Instant::now() < deadline && !found {
+                if let Ok(crate::bus::Event::Log(entry)) =
+                    rx.recv_timeout(Duration::from_millis(200))
+                {
+                    found = entry.message == "ready";
+                }
+            }
+            found
+        };
+        assert!(saw_ready, "the ready line lands before stop");
+        let _ = child.wait();
+        live.store(false, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        super::reap_pumps(std::mem::take(&mut handles), Duration::from_secs(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reap returns inside its budget instead of joining a pipe held by a grandchild"
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut stale = false;
+        while let Ok(event) = rx.try_recv() {
+            if let crate::bus::Event::Log(entry) = event
+                && entry.message.contains("late-stale")
+            {
+                stale = true;
+            }
+        }
+        assert!(!stale, "no log line is emitted after the pump was reaped");
     }
 
     /// A benign pre-up warning (`tun inbound: … unavailable …, using the userspace stack`) must not latch failure past the ready line that follows it.

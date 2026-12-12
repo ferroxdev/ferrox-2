@@ -10628,7 +10628,7 @@ fn serve_singmux_stream(mut stream: crate::singmux::Stream, direct: bool) {
     let Some(address) = (if direct {
         direct_destination(&request.target)
     } else {
-        request.target.socket()
+        request.target.socket_client()
     }) else {
         stream.reset();
         return;
@@ -10676,7 +10676,7 @@ fn serve_singmux_datagram(
     let Some(address) = (if direct {
         direct_destination(target)
     } else {
-        target.socket()
+        target.socket_client()
     }) else {
         let stream = stream;
         stream.reset();
@@ -10781,7 +10781,7 @@ fn serve_singmux_packet_addr(stream: crate::singmux::Stream, direct: bool) {
                 }
                 destination
             } else {
-                let Some(destination) = target.socket() else {
+                let Some(destination) = target.socket_client() else {
                     break;
                 };
                 destination
@@ -13023,7 +13023,7 @@ impl UdpMux {
             frame.extend_from_slice(payload);
             self.socket.send(&frame[..]).map(|_| ())
         } else {
-            let address = dest.socket().ok_or_else(|| {
+            let address = dest.socket_client().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "unresolved destination")
             })?;
             let address = match (self.dual_stack, address) {
@@ -14298,7 +14298,7 @@ fn handle_mux_udp_new(
     };
     let dest = target.destination();
     let routed = bridge.is_some_and(|bridge| !bridge.direct_udp());
-    let direct = if routed { None } else { dest.socket() };
+    let direct = if routed { None } else { dest.socket_client() };
     if direct_vless
         && direct.is_some_and(|address| direct_blocked(crate::router::Network::Udp, address))
     {
@@ -35677,7 +35677,7 @@ fn foxy_open(foxy: &FoxyOut, asked: &Destination) -> FoxyOpen {
         return FoxyOpen::Refused(0x01);
     }
     if foxy_splits(&foxy.direct_ports, &foxy.direct_suffixes, asked) {
-        let Some(target) = asked.socket() else {
+        let Some(target) = asked.socket_client() else {
             return FoxyOpen::Silent;
         };
         return FoxyOpen::Direct(target);
@@ -37027,7 +37027,7 @@ fn serve_socks_udp_sniffed(mut client: Connection, out: &Outbound) {
             && let Some(found) = sniffing.inspect_udp(&dest, payload)
             && sniffing.should_dial_override(&found)
         {
-            dial = Destination::Name(found.domain, dest.port()).socket();
+            dial = Destination::Name(found.domain, dest.port()).socket_client();
         }
         let frame = match dial {
             Some(address) => socks_udp_frame(&mut frame, &address, payload),
@@ -37511,7 +37511,7 @@ fn serve_socks_udp_split(
                         overridden = Some(Destination::Name(found.domain, dest.port()));
                         let route = overridden.as_ref().expect("just set");
                         if dial_override {
-                            dial = route.socket();
+                            dial = route.socket_client();
                         } else {
                             route_only = Some(route);
                         }
@@ -48522,6 +48522,14 @@ impl Destination {
         match self {
             Self::Address(address) => Some(*address),
             Self::Name(host, port) => resolve_endpoint(host, *port),
+        }
+    }
+
+    /// Client-semantics twin of `socket()`: a name the client asked for is answered by the configured resolver authoritatively — a private/filtered answer stands instead of yielding to a bootstrap global substitute the operator never chose for client traffic.
+    pub(crate) fn socket_client(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Address(address) => Some(*address),
+            Self::Name(host, port) => resolve_client_endpoint(host, *port),
         }
     }
 
