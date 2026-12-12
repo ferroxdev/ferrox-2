@@ -72,7 +72,7 @@ class ConfigTest {
         assertEquals(2, inbounds.size)
         val tun = inbounds[1].jsonObject
         assertEquals("tun", tun["protocol"]!!.jsonPrimitive.content)
-        assertEquals("42", tun["settings"]!!.jsonObject["fd"]!!.jsonPrimitive.content)
+        assertFalse(tun["settings"]!!.jsonObject.containsKey("fd"))
         assertEquals("127.0.0.1", inbounds[0].jsonObject["listen"]!!.jsonPrimitive.content)
     }
 
@@ -362,13 +362,13 @@ class ConfigTest {
     }
 
     @Test
-    fun rawConfigKeepsItsInboundsAndTakesTheTunFd() {
+    fun rawConfigKeepsItsInboundsAndDropsTheTunFdNumber() {
         val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"name":"xray0","mtu":1500}},{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"proxy"}]}}"""
         val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
         val root = parser.parseToJsonElement(build(profile, Settings(), 1080, 42).json).jsonObject
         val inbounds = root["inbounds"]!!.jsonArray
         val tun = inbounds.first { it.jsonObject["protocol"]!!.jsonPrimitive.content == "tun" }.jsonObject
-        assertEquals("42", tun["settings"]!!.jsonObject["fd"]!!.jsonPrimitive.content)
+        assertFalse(tun["settings"]!!.jsonObject.containsKey("fd"))
         assertTrue(inbounds.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "mixed-in" })
         assertTrue(inbounds.any { it.jsonObject["port"]?.jsonPrimitive?.content == "1080" })
         assertEquals(
@@ -427,10 +427,21 @@ class ConfigTest {
             .jsonObject["inbounds"]!!.jsonArray
         val tuns = inbounds.filter { it.jsonObject["protocol"]?.jsonPrimitive?.content == "tun" }
         assertEquals(1, tuns.size)
-        assertEquals(
-            "7",
-            tuns.single().jsonObject["settings"]!!.jsonObject["fd"]!!.jsonPrimitive.content,
-        )
+        assertFalse(tuns.single().jsonObject["settings"]!!.jsonObject.containsKey("fd"))
+    }
+
+    @Test
+    fun importedTunNeverClaimsADescriptorByNumber() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","fd":7,"settings":{"fd":8,"file_descriptor":9,"name":"xray0"}}],"outbounds":[{"protocol":"freedom"}]}"""
+        val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
+        val tun = parser.parseToJsonElement(build(profile, Settings(), 1080, 42).json)
+            .jsonObject["inbounds"]!!.jsonArray
+            .first { it.jsonObject["protocol"]!!.jsonPrimitive.content == "tun" }.jsonObject
+        assertFalse(tun.containsKey("fd"))
+        val settings = tun["settings"]!!.jsonObject
+        assertFalse(settings.containsKey("fd"))
+        assertFalse(settings.containsKey("file_descriptor"))
+        assertEquals("xray0", settings["name"]!!.jsonPrimitive.content)
     }
 
     @Test
