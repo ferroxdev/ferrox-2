@@ -810,13 +810,9 @@ pub(crate) fn record(
         }
     }
 }
-}
 
 /// Send one line waiting at most ~100 ms for channel room: `Ok` covers both sent and timed-out-dropped (the caller cannot distinguish and must not care), `Err` carries the message back only when the channel disconnected.
-fn send_line_bounded(
-    tx: &mpsc::SyncSender<SinkMsg>,
-    mut message: SinkMsg,
-) -> Result<(), SinkMsg> {
+fn send_line_bounded(tx: &mpsc::SyncSender<SinkMsg>, mut message: SinkMsg) -> Result<(), SinkMsg> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
     loop {
         match tx.try_send(message) {
@@ -831,7 +827,7 @@ fn send_line_bounded(
             Err(mpsc::TrySendError::Disconnected(returned)) => return Err(returned),
         }
     }
-
+}
 /// Drop the slot's worker when it is the dead one `done` names; a newer sink installed meanwhile is left alone.
 fn clear_dead_sink(done: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
     if !done.load(std::sync::atomic::Ordering::Relaxed) {
