@@ -4215,8 +4215,9 @@ impl SnellOut {
             let (n, src) = match relay.recv_from(&mut buf) {
                 Ok(packet) => packet,
                 Err(ref e) if proxy::is_timeout(e) => {
+                    // With a control connection the peer_left check above owns the lifetime; the idle bound only rescues associate-less (TUN) lanes from leaking forever.
                     if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-                        || last.elapsed() >= idle
+                        || (associate.is_none() && last.elapsed() >= idle)
                     {
                         break;
                     }

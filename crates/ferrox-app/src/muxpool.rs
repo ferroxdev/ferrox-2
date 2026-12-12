@@ -1032,23 +1032,38 @@ impl Manager {
         // Dial outside the carriers lock: a handshake taken under it stalls every other pick (and every reserve behind it) on this manager for the dial's whole duration.
         let uplink = (self.open)()?;
         let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
-        let mut carriers = self.carriers.lock().ok()?;
-        carriers.retain(|held| !held.dead());
-        for held in carriers.iter() {
-            if held.accepts() {
-                // Another thread's carrier took the slot while we dialled; retire ours rather than leaking its demux thread on a read nobody will close.
+        enum Slot {
+            Held(Arc<Carrier>),
+            Full,
+            Fresh,
+        }
+        let slot = {
+            let mut carriers = self.carriers.lock().ok()?;
+            carriers.retain(|held| !held.dead());
+            match carriers.iter().find(|held| held.accepts()) {
+                Some(held) => Slot::Held(Arc::clone(held)),
+                None if carriers.len() >= MAX_CARRIERS => Slot::Full,
+                None => {
+                    carriers.push(Arc::clone(&carrier));
+                    Slot::Fresh
+                }
+            }
+        };
+        match slot {
+            // Another thread's carrier took the slot while we dialled; retire ours (outside the lock) rather than leaking its demux thread on a read nobody will close.
+            Slot::Held(held) => {
                 carrier.retire();
-                return Some(Arc::clone(held));
+                Some(held)
+            }
+            Slot::Full => {
+                carrier.retire();
+                None
+            }
+            Slot::Fresh => {
+                self.ensure_monitor();
+                Some(carrier)
             }
         }
-        if carriers.len() >= MAX_CARRIERS {
-            carrier.retire();
-            return None;
-        }
-        carriers.push(Arc::clone(&carrier));
-        drop(carriers);
-        self.ensure_monitor();
-        Some(carrier)
     }
 
     fn reserve<T>(&self, mut make: impl FnMut(u16) -> (Sink, T)) -> Option<(Arc<Carrier>, u16, T)> {
