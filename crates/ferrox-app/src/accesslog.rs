@@ -290,6 +290,10 @@ fn abandon_suffix(writer: &mut Option<SinkWriter>, batch: &mut String, carry_bac
 static FAIL_NEXT_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One log sink: a real file (syncable), stdout, or any other writer (flush-only). The barrier ack promises durability only where the sink can sync.
+#[allow(
+    dead_code,
+    reason = "test sinks ride the Other variant; production sinks are File/Stdout"
+)]
 enum SinkWriter {
     File(std::fs::File),
     Stdout(std::io::Stdout),
@@ -328,10 +332,6 @@ fn sync_writer(writer: &mut Option<SinkWriter>) {
     if let Some(writer) = writer.as_mut() {
         let _ = writer.sync();
     }
-}
-
-fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
-    spawn_writer_sink(SinkWriter::Other(writer))
 }
 
 fn spawn_writer_sink(writer: SinkWriter) -> Option<SinkWorker> {
@@ -650,9 +650,7 @@ fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<Sink
                 use std::os::fd::AsRawFd as _;
                 use std::os::unix::fs::MetadataExt as _;
                 let tightened = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } == 0
-                    && file
-                        .metadata()
-                        .map_or(false, |meta| meta.mode() & 0o077 == 0);
+                    && file.metadata().is_ok_and(|meta| meta.mode() & 0o077 == 0);
                 if !tightened {
                     return Err(format!("cannot tighten access log `{path}` to owner-only"));
                 }
@@ -784,7 +782,7 @@ pub(crate) fn record(
     }
     // Bounded wait, then drop: a wedged sink (full pipe, hung filesystem) must degrade to log loss, never park every flow thread behind the 8-deep channel forever. `send_timeout` is unstable in std, so poll `try_send` on a short deadline.
     match send_line_bounded(&tx, SinkMsg::Line(line)) {
-        Ok(()) => return,
+        Ok(()) => {}
         Err(message) => {
             // The cloned worker died between the slot clone and the send — possibly because `install` swapped in a fresh sink meanwhile. Re-resolve the slot once and retry there instead of dropping the line into the old worker's grave.
             let SinkMsg::Line(line) = message else {
@@ -2201,10 +2199,10 @@ mod tests {
     #[test]
     fn a_swap_over_a_torn_line_terminates_it_and_drops_the_suffix() {
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let worker = spawn_writer(Box::new(TornWriter {
+        let worker = spawn_writer_sink(SinkWriter::Other(Box::new(TornWriter {
             received: std::sync::Arc::clone(&received),
             calls: std::sync::atomic::AtomicUsize::new(0),
-        }))
+        })))
         .expect("writer spawns");
         worker
             .tx
@@ -2668,9 +2666,9 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = spawn_writer(Box::new(BlockingWriter {
+            *slot = spawn_writer_sink(SinkWriter::Other(Box::new(BlockingWriter {
                 gate: std::sync::Arc::clone(&gate),
-            }));
+            })));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         let producer = std::thread::spawn(move || {
@@ -2735,7 +2733,7 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = spawn_writer(Box::new(PanicWriter));
+            *slot = spawn_writer_sink(SinkWriter::Other(Box::new(PanicWriter)));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2829,9 +2827,9 @@ mod tests {
             if let Some(old) = slot.take() {
                 old.shutdown();
             }
-            *slot = spawn_writer(Box::new(BlockingWriter {
+            *slot = spawn_writer_sink(SinkWriter::Other(Box::new(BlockingWriter {
                 gate: std::sync::Arc::clone(&gate),
-            }));
+            })));
         }
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
         // Park the writer: one record fills its flush.

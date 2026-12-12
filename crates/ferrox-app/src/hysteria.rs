@@ -3449,20 +3449,19 @@ fn relay_datagrams(
             if let Some(reader) = old.reader.take() {
                 retired.push(reader);
             }
-            if let Some((peer, payload)) = reopen {
-                if let Some(opened) =
+            if let Some((peer, payload)) = reopen
+                && let Some(opened) =
                     open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
+            {
+                let mut opened = opened;
+                if opened
+                    .target
+                    .send_to(&payload, target_addr(opened.mapped, peer))
+                    .is_ok()
                 {
-                    let mut opened = opened;
-                    if opened
-                        .target
-                        .send_to(&payload, target_addr(opened.mapped, peer))
-                        .is_ok()
-                    {
-                        opened.last = now;
-                    }
-                    inbound.udp.insert(session, opened);
+                    opened.last = now;
                 }
+                inbound.udp.insert(session, opened);
             }
         }
         if forged

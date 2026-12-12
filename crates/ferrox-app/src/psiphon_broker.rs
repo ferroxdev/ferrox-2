@@ -2443,6 +2443,7 @@ mod tests {
 
     /// A relay leg bounded by an absolute deadline must still carry that deadline into the transport exchange: parking it only in `set_deadline` loses it when the session path refreshes the (unset) offer deadline.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one scripted exchange asserting the deadline at the transport seam")]
     fn a_relay_deadline_reaches_the_transport_exchange() {
         struct RecordingTransport {
             inner: MockBroker,
