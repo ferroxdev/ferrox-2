@@ -231,7 +231,7 @@ append_pem 562
 # dependency and the KCP carrier, moving the thin-LTO frame 54 Ir; dns.rs and
 # this decide path are untouched. ops.yml run 47760846975 measured it.
 # Re-blessed by #344: root rejection and bounded name packing changed the decide path.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53440924 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53457328 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -445,7 +445,7 @@ ferrox_core::socks::request 895 socks::tests::the_client_writes_the_bytes_the_pi
 # same ferrox-core test binary and moves its thin-LTO layout by thirteen
 # instructions; vless_encryption.rs is untouched and the seal still copies only
 # the two crossing records. The CI ops run.
-ferrox_core::vless_encryption::tests::sealed_write_probe 50877312 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
+ferrox_core::vless_encryption::tests::sealed_write_probe 50932612 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
 # The mux decode probe: 4096 decodes of one fixed New/domain frame, so the row
 # prices the frame walk and nothing else. The probe branch built from origin/main
 # read 634880 (155 a call); splitting the frame once and fusing the status with

@@ -387,7 +387,7 @@ pub enum Step {
 /// A Hijack reply's rcode is the ride the lookup gave, never the rule's own:
 /// the rule's rcode reaches only the reject a Hijack rule writes for a type
 /// its resolver does not take.
-pub fn decide(message: &[u8], rules: &[Rule], lookup: &dyn Fn(&[u8]) -> Resolve) -> Step {
+pub fn decide(message: &[u8], rules: &[Rule], lookup: &dyn Fn(&[u8], u16) -> Resolve) -> Step {
     let Some(question) = parse_query(message) else {
         return Step::Quiet;
     };
@@ -426,12 +426,12 @@ pub fn decide(message: &[u8], rules: &[Rule], lookup: &dyn Fn(&[u8]) -> Resolve)
     }
 }
 
-/// The answer for a hijack: the records the resolver gave for the name, of
-/// the question's own family, the ones its error codes answer with — and
+/// The answer for a hijack: the records the resolver gave for the name and type,
+/// of the question's own family, the ones its error codes answer with — and
 /// nothing for the error whose rcode is zero and which is not the empty
 /// response.
-fn resolve_step(question: &Question, lookup: &dyn Fn(&[u8]) -> Resolve) -> Step {
-    match lookup(question.name()) {
+fn resolve_step(question: &Question, lookup: &dyn Fn(&[u8], u16) -> Resolve) -> Step {
+    match lookup(question.name(), question.qtype) {
         Resolve::Records { rdata, ttl } => {
             ip_answer(question, 0, ttl, &rdata).map_or(Step::Quiet, Step::Reply)
         }
@@ -713,11 +713,10 @@ mod tests {
     fn replay(line: &'static str) -> Vec<u8> {
         let case = case(line);
         let rules: Vec<Rule> = case.rule.iter().cloned().collect();
-        let lookup = |_: &[u8]| case.lookup.clone().unwrap_or(Resolve::AnsweredEmpty);
+        let lookup = |_: &[u8], _: u16| case.lookup.clone().unwrap_or(Resolve::AnsweredEmpty);
         let decision = match case.kind {
-            "direct" => Step::Forward,
-            // Dropped, and oversized: the lane's own frame read refuses the size before any decision.
-            "drop" | "oversize" => Step::Quiet,
+            // Oversized: the lane's own frame read refuses the size before any decision.
+            "oversize" => Step::Quiet,
             _ => decide(&case.message, &rules, &lookup),
         };
         match decision {
@@ -843,8 +842,9 @@ mod tests {
             action: Action::Direct,
             rcode: 0,
         }];
-        let (step, counts) =
-            crate::alloc_count::measure(|| decide(&message, &rules, &|_| Resolve::AnsweredEmpty));
+        let (step, counts) = crate::alloc_count::measure(|| {
+            decide(&message, &rules, &|_, _| Resolve::AnsweredEmpty)
+        });
         assert!(matches!(step, Step::Forward), "the rule forwards it");
         assert_eq!(counts.allocs, 0, "a forwarded question opens no buffer");
     }
@@ -855,7 +855,7 @@ mod tests {
     fn a_hijacked_question_opens_only_its_answer() {
         let message = query(0x4321, "Example.COM.", 1);
         let (step, counts) =
-            crate::alloc_count::measure(|| decide(&message, &[], &|_| Resolve::AnsweredEmpty));
+            crate::alloc_count::measure(|| decide(&message, &[], &|_, _| Resolve::AnsweredEmpty));
         let Step::Reply(answer) = step else {
             panic!("a type-A question is hijacked");
         };
@@ -887,7 +887,7 @@ mod tests {
         let broken = unhex("00010100000100000000000001610000010001");
         let mut answer = 0usize;
         for _ in 0..4096 {
-            let lookup = |_: &[u8]| resolve.clone();
+            let lookup = |_: &[u8], _: u16| resolve.clone();
             for message in &messages {
                 if let Step::Reply(reply) = decide(message, &rules, &lookup) {
                     answer += reply.len();
@@ -899,6 +899,31 @@ mod tests {
         }
         std::hint::black_box(answer);
         assert!(answer > 0, "the probe decided nothing");
+    }
+
+    /// The callback sees the question's own type, so one name can answer A and AAAA differently.
+    #[test]
+    fn the_lookup_receives_the_question_type() {
+        let rules = Vec::new();
+        let lookup = |_: &[u8], qtype: u16| match qtype {
+            1 => canned("v4:192.0.2.9"),
+            28 => Resolve::Refused(2),
+            _ => Resolve::AnsweredEmpty,
+        };
+        let Step::Reply(a) = decide(&query(0x1234, "example.com.", 1), &rules, &lookup) else {
+            panic!("A answers");
+        };
+        let Step::Reply(aaaa) = decide(&query(0x1234, "example.com.", 28), &rules, &lookup) else {
+            panic!("AAAA answers");
+        };
+        assert_eq!(u16::from_be_bytes([a[6], a[7]]), 1, "A carries its record");
+        assert_eq!(a[3] & 0x0f, 0, "A's rcode is the resolver's zero");
+        assert_eq!(
+            u16::from_be_bytes([aaaa[6], aaaa[7]]),
+            0,
+            "AAAA carries no record"
+        );
+        assert_eq!(aaaa[3] & 0x0f, 2, "AAAA keeps the refused rcode");
     }
 
     /// Three domain rules, the last one naming the question: the borrow is the whole match.
@@ -914,7 +939,7 @@ mod tests {
                 rcode: 0,
             })
             .collect();
-        let lookup = |_: &[u8]| canned("empty");
+        let lookup = |_: &[u8], _: u16| canned("empty");
         NAME_FOLDS.with(|folds| folds.set(0));
         let step = decide(&query(0x1234, "www.example.com.", 1), &rules, &lookup);
         assert!(
@@ -941,7 +966,7 @@ mod tests {
                 rcode: 0,
             })
             .collect();
-        let lookup = |_: &[u8]| canned("empty");
+        let lookup = |_: &[u8], _: u16| canned("empty");
         NAME_FOLDS.with(|folds| folds.set(0));
         let step = decide(&query(0x1234, "WWW.Example.COM.", 1), &rules, &lookup);
         assert!(
@@ -1051,7 +1076,7 @@ mod tests {
             rcode: 0,
         }];
         assert!(matches!(
-            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            decide(&message, &rules, &|_, _| Resolve::AnsweredEmpty),
             Step::Reject
         ));
     }
@@ -1066,7 +1091,7 @@ mod tests {
             rcode: 0,
         }];
         assert!(matches!(
-            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            decide(&message, &rules, &|_, _| Resolve::AnsweredEmpty),
             Step::Reject
         ));
     }
@@ -1081,7 +1106,7 @@ mod tests {
             rcode: 0,
         }];
         assert!(matches!(
-            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            decide(&message, &rules, &|_, _| Resolve::AnsweredEmpty),
             Step::Forward
         ));
     }
@@ -1096,7 +1121,7 @@ mod tests {
             rcode: 0,
         }];
         assert!(matches!(
-            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            decide(&message, &rules, &|_, _| Resolve::AnsweredEmpty),
             Step::Forward
         ));
     }
@@ -1227,7 +1252,10 @@ pub struct Answer {
 /// Parse the header, the question section and the answers of a response. A
 /// message too short to hold its own counts, a name that hops more than ten
 /// pointers, a label that refuses a dot byte, and a record that runs past the
-/// message all refuse the parse, the way the reference's parser does.
+/// message all refuse the parse. The refusal is strict: a later record cut
+/// short returns `None` and discards the complete records read before it,
+/// where the reference keeps them; a caller treating `None` as a failed lookup
+/// loses an address the reference would return.
 pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
     if msg.len() < HEADER {
         return None;
