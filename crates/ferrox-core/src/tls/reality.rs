@@ -3756,6 +3756,67 @@ mod tests {
         );
     }
 
+    /// A Finished handshake header claiming far more than the expected verify_data length is
+    /// refused at the header: before the length gate, the session buffered peer bytes toward
+    /// the claimed length (up to the record cap) waiting for a body that need never arrive.
+    #[cfg_attr(miri, ignore = "reaches ring's CPUID FFI through the record KDF")]
+    #[test]
+    fn an_oversized_finished_length_is_refused_at_the_header() {
+        use crate::tls::shaped::record::{self, Direction, Suite};
+
+        struct Null;
+        impl std::io::Read for Null {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl std::io::Write for Null {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let suite = Suite::Aes128GcmSha256;
+        let secret = [0x5au8; 32];
+        let mut sealer = Direction::tls13(suite, &secret);
+        // Handshake header: Finished (20) claiming 4096 bytes, body actually 8.
+        let mut plain = vec![20u8, 0x00, 0x10, 0x00];
+        plain.extend_from_slice(&[0xabu8; 8]);
+        let mut sealed = Vec::new();
+        record::seal13(&mut sealer, 23, &plain, &mut sealed).expect("seals the record");
+
+        let mut session = Session13 {
+            io: Null,
+            suite_id: 0x1301,
+            sni: Vec::new(),
+            phase: Phase::Done,
+            pending: Vec::new(),
+            pending_at: 0,
+            client_hs: Some(Direction::tls13(suite, &secret)),
+            read_key: None,
+            write_key: None,
+            inbuf: sealed,
+            hs: Vec::new(),
+            plain: Vec::new(),
+            plain_at: 0,
+            plain_end: 0,
+            expected_finished: vec![0u8; 32],
+            reply_update: false,
+            eof: false,
+        };
+        let refused = session
+            .read_finished()
+            .err()
+            .expect("the oversized length is refused, not waited out");
+        assert!(
+            matches!(&refused, TlsError::Other(msg) if msg.contains("wrong length")),
+            "the refusal names the length: {refused:?}"
+        );
+    }
+
     /// A `Read` that answers `WouldBlock` once and then dribbles one byte at a
     /// time, so the hello reader is driven through its wait path deterministically.
     struct Dribble {
