@@ -236,11 +236,8 @@ impl Front {
         ] {
             if let Some((listener, _)) = listener {
                 #[cfg(test)]
-                if FAIL_ACCEPT_KIND.with(|cell| cell.get()) == Some(kind) {
-                    spawn_error = Some(io::Error::new(
-                        io::ErrorKind::Other,
-                        "accept spawn failed (test seam)",
-                    ));
+                if FAIL_ACCEPT_KIND.with(std::cell::Cell::get) == Some(kind) {
+                    spawn_error = Some(io::Error::other("accept spawn failed (test seam)"));
                     break;
                 }
                 match accept_loop(

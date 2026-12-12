@@ -1736,7 +1736,7 @@ mod tests {
     /// A flat array header claiming a million tiny items decodes to nothing past the node budget instead of materialising a Value per input byte.
     #[test]
     fn a_cbor_array_past_the_node_budget_is_refused() {
-        let mut huge = vec![0x9a, 0x00, 0x0f, 0x42, 0x40];
+        let mut huge = vec![0x9a, 0x00, 0x04, 0x93, 0xe0];
         huge.resize(5 + 300_000, 0x00);
         assert_eq!(decode(&huge), None);
         let mut fits = vec![0x9a, 0x00, 0x00, 0x03, 0xe8];
@@ -2277,9 +2277,13 @@ mod tests {
         #[allow(clippy::too_many_lines, reason = "one scripted broker exchange")]
         fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
             let packet = unwrap_session_packet(body, &self.receive, true)?;
-            if self.resets_left.load(Ordering::SeqCst) > 0
+            if (self.noise.is_some() || self.transport.is_some())
+                && self.resets_left.load(Ordering::SeqCst) > 0
                 && self.resets_left.fetch_sub(1, Ordering::SeqCst) > 0
             {
+                self.session_id = None;
+                self.noise = None;
+                self.transport = None;
                 let reset = Value::Map(vec![
                     (Value::UInt(1), Value::Bytes(packet.session_id.to_vec())),
                     (
