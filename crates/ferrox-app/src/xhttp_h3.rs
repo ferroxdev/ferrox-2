@@ -3331,12 +3331,12 @@ mod tests {
         assert_eq!(&got, b"two");
     }
 
-    /// xray's packet-up splits one session across two connections: the upload POST and the downlink
-    /// GET carry the same sid on different QUIC connections, and both must be served.
+    /// A client may put one session's upload and downlink on separate connections: the same sid on
+    /// a second QUIC connection must be served, not refused.
     #[test]
-    fn a_packet_up_on_another_connection_shares_the_live_session() {
+    fn an_upload_on_another_connection_shares_the_live_session() {
         let (identity, roots) = minted_identity("localhost");
-        let settings = dual_settings(XhttpMode::PacketUp);
+        let settings = dual_settings(XhttpMode::StreamUp);
         let port = serve_inbound(
             "127.0.0.1:0",
             &identity,
@@ -3360,11 +3360,10 @@ mod tests {
         let owner = client(port, roots.clone());
         let uploader = client(port, roots);
         let (mut downlink, _) = owner.open(&down, true).expect("the session downlink opens");
-        let (_answer, mut upload) = uploader
+        let (_answer, upload) = uploader
             .open(&up, false)
-            .expect("the packet-up POST opens on its own connection");
+            .expect("the upload opens on its own connection");
         assert!(upload.data(b"hello"));
-        upload.finish();
 
         let mut got = [0u8; 5];
         let mut at = 0;
@@ -3378,7 +3377,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "the packet-up POST on a second connection was refused"
+                "the upload on a second connection was refused"
             );
         }
         assert_eq!(&got, b"hello");
