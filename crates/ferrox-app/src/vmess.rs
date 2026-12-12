@@ -639,7 +639,8 @@ impl SizeAead {
             Aead::Plain => return None,
         };
         self.counter = self.counter.wrapping_add(1);
-        Some(u16::from_be_bytes([plain[0], plain[1]]).wrapping_add(TAG_LEN as u16))
+        // A sealed length past the wire bound wraps the frame total below the tag size and desyncs the stream: refuse it like any other malformed frame instead of returning a short length.
+        u16::from_be_bytes([plain[0], plain[1]]).checked_add(TAG_LEN as u16)
     }
     /// The wire's 18 bytes seal the frame's body total less the tag, the shape the reference's encoder writes (`AEADChunkSizeParser::Encode`) and its nonce steps beside the body's.
     fn seal_len(&mut self, total: u16, sealed: &mut [u8; SIZE_FIELD]) -> bool {

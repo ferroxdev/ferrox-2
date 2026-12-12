@@ -460,9 +460,10 @@ impl H3 {
         read_chunk: usize,
         sink: &mut dyn Write,
         max_wire: usize,
+        range_from: Option<u64>,
     ) -> Result<(u16, Vec<(String, String)>), String> {
         let response = self.round_trip_inner(
-            host, path, headers, body, timeout, read_chunk, sink, max_wire, true,
+            host, path, headers, body, timeout, read_chunk, sink, max_wire, true, range_from,
         )?;
         Ok((response.status, response.headers))
     }
@@ -479,6 +480,7 @@ impl H3 {
         sink: &mut dyn Write,
         max_wire: usize,
         streaming: bool,
+        range_from: Option<u64>,
     ) -> Result<Response, String> {
         self.read_chunk = read_chunk.max(1);
         let mut list = Vec::with_capacity(4 + headers.len());
@@ -527,6 +529,7 @@ impl H3 {
                                         max_wire,
                                         &mut wire,
                                         streaming,
+                                        range_from,
                                     )?;
                                 }
                                 Err(error) => return Err(format!("psiphon h3 body: {error}")),
@@ -554,6 +557,7 @@ impl H3 {
                                     max_wire,
                                     &mut wire,
                                     streaming,
+                                    range_from,
                                 )?;
                             }
                             Err(error) => return Err(format!("psiphon h3 body: {error}")),
@@ -571,6 +575,7 @@ impl H3 {
                     max_wire,
                     &mut wire,
                     streaming,
+                    range_from,
                 )?;
                 self.flush(&mut out, &mut dead)?;
             }
@@ -599,6 +604,7 @@ impl H3 {
         max_wire: usize,
         wire: &mut usize,
         streaming: bool,
+        range_from: Option<u64>,
     ) -> Result<(), String> {
         let now = Instant::now();
         if let Some(why) = dead.expired(now) {
@@ -630,7 +636,7 @@ impl H3 {
                 self.conn.on_timeout();
             }
         }
-        self.poll(sink, max_wire, wire, streaming)
+        self.poll(sink, max_wire, wire, streaming, range_from)
     }
 
     /// Write every queued QUIC packet to the peer.
@@ -656,6 +662,7 @@ impl H3 {
         max_wire: usize,
         wire: &mut usize,
         streaming: bool,
+        range_from: Option<u64>,
     ) -> Result<(), String> {
         let Some(stream) = self.stream else {
             return Ok(());
@@ -691,7 +698,10 @@ impl H3 {
                                 if *wire > max_wire {
                                     return Err("psiphon h3 response is too large".to_owned());
                                 }
-                                if !streaming || matches!(self.response.status, 200 | 206) {
+                                let accept = (self.response.status == 200
+                                    && !range_from.is_some_and(|from| from > 0))
+                                    || (self.response.status == 206 && range_from.is_some());
+                                if !streaming || accept {
                                     sink.write_all(&slice[..read]).map_err(|error| {
                                         format!("psiphon h3 response body: {error}")
                                     })?;

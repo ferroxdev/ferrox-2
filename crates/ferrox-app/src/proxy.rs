@@ -11459,13 +11459,8 @@ fn dial_network(network: &FallbackNetwork, addr: Option<SocketAddr>) -> Option<F
 /// The row's host resolved, kept to the family the row's kind spelled: `tcp4` refuses an
 /// address the resolver books for both, the verifier the dialer puts behind a mine-shield.
 fn family_addr(family: u8, host: &str, port: u16) -> Option<SocketAddr> {
-    resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })?
-    .into_iter()
-    .find(|addr| {
+    // Through the installed resolver like every edge dial (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a fallback dest name must not leak to the LAN resolver or trust its hijacked answer.
+    resolve_edge_addrs(host, port)?.into_iter().find(|addr| {
         family == 0
             || family == u8::from(addr.is_ipv4()) * 4
             || family == u8::from(addr.is_ipv6()) * 6
@@ -12167,7 +12162,9 @@ pub(crate) fn dns_udp(
             .map(Some)
             .ok_or_else(|| "dns udp: the routed query failed".to_owned());
     }
-    let target = dns_socket(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
+    let target = resolve_edge_addrs(host, port)
+        .and_then(|addrs| addrs.into_iter().next())
+        .ok_or_else(|| "dns udp: no endpoint".to_owned())?;
     dns_udp_target(target, tag, query, timeout)
 }
 
@@ -18353,8 +18350,16 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     if addrs.is_empty() {
         return None;
     }
-    for addr in &addrs {
-        crate::tun_route::pin_dialled(addr.ip());
+    // A refused pin means a stale kernel route owns that address: dialing it would leave by the dead gateway (and, under capture, around the tunnel), so those candidates are dropped rather than dialed unpinned.
+    let addrs: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| {
+            crate::tun_route::pin_dialled_outcome(addr.ip())
+                != crate::tun_route::PinOutcome::Refused
+        })
+        .collect();
+    if addrs.is_empty() {
+        return None;
     }
     Some(with_system_fallback(host, port, addrs))
 }
@@ -18374,6 +18379,12 @@ pub(crate) fn with_system_fallback(
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
     if !is_public_hostname(host) || ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
+        return ranked;
+    }
+    // A tun-hijack resolver that is not live yet cannot be queried without crossing the physical underlay in cleartext, and the system stub is equally unreachable except through that underlay: neither stage may run until capture lands.
+    if crate::dnsapp::installed().is_some_and(|resolver| resolver.is_tun_hijack())
+        && !crate::tun_route::live_capture()
+    {
         return ranked;
     }
     let mut merged = ranked;
@@ -18398,8 +18409,10 @@ pub(crate) fn with_system_fallback(
                 .collect(),
         );
     }
-    // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline.
-    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
+    // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline. Under a live capture the stub query would be captured back into our own hijack resolver, so the stage is skipped there too.
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && !crate::tun_route::live_capture()
+    {
         let budget = crate::dnsapp::system_budget(crate::budgets::dial());
         if !budget.is_zero()
             && let Some(system) = resolve_bounded(host, port, budget, |host, port| {
@@ -18461,8 +18474,11 @@ pub(crate) fn resolve_outbound_with_options_source(
     let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
     let resolved =
         resolve_outbound_watching(options, address, port, stop.as_deref(), source, false);
-    if let Some(server) = resolved {
-        crate::tun_route::pin_dialled(server.ip());
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
     }
     resolved
 }
@@ -18474,8 +18490,11 @@ fn resolve_outbound_stopping(
 ) -> Option<SocketAddr> {
     let options = dial_options();
     let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop, None, true);
-    if let Some(server) = resolved {
-        crate::tun_route::pin_dialled(server.ip());
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
     }
     resolved
 }
@@ -18616,7 +18635,15 @@ pub(crate) fn resolve_outbound_with(
         },
         None => (std::borrow::Cow::Borrowed(address), port),
     };
-    resolve_name(address.as_ref(), port, true)
+    let resolved = resolve_name(address.as_ref(), port, true);
+    // Pin like every sibling resolver: an unpinned edge answer can be captured by a TUN route installed after resolution.
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
+    }
+    resolved
 }
 
 fn browser_host<'a>(

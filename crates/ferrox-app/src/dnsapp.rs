@@ -370,21 +370,15 @@ impl Pool {
             let server = &resolver.servers[job.index];
             let direct =
                 job.force_local || server.local_dial || server.transport == Transport::Local;
-            // Resolve a routed UDP hostname before the asset read guard, so a slow system resolver cannot hold a refresh out.
+            // Resolve a routed UDP hostname before the asset read guard, so a slow resolver cannot hold a refresh out. Through the installed resolver (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a routed server's name must not leak to the LAN stub resolver or be redirected by its answer before the tunnel exists.
             let target: Result<Option<SocketAddr>, ()> = if !direct
                 && server.transport == Transport::Udp
                 && !resolver.cached(job.index, &job.name, job.v4, job.v6)
             {
                 match server.endpoint.as_ref() {
                     Some(endpoint) => {
-                        let budget = job
-                            .deadline
-                            .map_or_else(
-                                || server.timeout,
-                                |deadline| deadline.saturating_duration_since(Instant::now()),
-                            )
-                            .max(Duration::from_millis(1));
-                        crate::proxy::dns_socket_bounded(&endpoint.host, endpoint.port, budget)
+                        crate::proxy::resolve_edge_addrs(&endpoint.host, endpoint.port)
+                            .and_then(|addrs| addrs.into_iter().next())
                             .map_or(Err(()), |target| Ok(Some(target)))
                     }
                     None => Err(()),
@@ -718,20 +712,21 @@ impl Resolver {
     pub(crate) fn lookup(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, false).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
+        Self::prefer_bootstrap(name, found, || self.bootstrap_substitute(name, from_hosts))
+    }
+
+    /// The bootstrap substitute both lookup flavours may take: obeyed the same family strategy as configured answers (a useIP4 policy never dials a bootstrap IPv6, and vice versa), never for hosts answers or nested lookups, and never when the operator disabled fallback.
+    fn bootstrap_substitute(&self, name: &str, from_hosts: bool) -> Option<(Vec<IpAddr>, u32)> {
+        if from_hosts || in_lookup() || self.disable_fallback {
+            return None;
+        }
         let (want4, want6) = self.strategy.families();
-        Self::prefer_bootstrap(name, found, || {
-            if from_hosts || in_lookup() {
-                None
-            } else {
-                // The bootstrap substitute obeys the same family strategy as configured answers: a useIP4 policy never dials a bootstrap IPv6 (and vice versa).
-                Self::bootstrap_resolve(name).and_then(|(ips, ttl)| {
-                    let kept: Vec<IpAddr> = ips
-                        .into_iter()
-                        .filter(|ip| if ip.is_ipv4() { want4 } else { want6 })
-                        .collect();
-                    (!kept.is_empty()).then_some((kept, ttl))
-                })
-            }
+        Self::bootstrap_resolve(name).and_then(|(ips, ttl)| {
+            let kept: Vec<IpAddr> = ips
+                .into_iter()
+                .filter(|ip| if ip.is_ipv4() { want4 } else { want6 })
+                .collect();
+            (!kept.is_empty()).then_some((kept, ttl))
         })
     }
 
@@ -751,13 +746,7 @@ impl Resolver {
     pub(crate) fn lookup_local(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, true).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
-        Self::prefer_bootstrap(name, found, || {
-            if from_hosts || in_lookup() {
-                None
-            } else {
-                Self::bootstrap_resolve(name)
-            }
-        })
+        Self::prefer_bootstrap(name, found, || self.bootstrap_substitute(name, from_hosts))
     }
 
     fn prefer_bootstrap<F>(
@@ -1799,6 +1788,10 @@ impl Resolver {
         let _guard = LookupGuard::enter();
         if IN_LOOKUP.with(|depth| depth.get() >= 2) {
             // Nested inside an outer lookup on this thread: a network fetch from here is the resolver resolving its own server, as `family` refuses.
+            return None;
+        }
+        if self.is_tun_hijack() && !crate::tun_route::live_capture() {
+            // The hijack address is reachable only under a live capture: before routes land, an SRV/TXT query to it would cross the physical underlay in cleartext (the A/AAAA path gates the same way in `resolve_name_all_watching`).
             return None;
         }
         let name = fqdn(name);

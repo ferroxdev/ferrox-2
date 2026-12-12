@@ -1,7 +1,7 @@
 use crate::json::Json;
 use std::cell::RefCell;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard};
@@ -106,14 +106,14 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 enum SinkMsg {
     Line(String),
     Barrier(mpsc::Sender<()>),
-    Swap(Option<Box<dyn Write + Send>>, mpsc::Sender<()>),
+    Swap(Option<SinkWriter>, mpsc::Sender<()>),
     Shutdown,
 }
 
 /// Where a restart's swap attempt landed, decided under the install lock and acted on after releasing it.
 enum RestartOutcome {
     Swap(mpsc::Receiver<()>),
-    Fallback(Option<Box<dyn Write + Send>>),
+    Fallback(Option<SinkWriter>),
 }
 
 struct SinkWorker {
@@ -192,13 +192,13 @@ static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 const MAX_LINE: usize = 4096;
 
 /// Append one line and flush it at once: the writer batch then holds at most the in-flight line (plus a retained suffix behind a failing sink, bounded in `flush_batch`), so a SIGKILL's loss is the channel queue plus this line, not a full batch.
-fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
+fn push_line(writer: &mut Option<SinkWriter>, batch: &mut String, line: &str) {
     batch.push_str(line);
     let _ = flush_batch(writer, batch);
 }
 
 /// Terminate a torn line on `writer` so its file never ends mid-record.
-fn terminate_line(writer: &mut Option<Box<dyn Write + Send>>) {
+fn terminate_line(writer: &mut Option<SinkWriter>) {
     if let Some(w) = writer.as_mut() {
         let _ = w.write_all(b"\n");
         let _ = w.flush();
@@ -206,7 +206,7 @@ fn terminate_line(writer: &mut Option<Box<dyn Write + Send>>) {
 }
 
 /// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it. Writes are segmented at line boundaries (≤ `MAX_LINE` each): a SIGKILL mid-flush then tears at most the one line in flight, and a pipe/stdout sink receives each segment as one atomic ≤`PIPE_BUF` write.
-fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -> bool {
+fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
     let mut written_any = false;
     if let Some(w) = writer.as_mut() {
         let mut written = 0usize;
@@ -259,11 +259,7 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) -
 }
 
 /// Abandon a retained suffix at a writer switch or stop. The torn partial line is terminated on the old writer; complete lines behind it are carried (returned) for the next writer instead of being discarded with it. With `carry_back` false (shutdown) the complete remainder is written best-effort to the old writer before returning.
-fn abandon_suffix(
-    writer: &mut Option<Box<dyn Write + Send>>,
-    batch: &mut String,
-    carry_back: bool,
-) -> String {
+fn abandon_suffix(writer: &mut Option<SinkWriter>, batch: &mut String, carry_back: bool) -> String {
     if flush_batch(writer, batch) || batch.is_empty() {
         batch.clear();
         return String::new();
@@ -293,7 +289,52 @@ fn abandon_suffix(
 #[cfg(test)]
 static FAIL_NEXT_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// One log sink: a real file (syncable), stdout, or any other writer (flush-only). The barrier ack promises durability only where the sink can sync.
+enum SinkWriter {
+    File(std::fs::File),
+    Stdout(std::io::Stdout),
+    Other(Box<dyn Write + Send>),
+}
+
+impl Write for SinkWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            SinkWriter::File(file) => file.write(buf),
+            SinkWriter::Stdout(stdout) => stdout.write(buf),
+            SinkWriter::Other(other) => other.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            SinkWriter::File(file) => file.flush(),
+            SinkWriter::Stdout(stdout) => stdout.flush(),
+            SinkWriter::Other(other) => other.flush(),
+        }
+    }
+}
+
+impl SinkWriter {
+    fn sync(&mut self) -> io::Result<()> {
+        match self {
+            SinkWriter::File(file) => file.sync_data(),
+            SinkWriter::Stdout(stdout) => stdout.flush(),
+            SinkWriter::Other(other) => other.flush(),
+        }
+    }
+}
+
+fn sync_writer(writer: &mut Option<SinkWriter>) {
+    if let Some(writer) = writer.as_mut() {
+        let _ = writer.sync();
+    }
+}
+
 fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
+    spawn_writer_sink(SinkWriter::Other(writer))
+}
+
+fn spawn_writer_sink(writer: SinkWriter) -> Option<SinkWorker> {
     // A short queue bounds what producers can park in front of a stuck sink and what a SIGKILL can take from the channel.
     let (tx, rx) = mpsc::sync_channel(8);
     #[cfg(test)]
@@ -308,7 +349,7 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
         .spawn(move || {
             let _done = DoneGuard(thread_done);
             let mut batch = String::new();
-            let mut current: Option<Box<dyn Write + Send>> = Some(writer);
+            let mut current: Option<SinkWriter> = Some(writer);
             loop {
                 match rx.recv() {
                     Ok(SinkMsg::Line(line)) => {
@@ -320,6 +361,7 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
                                 }
                                 Ok(SinkMsg::Barrier(ack)) => {
                                     let _ = flush_batch(&mut current, &mut batch);
+                                    sync_writer(&mut current);
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Swap(next, ack)) => {
@@ -328,7 +370,12 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Shutdown) => {
+                                    // Lines already queued behind the shutdown (producers that cloned the sender before a swap) drain first: queued is not lost merely because shutdown arrived first.
+                                    while let Ok(SinkMsg::Line(queued)) = rx.try_recv() {
+                                        push_line(&mut current, &mut batch, &queued);
+                                    }
                                     let _carry = abandon_suffix(&mut current, &mut batch, false);
+                                    sync_writer(&mut current);
                                     return;
                                 }
                                 Err(_) => break,
@@ -338,6 +385,7 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
                     }
                     Ok(SinkMsg::Barrier(ack)) => {
                         let _ = flush_batch(&mut current, &mut batch);
+                        sync_writer(&mut current);
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Swap(next, ack)) => {
@@ -346,7 +394,11 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> Option<SinkWorker> {
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Shutdown) | Err(_) => {
+                        while let Ok(SinkMsg::Line(queued)) = rx.try_recv() {
+                            push_line(&mut current, &mut batch, &queued);
+                        }
                         let _carry = abandon_suffix(&mut current, &mut batch, false);
+                        sync_writer(&mut current);
                         return;
                     }
                 }
@@ -483,7 +535,7 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
     // Spawn before touching the live slot: a thread-spawn failure must fail startup instead of silently disabling logging for the process's life.
     let worker = match writer {
         Some(w) => Some(
-            spawn_writer(w)
+            spawn_writer_sink(w)
                 .ok_or_else(|| "access log: writer thread failed to spawn".to_string())?,
         ),
         None => None,
@@ -549,12 +601,15 @@ pub(crate) fn restart() -> Result<(), String> {
     };
     match outcome {
         RestartOutcome::Swap(ack_rx) => {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            // A swap the writer never confirms within the bound is a failed restart, not a silent success: report it instead of claiming the rotation landed.
+            ack_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "access log: writer swap timed out".to_string())?;
         }
         RestartOutcome::Fallback(next) => {
             let spawned = match next {
                 Some(w) => Some(
-                    spawn_writer(w)
+                    spawn_writer_sink(w)
                         .ok_or_else(|| "access log: writer thread failed to spawn".to_string())?,
                 ),
                 None => None,
@@ -563,12 +618,9 @@ pub(crate) fn restart() -> Result<(), String> {
                 let _installing = INSTALL_LOCK
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let old = sink_slot().take();
+                // One atomic replace under one guard: the take-then-refill dance left an empty-slot window where producers dropped lines.
                 let mut slot = sink_slot();
-                if slot.is_none() {
-                    *slot = spawned;
-                }
-                old
+                std::mem::replace(&mut *slot, spawned)
             };
             if let Some(old) = old {
                 old.shutdown();
@@ -578,12 +630,9 @@ pub(crate) fn restart() -> Result<(), String> {
     Ok(())
 }
 
-fn open_access(
-    access: Option<&str>,
-    terminate_torn: bool,
-) -> Result<Option<Box<dyn Write + Send>>, String> {
+fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<SinkWriter>, String> {
     match access {
-        Some("-") => Ok(Some(Box::new(std::io::stdout()))),
+        Some("-") => Ok(Some(SinkWriter::Stdout(std::io::stdout()))),
         Some(path) => {
             let mut options = OpenOptions::new();
             options.create(true).append(true);
@@ -595,11 +644,18 @@ fn open_access(
             let mut file = options
                 .open(path)
                 .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
-            // A pre-existing log keeps whatever mode it was created with; tighten to owner-only on every open (source addresses and emails are not world-readable material).
+            // A pre-existing log keeps whatever mode it was created with; tighten to owner-only on every open (source addresses and emails are not world-readable material). A tightening that fails (e.g. a log owned by another user) fails the install instead of silently writing addresses into a group/world-readable file.
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd as _;
-                let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+                use std::os::unix::fs::MetadataExt as _;
+                let tightened = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } == 0
+                    && file
+                        .metadata()
+                        .map_or(false, |meta| meta.mode() & 0o077 == 0);
+                if !tightened {
+                    return Err(format!("cannot tighten access log `{path}` to owner-only"));
+                }
             }
             // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment. The tail check reads through a separate handle so a write-only log file still opens. Skipped on restart: the live writer may be mid-flush on the same path, and its own abandon path terminates the torn head without splitting a record.
             if terminate_torn
@@ -615,7 +671,7 @@ fn open_access(
                     let _ = file.write_all(b"\n");
                 }
             }
-            Ok(Some(Box::new(file) as Box<dyn Write + Send>))
+            Ok(Some(SinkWriter::File(file)))
         }
         None => Ok(None),
     }
@@ -726,27 +782,35 @@ pub(crate) fn record(
         clear_dead_sink(&done);
         return;
     }
-    if let Err(mpsc::SendError(message)) = tx.send(SinkMsg::Line(line)) {
-        // The cloned worker died between the slot clone and the send — possibly because `install` swapped in a fresh sink meanwhile. Re-resolve the slot once and retry there instead of dropping the line into the old worker's grave.
-        let SinkMsg::Line(line) = message else {
-            clear_dead_sink(&done);
-            return;
-        };
-        let retry = {
-            let slot = sink_slot();
-            slot.as_ref().and_then(|worker| {
-                (!std::sync::Arc::ptr_eq(&worker.done, &done)
-                    && !worker.done.load(std::sync::atomic::Ordering::Relaxed))
-                .then(|| (worker.tx.clone(), std::sync::Arc::clone(&worker.done)))
-            })
-        };
-        match retry {
-            Some((tx2, done2)) => {
-                if tx2.send(SinkMsg::Line(line)).is_err() {
-                    clear_dead_sink(&done2);
+    // Bounded wait, then drop: a wedged sink (full pipe, hung filesystem) must degrade to log loss, never park every flow thread behind the 8-deep channel forever.
+    match tx.send_timeout(SinkMsg::Line(line), std::time::Duration::from_millis(100)) {
+        Ok(()) => return,
+        Err(mpsc::SendTimeoutError::Timeout(_)) => return,
+        Err(mpsc::SendTimeoutError::Disconnected(message)) => {
+            // The cloned worker died between the slot clone and the send — possibly because `install` swapped in a fresh sink meanwhile. Re-resolve the slot once and retry there instead of dropping the line into the old worker's grave.
+            let SinkMsg::Line(line) = message else {
+                clear_dead_sink(&done);
+                return;
+            };
+            let retry = {
+                let slot = sink_slot();
+                slot.as_ref().and_then(|worker| {
+                    (!std::sync::Arc::ptr_eq(&worker.done, &done)
+                        && !worker.done.load(std::sync::atomic::Ordering::Relaxed))
+                    .then(|| (worker.tx.clone(), std::sync::Arc::clone(&worker.done)))
+                })
+            };
+            match retry {
+                Some((tx2, done2)) => {
+                    if tx2
+                        .send_timeout(SinkMsg::Line(line), std::time::Duration::from_millis(100))
+                        .is_err()
+                    {
+                        clear_dead_sink(&done2);
+                    }
                 }
+                None => clear_dead_sink(&done),
             }
-            None => clear_dead_sink(&done),
         }
     }
 }
@@ -2025,16 +2089,16 @@ mod tests {
     #[test]
     fn a_partially_written_batch_keeps_its_unwritten_suffix() {
         let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(PartWriter {
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(PartWriter {
             taken: std::sync::Arc::clone(&taken),
             failed: false,
-        }));
+        })));
         let mut batch = String::from("abcdef\n");
         flush_batch(&mut writer, &mut batch);
         assert_eq!(batch, "def\n", "the unwritten suffix survives the failure");
         let received = taken.lock().expect("taken").clone();
         assert_eq!(received, b"abc");
-        let mut healthy: Option<Box<dyn Write + Send>> = Some(Box::new(std::io::sink()));
+        let mut healthy: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(std::io::sink())));
         flush_batch(&mut healthy, &mut batch);
         assert!(batch.is_empty(), "a healthy sink takes the suffix");
     }
@@ -2059,9 +2123,9 @@ mod tests {
     #[test]
     fn a_flood_flushes_mid_batch_at_the_cap() {
         let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(RecordingWriter {
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(RecordingWriter {
             sizes: std::sync::Arc::clone(&sizes),
-        }));
+        })));
         let line = format!("{}\n", "x".repeat(511));
         let mut batch = String::new();
         for _ in 0..20 {
@@ -2143,8 +2207,9 @@ mod tests {
         }
         let (ack_tx, ack_rx) = mpsc::channel();
         let next = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let next_writer: Option<Box<dyn Write + Send>> =
-            Some(Box::new(SharedVec(std::sync::Arc::clone(&next))));
+        let next_writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(SharedVec(
+            std::sync::Arc::clone(&next),
+        ))));
         worker
             .tx
             .send(SinkMsg::Swap(next_writer, ack_tx))
@@ -2184,11 +2249,11 @@ mod tests {
             }
         }
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(StubbornWriter {
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(StubbornWriter {
             received: std::sync::Arc::clone(&received),
             calls: std::sync::atomic::AtomicUsize::new(0),
             failures: 2,
-        }));
+        })));
         received.lock().expect("received").extend_from_slice(b"abc");
         let mut batch = "def\nline2\nline3\n".to_string();
         let carry = abandon_suffix(&mut writer, &mut batch, true);
@@ -2215,8 +2280,9 @@ mod tests {
             }
         }
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> =
-            Some(Box::new(Dribble(std::sync::Arc::clone(&received))));
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(Dribble(
+            std::sync::Arc::clone(&received),
+        ))));
         let mut batch = "a".repeat(4095);
         batch.push('é');
         batch.push('\n');
@@ -2249,8 +2315,9 @@ mod tests {
             }
         }
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> =
-            Some(Box::new(Halting(std::sync::Arc::clone(&received))));
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(Halting(
+            std::sync::Arc::clone(&received),
+        ))));
         let mut batch = "a".repeat(4095);
         batch.push('é');
         batch.push('\n');
@@ -2511,8 +2578,9 @@ mod tests {
             }
         }
         let segments = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut writer: Option<Box<dyn Write + Send>> =
-            Some(Box::new(BytesWriter(std::sync::Arc::clone(&segments))));
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(BytesWriter(
+            std::sync::Arc::clone(&segments),
+        ))));
         let mut batch = String::new();
         let line = format!("{}\n", "y".repeat(511));
         for _ in 0..20 {
@@ -2686,7 +2754,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(FailWriter));
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(FailWriter)));
         let mut batch = String::with_capacity(2 * 1024 * 1024);
         batch.push_str(&"x".repeat(2 * 1024 * 1024));
         let clean = flush_batch(&mut writer, &mut batch);
@@ -2910,7 +2978,7 @@ mod math_order6_cost {
 
 #[cfg(test)]
 mod math_order8_cost {
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2931,7 +2999,7 @@ mod math_order8_cost {
         }
     }
 
-    fn old_flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+    fn old_flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) {
         if let Some(w) = writer.as_mut() {
             while !batch.is_empty() {
                 match w.write(batch.as_bytes()) {
@@ -2951,10 +3019,10 @@ mod math_order8_cost {
     #[inline(never)]
     fn flush_fast(batch: &str, chunk: usize, rounds: usize) -> usize {
         let written = Arc::new(AtomicUsize::new(0));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(ChunkWriter {
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(ChunkWriter {
             chunk,
             written: Arc::clone(&written),
-        }));
+        })));
         let mut total = 0usize;
         for _ in 0..rounds {
             let mut current = batch.to_owned();
@@ -2967,10 +3035,10 @@ mod math_order8_cost {
     #[inline(never)]
     fn flush_old(batch: &str, chunk: usize, rounds: usize) -> usize {
         let written = Arc::new(AtomicUsize::new(0));
-        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(ChunkWriter {
+        let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(ChunkWriter {
             chunk,
             written: Arc::clone(&written),
-        }));
+        })));
         let mut total = 0usize;
         for _ in 0..rounds {
             let mut current = batch.to_owned();

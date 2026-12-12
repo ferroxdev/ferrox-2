@@ -127,8 +127,8 @@ class FerroxClient(context: Context) {
     @Volatile
     private var ownedTun: ParcelFileDescriptor? = null
 
-    @Volatile
-    private var connectionGeneration = 0L
+    // Atomic: incremented from Main and IO threads alike; `@Volatile var` ++ is a read-modify-write that loses updates and collides generations.
+    private val connectionGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val restartLock = Any()
 
@@ -244,12 +244,12 @@ class FerroxClient(context: Context) {
 
     fun connect(tun: ParcelFileDescriptor? = null) {
         setUserDisconnected(false)
-        val generation = ++connectionGeneration
+        val generation = connectionGeneration.incrementAndGet()
         scope.launch {
             try {
                 connectMutex.withLock {
                     val active = _state.value.connection
-                    if (connectionGeneration != generation || active.isConnected || active.isBusy) {
+                    if (connectionGeneration.get() != generation || active.isConnected || active.isBusy) {
                         closeTunnel(tun)
                     } else {
                         val previous = ownedTun
@@ -259,18 +259,18 @@ class FerroxClient(context: Context) {
                     }
                 }
             } finally {
-                if (connectionGeneration != generation) closeTunnel(tun)
+                if (connectionGeneration.get() != generation) closeTunnel(tun)
             }
         }
     }
 
     fun disconnect() {
         setUserDisconnected(true)
-        val generation = ++connectionGeneration
+        val generation = connectionGeneration.incrementAndGet()
         val requested = ownedTun
         scope.launch {
             connectMutex.withLock {
-                if (connectionGeneration == generation) {
+                if (connectionGeneration.get() == generation) {
                     disconnectNow(notify = true)
                 } else if (requested != null) {
                     if (ownedTun === requested) ownedTun = null
@@ -281,12 +281,12 @@ class FerroxClient(context: Context) {
     }
 
     fun reconnect(tun: ParcelFileDescriptor) {
-        val generation = ++connectionGeneration
+        val generation = connectionGeneration.incrementAndGet()
         beginRestart()
         scope.launch {
             try {
                 connectMutex.withLock {
-                    if (connectionGeneration != generation) {
+                    if (connectionGeneration.get() != generation) {
                         closeTunnel(tun)
                         return@withLock
                     }
@@ -341,7 +341,7 @@ class FerroxClient(context: Context) {
             } else {
                 engine.start(profile!!, settings, tun)
             }
-            if (generation != connectionGeneration) {
+            if (generation != connectionGeneration.get()) {
                 engine.stop()
                 if (ownedTun === tun) {
                     ownedTun = null
@@ -446,14 +446,14 @@ class FerroxClient(context: Context) {
         if (!_state.value.connection.isConnected) return
         connectMutex.withLock {
             if (!_state.value.connection.isConnected) return@withLock
-            val generation = connectionGeneration
+            val generation = connectionGeneration.get()
             beginRestart()
             try {
                 val tun = lastTun
                 disconnectNow(notify = false, keepTunnel = true)
                 ownedTun = tun
                 connectNow(tun, generation)
-                if (generation == connectionGeneration) {
+                if (generation == connectionGeneration.get()) {
                     _state.update {
                         if (it.connection is ConnectionState.Disconnected) {
                             it.copy(connection = ConnectionState.Failed("Not connected"))
@@ -652,13 +652,13 @@ class FerroxClient(context: Context) {
             log(LogLevel.ERROR, "client", "the engine stopped")
             toast(ToastLevel.ERROR, "The engine stopped")
             if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings) && restartAttempts < 10) {
-                val generation = connectionGeneration
+                val generation = connectionGeneration.get()
                 val failure = _state.value.connection
                 delay(restartDelayMs)
                 restartAttempts++
                 restartDelayMs = (restartDelayMs * 2).coerceAtMost(60_000L)
                 val current = _state.value
-                if (connectionGeneration != generation) continue
+                if (connectionGeneration.get() != generation) continue
                 if (current.connection !== failure) continue
                 connect()
             }
@@ -1035,7 +1035,7 @@ class FerroxClient(context: Context) {
                     return@withLock
                 }
                 if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
-                val generation = ++connectionGeneration
+                val generation = connectionGeneration.incrementAndGet()
                 if (snapshot.connection.isConnected) disconnectNow(notify = false)
                 connectNow(null, generation)
             }
