@@ -670,6 +670,28 @@ def selftest():
         if proc.returncode != 0:
             return f"an AMD baseline did not bless its own class: {proc.stderr}"
 
+        # A protocol the reference client does not carry (ssh) has no xray-core
+        # cell at all: the selection is not empty, so attribution is skipped for
+        # it rather than failing the render.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        scenario = cells / "selftest-ssh-raw-down-1--srv-sshd" / "cell.json"
+        scenario.parent.mkdir(parents=True, exist_ok=True)
+        scenario.write_text(json.dumps({
+            "scenario": "selftest-ssh-raw-down-1--srv-sshd",
+            "engines": [
+                {"name": "sing-box", "runs": [{"throughput_mib_s": 500.0}] * 3},
+                {"name": "ferrox", "runs": [{"throughput_mib_s": 520.0}] * 3},
+            ],
+            "failures": [],
+        }))
+        proc = run_self(cells)
+        if proc.returncode != 0:
+            return (
+                "a selection with no carried xray-core reference failed "
+                f"attribution: {proc.stderr}"
+            )
+
     for leg, ratio, filed, want in (
         ("client", 0.50, 0.56, True),
         ("client", 0.40, 0.56, False),
@@ -831,12 +853,19 @@ def main():
         args.server_threads_threshold,
     )
     if checked == 0:
+        if not grouped:
+            print(
+                f"::error::{args.cells} held no cells, so the leg attribution "
+                "proved nothing",
+                file=sys.stderr,
+            )
+            return 1
+        bases = sorted({key[0] for key in grouped if "setup" not in key[0]})
         print(
-            f"::error::{args.cells} held no xray-core reference cell, so the "
-            "leg attribution proved nothing",
-            file=sys.stderr,
+            f"::notice::no cell in {args.cells} carries an xray-core reference "
+            f"client for its protocol; leg attribution skipped for "
+            f"{len(bases)} scenario base(s): {', '.join(bases)}"
         )
-        return 1
 
     vendor = cpu_vendor(args.cells, args.cpu_class)
     new, known, fixed = [], [], []
