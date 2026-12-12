@@ -254,6 +254,7 @@ pub(crate) fn dial_underlay() -> Option<(IpAddr, String, Option<u32>)> {
 }
 
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinOutcome {
     Uncaptured,
     Pinned,

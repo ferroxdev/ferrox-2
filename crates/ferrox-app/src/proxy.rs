@@ -11957,7 +11957,7 @@ fn dns_outbound(
     dest: &Destination,
     network: crate::router::Network,
     tag: Option<&str>,
-) -> Option<Outbound> {
+) -> Option<(Outbound, Option<ProbeTarget>)> {
     // A lookup already holding the DNS guard cannot route itself again; the transport's own dial answers it instead of recursing through the script.
     if crate::router_script::dns_held() {
         return None;
@@ -11969,10 +11969,23 @@ fn dns_outbound(
     };
     match route {
         Some(shared) => {
-            let plan = RoutePlan::new(shared, tag.map(str::to_owned), None, false);
-            Some(plan.pick(dest, network, None, None).clone())
+            let plan = RoutePlan::new(shared.clone(), tag.map(str::to_owned), None, false);
+            let (picked, picked_tag) = plan.lane_with_protocol(
+                dest,
+                network,
+                None,
+                FlowFacts::default(),
+            );
+            let out = picked.clone();
+            // The picked lane's dial settings (dialerProxy hop, sendThrough, sockopt, strategies) travel with the target: the DNS lanes serve on spawned threads where the calling thread's settings thread-locals do not exist, and dialing without them would reach the edge directly — leaking the client IP the hop exists to conceal.
+            let effective_tag = picked_tag
+                .as_deref()
+                .or(shared.default_tag.as_deref())
+                .unwrap_or("");
+            let settings = shared.probe_target_with(effective_tag, out.clone());
+            Some((out, Some(settings)))
         }
-        None => outbound,
+        None => Some((outbound, None)),
     }
 }
 
@@ -12014,7 +12027,7 @@ pub(crate) fn dns_stream(
     timeout: Duration,
 ) -> Result<Option<Connection>, String> {
     let dest = dns_destination(host, port);
-    let Some(out) = dns_outbound(&dest, crate::router::Network::Tcp, tag) else {
+    let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Tcp, tag) else {
         return Ok(None);
     };
     // Freedom is the system dial under another name, so the direct path is shorter and the same.
@@ -12023,13 +12036,18 @@ pub(crate) fn dns_stream(
     {
         return Ok(None);
     }
-    dns_stream_with(&out, dest, timeout)
+    dns_stream_with(&out, settings.as_ref(), dest, timeout)
         .map(Some)
         .ok_or_else(|| "dns stream: the routed dial failed".to_owned())
 }
 
-fn dns_stream_with(out: &Outbound, dest: Destination, timeout: Duration) -> Option<Connection> {
-    tunnel_stream(out, dest, timeout, Front::Socks, "ferrox-dns")
+fn dns_stream_with(
+    out: &Outbound,
+    settings: Option<&ProbeTarget>,
+    dest: Destination,
+    timeout: Duration,
+) -> Option<Connection> {
+    tunnel_stream_with(out, dest, timeout, Front::Socks, "ferrox-dns", settings)
 }
 
 /// A stream that speaks through one outbound without a front in front of it: the health probe's
@@ -12147,7 +12165,7 @@ pub(crate) fn dns_udp(
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
     let dest = dns_destination(host, port);
-    if let Some(out) = dns_outbound(&dest, crate::router::Network::Udp, tag) {
+    if let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Udp, tag) {
         if matches!(out, Outbound::Block(_)) {
             return Ok(Some(Vec::new()));
         }
@@ -12158,7 +12176,7 @@ pub(crate) fn dns_udp(
         }
         let target =
             resolve_endpoint(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
-        return dns_udp_with(&out, target, query, timeout)
+        return dns_udp_with(&out, settings.as_ref(), target, query, timeout)
             .map(Some)
             .ok_or_else(|| "dns udp: the routed query failed".to_owned());
     }
@@ -12176,7 +12194,7 @@ pub(crate) fn dns_udp_target(
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
     let dest = Destination::Address(target);
-    let Some(out) = dns_outbound(&dest, crate::router::Network::Udp, tag) else {
+    let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Udp, tag) else {
         return Ok(None);
     };
     if let Outbound::Freedom(freedom) = &out
@@ -12184,13 +12202,14 @@ pub(crate) fn dns_udp_target(
     {
         return Ok(None);
     }
-    dns_udp_with(&out, target, query, timeout)
+    dns_udp_with(&out, settings.as_ref(), target, query, timeout)
         .map(Some)
         .ok_or_else(|| "dns udp: the routed query failed".to_owned())
 }
 
 fn dns_udp_with(
     out: &Outbound,
+    settings: Option<&ProbeTarget>,
     target: SocketAddr,
     query: &[u8],
     timeout: Duration,
@@ -12217,7 +12236,18 @@ fn dns_udp_with(
         .name("ferrox-dns".to_owned())
         .spawn({
             let out = out.clone();
-            move || serve_udp_lane(&lane, &out, None, None, None)
+            let source = settings.and_then(|settings| settings.source);
+            let sockopts = settings.and_then(|settings| settings.sockopts.clone());
+            let strategy = settings.and_then(|settings| settings.strategy);
+            let tag = settings.and_then(|settings| settings.tag.clone());
+            move || {
+                // The picked lane's dial settings must ride into this thread: `serve_udp_lane` reads them from thread-locals, and without the guards the dial leaves directly, bypassing e.g. a dialerProxy hop.
+                let _source = SendThroughGuard::enter(source);
+                let _sockopts = DialSockoptsGuard::enter(sockopts);
+                let _strategy = TargetStrategyGuard::enter(strategy);
+                let _tag = OutboundTag::enter(tag.as_deref());
+                serve_udp_lane(&lane, &out, None, None, None)
+            }
         })
         .ok()?;
     let mut framed = Vec::with_capacity(3 + 1 + 4 + 2 + query.len());
@@ -99814,7 +99844,7 @@ mod dns_lane_tests {
             port: 0,
             rules: direct_rule(),
         });
-        let got = dns_udp_with(&dns, target, &query, Duration::from_secs(2)).expect("lane answers");
+        let got = dns_udp_with(&dns, None, target, &query, Duration::from_secs(2)).expect("lane answers");
         server.join().expect("server ends");
         assert_eq!(got, answer);
     }
@@ -99865,7 +99895,7 @@ mod dns_lane_tests {
             rules: direct_rule(),
         });
         let mut stream =
-            dns_stream_with(&dns, Destination::Address(target), Duration::from_secs(2))
+            dns_stream_with(&dns, None, Destination::Address(target), Duration::from_secs(2))
                 .expect("lane opens");
         let head = (query.len() as u16).to_be_bytes();
         std::io::Write::write_all(&mut stream, &head).expect("length leaves");
