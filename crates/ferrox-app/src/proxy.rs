@@ -17606,7 +17606,7 @@ pub(crate) fn relay_quic_stream(
     let _ = upstream.set_write_timeout(stall);
     let cancel = stream.clone();
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    let flow = relay_lanes_duplex(Half::socket(upstream), Half::socket(stream), &close);
     flow.then(move || {
         if cancel.fin_sent() {
             cancel.shutdown_read();
@@ -17655,6 +17655,76 @@ fn relay_lanes_handoff<
     lane_pool::submit(
         Box::new(move || spill_lane_step(&b, &a, &mut backward, &mut backward_at, &parked)),
         Box::new(stream_lane_done(&flow)),
+    );
+    flow
+}
+
+/// One pooled worker carries both directions of a flow: the QUIC stream and the local socket take
+/// turns on the same lane, so a flow costs one lane instead of two and neither half hands its bytes
+/// across a worker boundary.
+fn relay_lanes_duplex<A, B>(
+    a: Half<A>,
+    b: Half<B>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+) -> Arc<RelayFinish>
+where
+    A: Read + LaneWrite + Send + 'static + HalfShut,
+    B: Read + LaneWrite + Send + 'static + HalfShut,
+{
+    let a = Arc::new(a);
+    let b = Arc::new(b);
+    let flow = RelayFinish::new(false, Arc::clone(close), None);
+    let (up_a, up_b, up_flow) = (Arc::clone(&a), Arc::clone(&b), Arc::clone(&flow));
+    let mut forward = RelayBuf::new();
+    let mut backward = RelayBuf::new();
+    let mut forward_at = Forward::new();
+    let mut backward_at = Forward::new();
+    let (mut forward_done, mut backward_done) = (false, false);
+    let done = Arc::clone(&flow);
+    lane_pool::submit(
+        Box::new(move || {
+            let mut moved = false;
+            let mut retry = false;
+            if !forward_done {
+                match spill_lane_step(&up_a, &up_b, &mut forward, &mut forward_at, &up_flow) {
+                    Next::Done => {
+                        forward_done = true;
+                        up_flow.mark_ended();
+                    }
+                    Next::More => moved = true,
+                    Next::Retry => retry = true,
+                    Next::Idle => {}
+                }
+            }
+            if !backward_done {
+                match spill_lane_step(&up_b, &up_a, &mut backward, &mut backward_at, &up_flow) {
+                    Next::Done => {
+                        backward_done = true;
+                        up_flow.mark_ended();
+                    }
+                    Next::More => moved = true,
+                    Next::Retry => retry = true,
+                    Next::Idle => {}
+                }
+            }
+            // One park serves both directions, so cap the QUIC stream's long idle budget to the poll clock.
+            crate::proxy::forget_wait_idle();
+            crate::proxy::note_wait_idle(RELAY_POLL);
+            if forward_done && backward_done {
+                Next::Done
+            } else if retry {
+                Next::Retry
+            } else if moved {
+                Next::More
+            } else {
+                Next::Idle
+            }
+        }),
+        Box::new(move || {
+            done.mark_ended();
+            done.lane_done();
+            done.lane_done();
+        }),
     );
     flow
 }
