@@ -51335,6 +51335,17 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
                     .map(|address| (std::sync::Arc::clone(&edge.host), address))
             })
             .collect();
+        if resolved.is_empty() && !ladder.is_empty() {
+            let failed: Vec<&str> = ladder
+                .iter()
+                .take(3)
+                .map(|edge| edge.host.as_ref())
+                .collect();
+            eprintln!(
+                "foxy: the ladder resolved none of its {} edges ({failed:?})",
+                ladder.len()
+            );
+        }
         let mut account_edges: Vec<SocketAddr> =
             account.as_ref().map_or_else(Vec::new, |account| {
                 [account.fxa.address, account.guardian.address]
