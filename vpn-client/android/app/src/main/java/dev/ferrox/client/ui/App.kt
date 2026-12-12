@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
-import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Dns
@@ -72,7 +72,7 @@ private val routes = listOf(
     Route("traffic", "traffic", Icons.Filled.BarChart),
     Route("routing", "routing", Icons.AutoMirrored.Filled.AltRoute),
     Route("dns", "dns", Icons.Filled.Dns),
-    Route("logs", "logs", Icons.Filled.Article),
+    Route("logs", "logs", Icons.AutoMirrored.Filled.Article),
     Route("settings", "settings", Icons.Filled.Settings),
     Route("lanes", "lanes", Icons.Filled.Hub),
     Route("more", "more", Icons.Filled.Menu),

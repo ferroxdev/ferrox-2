@@ -60,9 +60,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -483,6 +486,12 @@ private fun credentialLabel(protocol: Protocol): String = when (protocol) {
 }
 
 @Composable
+/// Masks a credential with one bullet per character; the deprecated `PasswordVisualTransformation` points to `BasicSecureTextField`, which this form does not use.
+private val PasswordMask = object : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText =
+        TransformedText(AnnotatedString("\u2022".repeat(text.text.length)), OffsetMapping.Identity)
+}
+
 private fun ProfileEditorDialog(
     profile: Profile?,
     language: Language,
@@ -603,7 +612,7 @@ private fun ProfileEditorDialog(
                         onValueChange = { userinfo = it },
                         label = { Text(credentialLabel(protocol)) },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = PasswordMask,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -681,7 +690,7 @@ private fun ProfileEditorDialog(
                 put("security", security)
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
-                val rawOnly = !profile?.raw.isNullOrBlank() && profile?.link.isNullOrBlank()
+                val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()
                 val composed = if (manual && !(rawOnly && !linkChanged)) {
                     composeShare(
                         ShareFields(

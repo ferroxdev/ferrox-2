@@ -234,7 +234,7 @@ private fun sameSecret(left: String, right: String): Boolean =
 
 /// RFC 5952 text: `hostAddress` leaves the zero run uncompressed, but a Host header and CONNECT target want `::`.
 private fun ipv6Label(bytes: ByteArray): String {
-    if (bytes.size != 16) return InetAddress.getByAddress(bytes).hostAddress
+    if (bytes.size != 16) return InetAddress.getByAddress(bytes).hostAddress.orEmpty()
     val groups = IntArray(8) {
         ((bytes[it * 2].toInt() and 0xff) shl 8) or (bytes[it * 2 + 1].toInt() and 0xff)
     }
