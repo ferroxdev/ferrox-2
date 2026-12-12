@@ -2312,12 +2312,29 @@ fn sweep_stalled_sessions(
         .filter(|(_, session)| is_stalled(session, budget))
         .map(|(id, _)| id.clone())
         .collect();
-    stale.into_iter().filter_map(|id| map.remove(&id)).collect()
+    stale
+        .into_iter()
+        .filter_map(|id| {
+            let carried = map.remove(&id)?;
+            let st = carried.state.lock().expect("session lock");
+            eprintln!(
+                "echo-trace: sweep {id} downlink={} readers={} next_seq={} packets={} age_ms={}",
+                st.downlink,
+                st.readers,
+                st.next_seq,
+                st.packets.len(),
+                st.last_seen.elapsed().as_millis()
+            );
+            drop(st);
+            Some(carried)
+        })
+        .collect()
 }
 
 const MAX_XHTTP_SESSIONS: usize = 4096;
 
 fn fresh_session(id: &str) -> Arc<Session> {
+    eprintln!("echo-trace: fresh {id}");
     Arc::new(Session {
         state: Mutex::new(SessionState {
             upload: None,
@@ -2378,6 +2395,16 @@ fn get_or_create_session(id: &str) -> Arc<Session> {
         }
         Some((_, true)) => {
             if let Some(session) = map.remove(id) {
+                let st = session.state.lock().expect("session lock");
+                eprintln!(
+                    "echo-trace: lookup-removed {id} downlink={} readers={} next_seq={} packets={} age_ms={}",
+                    st.downlink,
+                    st.readers,
+                    st.next_seq,
+                    st.packets.len(),
+                    st.last_seen.elapsed().as_millis()
+                );
+                drop(st);
                 stalled.push(session);
             }
         }
@@ -2398,6 +2425,14 @@ fn get_or_create_session(id: &str) -> Arc<Session> {
 fn close_session(s: &Arc<Session>) {
     let response = {
         let mut st = s.state.lock().expect("session lock");
+        eprintln!(
+            "echo-trace: close {} readers={} next_seq={} packets={} downlink={}",
+            s.id,
+            st.readers,
+            st.next_seq,
+            st.packets.len(),
+            st.downlink
+        );
         st.ended = true;
         s.cv.notify_all();
         st.response.take()
@@ -2513,6 +2548,7 @@ fn end_session_of(id: &str, token: &std::sync::Weak<crate::quic::ConnectionToken
 fn bound_session(sid: &str, stream: Option<&StreamOut>, downlink: bool) -> Option<Arc<Session>> {
     let session = get_or_create_session(sid);
     if downlink && session.state.lock().expect("session lock").readers > 0 {
+        eprintln!("echo-trace: refuse-second-downlink {sid}");
         return None;
     }
     if let Some(stream) = stream {
@@ -2575,14 +2611,6 @@ impl Session {
                 st.packets.len()
             );
             return false;
-        }
-        if seq <= 1 {
-            eprintln!(
-                "echo-trace: push {} seq={seq} ok len={} next={}",
-                self.id,
-                payload.len(),
-                st.next_seq
-            );
         }
         st.packets.insert(seq, payload);
         st.last_seen = std::time::Instant::now();
@@ -2803,16 +2831,26 @@ impl Read for SessionReader {
             }
             if st.ended || st.upload_done {
                 eprintln!(
-                    "echo-trace: reader {} eof next_seq={} ended={} upload_done={} packets={}",
+                    "echo-trace: reader-eof {} next_seq={} ended={} upload_done={} upload_attached={} packets={} age_ms={}",
                     self.id,
                     st.next_seq,
                     st.ended,
                     st.upload_done,
-                    st.packets.len()
+                    st.upload_attached,
+                    st.packets.len(),
+                    st.last_seen.elapsed().as_millis()
                 );
                 return Ok(0);
             }
             if !st.upload_attached && st.last_seen.elapsed() >= crate::budgets::relay_stall() {
+                eprintln!(
+                    "echo-trace: reader-stall {} next_seq={} readers={} packets={} age_ms={}",
+                    self.id,
+                    st.next_seq,
+                    st.readers,
+                    st.packets.len(),
+                    st.last_seen.elapsed().as_millis()
+                );
                 st.ended = true;
                 self.session.cv.notify_all();
                 return Ok(0);
@@ -3409,7 +3447,6 @@ pub(crate) fn accept_core<
         return Served::Closed;
     };
 
-    eprintln!("echo-trace: xhttp req {method} {target}");
     if !path_covers(settings.path.as_str(), bare_path(target)) {
         emit_404(&mut write);
         return Served::Closed;
@@ -3449,7 +3486,6 @@ pub(crate) fn accept_core<
         return Served::Closed;
     }
     let (sid, seq) = extract_meta(text, target, settings);
-    eprintln!("echo-trace: xhttp meta sid={sid:?} seq={seq:?}");
 
     match (sid, seq) {
         (None, None) => {
