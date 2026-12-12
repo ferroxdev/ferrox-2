@@ -1854,14 +1854,7 @@ impl Session {
             self.reply(wire, id, 400, false);
             return;
         }
-        if !path_ok {
-            self.reply(wire, id, if udp { 400 } else { 404 }, udp);
-            return;
-        }
-        if !method_ok || !protocol_ok || !capsules_ok {
-            self.reply(wire, id, 400, udp);
-            return;
-        }
+        // Authenticate before path/method verdicts: an unauthenticated peer gets one uniform refusal and cannot enumerate valid paths or protocols from the distinction.
         let authenticated = if udp {
             self.spec
                 .udp_authenticated(field(b"proxy-authorization"), field(b"authorization"))
@@ -1871,6 +1864,14 @@ impl Session {
         };
         if !authenticated {
             self.reply(wire, id, if udp { 407 } else { 401 }, udp);
+            return;
+        }
+        if !path_ok {
+            self.reply(wire, id, if udp { 400 } else { 404 }, udp);
+            return;
+        }
+        if !method_ok || !protocol_ok || !capsules_ok {
+            self.reply(wire, id, 400, udp);
             return;
         }
         if udp {
@@ -3274,6 +3275,79 @@ mod tests {
         assert!(session.request.is_none(), "no request was accepted");
         let written = out.lock().expect("the recorded frames");
         assert_eq!(written[3], h2::T_GOAWAY, "the refusal is a GOAWAY");
+    }
+
+    /// An unauthenticated request gets the uniform auth refusal whatever its path: the 404/400 verdicts are reserved for authenticated requests, so the path/protocol space cannot be enumerated pre-auth.
+    #[test]
+    fn an_unauthenticated_bad_path_gets_the_auth_refusal_not_the_path_verdict() {
+        fn status_for(block: &[(&str, &str)]) -> u16 {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let mut session =
+                Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+            let mut wire = Wire {
+                stream: Box::new(Recorder {
+                    out: Arc::clone(&out),
+                    writes,
+                }),
+                pending: Vec::new(),
+                init: 0,
+                at: 0,
+                closed: false,
+                deadline: Deadline::default(),
+            };
+            let encoded = h2::block_encode(block);
+            session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 1, &encoded);
+            let written = out.lock().expect("the recorded frames");
+            // Decode the first HEADERS frame's fields with a fresh decoder to read its :status.
+            let mut decoder = h2::Decoder::new();
+            let mut status = 0u16;
+            let mut at = 9usize;
+            while at + 9 <= written.len() {
+                let len = usize::from(written[at]) << 16
+                    | usize::from(written[at + 1]) << 8
+                    | usize::from(written[at + 2]);
+                let body = &written[at + 9..(at + 9 + len).min(written.len())];
+                if written[at + 3] == h2::T_HEADERS {
+                    let mut status_found = 0u16;
+                    let mut fields = |name: &[u8], value: &[u8]| {
+                        if name == b":status" {
+                            status_found = std::str::from_utf8(value)
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                        }
+                    };
+                    let _ = decoder.decode(body, &mut fields);
+                    status = status_found;
+                    break;
+                }
+                at += 9 + len;
+            }
+            status
+        }
+        let unauthenticated = status_for(&[
+            (":method", "CONNECT"),
+            (":protocol", "connect-ip"),
+            (":scheme", "https"),
+            (":path", "/wrong"),
+            (":authority", "edge"),
+            ("capsule-protocol", "?1"),
+        ]);
+        assert_eq!(unauthenticated, 401, "no credentials: uniform auth refusal");
+        let authenticated = status_for(&[
+            (":method", "CONNECT"),
+            (":protocol", "connect-ip"),
+            (":scheme", "https"),
+            (":path", "/wrong"),
+            (":authority", "edge"),
+            ("capsule-protocol", "?1"),
+            ("authorization", "Basic YTpi"),
+        ]);
+        assert_eq!(
+            authenticated, 404,
+            "authenticated bad path keeps its verdict"
+        );
     }
 
     struct Recorder {

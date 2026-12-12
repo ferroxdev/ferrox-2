@@ -3428,7 +3428,7 @@ mod resolver_tests {
         std::thread::spawn(move || {
             let mut query = vec![0u8; 4096];
             while let Ok((read, from)) = socket.recv_from(&mut query) {
-                let Ok(question) = parse_query(&query[..read]) else {
+                let Some(question) = parse_query(&query[..read]) else {
                     continue;
                 };
                 if let Ok(answer) = ip_answer(&question, 0, 60, &[vec![10, 0, 0, 9]]) {

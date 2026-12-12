@@ -1847,7 +1847,7 @@ enum Standing {
 /// One association's datagrams waiting on a background name resolution: raw wire datagrams in arrival order (already charged at drain), replayed through the same feed path once `target_peer` has the answer cached.
 struct PendingUdp {
     address: String,
-    queued: std::collections::VecDeque<Vec<u8>>,
+    queued: std::collections::VecDeque<bytes::Bytes>,
     bytes: usize,
     deadline: Instant,
 }
@@ -3360,7 +3360,7 @@ fn relay_datagrams(
 }
 
 /// Queue one datagram behind its name resolution: bounded sessions and bytes, deadline from first queueing. The datagram was already charged at drain; replay never recharges.
-fn queue_pending(inbound: &mut Inbound, session: u32, address: &str, data: Vec<u8>) {
+fn queue_pending(inbound: &mut Inbound, session: u32, address: &str, data: bytes::Bytes) {
     if inbound.udp.len() + inbound.pending.len() >= MAX_UDP_ASSOCIATIONS
         && !inbound.pending.contains_key(&session)
     {
@@ -3441,7 +3441,7 @@ fn process_wire_datagram(
     inbound: &mut Inbound,
     sock: &Arc<crate::quic::Datagram>,
     shared: &Arc<Mutex<QuicheConnection>>,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     already_charged: bool,
     now: Instant,
     assembled: &mut Vec<u8>,
@@ -4029,7 +4029,10 @@ impl Router<'_> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // A reader that already ended (fragmentation failure, socket error) leaves a non-replying association until idle expiry: reap it now.
-                let reader_dead = flow.reader.as_ref().is_some_and(JoinHandle::is_finished);
+                let reader_dead = flow
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.is_finished());
                 if reader_dead || now.duration_since(flow.last.max(heard)) > *udp_idle {
                     flow.stop.store(true, Ordering::Relaxed);
                     if let Some(reader) = flow.reader.take() {
@@ -5388,7 +5391,7 @@ mod tests {
             !inbound.udp.contains_key(&42),
             "no association is opened yet"
         );
-        crate::proxy::remember_lookup(&host, 443, &[target_addr.ip()]);
+        crate::proxy::remember_lookup(&host, 443, &[target_addr]);
         // The next sweep pass opens the association and replays before the fresh datagram.
         let target_text = target_addr.to_string();
         relay_one(
