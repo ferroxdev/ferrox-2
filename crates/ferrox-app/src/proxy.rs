@@ -18619,7 +18619,7 @@ pub(crate) fn with_system_fallback(
     addrs: Vec<std::net::SocketAddr>,
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
-    if ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
+    if !is_public_hostname(host) || ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
         return public_global_only(host, ranked);
     }
     // A tun-hijack resolver that is not live yet cannot be queried without crossing the physical underlay in cleartext, and the system stub is equally unreachable except through that underlay: neither stage may run until capture lands.
