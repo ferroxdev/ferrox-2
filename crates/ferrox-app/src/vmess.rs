@@ -4948,15 +4948,15 @@ mod tests {
                 "the final fresh nonce seals"
             );
             assert_eq!(send.counter, 0, "the 16-bit counter wraps onto nonce 0");
-            let mut again = Vec::new();
-            assert!(
-                send.seal_onto(b"ping", &mut again),
-                "the flow keeps sealing"
-            );
             assert_eq!(
                 send.nonce(),
                 &first,
                 "chunk 0's nonce is reused after the wrap, as the reference does"
+            );
+            let mut again = Vec::new();
+            assert!(
+                send.seal_onto(b"ping", &mut again),
+                "the flow keeps sealing"
             );
             if cipher != Cipher::None {
                 let mut seal = SizeAead::fresh(&[0x02; 16], cipher, &[0x01; 16]).expect("length");
