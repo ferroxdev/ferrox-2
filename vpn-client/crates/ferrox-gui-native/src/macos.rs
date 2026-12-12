@@ -2088,17 +2088,11 @@ impl Controller {
         };
         allow_lan.setButtonType(NSButtonType::Switch);
         allow_lan.setFrame(rect(660.0, 500.0, 140.0, 24.0));
-        let proxy_user_label = NSTextField::labelWithString(&NSString::from_str("PROXY USER"), mtm);
-        proxy_user_label.setFrame(rect(660.0, 568.0, 110.0, 16.0));
-        proxy_user_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let proxy_username = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        proxy_username.setFrame(rect(660.0, 540.0, 110.0, 26.0));
+        proxy_username.setFrame(rect(660.0, 474.0, 110.0, 24.0));
         proxy_username.setPlaceholderString(Some(&NSString::from_str("LAN user")));
-        let proxy_pass_label = NSTextField::labelWithString(&NSString::from_str("PROXY PASS"), mtm);
-        proxy_pass_label.setFrame(rect(780.0, 568.0, 110.0, 16.0));
-        proxy_pass_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let proxy_password =
-            NSSecureTextField::initWithFrame(mtm.alloc(), rect(780.0, 540.0, 110.0, 26.0));
+            NSSecureTextField::initWithFrame(mtm.alloc(), rect(780.0, 474.0, 110.0, 24.0));
         proxy_password.setPlaceholderString(Some(&NSString::from_str("LAN password")));
         let log_level_label = NSTextField::labelWithString(&NSString::from_str("LOG LEVEL"), mtm);
         log_level_label.setFrame(rect(500.0, 528.0, 140.0, 16.0));
@@ -2171,28 +2165,15 @@ impl Controller {
         tun.setButtonType(NSButtonType::Switch);
         tun.setFrame(rect(210.0, 430.0, 140.0, 24.0));
 
-        let tun_exclude_label =
-            NSTextField::labelWithString(&NSString::from_str("TUN BYPASS (CIDR)"), mtm);
-        tun_exclude_label.setFrame(rect(20.0, 312.0, 400.0, 16.0));
-        tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(20.0, 306.0, 620.0, 26.0));
+        tun_exclude.setFrame(rect(20.0, 314.0, 620.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str(
             "TUN bypass CIDR — 192.168.0.0/16, 10.0.0.0/8",
         )));
 
         let tun_mtu = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
-        tun_mtu.setFrame(rect(660.0, 306.0, 120.0, 26.0));
+        tun_mtu.setFrame(rect(660.0, 314.0, 120.0, 26.0));
         tun_mtu.setPlaceholderString(Some(&NSString::from_str("TUN MTU (0 = auto)")));
-
-        let engine_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        engine_path.setFrame(rect(20.0, 346.0, 430.0, 24.0));
-        engine_path.setPlaceholderString(Some(&NSString::from_str(
-            "Engine path — auto-detected if empty",
-        )));
-        let singbox_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        singbox_path.setFrame(rect(460.0, 346.0, 430.0, 24.0));
-        singbox_path.setPlaceholderString(Some(&NSString::from_str("Sing-box path (optional)")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
         socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
@@ -2251,7 +2232,7 @@ impl Controller {
         dns_subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let dns_summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        dns_summary.setFrame(rect(20.0, 44.0, 860.0, 18.0));
+        dns_summary.setFrame(rect(30.0, 472.0, 850.0, 18.0));
         stretch_width(&dns_summary);
         dns_summary.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         dns_summary.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -2346,19 +2327,6 @@ impl Controller {
         preset_title.setFrame(rect(580.0, 430.0, 280.0, 16.0));
         preset_title.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
         preset_title.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let mut dns_presets = Vec::new();
-        for (title, x, y, width) in [
-            ("Cloudflare", 580.0, 392.0, 140.0),
-            ("Google", 730.0, 392.0, 140.0),
-            ("Quad9", 580.0, 352.0, 140.0),
-            ("Clear", 730.0, 352.0, 140.0),
-        ] {
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
-            };
-            button.setFrame(rect(x, y, width, 30.0));
-            dns_presets.push(button);
-        }
         let preset_note = NSTextField::labelWithString(
             &NSString::from_str("A preset fills the plain and DoH fields."),
             mtm,
@@ -2782,9 +2750,6 @@ impl Controller {
         settings_panel.addSubview(&tun);
         settings_panel.addSubview(&tun_exclude);
         settings_panel.addSubview(&tun_mtu);
-        settings_panel.addSubview(&mixed_port);
-        settings_panel.addSubview(&engine_path);
-        settings_panel.addSubview(&singbox_path);
         settings_panel.addSubview(&socks_label);
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
@@ -2796,8 +2761,6 @@ impl Controller {
         settings_panel.addSubview(&mixed_enabled);
         settings_panel.addSubview(&latency_label);
         settings_panel.addSubview(&latency_url);
-        settings_panel.addSubview(&engine_port_label);
-        settings_panel.addSubview(&engine_port);
         settings_panel.addSubview(&save_settings);
         settings_panel.addSubview(&engine_title);
         settings_panel.addSubview(&engine_path_label);
@@ -2823,9 +2786,7 @@ impl Controller {
         settings_panel.addSubview(&mode_label);
         settings_panel.addSubview(&mode_popup);
         settings_panel.addSubview(&allow_lan);
-        settings_panel.addSubview(&proxy_user_label);
         settings_panel.addSubview(&proxy_username);
-        settings_panel.addSubview(&proxy_pass_label);
         settings_panel.addSubview(&proxy_password);
         settings_panel.addSubview(&log_level_label);
         settings_panel.addSubview(&log_level_popup);

@@ -311,6 +311,24 @@ fn user_config_at_default(paths: &Paths) -> bool {
         })
 }
 
+fn validate_plan(
+    options: &Options,
+    paths: &Paths,
+    account: Option<&FoxyAccount>,
+) -> Result<(), String> {
+    // `lane_plan` consumes the empty `--upstream` slot to reserve the hidden WARP front, so validation runs on a copy: the write must plan again and still emit the hop it tells the carrier to dial.
+    let mut planned = options.clone();
+    config::lane_plan(&mut planned, paths)?;
+    if user_config_at_default(paths) {
+        return Err(format!(
+            "{} is a user config started with --config; refusing to overwrite it. Pass --config again or remove the file.",
+            paths.cfg.display()
+        ));
+    }
+    config::build_outbound(&planned, paths, account)?;
+    Ok(())
+}
+
 fn write_lane_config(
     options: &mut Options,
     paths: &Paths,
@@ -470,22 +488,11 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         return 1;
     }
     // Validate the new outbound before stopping a running lane: a rejected `up` leaves the traffic-carrying lane untouched. The lane plan and the user-config refusal are part of that validation (they used to run only after the stop).
-    if options.outbound != Some(Outbound::Config) {
-        if let Err(error) = config::lane_plan(options, paths) {
-            eprintln!("ferrox-cli: {error}");
-            return 1;
-        }
-        if user_config_at_default(paths) {
-            eprintln!(
-                "{} is a user config started with --config; refusing to overwrite it. Pass --config again or remove the file.",
-                paths.cfg.display()
-            );
-            return 1;
-        }
-        if let Err(error) = config::build_outbound(options, paths, account.as_ref()) {
-            eprintln!("ferrox-cli: {error}");
-            return 1;
-        }
+    if options.outbound != Some(Outbound::Config)
+        && let Err(error) = validate_plan(options, paths, account.as_ref())
+    {
+        eprintln!("ferrox-cli: {error}");
+        return 1;
     }
     if lane::running(paths) {
         println!(
@@ -1590,6 +1597,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn validating_a_warp_chained_lane_leaves_its_hidden_front_for_the_write() {
+        let root = scratch("validate-warp-chain");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let mut options = Options {
+            outbound: Some(Outbound::Psiphon),
+            warp: true,
+            ..Options::default()
+        };
+        validate_plan(&options, &paths, None).unwrap();
+        assert!(
+            options.upstream.is_empty(),
+            "validation must not consume the hidden front the write still needs"
+        );
+        let ports = Ports {
+            socks: 1,
+            http: 2,
+            mixed: 3,
+        };
+        let hidden = write_lane_config(&mut options, &paths, ports, None)
+            .unwrap()
+            .expect("the write must still bind a hidden front");
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.cfg).unwrap()).unwrap();
+        let inbound = document["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|inbound| inbound["tag"] == "ferrox-warp-hop")
+            .expect("the hidden front the carrier dials must be in the written config");
+        assert_eq!(inbound["port"].as_u64(), Some(u64::from(hidden)));
+        let carrier = document["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["protocol"] == "psiphon")
+            .expect("the carrier outbound must be in the written config");
+        assert_eq!(
+            carrier["settings"]["upstreamProxy"],
+            format!("socks5://127.0.0.1:{hidden}"),
+            "the carrier must dial the port the hidden front actually binds"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

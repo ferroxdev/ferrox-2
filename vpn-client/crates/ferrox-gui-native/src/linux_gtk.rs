@@ -440,14 +440,6 @@ fn build_ui(app: &Application, state: &Shared) {
         .default_height(780)
         .build();
     let header = HeaderBar::new();
-    let header_status = Label::new(Some("Disconnected"));
-    header_status.set_margin_start(6);
-    let header_engine = Label::new(None::<&str>);
-    let connect_btn = Button::with_label("Connect");
-    connect_btn.add_css_class("suggested-action");
-    header.pack_start(&header_status);
-    header.pack_start(&header_engine);
-    header.pack_end(&connect_btn);
     window.set_titlebar(Some(&header));
 
     let stack = Stack::new();
@@ -468,12 +460,6 @@ fn build_ui(app: &Application, state: &Shared) {
     main_box.append(&stack);
     window.set_child(Some(&main_box));
 
-    {
-        let state = Rc::clone(state);
-        connect_btn.connect_clicked(move |_| {
-            state.borrow_mut().connect_clicked();
-        });
-    }
     {
         let state = Rc::clone(state);
         let widgets = Rc::clone(&widgets);
@@ -535,13 +521,17 @@ fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<
     let (routing, routing_w) = routing_page(state, window);
     stack.add_titled(&routing, Some("routing"), "Routing");
     let (dns, dns_w) = dns_page(state, window);
-    stack.add_titled(&dns, Some("dns"), "DNS");
+    stack.add_titled(&scrollable_page(&dns), Some("dns"), "DNS");
     let (settings_page, settings_w) = settings_page(state, window);
-    stack.add_titled(&settings_page, Some("settings"), "Settings");
+    stack.add_titled(
+        &scrollable_page(&settings_page),
+        Some("settings"),
+        "Settings",
+    );
     let (logs, logs_w) = logs_page(state, window);
     stack.add_titled(&logs, Some("logs"), "Logs");
     let (lanes, lanes_w) = lanes_page(state, window);
-    stack.add_titled(&lanes, Some("lanes"), "Lanes");
+    stack.add_titled(&scrollable_page(&lanes), Some("lanes"), "Lanes");
     Rc::new(Widgets {
         window: window.downgrade(),
         header_status: home_w.header_status,
@@ -652,6 +642,14 @@ fn page_box() -> GtkBox {
     page
 }
 
+fn scrollable_page(child: &impl IsA<gtk4::Widget>) -> ScrolledWindow {
+    ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .child(child)
+        .build()
+}
+
 fn section_title(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.add_css_class("title-2");
@@ -723,6 +721,12 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     header_engine.set_halign(gtk4::Align::Start);
     let connect_btn = Button::with_label("Connect");
     connect_btn.add_css_class("suggested-action");
+    {
+        let state = Rc::clone(state);
+        connect_btn.connect_clicked(move |_| {
+            state.borrow_mut().connect_clicked();
+        });
+    }
 
     let status_row = GtkBox::new(Orientation::Horizontal, 8);
     status_row.append(&header_status);

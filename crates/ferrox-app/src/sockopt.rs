@@ -1130,6 +1130,13 @@ fn network(tcp: bool, addr: SocketAddr) -> &'static str {
     }
 }
 
+/// A literal is its own address; never let the resolver bootstrap its own `DoH` IP as a name.
+fn literal_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port))
+}
+
 /// Connect a DNS transport with the ECH socket settings applied before the first packet.
 pub(crate) fn connect(
     options: Option<&SocketOptions>,
@@ -1140,14 +1147,35 @@ pub(crate) fn connect(
     let started = std::time::Instant::now();
     let addr = match options {
         Some(options) => options.resolve(host, port)?,
-        None => match crate::dnsapp::system_deadline() {
-            Some(deadline) => {
-                let budget = deadline.saturating_duration_since(std::time::Instant::now());
-                if budget.is_zero() {
-                    return Err(format!("ech: resolve {host}: deadline exceeded"));
+        None => match literal_addr(host, port) {
+            Some(addr) => addr,
+            None => match crate::dnsapp::system_deadline() {
+                Some(deadline) => {
+                    let budget = deadline.saturating_duration_since(std::time::Instant::now());
+                    if budget.is_zero() {
+                        return Err(format!("ech: resolve {host}: deadline exceeded"));
+                    }
+                    // Installed resolver first under a deadline too (see `resolve`): only a miss or nesting falls to the bounded system answer.
+                    match crate::dnsapp::installed()
+                        .and_then(|resolver| resolver.lookup_local(host))
+                        .and_then(|(ips, _)| {
+                            ips.into_iter()
+                                .map(|ip| SocketAddr::new(ip, port))
+                                .collect::<Vec<_>>()
+                                .first()
+                                .copied()
+                        }) {
+                        Some(addr) => addr,
+                        None => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
+                            (host, port)
+                                .to_socket_addrs()
+                                .map(std::iter::Iterator::collect)
+                        })
+                        .and_then(|addrs| addrs.first().copied())
+                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                    }
                 }
-                // Installed resolver first under a deadline too (see `resolve`): only a miss or nesting falls to the bounded system answer.
-                match crate::dnsapp::installed()
+                None => match crate::dnsapp::installed()
                     .and_then(|resolver| resolver.lookup_local(host))
                     .and_then(|(ips, _)| {
                         ips.into_iter()
@@ -1157,30 +1185,12 @@ pub(crate) fn connect(
                             .copied()
                     }) {
                     Some(addr) => addr,
-                    None => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
-                        (host, port)
-                            .to_socket_addrs()
-                            .map(std::iter::Iterator::collect)
-                    })
-                    .and_then(|addrs| addrs.first().copied())
-                    .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
-                }
-            }
-            None => match crate::dnsapp::installed()
-                .and_then(|resolver| resolver.lookup_local(host))
-                .and_then(|(ips, _)| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect::<Vec<_>>()
-                        .first()
-                        .copied()
-                }) {
-                Some(addr) => addr,
-                None => (host, port)
-                    .to_socket_addrs()
-                    .map_err(|e| format!("ech: resolve {host}: {e}"))?
-                    .next()
-                    .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                    None => (host, port)
+                        .to_socket_addrs()
+                        .map_err(|e| format!("ech: resolve {host}: {e}"))?
+                        .next()
+                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                },
             },
         },
     };
@@ -1937,6 +1947,19 @@ mod tests {
     fn refused(text: &str) -> String {
         let json = crate::json::parse(text).expect("parses");
         parse(Some(&json)).expect_err("refuses")
+    }
+
+    #[test]
+    fn a_literal_dial_never_enters_the_resolver() {
+        assert_eq!(
+            literal_addr("192.0.2.1", 443),
+            Some(SocketAddr::from(([192, 0, 2, 1], 443)))
+        );
+        assert_eq!(
+            literal_addr("2001:db8::1", 853),
+            Some("[2001:db8::1]:853".parse().unwrap())
+        );
+        assert_eq!(literal_addr("cloudflare-dns.com", 443), None);
     }
 
     #[cfg(windows)]
