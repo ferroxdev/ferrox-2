@@ -2703,6 +2703,164 @@ mod tests {
         server.join().expect("server");
     }
 
+    /// A resume answered 200 (the front ignored Range) carries the whole body again: it must be discarded and fail, never appended as a duplicate.
+    #[test]
+    fn a_resume_answered_with_200_is_discarded_not_appended() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let _ = read_request(&mut first);
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
+                .expect("partial body");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the resumed dial");
+            let _ = read_request(&mut second);
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world")
+                .expect("full body replay");
+            second.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        let mut reply = Vec::new();
+        assert!(
+            http.round_trip_to(b"hello", &mut reply).is_err(),
+            "a 200 on resume is the wrong slice and must fail"
+        );
+        assert_eq!(reply, b"hello", "the replayed body is not appended");
+        server.join().expect("server");
+    }
+
+    /// The bounded reply cap is cumulative across Range resumes: two under-cap slices that together exceed the bound still refuse.
+    #[test]
+    fn a_bounded_reply_cap_is_cumulative_across_resumes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let _ = read_request(&mut first);
+            let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n258\r\n".to_vec();
+            wire.extend_from_slice(&vec![b'a'; 600]);
+            wire.extend_from_slice(b"\r\n");
+            first.write_all(&wire).expect("partial body");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the resumed dial");
+            let (head, _) = read_request(&mut second);
+            head_tx.send(head).expect("report the resumed head");
+            let mut tail =
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 600\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            tail.extend_from_slice(&vec![b'a'; 600]);
+            second.write_all(&tail).expect("tail");
+            second.flush().expect("flush");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        assert!(
+            http.round_trip_bounded(b"hi", 1024).is_err(),
+            "600 + 600 bytes past a 1024 bound refuses instead of landing at 1200"
+        );
+        let resumed_head = head_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resumed head");
+        assert!(
+            resumed_head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("range: bytes=600-")),
+            "the retry resumes at the delivered byte: {resumed_head}"
+        );
+        server.join().expect("server");
+    }
+
+    /// A padded mid-body drop resumes by Range under the same cipher pair: the receiver re-arms its framing (header already consumed) and the tail's fresh padding frame strips clean, instead of leaking its prefix byte into the payload.
+    #[test]
+    fn a_padded_mid_body_drop_resumes_by_range() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let mut meek = entry();
+        meek.dial = "127.0.0.1".to_owned();
+        meek.port = port;
+        meek.fronts = vec![(Ipv4Addr::LOCALHOST.to_string(), port)];
+        meek.hosts = vec!["cdn.example".to_owned()];
+        meek.https = false;
+        meek.quic = false;
+        {
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.meek_payload_padding = 1.0;
+            shape.meek_payload_padding_min = 8;
+            shape.meek_payload_padding_max = 16;
+            shape.meek_payload_padding_omit = 0.0;
+        }
+        let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
+        let (_, cookie) = http.cookie.clone().expect("cookie");
+        let key = http.meek.obfuscated_key.clone();
+        let server = std::thread::spawn(move || {
+            let mut sender = PaddingSender::new(
+                &key,
+                &cookie,
+                b"meek-payload-padding-responses",
+                PaddingConfig {
+                    omit: 0.0,
+                    min: 8,
+                    max: 16,
+                },
+                usize::MAX,
+            )
+            .expect("sender");
+            let padded = sender.pad(b"hello world").expect("pads");
+            let partial = &padded[..padded.len() - 8];
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let _ = read_request(&mut first);
+            let mut wire = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                partial.len()
+            )
+            .into_bytes();
+            wire.extend_from_slice(partial);
+            wire.extend_from_slice(b"\r\n");
+            first.write_all(&wire).expect("partial padded body");
+            first.flush().expect("flush");
+            drop(first);
+            let tail = sender.pad(b"lo world").expect("pads the tail");
+            let (mut second, _) = listener.accept().expect("accept the resumed dial");
+            let _ = read_request(&mut second);
+            let mut response = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                tail.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&tail);
+            second.write_all(&response).expect("tail");
+            second.flush().expect("flush");
+        });
+        let mut reply = Vec::new();
+        http.round_trip_to(b"hello", &mut reply)
+            .expect("the padded reply resumes whole");
+        assert_eq!(reply, b"hello world");
+        server.join().expect("server");
+    }
+
     /// An interim 1xx head before the final 200 is skipped, not treated as the response.
     #[test]
     fn an_interim_1xx_head_is_skipped() {
