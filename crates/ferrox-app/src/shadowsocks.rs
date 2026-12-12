@@ -2575,7 +2575,7 @@ fn parse_addr_header_watching(
         crate::proxy::AddrBody::V4(ip) => SocketAddr::new(std::net::IpAddr::V4(ip.into()), port),
         crate::proxy::AddrBody::V6(ip) => SocketAddr::new(std::net::IpAddr::V6(ip.into()), port),
         crate::proxy::AddrBody::Domain(host) => {
-            crate::proxy::resolve_endpoint_watching(host, port, stop)?
+            crate::proxy::resolve_client_endpoint_watching(host, port, stop)?
         }
     };
     Some((target, used))

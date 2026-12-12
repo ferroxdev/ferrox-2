@@ -92,12 +92,16 @@ impl Engine {
             let grace = Instant::now() + Duration::from_secs(1);
             while Instant::now() < grace {
                 if !matches!(self.child.try_wait(), Ok(None)) {
+                    exited = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        kill_group(&mut self.child);
+        // Signal the group only while the leader is unreaped: after `try_wait` reports the exit the pid may already be recycled, and `-pid` could name a stranger's process group.
+        if !exited {
+            kill_group(&mut self.child);
+        }
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.stop_path);
         let _ = fs::remove_file(&self.config_path);

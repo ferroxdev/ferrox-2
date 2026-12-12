@@ -7279,7 +7279,7 @@ fn direct_freedom() -> Option<&'static Arc<FreedomOut>> {
 }
 
 impl FreedomOut {
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         self.redirect.is_none()
             && self.domain == FreedomDomain::AsIs
             && self.proxy_protocol == 0
@@ -9793,7 +9793,7 @@ fn serve_vless_raw(
         fallbacks,
         &MuxIo {
             dial: dial_or_report,
-            resolve: resolve_endpoint,
+            resolve: resolve_client_endpoint,
         },
     );
 }
@@ -10165,7 +10165,7 @@ fn serve_sealed_raw<
             }
             served
         },
-        |host, port| direct_resolve(redirect, host, port, &resolve_endpoint),
+        |host, port| direct_resolve(redirect, host, port, &resolve_client_endpoint),
     ) else {
         return;
     };
@@ -10520,7 +10520,7 @@ pub(crate) fn serve_mux_tunnel(
     let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new(reader, writer, close));
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = match target {
@@ -10546,7 +10546,7 @@ fn serve_direct_mux_tunnel(
     let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new(reader, writer, close));
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = direct_mux_address(target, &io.resolve)?;
@@ -10924,7 +10924,7 @@ fn serve_sealed_mux<S>(
     let wire = MuxWire::Stream { stream, close };
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = direct_mux_address(target, &io.resolve)?;
@@ -11953,7 +11953,7 @@ fn install_dns_route(route: Option<Arc<RouteShared>>, outbound: Option<&Outbound
 
 /// The outbound a DNS server address takes, resolved once through the same rules every other
 /// flow uses. A missing route means the resolver's own dial.
-fn dns_outbound(
+pub(crate) fn dns_outbound(
     dest: &Destination,
     network: crate::router::Network,
     tag: Option<&str>,
@@ -11985,7 +11985,7 @@ fn dns_outbound(
     }
 }
 
-fn dns_destination(host: &str, port: u16) -> Destination {
+pub(crate) fn dns_destination(host: &str, port: u16) -> Destination {
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => Destination::Address(SocketAddr::new(ip, port)),
         Err(_) => Destination::Name(host.to_owned(), port),
@@ -12288,6 +12288,11 @@ pub(crate) fn resolve_client_endpoint_watching(
     let first = addrs.first().copied();
     remember_lookup(host, port, &addrs);
     first
+}
+
+/// The client-semantics endpoint for resolver slots that take a plain function: the configured resolver is authoritative (see `resolve_client_endpoint_watching`).
+pub(crate) fn resolve_client_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+    resolve_client_endpoint_watching(host, port, None)
 }
 
 fn resolve_name(host: &str, port: u16, local: bool) -> Option<SocketAddr> {
@@ -13853,7 +13858,8 @@ fn handle_mux_frame(
             if let Some(session) = udp.get(&frame.id).cloned() {
                 let dest = match frame.target.and_then(|t| MuxTarget::of(&t)) {
                     Some(target) if direct_vless && !session.routed => {
-                        let Some(address) = direct_mux_address(&target, &resolve_endpoint) else {
+                        let Some(address) = direct_mux_address(&target, &resolve_client_endpoint)
+                        else {
                             return;
                         };
                         if direct_blocked(crate::router::Network::Udp, address) {
@@ -14290,7 +14296,7 @@ fn handle_mux_udp_new(
         return send_mux_end(out.wire, out.staging, frame.id);
     };
     let target = if direct_vless {
-        let Some(address) = direct_mux_address(&target, &resolve_endpoint) else {
+        let Some(address) = direct_mux_address(&target, &resolve_client_endpoint) else {
             end_mux_udp_then(frame.id, udp, global, || {
                 send_mux_end(out.wire, out.staging, frame.id);
             });
@@ -16816,7 +16822,8 @@ fn relay_vless<S>(
         + 'static,
 {
     let redirect = direct_freedom().and_then(|freedom| freedom.redirect.as_ref());
-    let resolve = |host: &str, port: u16| direct_resolve(redirect, host, port, &resolve_endpoint);
+    let resolve =
+        |host: &str, port: u16| direct_resolve(redirect, host, port, &resolve_client_endpoint);
     // With a table on, the reference's first read and its verdict name the flow as a header or a probe.
     if fallbacks.is_some() {
         let mut window = [0u8; PROBE_READ];
@@ -19622,8 +19629,8 @@ fn serve_hysteria_flow(
 /// The `hysteria` inbound: v2 over the hysteria transport, users' passwords as auths; v1 over the binary control stream; other versions refused.
 /// Probe-bind the inbound's UDP port before reporting it served: `serve_loop` binds inside its thread, so without this an occupied port still answers `true` and the API registers a phantom inbound. The probe socket drops before the thread binds (a narrow race remains, but the occupied-port case — the fallible-add contract — is refused here).
 fn hysteria_port_free(address: &str, path: &str) -> bool {
-    use std::net::ToSocketAddrs as _;
-    let mut resolved = match address.to_socket_addrs() {
+    // Through the bind resolver every other listener uses (installed-first, bounded): a bare system resolve would leak a hostname listen address to the stub resolver at startup, and probing only the first candidate misses an occupied later one the serve loop may pick.
+    let resolved = match crate::sockopt::resolve_bind_addrs(address) {
         Ok(addrs) => addrs,
         Err(error) => {
             eprintln!(
@@ -19632,17 +19639,22 @@ fn hysteria_port_free(address: &str, path: &str) -> bool {
             return false;
         }
     };
-    let Some(addr) = resolved.next() else {
+    if resolved.is_empty() {
         eprintln!("hysteria inbound in {path}: {address} resolves to nothing; serves nothing");
         return false;
-    };
-    match std::net::UdpSocket::bind(addr) {
-        Ok(_) => true,
-        Err(error) => {
-            eprintln!("hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing");
-            false
+    }
+    for addr in &resolved {
+        match std::net::UdpSocket::bind(*addr) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing"
+                );
+                return false;
+            }
         }
     }
+    true
 }
 
 fn serve_hysteria_inbound(
@@ -34152,12 +34164,12 @@ fn applied_redirect() -> Option<&'static FreedomRedirect> {
 
 /// Resolve a direct request through the redirect before the lookup.
 fn direct_request_resolve(host: &str, port: u16) -> Option<SocketAddr> {
-    direct_resolve(applied_redirect(), host, port, &resolve_endpoint)
+    direct_resolve(applied_redirect(), host, port, &resolve_client_endpoint)
 }
 
 /// The address a direct request dials after its redirect.
 fn direct_dial_target(asked: SocketAddr) -> Option<SocketAddr> {
-    redirect_dial_target(applied_redirect(), asked, &resolve_endpoint)
+    redirect_dial_target(applied_redirect(), asked, &resolve_client_endpoint)
 }
 
 /// The address a policy rule compares: a v4-mapped v6 address is the v4 address it sends to.
@@ -34185,7 +34197,7 @@ pub(crate) fn direct_blocked(network: crate::router::Network, target: SocketAddr
 fn freedom_or_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     match direct_freedom() {
         Some(freedom) => freedom_socket(freedom, &Destination::Name(host.to_owned(), port)),
-        None => resolve_endpoint(host, port),
+        None => resolve_client_endpoint(host, port),
     }
 }
 
@@ -39698,7 +39710,7 @@ fn pool_dest(dest: Destination) -> Option<SocketAddr> {
     }
     match dest {
         Destination::Address(address) => Some(address),
-        Destination::Name(host, port) => resolve_endpoint(&host, port),
+        Destination::Name(host, port) => resolve_client_endpoint(&host, port),
     }
 }
 
@@ -47615,7 +47627,7 @@ fn decode_trojan_request_index(
             } else {
                 let target = match trojan_ipv4(host) {
                     Some(ip) => SocketAddr::new(IpAddr::V4(ip), port),
-                    None => resolve_endpoint(std::str::from_utf8(host).ok()?, port)?,
+                    None => resolve_client_endpoint(std::str::from_utf8(host).ok()?, port)?,
                 };
                 (TrojanTarget::Address(target), name_end + 2)
             }
@@ -47751,7 +47763,7 @@ fn parse_socks_addr_rest(buf: &[u8], atyp: u8) -> Option<(SocketAddr, usize)> {
             let port: [u8; 2] = buf.get(1 + len..3 + len)?.try_into().ok()?;
             let host = std::str::from_utf8(name).ok()?;
             // The name and the port go to the resolver as they are: the authority the datagram named is never spelled out.
-            let addr = resolve_endpoint(host, u16::from_be_bytes(port))?;
+            let addr = resolve_client_endpoint(host, u16::from_be_bytes(port))?;
             Some((addr, 3 + len))
         }
         4 => {
@@ -77263,7 +77275,7 @@ mod tests {
                 None,
                 &MuxIo {
                     dial,
-                    resolve: resolve_endpoint,
+                    resolve: resolve_client_endpoint,
                 },
             );
         });
@@ -77339,7 +77351,7 @@ mod tests {
                 None,
                 &MuxIo {
                     dial,
-                    resolve: resolve_endpoint,
+                    resolve: resolve_client_endpoint,
                 },
             );
         });
@@ -84644,9 +84656,11 @@ mod tests {
                 true,
                 false,
             );
-            let Some((got, _, cmd, target, _)) =
-                decode_request_bounded_gated(&mut flow, |_, _, _, _, _| true, resolve_endpoint)
-            else {
+            let Some((got, _, cmd, target, _)) = decode_request_bounded_gated(
+                &mut flow,
+                |_, _, _, _, _| true,
+                resolve_client_endpoint,
+            ) else {
                 return;
             };
             assert!(same_vless_user(&got, &id) && cmd == 1);
@@ -100253,7 +100267,7 @@ mod dns_lane_tests {
             },
             &MuxIo {
                 dial,
-                resolve: resolve_endpoint,
+                resolve: resolve_client_endpoint,
             },
         );
 

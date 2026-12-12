@@ -1541,13 +1541,15 @@ fn encode_head(major: u8, value: u64, out: &mut Vec<u8>) {
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Option<(Value, usize)> {
-    decode_depth(bytes, 0)
+    // Node budget: one Value per input byte is a ~32x amplification an authenticated-but-hostile origin can spend before the result is even inspected. Legitimate tactics/broker documents hold thousands of entries, not millions.
+    decode_depth(bytes, 0, &mut 262_144)
 }
 
-fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
-    if depth > 32 {
+fn decode_depth(bytes: &[u8], depth: usize, budget: &mut usize) -> Option<(Value, usize)> {
+    if depth > 32 || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let (&head, rest) = bytes.split_first()?;
     let major = head >> 5;
     let additional = head & 0x1f;
@@ -1589,7 +1591,7 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
             }
             let mut items = Vec::new();
             for _ in 0..length {
-                let (item, consumed) = decode_depth(bytes.get(used..)?, depth + 1)?;
+                let (item, consumed) = decode_depth(bytes.get(used..)?, depth + 1, budget)?;
                 items.push(item);
                 used += consumed;
             }
@@ -1603,9 +1605,9 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
             }
             let mut entries = Vec::new();
             for _ in 0..length {
-                let (key, key_len) = decode_depth(bytes.get(used..)?, depth + 1)?;
+                let (key, key_len) = decode_depth(bytes.get(used..)?, depth + 1, budget)?;
                 used += key_len;
-                let (value, value_len) = decode_depth(bytes.get(used..)?, depth + 1)?;
+                let (value, value_len) = decode_depth(bytes.get(used..)?, depth + 1, budget)?;
                 used += value_len;
                 entries.push((key, value));
             }
@@ -2443,7 +2445,10 @@ mod tests {
 
     /// A relay leg bounded by an absolute deadline must still carry that deadline into the transport exchange: parking it only in `set_deadline` loses it when the session path refreshes the (unset) offer deadline.
     #[test]
-    #[allow(clippy::too_many_lines, reason = "one scripted exchange asserting the deadline at the transport seam")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one scripted exchange asserting the deadline at the transport seam"
+    )]
     fn a_relay_deadline_reaches_the_transport_exchange() {
         struct RecordingTransport {
             inner: MockBroker,

@@ -822,7 +822,7 @@ impl Resolver {
                     continue;
                 };
                 let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
-                for transport in 0..4 {
+                for transport in 0..3 {
                     let response = match transport {
                         0..=2 if dns_name.is_empty() => {
                             Err("tcp-only bootstrap resolver".to_owned())
@@ -860,15 +860,8 @@ impl Resolver {
                             Duration::from_secs(3),
                             true,
                         ),
-                        _ => crate::dnsnet::tcp(
-                            host,
-                            53,
-                            &query,
-                            None,
-                            None,
-                            Duration::from_secs(3),
-                            true,
-                        ),
+                        // No plaintext TCP/53 arm: on networks blocking DoH/DoT the name would cross the LAN in cleartext to a spoofable answer. Unreachable in the 0..3 loop; kept for exhaustiveness.
+                        _ => Err("bootstrap plaintext tcp removed".to_owned()),
                     };
                     let Ok(response) = response else {
                         continue;
@@ -1717,6 +1710,9 @@ impl Resolver {
                 Err(_) => return Lookup::Failed,
             },
             Transport::Doq => {
+                if doq_must_fail_closed(endpoint, server, force_local) {
+                    return Lookup::Failed;
+                }
                 match crate::dnsnet::doq(&endpoint.host, endpoint.port, &query, timeout) {
                     Ok(answer) => answer,
                     Err(_) => return Lookup::Failed,
@@ -1784,6 +1780,23 @@ impl Resolver {
 
     /// Raw SRV/TXT records for `name` through this resolver's own transports (encrypted where configured), for the address/port strategy: the system-nameserver path in `address_port` remains the no-resolver fallback.
     #[allow(clippy::too_many_lines)]
+
+    /// Whether a DoQ server's tag routing would carry this query through a non-freedom outbound: DoQ dials the endpoint directly (no routed-lane seam exists for it), so a routed tag must fail closed instead of silently bypassing the tunnel the operator configured.
+    fn doq_must_fail_closed(endpoint: &Endpoint, server: &Server, force_local: bool) -> bool {
+        // `local_dial` is forced true for every DoQ server at parse (the reference dials DoQ directly), so it cannot distinguish an operator's explicit direct choice from the default: only an explicit tag routing away from plain freedom fails closed.
+        if force_local || server.tag.is_none() {
+            return false;
+        }
+        let dest = crate::proxy::dns_destination(&endpoint.host, endpoint.port);
+        match crate::proxy::dns_outbound(&dest, crate::router::Network::Tcp, server.tag.as_deref())
+        {
+            Some((out, _)) => {
+                !matches!(&out, crate::proxy::Outbound::Freedom(freedom) if freedom.is_plain())
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn query_records(&self, name: &str, qtype: u16) -> Option<Vec<Vec<u8>>> {
         let _guard = LookupGuard::enter();
         if IN_LOOKUP.with(|depth| depth.get() >= 2) {
@@ -1942,6 +1955,9 @@ impl Resolver {
                     }
                 }
                 Transport::Doq => {
+                    if doq_must_fail_closed(endpoint, server, false) {
+                        continue;
+                    }
                     match crate::dnsnet::doq(&endpoint.host, endpoint.port, &query, timeout) {
                         Ok(answer) => answer,
                         Err(_) => continue,
