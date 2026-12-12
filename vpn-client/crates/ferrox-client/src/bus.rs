@@ -207,7 +207,7 @@ impl EventSink {
         let mut event = event;
         loop {
             match self.tx.try_send(event) {
-                Ok(()) => return,
+                Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
                 Err(mpsc::TrySendError::Full(returned)) => {
                     event = returned;
                     if std::time::Instant::now() >= deadline {
@@ -215,7 +215,6 @@ impl EventSink {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
         }
     }
