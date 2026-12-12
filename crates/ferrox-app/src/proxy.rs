@@ -45197,6 +45197,26 @@ fn kept_head_rounds_deferred(
     )
 }
 
+pub(crate) fn probe_head(why: &str, head: &[u8]) {
+    if std::env::var_os("FERROX_HEAD_DUMP").is_none() {
+        return;
+    }
+    let n = head.len().min(256);
+    let mut out = String::with_capacity(n + 8);
+    for &b in &head[..n] {
+        match b {
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    eprintln!("head-dump why={why} len={} head={out}", head.len());
+}
+
 fn kept_head_into(
     stream: &mut dyn Read,
     limit: usize,
@@ -45214,15 +45234,20 @@ fn kept_head_into(
                 (Some(progress), Some(seen)) => {
                     let advanced = progress.load(Ordering::Relaxed);
                     if advanced == *seen {
+                        probe_head("budget", &head);
                         return None;
                     }
                     *seen = advanced;
                     until = Instant::now() + budget;
                 }
-                _ => return None,
+                _ => {
+                    probe_head("budget", &head);
+                    return None;
+                }
             }
         }
         if head.len() >= limit {
+            probe_head("limit", &head);
             return None;
         }
         let base = head.len();
@@ -45245,17 +45270,20 @@ fn kept_head_into(
                     }
                 }
                 if Instant::now() >= until {
+                    probe_head("timeout-budget", &head[..base]);
                     return None;
                 }
                 continue;
             }
             Err(_) => {
+                probe_head("err", &head[..base]);
                 head.truncate(base);
                 return None;
             }
         };
         head.truncate(base + n);
         if n == 0 || (progress.is_none() && Instant::now() >= until) {
+            probe_head("eof", &head);
             return None;
         }
         // A fresh delimiter can straddle the round's bytes, so the scan starts three octets before them.

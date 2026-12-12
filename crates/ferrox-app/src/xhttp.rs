@@ -3172,7 +3172,10 @@ pub(crate) fn accept_split_with_settings<
     crate::proxy::RelayPoll::arm_relay_poll(&mut read);
     match accept_core(&head, prefix, Upload::Read(read), write, settings, None, fd) {
         Served::Session(reader, writer) => Some((reader, writer)),
-        Served::Refused | Served::Closed | Served::Deferred => None,
+        Served::Refused | Served::Closed | Served::Deferred => {
+            crate::proxy::probe_head("refused", &head);
+            None
+        }
         Served::Again(next, next_write, carry) => {
             // The request is served, so the rest of this connection is a keep-alive tail: a pooled connection left idle waits up to the head budget, and that wait belongs to a goroutine, not a setup lane.
             let settings = settings.clone();
