@@ -586,7 +586,7 @@ fn pump<R: std::io::Read + Send + 'static>(
     stderr: bool,
     ready: Option<Arc<AtomicBool>>,
     failed: Option<Arc<AtomicBool>>,
-    live: Arc<AtomicBool>,
+    gate: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("ferrox-engine-log".to_owned())
@@ -614,7 +614,7 @@ fn pump<R: std::io::Read + Send + 'static>(
                             lines.push(text.clone());
                         }
                         // A pump outliving its engine (grandchild holding the pipe) must not emit into a successor's log stream: the live gate closes at stop/reap.
-                        if live.load(Ordering::Relaxed) {
+                        if gate.load(Ordering::Relaxed) {
                             events.log(
                                 if stderr {
                                     LogLevel::Warn
@@ -945,8 +945,7 @@ mod tests {
                     Ok(crate::bus::Event::Log(entry)) => {
                         found = entry.message == "ready";
                     }
-                    Ok(_) => {}
-                    Err(_) => {}
+                    Ok(_) | Err(_) => {}
                 }
             }
             found
