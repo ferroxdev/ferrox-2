@@ -843,9 +843,6 @@ while read -r id traffic connections iterations payload duration_ms; do
   if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
     needs_reference=0
   fi
-  if [[ -n "${PROFILE_DIR:-}" ]]; then
-    needs_reference=0
-  fi
   reference_first=()
   while IFS= read -r have; do
     reference_first+=("$have")
@@ -1046,7 +1043,7 @@ PY
     vendor="$cpu_class"
     [[ "$vendor" == "any" ]] && vendor="$(cpu_vendor)"
     single_engine_args=()
-    if (( needs_reference == 0 )) || [[ -n "${PROFILE_DIR:-}" ]]; then
+    if (( needs_reference == 0 )); then
       single_engine_args+=(--allow-single-engine)
     fi
     bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"
