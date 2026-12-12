@@ -134,7 +134,14 @@ impl SendingWorker {
     }
 
     pub fn on_packet_loss(&mut self, loss_rate: u32) {
-        if self.ctx.round_trip.lock().unwrap().timeout() == 0 {
+        if self
+            .ctx
+            .round_trip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout()
+            == 0
+        {
             return;
         }
         if loss_rate >= 15 {
@@ -165,9 +172,14 @@ impl SendingWorker {
         if cwnd > self.control_window {
             cwnd = self.control_window;
         }
-        cwnd *= self.ctx.config.cwnd_multiplier;
+        cwnd = cwnd.saturating_mul(self.ctx.config.cwnd_multiplier);
         if !self.window.is_empty() {
-            let rto = self.ctx.round_trip.lock().unwrap().timeout();
+            let rto = self
+                .ctx
+                .round_trip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timeout();
             let first_unack = self.first_unacknowledged;
             let ctx = Arc::clone(&self.ctx);
             // The three wire-header fields that are not the segment's own are identical for every segment in this flush, so they are computed once.
@@ -354,7 +366,12 @@ impl ReceivingWorker {
 
     pub fn flush(&mut self, current: u32) {
         self.acks_since_wake = 0;
-        let rto = self.ctx.round_trip.lock().unwrap().timeout();
+        let rto = self
+            .ctx
+            .round_trip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout();
         let limit = self.ack_limit;
         let ctx = Arc::clone(&self.ctx);
         let window_size = self.window_size;

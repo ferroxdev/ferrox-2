@@ -139,7 +139,10 @@ impl XdnsClient {
     /// Stop the threads and close every resolver.
     pub fn close(&self) {
         self.shared.close();
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in handles.drain(..) {
             let _ = handle.join();
         }
@@ -162,7 +165,12 @@ impl Shared {
     }
 
     fn send(&self, data: &[u8]) -> io::Result<()> {
-        if self.state.lock().unwrap().closed {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+        {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
         let domain = Arc::clone(&self.domains[Self::pick(self.domains.len())]);
@@ -266,7 +274,10 @@ impl Shared {
                 && self.read(packet)
             {
                 self.sends[index].store(0, Ordering::SeqCst);
-                let mut state = self.state.lock().unwrap();
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !state.closed && state.pooled < POLL_LIMIT {
                     state.pooled += 1;
                     self.cv.notify_all();
@@ -317,7 +328,10 @@ impl Shared {
                 packets.clear();
             }
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for packet in &packets {
             if state.closed {
                 return true;
@@ -329,7 +343,10 @@ impl Shared {
     }
 
     fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(packet) = state.read.pop_front() {
                 let len = packet.len().min(buf.len());
@@ -344,7 +361,10 @@ impl Shared {
     }
 
     fn poll_loop(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !state.closed && state.pooled == 0 {
             state = self.cv.wait(state).unwrap();
         }
@@ -356,7 +376,10 @@ impl Shared {
         let mut delay = INIT_POLL;
         loop {
             let deadline = Instant::now() + delay;
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !state.closed && state.pooled == 0 {
                 let now = Instant::now();
                 if now >= deadline {
@@ -383,7 +406,10 @@ impl Shared {
 
     fn close(&self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed {
                 return;
             }

@@ -497,6 +497,8 @@ impl Guard {
             Vec::with_capacity(plan.routes.len() + plan.keep.len() + plan.pins.len());
         let mut pinned = HashMap::with_capacity(plan.pins.len());
         let mut kept = Vec::with_capacity(plan.keep.len());
+        // Pre-existing routes adopted by the pins loop: a failed install's rollback must not delete routes it did not create.
+        let mut adopted: Vec<Route> = Vec::new();
         let mut captures = capture_interfaces();
         if !captures.iter().any(|capture| capture == interface) {
             captures.push(interface.to_owned());
@@ -507,7 +509,7 @@ impl Guard {
             }
             let pins = match keep_edges(&mut manager, *destination, *prefix, &captures) {
                 Ok(pins) if pins.is_empty() => {
-                    retire(&mut manager, &mut added, &mut pinned);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted);
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
                         format!("no route carries the excluded prefix {destination}/{prefix}"),
@@ -518,7 +520,7 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not read the route for {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted);
                     return Err(error);
                 }
             };
@@ -533,13 +535,22 @@ impl Guard {
                         if held_by_another(destination, prefix) {
                             added.push(pin);
                             kept.push((destination, prefix));
+                        } else {
+                            // The kept prefix already has a route this plan did not install and no live guard owns: proceeding would silently not honour the exclusion, so fail the install like the pins loop does.
+                            retire(&mut manager, &mut added, &mut pinned, &adopted);
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "the kept prefix {destination}/{prefix} is already routed elsewhere"
+                                ),
+                            ));
                         }
                     }
                     Err(error) => {
                         eprintln!(
                             "tun inbound: could not keep {destination}/{prefix} on its own route: {error}"
                         );
-                        retire(&mut manager, &mut added, &mut pinned);
+                        retire(&mut manager, &mut added, &mut pinned, &adopted);
                         return Err(error);
                     }
                 }
@@ -551,7 +562,7 @@ impl Guard {
             }
             let Some(base) = best_underlay(&mut manager, *destination, &captures, &[]) else {
                 eprintln!("tun inbound: no route carries the server edge {destination}/{prefix}");
-                retire(&mut manager, &mut added, &mut pinned);
+                retire(&mut manager, &mut added, &mut pinned, &adopted);
                 return Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!("no route carries the server edge {destination}/{prefix}"),
@@ -576,10 +587,11 @@ impl Guard {
                             if equivalent_pin(route, &pin) || another_guard_holds(route) =>
                         {
                             added.push(route.clone());
+                            adopted.push(route.clone());
                             pinned.insert((*destination, *prefix), route.clone());
                         }
                         _ => {
-                            retire(&mut manager, &mut added, &mut pinned);
+                            retire(&mut manager, &mut added, &mut pinned, &adopted);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!(
@@ -593,7 +605,7 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not pin the server edge {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted);
                     return Err(error);
                 }
             }
@@ -609,14 +621,14 @@ impl Guard {
             if let Some(holder) = capture_holder(*destination, *prefix)
                 && holder != interface
             {
-                retire(&mut manager, &mut added, &mut pinned);
+                retire(&mut manager, &mut added, &mut pinned, &adopted);
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already captured by {holder}"),
                 ));
             }
             if let Some(holder) = foreign_route(&mut manager, *destination, *prefix, interface) {
-                retire(&mut manager, &mut added, &mut pinned);
+                retire(&mut manager, &mut added, &mut pinned, &adopted);
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already routed via {holder}"),
@@ -631,7 +643,7 @@ impl Guard {
                         if let Some(holder) =
                             foreign_route(&mut manager, *destination, *prefix, interface)
                         {
-                            retire(&mut manager, &mut added, &mut pinned);
+                            retire(&mut manager, &mut added, &mut pinned, &adopted);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!("{destination}/{prefix} is already routed via {holder}"),
@@ -650,10 +662,17 @@ impl Guard {
                     }) {
                         // A previous incarnation of this same device (SIGKILLed before its guard could retire) left the route behind: adopt it so this guard deletes it on release.
                         added.push(route);
+                    } else {
+                        // AlreadyExists with no live holder, no pending delete, and no same-device route: a foreign route owns this prefix (possibly read back index-only, invisible to the name checks above). Fail the install instead of reporting up while traffic leaks around the tunnel.
+                        retire(&mut manager, &mut added, &mut pinned, &adopted);
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{destination}/{prefix} is already routed elsewhere"),
+                        ));
                     }
                 }
                 Err(error) => {
-                    retire(&mut manager, &mut added, &mut pinned);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted);
                     return Err(io::Error::new(
                         error.kind(),
                         format!("could not route {destination}/{prefix} into {interface}: {error}"),
@@ -940,16 +959,42 @@ impl Guard {
     }
 
     fn release_now(&self) {
-        let _pinning = self.pinning.lock();
+        let _pinning = self
+            .pinning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let routes: Vec<Route> = self
             .added
             .lock()
-            .map_or_default(|mut added| added.drain(..).collect());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
         let pinned: Vec<((IpAddr, u8), Route)> = self
             .pinned
             .lock()
-            .map_or_default(|mut pinned| pinned.drain().collect());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .collect();
+        let queue_pending = |routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>| {
+            pending_deletes()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(routes);
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pinned);
+            schedule_retry();
+        };
+        // A dial holding `route_read` must not lose its routes mid-connect: defer to the retry cleanup when the write side is contended.
+        let write = route_lock().try_write();
+        if write.is_err() {
+            queue_pending(routes, pinned);
+            return;
+        }
+        let _write = write.ok();
         let Ok(mut manager) = self.manager.lock() else {
+            queue_pending(routes, pinned);
             return;
         };
         if let Ok(mut global) = installed_pins().lock() {
@@ -968,28 +1013,38 @@ impl Guard {
     }
 }
 
-/// Delete the routes a failed install added, leaving routes another live capture already owns.
+/// Delete the routes a failed install added, leaving routes another live capture already owns — and routes this install merely adopted (pre-existing, not created here), which a rollback must not delete.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn retire(
     manager: &mut RouteManager,
     added: &mut Vec<Route>,
     pinned: &mut HashMap<(IpAddr, u8), Route>,
+    adopted: &[Route],
 ) {
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .map_or_default(|slot| slot.iter().filter_map(Weak::upgrade).collect());
     for route in added.drain(..).rev() {
+        if adopted.iter().any(|pre| equivalent_pin(&route, pre)) {
+            continue;
+        }
         if !another_holds(route.destination(), route.prefix(), &others) {
             defer_delete(manager, &route);
         }
     }
     if let Ok(mut global) = installed_pins().lock() {
         for key in pinned.keys() {
-            if !another_pin_holds(*key, &others)
-                && let Some(route) = global.remove(key)
-            {
-                defer_delete(manager, &route);
+            if another_pin_holds(*key, &others) {
+                continue;
             }
+            let Some(route) = global.get(key).cloned() else {
+                continue;
+            };
+            if adopted.iter().any(|pre| equivalent_pin(&route, pre)) {
+                continue;
+            }
+            global.remove(key);
+            defer_delete(manager, &route);
         }
     }
     pinned.clear();
@@ -1352,7 +1407,8 @@ fn equivalent_pin(live: &Route, pin: &Route) -> bool {
             .if_index()
             .is_none_or(|index| live.if_index() == Some(index));
     #[cfg(target_os = "linux")]
-    let table = live.table() == pin.table();
+    // Kernel readback reports the main table as 254 where a freshly built pin carries 0: both are the main table (`is_main_table` already accepts either), so equivalence must too or a live readback never matches the pin it duplicates.
+    let table = live.table() == pin.table() || (is_main_table(live) && is_main_table(pin));
     #[cfg(not(target_os = "linux"))]
     let table = true;
     live.destination() == pin.destination()
@@ -1426,6 +1482,11 @@ fn cleanup_routes(
     }
     for (key, route) in pinned {
         if !others.is_empty() || another_pin_holds(key, &others) {
+            // Another guard lives: re-queue instead of discarding — dropping the entry here would strand the stale pin in the kernel until the last guard drains, bypassing capture meanwhile.
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((key, route));
             continue;
         }
         global.remove(&key);
@@ -1516,43 +1577,72 @@ fn schedule_retry() {
 impl Drop for Guard {
     fn drop(&mut self) {
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Ok(mut added) = self.added.lock() else {
-            return;
-        };
+        // Poison recovery, not early return: drained routes must reach deletion or the pending queues, never vanish with this guard.
+        let mut added = self
+            .added
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let routes: Vec<Route> = added.drain(..).collect();
         drop(added);
-        // A dial can drop the last guard while holding `route_read`, and a capture can be released inside an install: waiting for the operation lock here would deadlock, so a helper takes both locks in install order once they are free.
-        let Ok(_operation) = route_operation_lock().try_lock() else {
-            let pinned: Vec<((IpAddr, u8), Route)> = self.pinned.lock().map_or_default(|pinned| {
-                pinned
-                    .iter()
-                    .map(|(key, route)| (*key, route.clone()))
-                    .collect()
-            });
+        // A dial can drop the last guard while holding `route_read`, and a capture can be released inside an install: waiting for either lock here would deadlock, so a helper takes both locks in install order once they are free. The write side is tried too: deleting routes under an in-flight dial that holds `route_read` would strand its staged connect.
+        let operation = route_operation_lock().try_lock();
+        let write = route_lock().try_write();
+        if operation.is_err() || write.is_err() {
+            let pinned: Vec<((IpAddr, u8), Route)> = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, route)| (*key, route.clone()))
+                .collect();
             let routes_queued = routes.clone();
             let pinned_queued = pinned.clone();
             if std::thread::Builder::new()
                 .spawn(move || deferred_cleanup(routes, pinned))
                 .is_err()
             {
-                if let Ok(mut pending) = pending_deletes().lock() {
-                    pending.extend(routes_queued);
-                }
-                if let Ok(mut pending) = pending_pinned().lock() {
-                    pending.extend(pinned_queued);
-                }
+                pending_deletes()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(routes_queued);
+                pending_pinned()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(pinned_queued);
                 schedule_retry();
             }
             return;
-        };
+        }
+        let _operation = operation.ok();
+        let _write = write.ok();
         let others: Vec<Arc<Self>> = capture().lock().map_or_default(|mut slot| {
             slot.retain(|weak| weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), self));
             slot.iter().filter_map(Weak::upgrade).collect()
         });
+        let queue_rest = |routes: Vec<Route>| {
+            pending_deletes()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(routes);
+            let pinned: Vec<((IpAddr, u8), Route)> = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, route)| (*key, route.clone()))
+                .collect();
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pinned);
+            schedule_retry();
+        };
         let Ok(mut manager) = self.manager.lock() else {
+            queue_rest(routes);
             return;
         };
         let Ok(mut global) = installed_pins().lock() else {
+            queue_rest(routes);
             return;
         };
         for route in routes.into_iter().rev() {
@@ -1685,7 +1775,9 @@ fn covers(outer: IpAddr, prefix: u8, inner: IpAddr, inner_prefix: u8) -> bool {
     }
     match (outer, inner) {
         (IpAddr::V4(outer), IpAddr::V4(inner)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(prefix.min(32)))
+                .unwrap_or(0);
             u32::from(outer) & mask == u32::from(inner) & mask
         }
         (IpAddr::V6(outer), IpAddr::V6(inner)) => {

@@ -29,7 +29,10 @@ impl SendManager {
 
     pub(super) fn push(&self, client: ClientId, packet: &[u8]) {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, info| now <= info.deadline);
         let info = entries.entry(client).or_insert_with(|| SendInfo {
             stash: VecDeque::new(),
@@ -43,7 +46,10 @@ impl SendManager {
 
     pub(super) fn stash(&self, client: ClientId, packet: Vec<u8>) {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(info) = entries.get_mut(&client) else {
             return;
         };
@@ -55,7 +61,10 @@ impl SendManager {
 
     pub(super) fn ready(&self, client: ClientId) -> bool {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, info| now <= info.deadline);
         entries
             .get(&client)
@@ -64,7 +73,10 @@ impl SendManager {
 
     pub(super) fn pop(&self, client: ClientId) -> Option<Vec<u8>> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, info| now <= info.deadline);
         let info = entries.entry(client).or_insert_with(|| SendInfo {
             stash: VecDeque::new(),
@@ -76,6 +88,9 @@ impl SendManager {
     }
 
     pub(super) fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }

@@ -2990,7 +2990,19 @@ fn rotate(lane: &Lane, state: &mut LaneState, association: Association, source: 
 
 /// The client's UDP uplink over the hysteria carrier: read the relay socket, put every datagram on the connection's datagram lane, and let a companion thread drive the connection and carry replies back. One destination at a time — a change rotates the association's destination and address under the same session id: the server routes by the address field, and a reply is matched against both, so a late packet for the retired destination is dropped rather than relabelled. The relay's read timeout, `budgets::udp_idle()`, is already armed where the front was raised, so silence ends the loop and retires the association with its reader; a server that refused the lane in auth is answered in silence, as the references do. Salamander obfuscation, when the outbound names it, is already wrapped at the `quic::Datagram` seam by `connect`, so no byte of this path changes when the password is set.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::IpAddr>) {
+pub(crate) fn serve_udp(
+    relay: &UdpSocket,
+    dial: &Dial,
+    peer: Option<std::net::IpAddr>,
+    cancel: Option<&AtomicBool>,
+) {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return;
+    }
+    // A cancellable lane polls the relay socket so the flag is seen within one poll, not after the idle deadline (the freedom lane's shape).
+    if cancel.is_some() {
+        let _ = relay.set_read_timeout(Some(UDP_POLL));
+    }
     let Some(session) = connect(dial) else {
         return;
     };
@@ -3026,6 +3038,9 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let mut last_uplink = Instant::now();
     let idle_budget = crate::budgets::udp_idle();
     loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            break;
+        }
         let (n, src) = match relay.recv_from(&mut buf) {
             Ok(found) => found,
             Err(ref error)

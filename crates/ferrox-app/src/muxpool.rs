@@ -1017,22 +1017,53 @@ impl Manager {
     }
 
     fn pick(&self) -> Option<Arc<Carrier>> {
-        let mut carriers = self.carriers.lock().ok()?;
-        carriers.retain(|carrier| !carrier.dead());
-        for carrier in carriers.iter() {
-            if carrier.accepts() {
-                return Some(Arc::clone(carrier));
+        enum Slot {
+            Held(Arc<Carrier>),
+            Full,
+            Fresh,
+        }
+        {
+            let mut carriers = self.carriers.lock().ok()?;
+            carriers.retain(|carrier| !carrier.dead());
+            for carrier in carriers.iter() {
+                if carrier.accepts() {
+                    return Some(Arc::clone(carrier));
+                }
+            }
+            if carriers.len() >= MAX_CARRIERS {
+                return None;
             }
         }
-        if carriers.len() >= MAX_CARRIERS {
-            return None;
-        }
+        // Dial outside the carriers lock: a handshake taken under it stalls every other pick (and every reserve behind it) on this manager for the dial's whole duration.
         let uplink = (self.open)()?;
         let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
-        carriers.push(Arc::clone(&carrier));
-        drop(carriers);
-        self.ensure_monitor();
-        Some(carrier)
+        let slot = {
+            let mut carriers = self.carriers.lock().ok()?;
+            carriers.retain(|held| !held.dead());
+            match carriers.iter().find(|held| held.accepts()) {
+                Some(held) => Slot::Held(Arc::clone(held)),
+                None if carriers.len() >= MAX_CARRIERS => Slot::Full,
+                None => {
+                    carriers.push(Arc::clone(&carrier));
+                    Slot::Fresh
+                }
+            }
+        };
+        match slot {
+            // Another thread's carrier took the slot while we dialled; retire ours (outside the lock) rather than leaking its demux thread on a read nobody will close.
+            Slot::Held(held) => {
+                carrier.retire();
+                Some(held)
+            }
+            Slot::Full => {
+                carrier.retire();
+                None
+            }
+            Slot::Fresh => {
+                self.ensure_monitor();
+                Some(carrier)
+            }
+        }
     }
 
     fn reserve<T>(&self, mut make: impl FnMut(u16) -> (Sink, T)) -> Option<(Arc<Carrier>, u16, T)> {
