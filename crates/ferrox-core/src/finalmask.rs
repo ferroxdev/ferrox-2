@@ -220,8 +220,7 @@ impl Fragment {
             || delays.iter().any(|delay| delay.low < 0)
             || max_split.low < 0
             || lengths.last()?.low <= 0
-            // A window the counter can never satisfy (inverted, or from=0 with more than the hello-only shape) would silently cut nothing or everything: refuse instead of arming a dead mask. `(0,0)` (all writes) and `(0,1)` (hello only) stay.
-            || (packets_from == 0 && packets_to > 1)
+            // An inverted window (from > to, from nonzero) can never shape a write: refuse instead of arming a dead mask. `from == 0` shapes every write and `(0, 1)` is the hello-only shape, both kept.
             || packets_from > packets_to
             // Delay draws are sleeps: cap them so a fabricated range cannot park a dial thread effectively forever (legit fragment delays are millisecond-scale).
             || delays.iter().any(|delay| delay.high > 60_000)

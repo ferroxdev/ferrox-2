@@ -3786,7 +3786,7 @@ mod tests {
         let mut plain = vec![20u8, 0x00, 0x10, 0x00];
         plain.extend_from_slice(&[0xabu8; 8]);
         let mut record_bytes = Vec::new();
-        record::seal13(&mut sealer, 23, &plain, &mut record_bytes).expect("seals the record");
+        record::seal13(&mut sealer, 22, &plain, &mut record_bytes).expect("seals the record");
 
         let mut session = Session13 {
             io: Null,

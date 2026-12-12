@@ -3258,10 +3258,21 @@ mod tests {
             closed: false,
             deadline: Deadline::default(),
         };
-        let block = h2::block_encode(&[(":method", "CONNECT")]);
+        let path = session.spec.path.clone();
+        let block = h2::block_encode(&[
+            (":method", "CONNECT"),
+            (":protocol", "connect-ip"),
+            (":scheme", "https"),
+            (":path", &path),
+            (":authority", "edge"),
+            ("capsule-protocol", "?1"),
+            ("authorization", "Basic YTpi"),
+        ]);
         session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 2, &block);
         assert!(session.end, "an even stream id is a connection error");
         assert!(session.request.is_none(), "no request was accepted");
+        let written = out.lock().expect("the recorded frames");
+        assert_eq!(written[3], h2::T_GOAWAY, "the refusal is a GOAWAY");
     }
 
     struct Recorder {
