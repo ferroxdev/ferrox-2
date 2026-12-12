@@ -3294,8 +3294,7 @@ fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bo
             conn.retire(sid);
         }
     } else {
-        // A response head on a stream this client never opened (or already retired) is a stream
-        // error, not silence: the peer is told, and no state is resurrected for it.
+        // A response head on a stream this client never opened (or already retired) is a stream error, not silence: the peer is told, and no state is resurrected for it.
         conn.reset_stream_code(sid, E_PROTOCOL);
     }
     true

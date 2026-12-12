@@ -1029,16 +1029,14 @@ impl Manager {
                 return None;
             }
         }
-        // Dial outside the carriers lock: a handshake taken under it stalls every other pick
-        // (and every reserve behind it) on this manager for the dial's whole duration.
+        // Dial outside the carriers lock: a handshake taken under it stalls every other pick (and every reserve behind it) on this manager for the dial's whole duration.
         let uplink = (self.open)()?;
         let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
         let mut carriers = self.carriers.lock().ok()?;
         carriers.retain(|held| !held.dead());
         for held in carriers.iter() {
             if held.accepts() {
-                // Another thread's carrier took the slot while we dialled; retire ours rather
-                // than leaking its demux thread on a read nobody will close.
+                // Another thread's carrier took the slot while we dialled; retire ours rather than leaking its demux thread on a read nobody will close.
                 carrier.retire();
                 return Some(Arc::clone(held));
             }

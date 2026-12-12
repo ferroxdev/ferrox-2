@@ -344,10 +344,11 @@ fn connection(
     let deadline = Deadline::default();
     deadline.arm(Instant::now() + HANDSHAKE);
     // The mask's fragment stages wait against this handshake clock on the server side too.
+    let mask_deadline: Arc<dyn ferrox_core::finalmask::Deadline> = Arc::new(deadline.clone());
     let mask = spec
         .tcp_mask
         .as_ref()
-        .map(|chain| chain.with_deadline(Arc::new(deadline.clone())));
+        .map(|chain| chain.clone().with_deadline(&mask_deadline));
     let io = Connection::from(stream)
         .with_mask_role(mask.as_ref(), ferrox_core::finalmask::MaskRole::Server);
     let io = DeadlineStream::new(io, deadline.clone());
@@ -946,7 +947,8 @@ impl Client {
         let deadline = Deadline::default();
         deadline.arm(Instant::now() + HANDSHAKE);
         // The mask's own fragment stages wait against the handshake clock too, not only the TLS cut in front of them.
-        let mask = mask.map(|chain| chain.with_deadline(Arc::new(deadline.clone())));
+        let mask_deadline: Arc<dyn ferrox_core::finalmask::Deadline> = Arc::new(deadline.clone());
+        let mask = mask.map(|chain| chain.clone().with_deadline(&mask_deadline));
         let cut = tls_config.fragment.as_ref().map(|fragment| {
             let fragment = fragment.clone().with_deadline(Arc::new(deadline.clone()));
             mask.as_ref().map_or_else(

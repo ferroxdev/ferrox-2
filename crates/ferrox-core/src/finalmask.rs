@@ -1580,11 +1580,11 @@ impl Chain {
     /// The same chain with every fragment stage's waits bounded by `deadline`: the stages a
     /// handshake carries inherit its clock instead of sleeping their delays out past it.
     #[must_use]
-    pub fn with_deadline(self, deadline: Arc<dyn Deadline>) -> Self {
+    pub fn with_deadline(self, deadline: &Arc<dyn Deadline>) -> Self {
         let mut chain = self;
         for stage in &mut chain.stages {
             if let Stage::Fragment(fragment) = stage {
-                *fragment = fragment.clone().with_deadline(Arc::clone(&deadline));
+                *fragment = fragment.clone().with_deadline(Arc::clone(deadline));
             }
         }
         chain
@@ -2593,7 +2593,7 @@ mod tests {
             )
             .expect("valid"),
         );
-        let mut opened = chain.with_deadline(clock.clone()).open(MaskRole::Client);
+        let mut opened = chain.with_deadline(&clock).open(MaskRole::Client);
         let whole = hello(48);
         let mut wire = Wire::default();
         assert_eq!(
