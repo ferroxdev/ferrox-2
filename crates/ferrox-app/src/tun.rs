@@ -555,6 +555,13 @@ fn syn_options(options: &[u8]) -> (Option<u8>, Option<u32>) {
     (shift, mss)
 }
 
+/// A server initial sequence no peer can predict. Without OS entropy there is no safe sequence: a clock-derived one is predictable from the client's own.
+fn initial_sequence(_client: u32) -> Option<u32> {
+    let mut raw = [0u8; 4];
+    getrandom::fill(&mut raw).ok()?;
+    Some(u32::from_ne_bytes(raw))
+}
+
 /// The windows we advertise are scaled by this shift: five turns the sixteen-bit field into two mebibytes, past the band-delay product of the fastest link the bench drives and no further than the upstream socket holds.
 const OUR_WINDOW_SHIFT: u8 = 5;
 
@@ -9274,6 +9281,7 @@ mod tests {
             let payload = [0xA5u8; 32];
             let mut script = Vec::new();
             for id in 0..16u32 {
+                let id = u16::try_from(id).expect("id");
                 script.push(ipv4_fragment(
                     id,
                     [10, 0, 0, 2],

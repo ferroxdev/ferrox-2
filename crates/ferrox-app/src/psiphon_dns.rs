@@ -3344,8 +3344,10 @@ mod math_order12_decode_cost {
     fn the_name_decodes_the_same_bytes_in_fewer_allocation_steps() {
         let msg = wire_name(16);
         assert_eq!(decode_fast(&msg, 4), decode_old(&msg, 4));
-        let (fast, fast_counts) = ferrox_core::alloc_count::measure(|| decode_name(&msg, 0));
-        let (old, old_counts) = ferrox_core::alloc_count::measure(|| old_decode_name(&msg, 0));
+        let (fast, fast_counts) =
+            ferrox_core::alloc_count::measure(|| decode_name(&msg, 0).unwrap());
+        let (old, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_decode_name(&msg, 0).unwrap());
         assert_eq!(fast, old);
         assert_eq!(fast_counts.allocs, 1, "one exact buffer: {fast_counts:?}");
         assert!(old_counts.allocs > 1, "the old path regrew: {old_counts:?}");
