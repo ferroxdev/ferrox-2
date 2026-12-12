@@ -771,7 +771,14 @@ impl Resolver {
         }
         match found {
             Some((ips, ttl)) if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) => {
-                Some((Self::globals_first(ips), ttl))
+                if ips
+                    .first()
+                    .is_some_and(|ip| crate::proxy::is_global_ip(*ip))
+                {
+                    Some((ips, ttl))
+                } else {
+                    Some((Self::globals_first(ips), ttl))
+                }
             }
             other => match candidate() {
                 Some((ips, ttl)) => Some((Self::globals_first(ips), ttl)),
