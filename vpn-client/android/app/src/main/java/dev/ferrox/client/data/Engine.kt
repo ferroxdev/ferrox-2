@@ -337,7 +337,6 @@ class Engine(
                         onLog(line)
                     }
                 }
-                }
             }.onFailure {
                 // A dead pump must fail the start fast instead of silently riding out the ready timeout.
                 failed.set(true)
@@ -582,7 +581,6 @@ class Engine(
                         noteTunLine(line, ready, failed)
                         onLog(line)
                     }
-                }
                 }
             }
         }
