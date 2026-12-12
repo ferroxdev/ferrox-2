@@ -1017,6 +1017,11 @@ impl Manager {
     }
 
     fn pick(&self) -> Option<Arc<Carrier>> {
+        enum Slot {
+            Held(Arc<Carrier>),
+            Full,
+            Fresh,
+        }
         {
             let mut carriers = self.carriers.lock().ok()?;
             carriers.retain(|carrier| !carrier.dead());
@@ -1032,11 +1037,6 @@ impl Manager {
         // Dial outside the carriers lock: a handshake taken under it stalls every other pick (and every reserve behind it) on this manager for the dial's whole duration.
         let uplink = (self.open)()?;
         let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
-        enum Slot {
-            Held(Arc<Carrier>),
-            Full,
-            Fresh,
-        }
         let slot = {
             let mut carriers = self.carriers.lock().ok()?;
             carriers.retain(|held| !held.dead());
