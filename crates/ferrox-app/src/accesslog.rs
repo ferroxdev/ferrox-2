@@ -782,11 +782,10 @@ pub(crate) fn record(
         clear_dead_sink(&done);
         return;
     }
-    // Bounded wait, then drop: a wedged sink (full pipe, hung filesystem) must degrade to log loss, never park every flow thread behind the 8-deep channel forever.
-    match tx.send_timeout(SinkMsg::Line(line), std::time::Duration::from_millis(100)) {
+    // Bounded wait, then drop: a wedged sink (full pipe, hung filesystem) must degrade to log loss, never park every flow thread behind the 8-deep channel forever. `send_timeout` is unstable in std, so poll `try_send` on a short deadline.
+    match send_line_bounded(&tx, SinkMsg::Line(line)) {
         Ok(()) => return,
-        Err(mpsc::SendTimeoutError::Timeout(_)) => return,
-        Err(mpsc::SendTimeoutError::Disconnected(message)) => {
+        Err(message) => {
             // The cloned worker died between the slot clone and the send — possibly because `install` swapped in a fresh sink meanwhile. Re-resolve the slot once and retry there instead of dropping the line into the old worker's grave.
             let SinkMsg::Line(line) = message else {
                 clear_dead_sink(&done);
@@ -802,10 +801,7 @@ pub(crate) fn record(
             };
             match retry {
                 Some((tx2, done2)) => {
-                    if tx2
-                        .send_timeout(SinkMsg::Line(line), std::time::Duration::from_millis(100))
-                        .is_err()
-                    {
+                    if send_line_bounded(&tx2, SinkMsg::Line(line)).is_err() {
                         clear_dead_sink(&done2);
                     }
                 }
@@ -814,6 +810,27 @@ pub(crate) fn record(
         }
     }
 }
+}
+
+/// Send one line waiting at most ~100 ms for channel room: `Ok` covers both sent and timed-out-dropped (the caller cannot distinguish and must not care), `Err` carries the message back only when the channel disconnected.
+fn send_line_bounded(
+    tx: &mpsc::SyncSender<SinkMsg>,
+    mut message: SinkMsg,
+) -> Result<(), SinkMsg> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Full(returned)) => {
+                message = returned;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(mpsc::TrySendError::Disconnected(returned)) => return Err(returned),
+        }
+    }
 
 /// Drop the slot's worker when it is the dead one `done` names; a newer sink installed meanwhile is left alone.
 fn clear_dead_sink(done: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -2978,7 +2995,8 @@ mod math_order6_cost {
 
 #[cfg(test)]
 mod math_order8_cost {
-    use std::io::{self, Write};
+    use super::SinkWriter;
+    use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

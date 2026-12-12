@@ -2447,11 +2447,11 @@ mod tests {
         struct RecordingTransport {
             inner: MockBroker,
             current: Option<Instant>,
-            seen: Arc<std::sync::Mutex<Vec<Option<Instant>>>>,
+            recorded: Arc<std::sync::Mutex<Vec<Option<Instant>>>>,
         }
         impl Transport for RecordingTransport {
             fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-                self.seen.lock().unwrap().push(self.current);
+                self.recorded.lock().unwrap().push(self.current);
                 self.inner.round_trip(body)
             }
 
@@ -2466,23 +2466,24 @@ mod tests {
         let root = [7u8; 32];
         let seed = [11u8; 32];
         let (broker, secret) = seeded_broker(root, seed);
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
         let transport = RecordingTransport {
             inner: MockBroker::signed(root, secret, seed),
             current: None,
-            seen: Arc::clone(&seen),
+            recorded: Arc::clone(&recorded),
         };
         let mut client = Client::new(broker, Box::new(transport), [5u8; 32]).unwrap();
         offer(&mut client).expect("offer establishes the session");
-        seen.lock().unwrap().clear();
+        recorded.lock().unwrap().clear();
         let deadline = Instant::now() + Duration::from_millis(50);
         // The reply kind mismatches the relay expectation; the exchange itself is what is observed.
         let _ = client.relay_packet_until(&[4u8; 32], b"packet", deadline);
-        let recorded = seen.lock().unwrap();
+        let recorded = recorded.lock().unwrap();
         assert!(
             recorded
                 .iter()
-                .any(|seen| seen.is_some_and(|bound| bound <= deadline + Duration::from_secs(2))),
+                .any(|recorded| recorded
+                    .is_some_and(|bound| bound <= deadline + Duration::from_secs(2))),
             "some exchange ran under the relay deadline: {recorded:?}"
         );
     }
