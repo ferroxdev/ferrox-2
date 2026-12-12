@@ -485,13 +485,13 @@ private fun credentialLabel(protocol: Protocol): String = when (protocol) {
     else -> "Credential"
 }
 
-@Composable
 /// Masks a credential with one bullet per character; the deprecated `PasswordVisualTransformation` points to `BasicSecureTextField`, which this form does not use.
 private val PasswordMask = object : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText =
         TransformedText(AnnotatedString("\u2022".repeat(text.text.length)), OffsetMapping.Identity)
 }
 
+@Composable
 private fun ProfileEditorDialog(
     profile: Profile?,
     language: Language,

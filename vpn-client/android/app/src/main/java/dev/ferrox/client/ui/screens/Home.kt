@@ -176,6 +176,7 @@ fun HomeScreen(
         is ConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val heroColor = if (connected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    val ringColor = MaterialTheme.colorScheme.tertiary
     val serverName = if (usingLane) lane.kind.label else selected?.name ?: t("no_profiles")
     val subtitle = when {
         usingLane -> listOf(lane.region, lane.city).filter { it.isNotBlank() }
@@ -247,7 +248,7 @@ fun HomeScreen(
                             )
                             Canvas(Modifier.size(124.dp)) {
                                 drawArc(
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    color = ringColor,
                                     startAngle = angle.value,
                                     sweepAngle = 96f,
                                     useCenter = false,
