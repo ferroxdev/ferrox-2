@@ -48,14 +48,14 @@ const LANES_PER_KEY: usize = 8;
 const MAX_TUIC_SERVER_WORKERS: usize = 32;
 
 /// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
-/// connection's single pump, so a burst spreads across lanes; the server binds one reactor
-/// socket per core and a connection pins to one, so the client opens one lane per core to
-/// feed them all rather than multiplexing the burst onto half its sockets.
+/// connection's single pump, so a burst spreads across lanes; a flow's own carrier reaches far
+/// less than the server serves, so the client opens up to two lanes per core, capped per key,
+/// rather than multiplexing the burst onto half its sockets.
 fn lanes_for_burst() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cores = *CORES
         .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
-    cores.clamp(1, LANES_PER_KEY)
+    cores.saturating_mul(2).clamp(1, LANES_PER_KEY)
 }
 const MAX_RESOLVING_PER_SESSION: usize = 32;
 const MAX_RESOLVE_PAYLOADS: usize = 4;
