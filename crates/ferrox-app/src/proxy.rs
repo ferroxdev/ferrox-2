@@ -45218,7 +45218,11 @@ pub(crate) fn probe_head(why: &str, head: &[u8]) {
             }
         }
     }
-    eprintln!("head-dump t={t} why={why} len={} head={out}", head.len());
+    eprintln!(
+        "head-dump id={} t={t} why={why} len={} head={out}",
+        crate::xhttp::current_conn_id(),
+        head.len()
+    );
 }
 
 fn kept_head_into(

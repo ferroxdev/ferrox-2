@@ -3158,6 +3158,26 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+static NEXT_CONN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CONN_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn current_conn_id() -> u64 {
+    CONN_ID.with(|c| c.get())
+}
+
+fn set_conn_id(id: u64) {
+    CONN_ID.with(|c| c.set(id));
+}
+
+fn conn_trace(id: u64, ev: &str) {
+    if std::env::var_os("FERROX_HEAD_DUMP").is_some() {
+        eprintln!("conn id={id} t={} ev={ev}", now_ms());
+    }
+}
+
 // The same accept over halves that cannot peek: pipelined bytes arrive as a prefix. One connection serves requests until a session takes it or a request ends it, so a packet-up uplink does not pay a new connection per POST.
 pub(crate) fn accept_split_with_settings<
     R: Read + Send + 'static + crate::proxy::RelayPoll,
@@ -3169,27 +3189,36 @@ pub(crate) fn accept_split_with_settings<
     fd: Option<crate::proxy::WaitFd>,
 ) -> Option<(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter)> {
     let mut read = ChainReader::new(Vec::new(), read);
-    if std::env::var_os("FERROX_HEAD_DUMP").is_some() {
-        eprintln!("conn-start t={}", now_ms());
-    }
+    let cid = NEXT_CONN.fetch_add(1, Ordering::Relaxed) + 1;
+    set_conn_id(cid);
+    conn_trace(cid, "accept");
     // The head's own clock, because nothing arms the socket before the first read: a partial head that stops must end at its budget.
     crate::proxy::RelayPoll::arm_head_poll(&mut read);
     let (mut head, at) =
         crate::proxy::read_exact_head(&mut read, HEAD_LIMIT, crate::budgets::head_arrival())?;
+    if std::env::var_os("FERROX_HEAD_DUMP").is_some() {
+        conn_trace(cid, &format!("head n={} at={}", head.len(), at));
+    }
     // The accept hands `accept_core` a head it parses and a tail it keeps, so this is the one reader whose tail still needs its own owner.
     let prefix = head.split_off(at);
     // The session lands in a boxed window whose own arm is a no-op, so the socket gets its poll quantum here, once the head is in.
     crate::proxy::RelayPoll::arm_relay_poll(&mut read);
     match accept_core(&head, prefix, Upload::Read(read), write, settings, None, fd) {
-        Served::Session(reader, writer) => Some((reader, writer)),
+        Served::Session(reader, writer) => {
+            conn_trace(cid, "->session");
+            Some((reader, writer))
+        }
         Served::Refused | Served::Closed | Served::Deferred => {
+            conn_trace(cid, "->refused");
             crate::proxy::probe_head("refused", &head);
             None
         }
         Served::Again(next, next_write, carry) => {
+            conn_trace(cid, "->again");
             // The request is served, so the rest of this connection is a keep-alive tail: a pooled connection left idle waits up to the head budget, and that wait belongs to a goroutine, not a setup lane.
             let settings = settings.clone();
             crate::proxy::spawn_carried(move || {
+                set_conn_id(cid);
                 keep_alive_tail(next, next_write, &settings, carry);
             });
             None
@@ -3565,7 +3594,7 @@ pub(crate) fn accept_core<
                 };
                 CT_GET_BIND.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os("FERROX_HEAD_DUMP").is_some() {
-                    eprintln!("bind t={} kind=get sid={sid}", now_ms());
+                    eprintln!("bind id={} t={} kind=get sid={sid}", current_conn_id(), now_ms());
                 }
                 sse_ok(&mut write, settings, &padded);
                 let writer = writer_for(write, h2);
@@ -3660,7 +3689,7 @@ pub(crate) fn accept_core<
             };
             CT_POST_BIND.fetch_add(1, Ordering::Relaxed);
             if std::env::var_os("FERROX_HEAD_DUMP").is_some() {
-                eprintln!("bind t={} kind=post sid={sid} seq={seq_num}", now_ms());
+                eprintln!("bind id={} t={} kind=post sid={sid} seq={seq_num}", current_conn_id(), now_ms());
             }
             // The body arrives whatever the placement carries the packet in: an unread one would leave the next request's head sitting in its bytes.
             let mut body = Vec::new();
