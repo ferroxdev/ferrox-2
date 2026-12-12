@@ -9232,6 +9232,24 @@ mod tests {
             total
         }
 
+        #[inline(never)]
+        fn overlap_old_probe(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            rounds: usize,
+        ) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                for offset in 0..parts.len() {
+                    total = total.wrapping_add(u64::from(overlap_old(
+                        std::hint::black_box(parts),
+                        offset,
+                        1,
+                    )));
+                }
+            }
+            total
+        }
+
         #[test]
         fn the_same_fragments_are_kept_and_assembled_once() {
             let payload = [0xA5u8; 32];
