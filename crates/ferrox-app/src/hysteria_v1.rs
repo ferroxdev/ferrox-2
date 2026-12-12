@@ -437,7 +437,18 @@ struct Lane {
 
 /// The client's UDP uplink over Hysteria v1: one connection and one datagram session per association, with a companion reader driving replies back into the socks frame.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::IpAddr>) {
+pub(crate) fn serve_udp(
+    relay: &UdpSocket,
+    dial: &Dial,
+    peer: Option<std::net::IpAddr>,
+    cancel: Option<&AtomicBool>,
+) {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return;
+    }
+    if cancel.is_some() {
+        let _ = relay.set_read_timeout(Some(UDP_POLL));
+    }
     let Some(session) = connect(dial) else {
         return;
     };
@@ -468,6 +479,9 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let mut last_uplink = Instant::now();
     let idle_budget = crate::budgets::udp_idle();
     loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            break;
+        }
         let (n, src) = match relay.recv_from(&mut buf) {
             Ok(found) => found,
             Err(ref error)

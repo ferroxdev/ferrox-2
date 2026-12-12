@@ -36881,7 +36881,7 @@ fn serve_udp_lane_with(
         Outbound::Vless(vless) if matches!(vless.carrier, Carrier::Hysteria(_)) => {
             // The datagram lane carries UDP flows the same way it carries TCP ones: one association per destination, ids never reused on the connection.
             if let Some(dial) = hysteria_dial_session(vless) {
-                crate::hysteria::serve_udp(relay, &dial, peer);
+                crate::hysteria::serve_udp(relay, &dial, peer, stop);
             }
         }
         Outbound::Trojan(trojan) if trojan.mux.udp_manager().is_some() => {
@@ -36889,7 +36889,7 @@ fn serve_udp_lane_with(
         }
         Outbound::Trojan(trojan) if matches!(trojan.carrier, Carrier::Hysteria(_)) => {
             if let Some(dial) = trojan_hysteria_dial(trojan) {
-                crate::hysteria::serve_udp(relay, &dial, peer);
+                crate::hysteria::serve_udp(relay, &dial, peer, stop);
             }
         }
         Outbound::Trojan(trojan) if trojan_udp_carried(&trojan.carrier) => {
@@ -36905,9 +36905,9 @@ fn serve_udp_lane_with(
         Outbound::Hysteria(hy) => {
             let dial = hy.dial();
             if dial.config.version == 1 {
-                crate::hysteria_v1::serve_udp(relay, &dial, relay_peer.or(peer));
+                crate::hysteria_v1::serve_udp(relay, &dial, relay_peer.or(peer), stop);
             } else {
-                crate::hysteria::serve_udp(relay, &dial, peer);
+                crate::hysteria::serve_udp(relay, &dial, peer, stop);
             }
         }
         Outbound::Tuic(tuic) => tuic.serve_udp(relay, associate, peer),
@@ -80547,7 +80547,7 @@ mod tests {
             ech: None,
             verify_names: std::sync::Arc::default(),
         };
-        thread::spawn(move || crate::hysteria::serve_udp(&relay, &dial, None));
+        thread::spawn(move || crate::hysteria::serve_udp(&relay, &dial, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -80559,6 +80559,43 @@ mod tests {
         // The lane's handshake is not paid before the relay reads, so an early datagram is simply resent until the association is up.
         let source = udp_roundtrip(&client, relay_addr, &datagram, b"lane-ping");
         assert_eq!(source, target);
+    }
+
+    /// A split lane whose mux flow ended sets the cancel flag: the datagram lane must leave promptly instead of parking in `recv_from` until the idle budget, even with no traffic and no socket timeout of its own.
+    #[test]
+    fn a_cancelled_hysteria_udp_lane_exits_without_traffic() {
+        let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
+        let (port, roots) = hysteria_loop_with("lane-auth", id, "");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let dial = crate::hysteria::Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                version: 2,
+                auth: "lane-auth".to_owned(),
+                cc: ferrox_core::hysteria::Congestion::Bbr,
+                obfs_password: String::new(),
+                hop: None,
+                gecko: None,
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(roots.into()),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            crate::hysteria::serve_udp(&relay, &dial, None, Some(&flag));
+            let _ = done_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(500));
+        cancel.store(true, Ordering::Relaxed);
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the cancelled lane exits promptly, without waiting out the idle budget");
     }
 
     #[test]
@@ -86438,7 +86475,7 @@ mod tests {
             ech: None,
             verify_names: std::sync::Arc::default(),
         };
-        thread::spawn(move || crate::hysteria_v1::serve_udp(&relay, &dial, None));
+        thread::spawn(move || crate::hysteria_v1::serve_udp(&relay, &dial, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
         packet.extend_from_slice(&echo_port.to_be_bytes());
