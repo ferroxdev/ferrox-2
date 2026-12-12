@@ -1781,7 +1781,7 @@ impl Resolver {
             .any(|server| !matches!(server.transport, Transport::Local | Transport::Fake))
     }
 
-    /// Whether a DoQ server's tag routing would carry this query through a non-freedom outbound: DoQ dials the endpoint directly (no routed-lane seam exists for it), so a routed tag must fail closed instead of silently bypassing the tunnel the operator configured.
+    /// Whether a `DoQ` server's tag routing would carry this query through a non-freedom outbound: `DoQ` dials the endpoint directly (no routed-lane seam exists for it), so a routed tag must fail closed instead of silently bypassing the tunnel the operator configured.
     fn doq_must_fail_closed(endpoint: &Endpoint, server: &Server, force_local: bool) -> bool {
         // `local_dial` is forced true for every DoQ server at parse (the reference dials DoQ directly), so it cannot distinguish an operator's explicit direct choice from the default: only an explicit tag routing away from plain freedom fails closed.
         if force_local || server.tag.is_none() {
