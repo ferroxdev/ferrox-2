@@ -3302,7 +3302,7 @@ mod tests {
             // Decode the first HEADERS frame's fields with a fresh decoder to read its :status.
             let mut decoder = h2::Decoder::default();
             let mut status = 0u16;
-            let mut at = 9usize;
+            let mut at = 0usize;
             while at + 9 <= written.len() {
                 let len = usize::from(written[at]) << 16
                     | usize::from(written[at + 1]) << 8
@@ -3553,7 +3553,7 @@ mod tests {
     #[test]
     fn a_near_cap_block_is_rejected_without_growing() {
         let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
-        let half = FRAME_CAP / 2 + 1;
+        let half = h2::HEAD_CAP / 2 + 1;
         session.continuation = Some((1, vec![0u8; half], 0, false));
         let body = vec![0u8; half];
         let mut wire = Wire {
