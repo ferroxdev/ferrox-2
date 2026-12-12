@@ -941,11 +941,10 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut found = false;
             while std::time::Instant::now() < deadline && !found {
-                match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(crate::bus::Event::Log(entry)) => {
-                        found = entry.message == "ready";
-                    }
-                    Ok(_) | Err(_) => {}
+                if let Ok(crate::bus::Event::Log(entry)) =
+                    rx.recv_timeout(Duration::from_millis(200))
+                {
+                    found = entry.message == "ready";
                 }
             }
             found
