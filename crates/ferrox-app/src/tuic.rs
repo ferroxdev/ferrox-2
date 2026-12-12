@@ -1729,7 +1729,10 @@ pub(crate) fn serve_inbound(
         eprintln!("tuic inbound in {path} cannot bind {address}: serves nothing");
         return false;
     };
-    let Ok(local) = socks[0].local_addr() else {
+    let Some(first) = socks.first() else {
+        return false;
+    };
+    let Ok(local) = first.local_addr() else {
         return false;
     };
     let setting = |name: &str| {
@@ -1774,17 +1777,18 @@ pub(crate) fn serve_inbound(
         }
         Some(template)
     };
-    if build().is_none() {
-        eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
-        return false;
-    }
     let signal = stop.as_ref().map(|stop| stop.shared());
     let meter = proxy::inbound_meter(inbound);
-    let mut handles = Vec::with_capacity(socks.len());
-    for sock in socks {
+    let mut templates = Vec::with_capacity(socks.len());
+    for _ in &socks {
         let Some(template) = build() else {
+            eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
             return false;
         };
+        templates.push(template);
+    }
+    let mut handles = Vec::with_capacity(socks.len());
+    for (sock, template) in socks.into_iter().zip(templates) {
         let users = users.clone();
         let signal = signal.clone();
         let meter = meter.clone();

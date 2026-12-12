@@ -6914,6 +6914,49 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_group_falls_back_to_one_socket_for_an_ephemeral_port() {
+        let socks = bind_datagram_workers("127.0.0.1:0", 4).expect("binds a worker group");
+        assert_eq!(
+            socks.len(),
+            1,
+            "an ephemeral port cannot be shared by count"
+        );
+        assert_ne!(
+            socks[0].local_addr().expect("the bound port").port(),
+            0,
+            "the kernel assigned a real port"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_sockets_counts_only_a_fixed_port() {
+        assert_eq!(worker_sockets("127.0.0.1:443", 4), 4);
+        assert_eq!(worker_sockets("[::1]:443", 2), 2);
+        assert_eq!(worker_sockets("localhost:443", 3), 3);
+        assert_eq!(worker_sockets("127.0.0.1:0", 4), 1);
+        assert_eq!(worker_sockets("127.0.0.1:443", 1), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_group_shares_one_fixed_port() {
+        let probe = crate::sockopt::bind_datagram_sharing(None, "127.0.0.1:0")
+            .expect("binds a reusable probe");
+        let port = probe.local_addr().expect("the probe's port").port();
+        let socks = bind_datagram_workers(&format!("127.0.0.1:{port}"), 4)
+            .expect("binds the shared worker group");
+        assert_eq!(socks.len(), 4, "every worker binds the shared port");
+        for sock in &socks {
+            assert_eq!(
+                sock.local_addr().expect("a worker's address").port(),
+                port,
+                "a worker shares the one port"
+            );
+        }
+    }
+
+    #[test]
     fn a_plain_v6only_lane_sets_the_option_before_the_bind() {
         let sock = bind_datagram_plain_v6_only("[::]:0").expect("binds a v6-only plain lane");
         assert!(
