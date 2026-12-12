@@ -15475,16 +15475,18 @@ fn serve_vless_xhttp(
     };
     if !h2 {
         chained.arm_relay_poll();
-        // An H1 stream-up GET waits for its POST, the POST for the session's end: neither keeps a setup lane.
-        if settings.mode == crate::xhttp::XhttpMode::StreamUp {
-            let settings = settings.clone();
-            let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
-            spawn_carried(move || {
-                serve_session_xhttp(chained, stream, &settings, &users, freedom, None, fd);
-            });
-            return;
-        }
-        return serve_session_xhttp(chained, stream, settings, users, freedom, None, None);
+        // A GET waiting for a POST on another socket must not hold a setup lane; only stream-up does.
+        let keep = if settings.mode == crate::xhttp::XhttpMode::StreamUp {
+            fd
+        } else {
+            None
+        };
+        let settings = settings.clone();
+        let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
+        spawn_carried(move || {
+            serve_session_xhttp(chained, stream, &settings, &users, freedom, None, keep);
+        });
+        return;
     }
     chained.arm_relay_poll();
     #[cfg(test)]
@@ -61621,6 +61623,33 @@ mod tests {
             mode_source: crate::xhttp::ModeSource::Auto,
             ..*xhttp_settings("/share")
         }));
+    }
+
+    /// A packet-up GET waits for the POST that carries its header, read on another socket; that POST
+    /// needs a setup lane itself. Serving the GET inline pins a lane across the wait, so a burst of
+    /// downlinks starves the pool their own uploads queue on. The GET must hand its session off.
+    #[cfg(unix)]
+    #[test]
+    fn a_packet_up_get_hands_its_session_off_the_serving_thread() {
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = front.local_addr().expect("addr");
+        let users = one_vless_user(&[0xaau8; 16]);
+        let settings = xhttp_settings_mode("/share", crate::xhttp::XhttpMode::PacketUp);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = front.accept().expect("accepts");
+            serve_vless_xhttp(stream, &settings, &users, None, true, None);
+            done_tx.send(()).expect("done");
+        });
+        let mut peer = Connection::connect(addr).expect("connects");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        xhttp_get(&mut peer, "/share/00000000-0000-0000-0000-000000000000");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a packet-up GET must not hold its serving thread for the post");
+        drop(peer);
+        serving.join().expect("joins");
     }
 
     /// Raw HTTP/1.1 clients for the three xhttp modes, padded, with session and seq in the path.
