@@ -8260,6 +8260,8 @@ mod tests {
     /// lock is held across the call, so a path that still read the table would block or miss.
     #[test]
     fn a_cached_offer_never_reads_the_stream_table() {
+        const PING: &[u8] = b"ping";
+        const GROUP: &[&[u8]] = &[PING];
         let (conn, written, _slices) = bare_conn();
         let state = Arc::new(H2Stream {
             state: Mutex::new(StreamState {
@@ -8293,8 +8295,6 @@ mod tests {
             _owner: None,
             client: false,
         };
-        const PING: &[u8] = b"ping";
-        const GROUP: &[&[u8]] = &[PING];
         let held = conn.streams.lock().unwrap_or_else(PoisonError::into_inner);
         let (sent, got) = std::sync::mpsc::channel();
         let running = std::thread::spawn(move || {
