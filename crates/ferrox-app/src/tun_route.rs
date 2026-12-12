@@ -976,12 +976,14 @@ impl Guard {
             .drain()
             .collect();
         let queue_pending = |routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>| {
-            if let Ok(mut pending) = pending_deletes().lock() {
-                pending.extend(routes);
-            }
-            if let Ok(mut pending) = pending_pinned().lock() {
-                pending.extend(pinned);
-            }
+            pending_deletes()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(routes);
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pinned);
             schedule_retry();
         };
         // A dial holding `route_read` must not lose its routes mid-connect: defer to the retry cleanup when the write side is contended.
@@ -1481,9 +1483,10 @@ fn cleanup_routes(
     for (key, route) in pinned {
         if !others.is_empty() || another_pin_holds(key, &others) {
             // Another guard lives: re-queue instead of discarding — dropping the entry here would strand the stale pin in the kernel until the last guard drains, bypassing capture meanwhile.
-            if let Ok(mut pending) = pending_pinned().lock() {
-                pending.push((key, route));
-            }
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((key, route));
             continue;
         }
         global.remove(&key);
@@ -1598,12 +1601,14 @@ impl Drop for Guard {
                 .spawn(move || deferred_cleanup(routes, pinned))
                 .is_err()
             {
-                if let Ok(mut pending) = pending_deletes().lock() {
-                    pending.extend(routes_queued);
-                }
-                if let Ok(mut pending) = pending_pinned().lock() {
-                    pending.extend(pinned_queued);
-                }
+                pending_deletes()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(routes_queued);
+                pending_pinned()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(pinned_queued);
                 schedule_retry();
             }
             return;
@@ -1614,18 +1619,30 @@ impl Drop for Guard {
             slot.retain(|weak| weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), self));
             slot.iter().filter_map(Weak::upgrade).collect()
         });
-        let Ok(mut manager) = self.manager.lock() else {
-            if let Ok(mut pending) = pending_deletes().lock() {
-                pending.extend(routes);
-            }
+        let queue_rest = |routes: Vec<Route>| {
+            pending_deletes()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(routes);
+            let pinned: Vec<((IpAddr, u8), Route)> = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, route)| (*key, route.clone()))
+                .collect();
+            pending_pinned()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pinned);
             schedule_retry();
+        };
+        let Ok(mut manager) = self.manager.lock() else {
+            queue_rest(routes);
             return;
         };
         let Ok(mut global) = installed_pins().lock() else {
-            if let Ok(mut pending) = pending_deletes().lock() {
-                pending.extend(routes);
-            }
-            schedule_retry();
+            queue_rest(routes);
             return;
         };
         for route in routes.into_iter().rev() {
