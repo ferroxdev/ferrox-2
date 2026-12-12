@@ -4000,7 +4000,8 @@ impl Router<'_> {
         // One pass, one lock per route: the dead are dropped where they are found, the living take their turn of the wheel, and a datagram association idle past the timeout is told to stop so its reader ends within one poll.
         routes.retain(|key, inbound| {
             // Replay resolutions that landed since the last datagram pass, before taking the connection lock: queued datagrams must not wait for the client's next packet to be delivered.
-            poll_pending(inbound, sock, &inbound.conn, retired);
+            let shared = Arc::clone(&inbound.conn);
+            poll_pending(inbound, sock, &shared, retired);
             let Ok(mut conn) = inbound.conn.lock() else {
                 return true;
             };

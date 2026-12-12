@@ -3300,7 +3300,7 @@ mod tests {
             session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 1, &encoded);
             let written = out.lock().expect("the recorded frames");
             // Decode the first HEADERS frame's fields with a fresh decoder to read its :status.
-            let mut decoder = h2::Decoder::new();
+            let mut decoder = h2::Decoder::default();
             let mut status = 0u16;
             let mut at = 9usize;
             while at + 9 <= written.len() {

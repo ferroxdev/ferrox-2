@@ -1597,7 +1597,7 @@ impl MeekHttp {
         let mut last_snapshot: Option<u64> = None;
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
-            let mut cipher_snapshot = Some(sender.snapshot());
+            let mut cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
             last_snapshot = cipher_snapshot;
             // Plan only the encrypted header (and an empty poll's bounded filler): the body rides the caller's own buffer, never a whole-body copy.
             let mut plan: Option<PaddingPlan> = match sender.as_mut() {

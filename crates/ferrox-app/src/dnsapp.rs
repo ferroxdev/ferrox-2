@@ -3431,7 +3431,7 @@ mod resolver_tests {
                 let Some(question) = parse_query(&query[..read]) else {
                     continue;
                 };
-                if let Ok(answer) = ip_answer(&question, 0, 60, &[vec![10, 0, 0, 9]]) {
+                if let Some(answer) = ip_answer(&question, 0, 60, &[vec![10, 0, 0, 9]]) {
                     let _ = socket.send_to(&answer, from);
                 }
             }
