@@ -1733,6 +1733,17 @@ mod tests {
         );
     }
 
+    /// A flat array header claiming a million tiny items decodes to nothing past the node budget instead of materialising a Value per input byte.
+    #[test]
+    fn a_cbor_array_past_the_node_budget_is_refused() {
+        let mut huge = vec![0x9a, 0x00, 0x0f, 0x42, 0x40];
+        huge.resize(5 + 300_000, 0x00);
+        assert_eq!(decode(&huge), None);
+        let mut fits = vec![0x9a, 0x00, 0x0f, 0x42, 0x40];
+        fits.resize(5 + 1_000, 0x00);
+        assert!(decode(&fits).is_some(), "a thousand items still decode");
+    }
+
     #[test]
     fn a_negative_integer_wider_than_i64_is_rejected() {
         let mut too_wide = vec![0x3b];
