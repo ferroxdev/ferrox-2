@@ -11985,27 +11985,6 @@ fn dns_outbound(
     }
 }
 
-pub(crate) fn dns_socket(host: &str, port: u16) -> Option<SocketAddr> {
-    // The SOCKS datagram frame carries an address, so a name resolves before the route sees it — bounded, like the sibling every other caller uses.
-    dns_socket_bounded(host, port, crate::budgets::dial())
-}
-
-pub(crate) fn dns_socket_bounded(
-    host: &str,
-    port: u16,
-    budget: std::time::Duration,
-) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(SocketAddr::new(ip, port));
-    }
-    resolve_bounded(host, port, budget, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })
-    .and_then(|addrs| addrs.first().copied())
-}
-
 fn dns_destination(host: &str, port: u16) -> Destination {
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => Destination::Address(SocketAddr::new(ip, port)),
@@ -12049,6 +12028,7 @@ fn dns_stream_with(
 /// A stream that speaks through one outbound without a front in front of it: the health probe's
 /// own request, or the DNS lane's frames. The client end is returned once the server half has
 /// accepted it, so a dial that never arrives cannot leave a serving thread behind.
+#[cfg(test)]
 fn tunnel_stream(
     out: &Outbound,
     dest: Destination,
@@ -12242,7 +12222,7 @@ fn dns_udp_with(
                 let _sockopts = DialSockoptsGuard::enter(sockopts);
                 let _strategy = TargetStrategyGuard::enter(strategy);
                 let _tag = OutboundTag::enter(tag.as_deref());
-                serve_udp_lane(&lane, &out, None, None, None)
+                serve_udp_lane(&lane, &out, None, None, None);
             }
         })
         .ok()?;

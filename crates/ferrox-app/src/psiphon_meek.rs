@@ -141,6 +141,7 @@ impl PaddingSender {
     }
 
     /// Re-derive the cipher under a renewed cookie, restarting the stream: the next request presents the new cookie, and the server derives its stream from it afresh.
+    #[cfg(test)]
     fn rekey(&mut self, cookie: &str) -> Result<(), String> {
         self.cipher = padding_cipher(&self.key, cookie, &self.direction)?;
         cookie.clone_into(&mut self.cookie);
@@ -2010,8 +2011,10 @@ impl MeekHttp {
 
     /// Whether a status carries the body slice this attempt asked for: a plain 200 only when nothing was already written, a resume only as 206. A mismatched 200/206 carries the wrong slice and must be discarded, never appended.
     fn meek_accepted(status: u16, range_from: Option<u64>) -> bool {
-        (status == 200 && !range_from.is_some_and(|from| from > 0))
-            || (status == 206 && range_from.is_some())
+        match (status, range_from) {
+            (200, None) | (200, Some(0)) | (206, Some(_)) => true,
+            _ => false,
+        }
     }
 
     /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
