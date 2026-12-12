@@ -712,7 +712,9 @@ impl Resolver {
     pub(crate) fn lookup(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, false).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
-        Self::prefer_bootstrap(name, found, || self.bootstrap_substitute(name, from_hosts))
+        Self::prefer_bootstrap(name, found, false, || {
+            self.bootstrap_substitute(name, from_hosts)
+        })
     }
 
     fn family_filtered(ips: Vec<IpAddr>, want4: bool, want6: bool) -> Vec<IpAddr> {
@@ -749,12 +751,16 @@ impl Resolver {
     pub(crate) fn lookup_local(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, true).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
-        Self::prefer_bootstrap(name, found, || self.bootstrap_substitute(name, from_hosts))
+        // A hosts pin stands even when private; only a network answer is dropped with no bootstrap global.
+        Self::prefer_bootstrap(name, found, !from_hosts, || {
+            self.bootstrap_substitute(name, from_hosts)
+        })
     }
 
     fn prefer_bootstrap<F>(
         name: &str,
         found: Option<(Vec<IpAddr>, u32)>,
+        strict: bool,
         candidate: F,
     ) -> Option<(Vec<IpAddr>, u32)>
     where
@@ -765,10 +771,11 @@ impl Resolver {
         }
         match found {
             Some((ips, ttl)) if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) => {
-                Some((ips, ttl))
+                Some((Self::globals_first(ips), ttl))
             }
             other => match candidate() {
                 Some((ips, ttl)) => Some((Self::globals_first(ips), ttl)),
+                None if strict => None,
                 None => other,
             },
         }
@@ -3276,26 +3283,34 @@ mod resolver_tests {
         let hijack: IpAddr = "10.10.34.36".parse().unwrap();
         let global: IpAddr = "192.0.2.34".parse().unwrap();
         let found = Some((vec![hijack], 300));
-        let preferred =
-            Resolver::prefer_bootstrap("edge.example", found.clone(), || Some((vec![global], 60)))
-                .expect("bootstrap answer");
+        let preferred = Resolver::prefer_bootstrap("edge.example", found.clone(), false, || {
+            Some((vec![global], 60))
+        })
+        .expect("bootstrap answer");
         assert_eq!(preferred, (vec![global], 60));
-        let kept = Resolver::prefer_bootstrap("edge.example", found, || None)
+        let kept = Resolver::prefer_bootstrap("edge.example", found, false, || None)
             .expect("hijack answer kept when bootstrap has nothing");
         assert_eq!(kept.0, vec![hijack]);
+        assert!(
+            Resolver::prefer_bootstrap("edge.example", Some((vec![hijack], 300)), true, || None)
+                .is_none(),
+            "a strict local lookup never keeps a hijacked answer"
+        );
         let good = Some((vec![global], 300));
-        let untouched = Resolver::prefer_bootstrap("edge.example", good.clone(), || {
+        let untouched = Resolver::prefer_bootstrap("edge.example", good.clone(), false, || {
             panic!("a global answer must not consult the bootstrap")
         });
         assert_eq!(untouched, good);
-        let reordered =
-            Resolver::prefer_bootstrap("edge.example", None, || Some((vec![hijack, global], 60)))
-                .expect("bootstrap answer");
+        let reordered = Resolver::prefer_bootstrap("edge.example", None, false, || {
+            Some((vec![hijack, global], 60))
+        })
+        .expect("bootstrap answer");
         assert_eq!(reordered.0, vec![global, hijack]);
         let local = Some((vec![hijack], 300));
-        let untouched_local = Resolver::prefer_bootstrap("host.local", local.clone(), || {
-            panic!("a non-public name must not consult the bootstrap")
-        });
+        let untouched_local =
+            Resolver::prefer_bootstrap("host.local", local.clone(), false, || {
+                panic!("a non-public name must not consult the bootstrap")
+            });
         assert_eq!(untouched_local, local);
     }
 
@@ -4702,7 +4717,7 @@ mod a_literal_name_never_asks_the_bootstrap_set {
     #[test]
     fn a_literal_name_never_asks_the_bootstrap_set() {
         let asked = Cell::new(false);
-        let found = Resolver::prefer_bootstrap("192.0.2.9", None, || {
+        let found = Resolver::prefer_bootstrap("192.0.2.9", None, false, || {
             asked.set(true);
             Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
         });
@@ -4713,7 +4728,7 @@ mod a_literal_name_never_asks_the_bootstrap_set {
     #[test]
     fn a_public_name_with_no_answer_still_asks_the_bootstrap_set() {
         let asked = Cell::new(false);
-        let found = Resolver::prefer_bootstrap("antpeak.com", None, || {
+        let found = Resolver::prefer_bootstrap("antpeak.com", None, false, || {
             asked.set(true);
             Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
         });

@@ -1572,9 +1572,6 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
             })
         }
         if (dns.fakeDns) add(buildJsonObject { put("address", "fakedns") })
-        if (udpLane || !encrypted) {
-            for (server in dns.servers) add(buildJsonObject { put("address", server) })
-        }
         for (server in dns.dohServers) {
             val endpoint = if (server.startsWith("https://")) server else "https://$server/dns-query"
             add(buildJsonObject { put("address", endpoint) })
@@ -1586,6 +1583,10 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
                 "tls://$server"
             }
             add(buildJsonObject { put("address", address) })
+        }
+        // A plain server is dialled outside the lane, so the encrypted path must answer first.
+        if (udpLane || !encrypted) {
+            for (server in dns.servers) add(buildJsonObject { put("address", server) })
         }
     }
     return buildJsonObject {

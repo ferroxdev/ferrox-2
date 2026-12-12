@@ -2402,8 +2402,12 @@ impl Inner {
             return Ok(stream);
         }
         let timeout = self.settings.dial_timeout();
-        let addresses = crate::psiphon_dns::resolve_with(&self.settings.dns, host, port)
-            .map_err(|error| format!("psiphon: split tunnel could not resolve {host}: {error}"))?;
+        let addresses = crate::proxy::public_global_only(
+            host,
+            crate::psiphon_dns::resolve_with(&self.settings.dns, host, port).map_err(|error| {
+                format!("psiphon: split tunnel could not resolve {host}: {error}")
+            })?,
+        );
         let mut last = format!("no address for {host}");
         for address in addresses {
             match TcpStream::connect_timeout(&address, timeout) {

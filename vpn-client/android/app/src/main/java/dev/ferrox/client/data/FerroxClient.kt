@@ -330,7 +330,9 @@ class FerroxClient(context: Context) {
             toast(ToastLevel.WARNING, "Sign in to Foxy first")
             return
         }
-        _state.update { it.copy(connection = ConnectionState.Connecting) }
+        _state.update {
+            it.copy(connection = ConnectionState.Connecting, socksPort = 0, httpPort = 0)
+        }
         val target = if (usingLane) "lane `${lane.kind.label}`" else "profile `${profile?.name}`"
         log(LogLevel.INFO, "client", "connecting to $target")
         try {
@@ -350,7 +352,12 @@ class FerroxClient(context: Context) {
                 }
                 _state.update {
                     if (it.connection is ConnectionState.Connecting) {
-                        it.copy(connection = ConnectionState.Disconnected, enginePid = 0)
+                        it.copy(
+                            connection = ConnectionState.Disconnected,
+                            enginePid = 0,
+                            socksPort = 0,
+                            httpPort = 0,
+                        )
                     } else {
                         it
                     }
@@ -1648,8 +1655,9 @@ class FerroxClient(context: Context) {
     }
 
     fun checkExit() {
-        val port = _state.value.socksPort
-        if (port == 0) {
+        val snapshot = _state.value
+        val port = snapshot.socksPort
+        if (!snapshot.connection.isConnected || port == 0) {
             toast(ToastLevel.WARNING, "Connect first, then check the exit")
             return
         }
