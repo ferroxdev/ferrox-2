@@ -9,7 +9,7 @@ use ferrox_core::vless_encryption::{
     Client, ClientConfig, Clock, Server, ServerConfig, generate_pair,
 };
 
-fn round_trip(server: &Arc<Server>, client: &Arc<Client>) {
+fn round_trip(server: &Arc<Server>, client: &Arc<Client>) -> bool {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Arc::clone(server);
     let server_thread = std::thread::spawn(move || {
@@ -21,12 +21,14 @@ fn round_trip(server: &Arc<Server>, client: &Arc<Client>) {
         stream.flush().unwrap();
     });
     let mut stream = client.handshake(a).unwrap();
+    let zero_rtt = stream.is_zero_rtt();
     stream.write_all(b"hello").unwrap();
     stream.flush().unwrap();
     let mut buf = [0u8; 5];
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"world");
     server_thread.join().unwrap();
+    zero_rtt
 }
 
 #[test]
@@ -38,8 +40,14 @@ fn random_zero_rtt_resumes_with_a_masked_reply() {
         Arc::clone(&clock),
     );
     let client = Client::with_clock(ClientConfig::parse(&encryption).unwrap(), clock);
-    round_trip(&server, &client);
-    round_trip(&server, &client);
+    assert!(
+        !round_trip(&server, &client),
+        "the first connection runs a full handshake"
+    );
+    assert!(
+        round_trip(&server, &client),
+        "the second connection resumes the masked 0-RTT ticket"
+    );
 }
 
 #[test]

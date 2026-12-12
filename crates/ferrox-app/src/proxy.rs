@@ -38150,16 +38150,29 @@ unsafe fn read_dns_source<'a>(
 }
 
 /// The machine's own resolver, the way the reference's localdns answers: the addrs of the
-/// resolved name, the empty response when the name carries none, and the hard error otherwise.
-fn dns_lookup(name: &[u8]) -> ferrox_core::dns::Resolve {
+/// resolved name and type, the empty response when the name carries none, and the hard error otherwise.
+fn dns_lookup(name: &[u8], qtype: u16) -> ferrox_core::dns::Resolve {
     let Some(host) = name
         .strip_suffix(b".")
         .and_then(|name| std::str::from_utf8(name).ok())
     else {
         return ferrox_core::dns::Resolve::ErrHard;
     };
+    // The reference picks the family before the lookup, so A and AAAA can answer differently.
+    let (v4, v6) = match qtype {
+        1 => (true, false),
+        28 => (false, true),
+        _ => (true, true),
+    };
     if let Ok(literal) = host.parse::<std::net::IpAddr>() {
         // A literal needs no resolver: the parse is the whole lookup.
+        let wanted = match literal {
+            std::net::IpAddr::V4(_) => v4,
+            std::net::IpAddr::V6(_) => v6,
+        };
+        if !wanted {
+            return ferrox_core::dns::Resolve::AnsweredEmpty;
+        }
         let octets = match literal {
             std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
             std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
@@ -38170,7 +38183,7 @@ fn dns_lookup(name: &[u8]) -> ferrox_core::dns::Resolve {
         };
     }
     if let Some(resolver) = crate::dnsapp::installed() {
-        return match resolver.lookup_result(host) {
+        return match resolver.lookup_family(host, v4, v6) {
             crate::dnsapp::Lookup::Records(ips, ttl) => ferrox_core::dns::Resolve::Records {
                 rdata: ips
                     .iter()
@@ -38206,6 +38219,10 @@ fn dns_lookup(name: &[u8]) -> ferrox_core::dns::Resolve {
     ferrox_core::dns::Resolve::Records {
         rdata: addrs
             .iter()
+            .filter(|addr| match addr.ip() {
+                std::net::IpAddr::V4(_) => v4,
+                std::net::IpAddr::V6(_) => v6,
+            })
             .map(|addr| match addr.ip() {
                 std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
                 std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
@@ -99638,7 +99655,7 @@ mod dns_lane_tests {
     /// A literal name is the lookup's own answer: the address it parsed and the record list around it.
     #[test]
     fn a_literal_lookup_answers_without_a_socket_addr_buffer() {
-        let (resolve, counts) = ferrox_core::alloc_count::measure(|| dns_lookup(b"192.0.2.9."));
+        let (resolve, counts) = ferrox_core::alloc_count::measure(|| dns_lookup(b"192.0.2.9.", 1));
         let ferrox_core::dns::Resolve::Records { rdata, ttl } = resolve else {
             panic!("a literal is a record list");
         };
@@ -99653,13 +99670,43 @@ mod dns_lane_tests {
     fn a_cached_lookup_answers_without_a_copy_of_the_cache() {
         remember_lookup("cached.test", 0, &[SocketAddr::from(([192, 0, 2, 7], 0))]);
         let _ = crate::dnsapp::installed();
-        let (resolve, counts) = ferrox_core::alloc_count::measure(|| dns_lookup(b"cached.test."));
+        let (resolve, counts) =
+            ferrox_core::alloc_count::measure(|| dns_lookup(b"cached.test.", 1));
         let ferrox_core::dns::Resolve::Records { rdata, ttl } = resolve else {
             panic!("a cached name is a record list");
         };
         assert_eq!(rdata, vec![vec![192, 0, 2, 7]]);
         assert_eq!(ttl, 300);
         assert_eq!(counts.allocs, 2, "the record list and its one address");
+    }
+
+    /// The question's type picks its own family out of one cached name.
+    #[test]
+    fn an_a_and_an_aaaa_pick_their_own_family() {
+        remember_lookup(
+            "families.test",
+            0,
+            &[
+                SocketAddr::from(([192, 0, 2, 7], 0)),
+                SocketAddr::from(([0x2001, 0x0db8, 0, 0, 0, 0, 0, 7], 0)),
+            ],
+        );
+        let _ = crate::dnsapp::installed();
+        let ferrox_core::dns::Resolve::Records { rdata, .. } = dns_lookup(b"families.test.", 1)
+        else {
+            panic!("an A question is a record list");
+        };
+        assert_eq!(rdata, vec![vec![192, 0, 2, 7]]);
+        let ferrox_core::dns::Resolve::Records { rdata, .. } = dns_lookup(b"families.test.", 28)
+        else {
+            panic!("an AAAA question is a record list");
+        };
+        assert_eq!(
+            rdata,
+            vec![vec![
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7
+            ]]
+        );
     }
 
     /// The stream lane's framing read: eight framed messages cost one buffer, not one each, and the

@@ -1112,7 +1112,7 @@ carrier-foxy hello-cut-segments-sni 3 ferrox-core-finalmask::tests::an_sni_cut_h
 carrier-foxy hello-cut-bytes-staged 0 ferrox-core-finalmask::tests::a_raw_cut_hands_the_socket_the_callers_octets
 
 # --- the DNS outbound -------------------------------------------------------
-dns-outbound ops-retired-instructions 52835258 scripts/count-ops.sh
+dns-outbound ops-retired-instructions 53457328 scripts/count-ops.sh
 dns-outbound syscalls-per-forwarded-question UNBLESSED scripts/count-ops.sh
 dns-outbound user-space-copies-per-forwarded-question UNBLESSED no copy checker yet
 dns-outbound seconds-per-forwarded-question UNBLESSED CI bench.yml (no cell yet)
