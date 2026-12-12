@@ -359,17 +359,37 @@ impl StreamState {
     }
 
     /// Hands a whole queued frame to the relay: the allocation the session queued leaves as-is, so the payload never crosses a copy into the relay's own buffer. A front the read path already consumed a prefix of stays for that path.
-    fn take_whole(&self) -> Option<Vec<u8>> {
+    fn take_whole(&self) -> Option<AdoptedFrame> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.queue.is_empty() || inner.head != 0 {
             return None;
         }
-        let frame = inner.queue.pop_front()?;
-        inner.queued -= frame.len();
+        let (bytes, recycled) = inner.queue.pop_front()?;
+        inner.queued -= bytes.len();
         drop(inner);
-        self.budget.release(frame.len());
+        self.budget.release(bytes.len());
         self.wake.notify_all();
-        Some(frame)
+        Some(AdoptedFrame { bytes, recycled })
+    }
+}
+
+/// A whole queued frame the relay adopts: the payload keeps the session's buffer, and that buffer returns to the shared pool once the socket has taken the last byte.
+pub(crate) struct AdoptedFrame {
+    bytes: Vec<u8>,
+    recycled: bool,
+}
+
+impl AdoptedFrame {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for AdoptedFrame {
+    fn drop(&mut self) {
+        if self.recycled {
+            give_frame_room(std::mem::take(&mut self.bytes));
+        }
     }
 }
 
@@ -846,7 +866,7 @@ impl AnyTlsStream {
     }
 
     /// One whole queued frame, owned by the caller, so the relay hands it on without copying it.
-    pub(crate) fn take_frame(&self) -> Option<Vec<u8>> {
+    pub(crate) fn take_frame(&self) -> Option<AdoptedFrame> {
         self.state.take_whole()
     }
 }
@@ -2407,16 +2427,20 @@ mod tests {
         frame.extend_from_slice(&[0x5au8; 1024]);
         let base = frame.as_ptr();
         let capacity = frame.capacity();
-        state.push(frame, &alive);
+        state.push(frame, false, &alive);
         let adopted = state.take_whole().expect("a whole frame is adoptable");
         assert_eq!(
-            adopted.as_ptr(),
+            adopted.bytes().as_ptr(),
             base,
             "the adopted frame is the queued allocation"
         );
-        assert_eq!(adopted.capacity(), capacity, "and its capacity, uncopied");
-        assert_eq!(adopted.len(), 1024);
-        assert!(adopted.iter().all(|&byte| byte == 0x5a));
+        assert_eq!(
+            adopted.bytes().capacity(),
+            capacity,
+            "and its capacity, uncopied"
+        );
+        assert_eq!(adopted.bytes().len(), 1024);
+        assert!(adopted.bytes().iter().all(|&byte| byte == 0x5a));
         assert!(
             state.take_whole().is_none(),
             "an emptied queue adopts nothing"
@@ -2428,7 +2452,7 @@ mod tests {
     fn a_partly_read_front_is_not_adopted() {
         let state = StreamState::new(Arc::new(QueueBudget::new(SESSION_QUEUE_LIMIT)));
         let alive = AtomicBool::new(true);
-        state.push(vec![1u8; 8], &alive);
+        state.push(vec![1u8; 8], false, &alive);
         let mut one = [0u8; 1];
         assert_eq!(state.read(&mut one, None, &alive).expect("reads"), 1);
         assert!(

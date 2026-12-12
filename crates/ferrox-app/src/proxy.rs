@@ -17441,7 +17441,7 @@ impl<T: Read> Half<T> {
 
 impl Half<crate::anytls::AnyTlsStream> {
     /// A whole queued frame, adopted so the download lane never copies the payload into its relay buffer.
-    fn take_frame(&self) -> Option<Vec<u8>> {
+    fn take_frame(&self) -> Option<crate::anytls::AdoptedFrame> {
         match self {
             Self::Split { read, .. } => read.lock().ok()?.take_frame(),
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
@@ -17797,7 +17797,7 @@ const DOWNLOAD_FRAMES: usize = 16;
 
 /// A download lane that adopts whole queued frames: the anytls payload reaches the client from the allocation the session queued, gathered into one `writev`, so neither the queue-to-relay copy nor the per-frame syscall of a plain adopt remains.
 struct DownloadLane {
-    frames: Vec<Vec<u8>>,
+    frames: Vec<crate::anytls::AdoptedFrame>,
     total: usize,
     sent: usize,
     buffer: RelayBuf,
@@ -17871,7 +17871,7 @@ fn anytls_download_step(
         }
     }
     if !lane.frames.is_empty() {
-        lane.total = lane.frames.iter().map(Vec::len).sum();
+        lane.total = lane.frames.iter().map(|frame| frame.bytes().len()).sum();
         lane.sent = 0;
         return flush_batch(lane, to, ended).unwrap_or(Next::More);
     }
@@ -17925,7 +17925,7 @@ fn flush_batch(
         let mut parts: [&[u8]; DOWNLOAD_FRAMES] = [NO_PARTS; DOWNLOAD_FRAMES];
         let mut kept = 0usize;
         for frame in &lane.frames {
-            let bytes = frame.as_slice();
+            let bytes = frame.bytes();
             if skip >= bytes.len() {
                 skip -= bytes.len();
                 continue;
@@ -17979,6 +17979,8 @@ fn flush_batch(
                     return Some(Next::Done);
                 }
                 lane.sent = lane.total;
+                lane.at.stopped = None;
+                ended.mark_progress();
             }
         }
     }
