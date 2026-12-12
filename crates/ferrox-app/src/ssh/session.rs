@@ -32,7 +32,7 @@ const OPEN_BUDGET: Duration = Duration::from_secs(10);
 /// The window this side grants the server per channel: two megabytes, adjusted at half.
 const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
 /// The largest payload the server may send in one `CHANNEL_DATA`.
-const LOCAL_MAX_PACKET: u32 = 64 * 1024;
+const LOCAL_MAX_PACKET: u32 = 128 * 1024;
 /// The largest `CHANNEL_DATA` payload this side sends in one packet.
 const MAX_SEND: usize = 32 * 1024;
 /// How many received buffers the reader reuses instead of allocating a fresh one per packet.
@@ -454,16 +454,32 @@ impl Read for SshChannel {
         }
         let armed = self.state.armed.load(Ordering::Relaxed);
         loop {
-            let mut spare = None;
+            let mut recycled = Vec::new();
             let mut inner = self.state.inner.lock().map_err(poison)?;
-            if let Some(front) = inner.data.front_mut() {
-                let take = (front.end - front.start).min(buf.len());
-                buf[..take].copy_from_slice(&front.buffer[front.start..front.start + take]);
-                front.start += take;
-                let drained = front.start == front.end;
-                if drained && let Some(chunk) = inner.data.pop_front() {
-                    spare = Some(chunk.buffer);
+            let mut take = 0;
+            while take < buf.len() {
+                let moved = {
+                    let Some(front) = inner.data.front_mut() else {
+                        break;
+                    };
+                    let len = front.end - front.start;
+                    let n = len.min(buf.len() - take);
+                    buf[take..take + n]
+                        .copy_from_slice(&front.buffer[front.start..front.start + n]);
+                    front.start += n;
+                    (n, len, front.start == front.end)
+                };
+                take += moved.0;
+                if moved.2
+                    && let Some(chunk) = inner.data.pop_front()
+                {
+                    recycled.push(chunk.buffer);
                 }
+                if moved.0 < moved.1 || take == buf.len() {
+                    break;
+                }
+            }
+            if take > 0 {
                 inner.consumed = inner.consumed.saturating_add(take as u32);
                 let remote = inner.remote_id;
                 let opened = inner.opened;
@@ -476,16 +492,13 @@ impl Read for SshChannel {
                     0
                 };
                 drop(inner);
-                if let Some(buffer) = spare
-                    && let Some(transport) = self.state.transport.upgrade()
-                {
-                    transport.recycle_buffer(buffer);
-                }
-                if adjust > 0
-                    && opened
-                    && let Some(transport) = self.state.transport.upgrade()
-                {
-                    transport.window_adjust(remote, adjust);
+                if let Some(transport) = self.state.transport.upgrade() {
+                    for buffer in recycled {
+                        transport.recycle_buffer(buffer);
+                    }
+                    if adjust > 0 && opened {
+                        transport.window_adjust(remote, adjust);
+                    }
                 }
                 return Ok(take);
             }
