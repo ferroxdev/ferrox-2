@@ -45201,6 +45201,10 @@ pub(crate) fn probe_head(why: &str, head: &[u8]) {
     if std::env::var_os("FERROX_HEAD_DUMP").is_none() {
         return;
     }
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let n = head.len().min(256);
     let mut out = String::with_capacity(n + 8);
     for &b in &head[..n] {
@@ -45214,7 +45218,7 @@ pub(crate) fn probe_head(why: &str, head: &[u8]) {
             }
         }
     }
-    eprintln!("head-dump why={why} len={} head={out}", head.len());
+    eprintln!("head-dump t={t} why={why} len={} head={out}", head.len());
 }
 
 fn kept_head_into(
