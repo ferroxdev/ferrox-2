@@ -8293,12 +8293,12 @@ mod tests {
             _owner: None,
             client: false,
         };
-        let part: &'static [u8] = b"ping";
-        let group: &'static [&'static [u8]] = &[part];
+        const PING: &[u8] = b"ping";
+        const GROUP: &[&[u8]] = &[PING];
         let held = conn.streams.lock().unwrap_or_else(PoisonError::into_inner);
         let (sent, got) = std::sync::mpsc::channel();
         let running = std::thread::spawn(move || {
-            let _ = sent.send(out.try_batch_parts(&[group]));
+            let _ = sent.send(out.try_batch_parts(&[GROUP]));
         });
         let verdict = got.recv_timeout(Duration::from_secs(2));
         drop(held);
