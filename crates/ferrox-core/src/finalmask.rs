@@ -2593,7 +2593,8 @@ mod tests {
             )
             .expect("valid"),
         );
-        let mut opened = chain.with_deadline(&clock).open(MaskRole::Client);
+        let deadline: Arc<dyn Deadline> = clock.clone();
+        let mut opened = chain.with_deadline(&deadline).open(MaskRole::Client);
         let whole = hello(48);
         let mut wire = Wire::default();
         assert_eq!(

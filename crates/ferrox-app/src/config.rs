@@ -51,10 +51,7 @@ pub(crate) fn inbound_reality_config(
     let max_client_ver = client_ver_field("maxClientVer")?;
     let xver = match reality.get("xver") {
         None => 0,
-        Some(node) => match as_uint(node).and_then(|n| u8::try_from(n).ok()) {
-            Some(value) => value,
-            None => return None,
-        },
+        Some(node) => as_uint(node).and_then(|n| u8::try_from(n).ok())?,
     };
     let limit_field = |name: &str| -> Option<Option<ferrox_core::tls::RateLimit>> {
         match reality.get(name) {

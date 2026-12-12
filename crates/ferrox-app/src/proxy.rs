@@ -19599,18 +19599,14 @@ fn hysteria_port_free(address: &str, path: &str) -> bool {
             return false;
         }
     };
-    match resolved.next() {
-        Some(addr) => match std::net::UdpSocket::bind(addr) {
-            Ok(_) => true,
-            Err(error) => {
-                eprintln!(
-                    "hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing"
-                );
-                false
-            }
-        },
-        None => {
-            eprintln!("hysteria inbound in {path}: {address} resolves to nothing; serves nothing");
+    let Some(addr) = resolved.next() else {
+        eprintln!("hysteria inbound in {path}: {address} resolves to nothing; serves nothing");
+        return false;
+    };
+    match std::net::UdpSocket::bind(addr) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing");
             false
         }
     }
@@ -36961,7 +36957,7 @@ fn serve_udp_lane_with(
         }
         Outbound::Dns(dns) => serve_dns_udp(relay, dns, peer),
         Outbound::ReversePortal(portal) => {
-            serve_socks_udp_portal(relay, portal, associate, peer, stop)
+            serve_socks_udp_portal(relay, portal, associate, peer, stop);
         }
         _ => {}
     }
@@ -36969,6 +36965,10 @@ fn serve_udp_lane_with(
 
 /// A datagram flow the rules routed to a portal: one mux UDP flow per destination, its replies
 /// framed back to the client that sent the datagram.
+#[allow(
+    clippy::too_many_lines,
+    reason = "admission, lane lifecycle and expiry in one relay loop, like serve_socks_udp_split"
+)]
 fn serve_socks_udp_portal(
     relay: &UdpSocket,
     portal: &crate::reverse::Portal,

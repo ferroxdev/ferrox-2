@@ -3145,6 +3145,10 @@ fn header_block_violation(kind: u8, sid: u32, pending: Option<u32>) -> bool {
 
 /// The client's frame dispatch: settings and credit are shared with the server, while a response
 /// head ends the stream and a reset fails only that stream.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per frame kind; splitting the dispatcher would scatter the protocol"
+)]
 fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> bool {
     let pending = conn
         .client_head
@@ -4428,6 +4432,10 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
 
     /// The frame whose buffers are full: answer a preface, size the body a head names, or hand a body
     /// to the service and go back to the next head.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per phase; splitting the stepper would scatter the lane"
+    )]
     fn advance(&mut self, service: &dyn H2Service) -> Stepped {
         match self.phase {
             Phase::Magic => {
