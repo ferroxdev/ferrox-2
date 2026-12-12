@@ -100,7 +100,7 @@ fun buildLane(
     val outbounds = mutableListOf<JsonElement>(tagged(laneOutbound(lane, laneDir, foxy, upstream), "proxy"))
     val rules = mutableListOf<JsonElement>()
     val inbounds = mutableListOf<JsonElement>(socksInbound(socksPort))
-    if (tunFd != null) inbounds += tunInbound(settings, tunFd, lane.kind == LaneKind.VEEPN)
+    if (tunFd != null) inbounds += tunInbound(settings, lane.kind == LaneKind.VEEPN)
     if (settings.dns.fakeDns) {
         val sniffed = applyFakeSniffing(JsonArray(inbounds))
         inbounds.clear()
@@ -1322,7 +1322,7 @@ private fun xrayDocument(
     )
     var inbounds = buildJsonArray {
         add(socksInbound(socksPort))
-        if (tunFd != null) add(tunInbound(settings, tunFd))
+        if (tunFd != null) add(tunInbound(settings))
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
@@ -1380,7 +1380,7 @@ private fun prepareDocument(
         val inbound = entry as? JsonObject
         if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
             if (tunFd == null || tunSeen) continue
-            kept += tunInboundWithFd(inbound, tunFd)
+            kept += withoutTunFd(inbound)
             tunSeen = true
         } else if (!lanAllowed && inbound != null) {
             val copy = inbound.toMutableMap()
@@ -1390,7 +1390,7 @@ private fun prepareDocument(
             kept += entry
         }
     }
-    if (tunFd != null && !tunSeen) kept += tunInbound(settings, tunFd)
+    if (tunFd != null && !tunSeen) kept += tunInbound(settings)
     kept += socksInbound(socksPort)
     document["inbounds"] = JsonArray(kept)
     addMetrics(document, metricsPort)
@@ -1463,13 +1463,15 @@ private fun expandedPorts(value: JsonElement?): List<Int> {
     return ports
 }
 
-// The config's own TUN is kept and given the VpnService descriptor; the app still adds its loopback socket for the metering front.
-private fun tunInboundWithFd(inbound: JsonObject, fd: Int): JsonObject {
-    val settings = ((inbound["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()).apply {
-        put("fd", JsonPrimitive(fd))
-    }
+// The config's own TUN is kept, but must never claim a descriptor by number: the VpnService fd arrives only through the FERROX_TUN_FD handoff, which is the fd actually inherited by the child.
+private fun withoutTunFd(inbound: JsonObject): JsonObject {
     val copy = inbound.toMutableMap()
-    copy["settings"] = JsonObject(settings)
+    for (key in listOf("fd", "file_descriptor", "file-descriptor")) copy.remove(key)
+    val settings = (copy["settings"] as? JsonObject)?.toMutableMap()
+    if (settings != null) {
+        for (key in listOf("fd", "file_descriptor", "file-descriptor")) settings.remove(key)
+        copy["settings"] = JsonObject(settings)
+    }
     if (copy["tag"] == null) copy["tag"] = JsonPrimitive("tun-in")
     return JsonObject(copy)
 }
@@ -1500,7 +1502,7 @@ private fun socksInbound(socksPort: Int): JsonObject = buildJsonObject {
     })
 }
 
-private fun tunInbound(settings: Settings, fd: Int, forceHijack: Boolean = false): JsonObject {
+private fun tunInbound(settings: Settings, forceHijack: Boolean = false): JsonObject {
     val addresses = mutableListOf("10.0.0.2/32")
     if (settings.tunIpv6) addresses += "fd00::2/128"
     val settingsObject = buildJsonObject {
@@ -1510,7 +1512,6 @@ private fun tunInbound(settings: Settings, fd: Int, forceHijack: Boolean = false
         put("auto_route", false)
         put("stack", "hev")
         put("gso", false)
-        put("fd", fd)
         val hijackAddress = settings.dns.tunDnsHijackAddress.trim()
         if ((settings.dns.tunDnsHijack || forceHijack) && hijackAddress.isNotEmpty()) {
             put("dns_mode", "hijack")
