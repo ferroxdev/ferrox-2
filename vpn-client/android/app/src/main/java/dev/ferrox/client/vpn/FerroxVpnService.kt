@@ -333,22 +333,28 @@ class FerroxVpnService : VpnService() {
     }
 
     private fun applySplitTunnel(builder: Builder, settings: Settings): Boolean {
-        val plan = SplitTunnelSelector.forSettings(settings, packageName)
-        // The engine dials the server from this process, so it must never re-enter its own tunnel: include mode used to miss this and loop the carrier back into the TUN.
-        if (runCatching { builder.addDisallowedApplication(packageName) }.isFailure) return false
-        var allowed = 0
-        for (pkg in plan.packages) {
-            if (plan.include) {
+        if (settings.perApp && settings.perAppMode == "include") {
+            var allowed = 0
+            for (pkg in settings.perAppPackages) {
+                if (pkg == packageName) continue
                 if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
                     allowed++
                 } else {
                     Log.w("ferrox-vpn", "per-app package not applied (include): $pkg")
                 }
-            } else if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
-                Log.w("ferrox-vpn", "per-app package not applied (exclude): $pkg")
+            }
+            return allowed > 0
+        }
+        if (runCatching { builder.addDisallowedApplication(packageName) }.isFailure) return false
+        if (settings.perApp) {
+            for (pkg in settings.perAppPackages) {
+                if (pkg == packageName) continue
+                if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
+                    Log.w("ferrox-vpn", "per-app package not applied (exclude): $pkg")
+                }
             }
         }
-        return !plan.include || allowed > 0
+        return true
     }
 
     private fun observe() {

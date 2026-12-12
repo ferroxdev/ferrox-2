@@ -1632,6 +1632,17 @@ mod tests {
             .find(|inbound| inbound["tag"] == "ferrox-warp-hop")
             .expect("the hidden front the carrier dials must be in the written config");
         assert_eq!(inbound["port"].as_u64(), Some(u64::from(hidden)));
+        let carrier = document["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["protocol"] == "psiphon")
+            .expect("the carrier outbound must be in the written config");
+        assert_eq!(
+            carrier["settings"]["upstreamProxy"],
+            format!("socks5://127.0.0.1:{hidden}"),
+            "the carrier must dial the port the hidden front actually binds"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
