@@ -687,7 +687,7 @@ impl Client {
         self.transport.set_timeout(self.relay_timeout);
         self.transport.set_deadline(Some(deadline.min(cap)));
         // Park the relay deadline in `offer_deadline` for the exchange: `refresh_offer_timeout` would otherwise clear it (it only knows the offer field), leaving every relay leg bounded solely by the per-exchange timeout with no absolute bound.
-        let previous = self.offer_deadline.replace(Some(deadline.min(cap)));
+        let previous = self.offer_deadline.replace(deadline.min(cap));
         let reply = self.relay_packet_reply(connection_id, packet);
         self.offer_deadline = previous;
         reply

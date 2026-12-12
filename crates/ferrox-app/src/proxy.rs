@@ -11970,12 +11970,8 @@ fn dns_outbound(
     match route {
         Some(shared) => {
             let plan = RoutePlan::new(shared.clone(), tag.map(str::to_owned), None, false);
-            let (picked, picked_tag) = plan.lane_with_protocol(
-                dest,
-                network,
-                None,
-                FlowFacts::default(),
-            );
+            let (picked, picked_tag) =
+                plan.lane_with_protocol(dest, network, None, FlowFacts::default());
             let out = picked.clone();
             // The picked lane's dial settings (dialerProxy hop, sendThrough, sockopt, strategies) travel with the target: the DNS lanes serve on spawned threads where the calling thread's settings thread-locals do not exist, and dialing without them would reach the edge directly — leaking the client IP the hop exists to conceal.
             let effective_tag = picked_tag
@@ -11985,7 +11981,7 @@ fn dns_outbound(
             let settings = shared.probe_target_with(effective_tag, out.clone());
             Some((out, Some(settings)))
         }
-        None => Some((outbound, None)),
+        None => outbound.map(|outbound| (outbound, None)),
     }
 }
 
@@ -99844,7 +99840,8 @@ mod dns_lane_tests {
             port: 0,
             rules: direct_rule(),
         });
-        let got = dns_udp_with(&dns, None, target, &query, Duration::from_secs(2)).expect("lane answers");
+        let got =
+            dns_udp_with(&dns, None, target, &query, Duration::from_secs(2)).expect("lane answers");
         server.join().expect("server ends");
         assert_eq!(got, answer);
     }
@@ -99894,9 +99891,13 @@ mod dns_lane_tests {
             port: 0,
             rules: direct_rule(),
         });
-        let mut stream =
-            dns_stream_with(&dns, None, Destination::Address(target), Duration::from_secs(2))
-                .expect("lane opens");
+        let mut stream = dns_stream_with(
+            &dns,
+            None,
+            Destination::Address(target),
+            Duration::from_secs(2),
+        )
+        .expect("lane opens");
         let head = (query.len() as u16).to_be_bytes();
         std::io::Write::write_all(&mut stream, &head).expect("length leaves");
         std::io::Write::write_all(&mut stream, &query).expect("query leaves");
