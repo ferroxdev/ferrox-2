@@ -904,6 +904,7 @@ front-tun syscalls-per-tun-packet UNBLESSED no syscall checker yet
 front-tun dial-set-flows-matching-the-pinned-stack 3 ferrox-app-tun::tests::the_dial_set_matches_the_pinned_stream
 front-tun reverse-role-response-round-trips 1 ferrox-app-tun::tests::the_response_bytes_come_back_as_ip_packets
 front-tun parse-copies-per-packet 0 ferrox-app-tun::tests::the_payload_is_borrowed_from_the_read_buffer
+front-tun duplicate-fragment-header-copies 0 ferrox-app-tun::tests::math_order12_tun_cost::a_duplicate_fragment_does_not_copy_its_header
 front-tun flows-handed-back-at-the-idle-budget 2 ferrox-app-tun::tests::a_quiet_tun_flow_hands_its_threads_back
 front-tun flows-finished-with-fin-on-proxy-close 1 ferrox-app-tun::tests::a_closed_proxy_leg_sends_fin_after_its_bytes
 front-tun refused-proxy-legs-reset 1 ferrox-app-tun::tests::a_refused_proxy_leg_resets_the_device_flow
