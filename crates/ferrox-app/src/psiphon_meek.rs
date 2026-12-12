@@ -1873,7 +1873,7 @@ impl MeekHttp {
                 let stream = crate::psiphon_fragment::TlsHelloFragmentor::new(stream, fragment);
                 let mut tls = ferrox_core::tls::connect(&config, stream)
                     .map_err(|error| format!("psiphon meek tls {}: {error}", self.meek.sni))?;
-                tls.set_handshake_deadline(deadline);
+                tls.set_handshake_deadline(deadline.min(Instant::now() + MAX_HANDSHAKE_ATTEMPT));
                 if tls.is_shaped() {
                     tls.get_ref()
                         .inner()
@@ -1890,7 +1890,7 @@ impl MeekHttp {
                 let stream = crate::psiphon_fragment::TlsHelloFragmentor::new(stream, fragment);
                 let mut tls = ferrox_core::tls::connect(&config, stream)
                     .map_err(|error| format!("psiphon meek tls {}: {error}", self.meek.sni))?;
-                tls.set_handshake_deadline(deadline);
+                tls.set_handshake_deadline(deadline.min(Instant::now() + MAX_HANDSHAKE_ATTEMPT));
                 if tls.is_shaped() {
                     tls.get_ref()
                         .inner()
