@@ -699,7 +699,7 @@ impl H3 {
                                     return Err("psiphon h3 response is too large".to_owned());
                                 }
                                 let accept = match (self.response.status, range_from) {
-                                    (200, None) | (200, Some(0)) | (206, Some(_)) => true,
+                                    (200, None | Some(0)) | (206, Some(_)) => true,
                                     _ => false,
                                 };
                                 if !streaming || accept {
