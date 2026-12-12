@@ -22,7 +22,7 @@ use std::time::Duration;
 const BUFFER: usize = 16 * 1024;
 const MAX_FLOWS: usize = 2048;
 
-/// Test seam: name the listener kind whose accept spawn `Front::start` should refuse, so the cleanup path (stop + join the loops already running) is exercisable without exhausting real threads.
+// Test seam: name the listener kind whose accept spawn `Front::start` should refuse, so the cleanup path (stop + join the loops already running) is exercisable without exhausting real threads.
 #[cfg(test)]
 thread_local! {
     static FAIL_ACCEPT_KIND: std::cell::Cell<Option<Kind>> = const { std::cell::Cell::new(None) };
@@ -314,7 +314,7 @@ impl Drop for Front {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Socks,
     Http,
@@ -998,8 +998,12 @@ mod tests {
             let _ = done_tx.send(outcome.map_err(|error| error.kind()));
         });
         let mut client = TcpStream::connect(addr).expect("connects");
-        // The server refuses at the cap and closes; the tail of this write may not land.
-        let _ = client.write_all(&vec![b'x'; 70 * 1024]);
+        // A well-formed CONNECT line padded past the cap with no terminator: the truncated head must be refused, not parsed-and-relayed as if complete (which would dial with the truncated authority).
+        let mut wire = b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n".to_vec();
+        while wire.len() < 70 * 1024 {
+            wire.extend_from_slice(b"X-Pad: aaaa\r\n");
+        }
+        let _ = client.write_all(&wire);
         let outcome = done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("serve_http returns promptly");
