@@ -3632,8 +3632,7 @@ mod tests {
         assert_eq!(mask.write(&mut wire, &short).expect("writes"), short.len());
         assert_eq!(wire.bytes, short);
         wire.bytes.clear();
-        // A record whose body is still arriving is forwarded to its declared end, continuation and all.
-        // A fresh mask, because the short header above already closed the hello slot.
+        // A record still arriving is forwarded to its declared end on a fresh mask, because the short header closed the slot.
         let mut body_mask =
             Fragment::new(0, 1, vec![range(11, 11)], vec![range(0, 0)], range(24, 24))
                 .expect("valid");
