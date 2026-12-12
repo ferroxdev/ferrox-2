@@ -17439,6 +17439,16 @@ impl<T: Read> Half<T> {
     }
 }
 
+impl Half<crate::anytls::AnyTlsStream> {
+    /// A whole queued frame, adopted so the download lane never copies the payload into its relay buffer.
+    fn take_frame(&self) -> Option<crate::anytls::AdoptedFrame> {
+        match self {
+            Self::Split { read, .. } => read.lock().ok()?.take_frame(),
+            Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
+        }
+    }
+}
+
 impl<T: LaneWrite> Write for Half<T> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self.push(buf) {
@@ -17779,6 +17789,205 @@ where
             Next::Done
         }
     }
+}
+
+/// The queued frames one download batch gathers into a single `writev`, kept to `sendmsg_ready`'s
+/// sixteen-segment ceiling so the readiness write never splits a batch across calls.
+const DOWNLOAD_FRAMES: usize = 16;
+
+/// A download lane that adopts whole queued frames: the anytls payload reaches the client from the allocation the session queued, gathered into one `writev`, so neither the queue-to-relay copy nor the per-frame syscall of a plain adopt remains.
+struct DownloadLane {
+    frames: Vec<crate::anytls::AdoptedFrame>,
+    total: usize,
+    sent: usize,
+    buffer: RelayBuf,
+    at: Forward,
+}
+
+fn relay_anytls_handoff(
+    client: Half<Connection>,
+    stream: Half<crate::anytls::AnyTlsStream>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+) -> Arc<RelayFinish> {
+    let client = Arc::new(client);
+    let stream = Arc::new(stream);
+    let flow = RelayFinish::new(false, Arc::clone(close), None);
+    let (up_client, up_stream, up_flow) =
+        (Arc::clone(&client), Arc::clone(&stream), Arc::clone(&flow));
+    let mut forward = RelayBuf::new();
+    let mut forward_at = Forward::new();
+    lane_pool::submit(
+        Box::new(move || {
+            spill_lane_step(
+                &up_client,
+                &up_stream,
+                &mut forward,
+                &mut forward_at,
+                &up_flow,
+            )
+        }),
+        Box::new(stream_lane_done(&flow)),
+    );
+    let (down_stream, down_client, down_flow) =
+        (Arc::clone(&stream), Arc::clone(&client), Arc::clone(&flow));
+    let mut lane = DownloadLane {
+        frames: Vec::new(),
+        total: 0,
+        sent: 0,
+        buffer: RelayBuf::new(),
+        at: Forward::new(),
+    };
+    lane_pool::submit(
+        Box::new(move || anytls_download_step(&down_stream, &down_client, &mut lane, &down_flow)),
+        Box::new(stream_lane_done(&flow)),
+    );
+    flow
+}
+
+fn anytls_download_step(
+    from: &Arc<Half<crate::anytls::AnyTlsStream>>,
+    to: &Arc<Half<Connection>>,
+    lane: &mut DownloadLane,
+    ended: &Arc<RelayFinish>,
+) -> Next {
+    let sink = HalfSink(Arc::clone(to));
+    if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
+        if lane.at.lost {
+            lane.at.lost = false;
+            ended.mark_failed();
+        }
+        return next;
+    }
+    if !lane.frames.is_empty() {
+        return flush_batch(lane, to, ended).unwrap_or(Next::More);
+    }
+    if let Some(next) = flush_lane(&lane.buffer, &sink, &mut lane.at, ended) {
+        return next;
+    }
+    while lane.frames.len() < DOWNLOAD_FRAMES {
+        match from.take_frame() {
+            Some(frame) => lane.frames.push(frame),
+            None => break,
+        }
+    }
+    if !lane.frames.is_empty() {
+        lane.total = lane.frames.iter().map(|frame| frame.bytes().len()).sum();
+        lane.sent = 0;
+        return flush_batch(lane, to, ended).unwrap_or(Next::More);
+    }
+    match from.read_once(lane.buffer.as_mut()) {
+        Ok(0) => {
+            if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
+                if lane.at.lost {
+                    lane.at.lost = false;
+                    ended.mark_failed();
+                }
+                return next;
+            }
+            to.spill_write();
+            Next::Done
+        }
+        Ok(n) => {
+            lane.at.pending = n;
+            lane.at.sent = 0;
+            let _ = lane.buffer.filled(n);
+            flush_lane(&lane.buffer, &sink, &mut lane.at, ended).unwrap_or(Next::More)
+        }
+        Err(error) if is_timeout(&error) => {
+            if ended.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE) {
+                ended.mark_failed();
+                Next::Done
+            } else {
+                note_wait_finish(ended);
+                lane.buffer.release();
+                settle_lane(&sink, &mut lane.at, ended).unwrap_or(Next::Idle)
+            }
+        }
+        Err(_) => {
+            ended.mark_failed();
+            Next::Done
+        }
+    }
+}
+
+/// Offers an adopted frame batch to the client as one vectored write, advancing over a short socket rather than restaging any byte.
+fn flush_batch(
+    lane: &mut DownloadLane,
+    to: &Arc<Half<Connection>>,
+    ended: &Arc<RelayFinish>,
+) -> Option<Next> {
+    let Ok(mut guard) = to.writer_lock() else {
+        ended.mark_failed();
+        return Some(Next::Done);
+    };
+    while lane.sent < lane.total {
+        let mut skip = lane.sent;
+        let mut parts: [&[u8]; DOWNLOAD_FRAMES] = [NO_PARTS; DOWNLOAD_FRAMES];
+        let mut kept = 0usize;
+        for frame in &lane.frames {
+            let bytes = frame.bytes();
+            if skip >= bytes.len() {
+                skip -= bytes.len();
+                continue;
+            }
+            parts[kept] = &bytes[skip..];
+            skip = 0;
+            kept += 1;
+            if kept == DOWNLOAD_FRAMES {
+                break;
+            }
+        }
+        if kept == 0 {
+            break;
+        }
+        match <Connection as FrameWrite>::write_ready(&mut *guard, &parts[..kept]) {
+            Some(Ok(0)) => {
+                if write_parked(&mut lane.at) {
+                    ended.mark_failed();
+                    return Some(Next::Done);
+                }
+                return Some(if crate::proxy::write_wait_pending() {
+                    Next::Idle
+                } else {
+                    Next::Retry
+                });
+            }
+            Some(Ok(n)) => {
+                lane.sent += n;
+                lane.at.stopped = None;
+                ended.mark_progress();
+            }
+            Some(Err(error)) if is_timeout(&error) => {
+                if write_parked(&mut lane.at) {
+                    ended.mark_failed();
+                    return Some(Next::Done);
+                }
+                // A wait the descriptor owns parks Idle; an interrupted send registered none, so it retries on the clock the stall budget already bounds.
+                return Some(if crate::proxy::write_wait_pending() {
+                    Next::Idle
+                } else {
+                    Next::Retry
+                });
+            }
+            Some(Err(_)) => {
+                ended.mark_failed();
+                return Some(Next::Done);
+            }
+            None => {
+                if write_all_parts::<DOWNLOAD_FRAMES>(&mut *guard, &parts[..kept]).is_err() {
+                    ended.mark_failed();
+                    return Some(Next::Done);
+                }
+                lane.sent = lane.total;
+                lane.at.stopped = None;
+                ended.mark_progress();
+            }
+        }
+    }
+    lane.frames.clear();
+    lane.sent = 0;
+    lane.total = 0;
+    None
 }
 
 #[cfg(test)]
@@ -28205,7 +28414,7 @@ pub(crate) fn relay_anytls_stream(
     let _ = client.set_write_timeout(stall);
     let _ = upstream.set_write_timeout(stall);
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    let flow = relay_anytls_handoff(Half::socket(upstream), Half::socket(stream), &close);
     flow.then(move || {
         if let Some(finish) = finish {
             finish();
