@@ -198,8 +198,6 @@ impl Front {
                 "LAN listening requires proxy credentials",
             ));
         }
-        let credentials =
-            Arc::new(credentials.map(|(user, pass)| FrontCredentials::new(&user, &pass)));
         let bind = if allow_lan {
             Ipv4Addr::UNSPECIFIED
         } else {
@@ -208,22 +206,36 @@ impl Front {
         let bind_one = |port: Option<u16>| -> io::Result<Option<(TcpListener, u16)>> {
             let Some(port) = port else { return Ok(None) };
             let listener = TcpListener::bind((bind, port))?;
-            listener.set_nonblocking(true)?;
             let chosen = listener.local_addr()?.port();
             Ok(Some((listener, chosen)))
         };
         let socks = bind_one(listeners.socks)?;
         let http = bind_one(listeners.http)?;
         let mixed = bind_one(listeners.mixed)?;
+        Self::start_bound(socks, http, mixed, upstream_port, credentials)
+    }
+
+    fn start_bound(
+        socks: Option<(TcpListener, u16)>,
+        http: Option<(TcpListener, u16)>,
+        mixed: Option<(TcpListener, u16)>,
+        upstream_port: u16,
+        credentials: Option<(String, String)>,
+    ) -> io::Result<Self> {
         if socks.is_none() && http.is_none() && mixed.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no local listener is enabled",
             ));
         }
+        for (listener, _) in [&socks, &http, &mixed].into_iter().flatten() {
+            listener.set_nonblocking(true)?;
+        }
         let socks_port = socks.as_ref().map_or(0, |(_, port)| *port);
         let http_port = http.as_ref().map_or(0, |(_, port)| *port);
         let mixed_port = mixed.as_ref().map_or(0, |(_, port)| *port);
+        let credentials =
+            Arc::new(credentials.map(|(user, pass)| FrontCredentials::new(&user, &pass)));
         let stop = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(Meter::default());
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -926,24 +938,15 @@ mod tests {
     /// A failed second accept spawn stops and joins the loop already running: dropping its handle would detach it holding the bound port forever.
     #[test]
     fn a_failed_accept_spawn_releases_the_bound_ports() {
-        let probe = |prior: Option<u16>| loop {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe binds");
-            let port = listener.local_addr().expect("addr").port();
-            drop(listener);
-            if prior != Some(port) {
-                break port;
-            }
-        };
-        let socks_port = probe(None);
-        let http_port = probe(Some(socks_port));
+        let socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("socks binds");
+        let socks_port = socks.local_addr().expect("addr").port();
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("http binds");
+        let http_port = http.local_addr().expect("addr").port();
         FAIL_ACCEPT_KIND.with(|cell| cell.set(Some(Kind::Http)));
-        let result = Front::start(
-            Listeners {
-                socks: Some(socks_port),
-                http: Some(http_port),
-                mixed: None,
-            },
-            false,
+        let result = Front::start_bound(
+            Some((socks, socks_port)),
+            Some((http, http_port)),
+            None,
             1,
             None,
         );

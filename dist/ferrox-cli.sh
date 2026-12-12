@@ -2011,6 +2011,21 @@ def stream(share):
 
 def vmess():
     body = link.split("://", 1)[1].split("#", 1)[0]
+    if "@" in body.partition("?")[0]:
+        share = split_share()
+        if not share["user"]:
+            fail("a standard vmess link needs a uuid; nothing was started.")
+        alter_id = get(share, "aid", "alterid", "alter-id")
+        security = get(share, "encryption", "scy", "security") or "auto"
+        try:
+            alter_id = int(alter_id or 0)
+        except ValueError:
+            alter_id = 0
+        return {"protocol": "vmess", "settings": {"vnext": [{
+            "address": share["host"], "port": share["port"],
+            "users": [{"id": share["user"], "alterId": alter_id,
+                       "security": security}]}]},
+            "streamSettings": stream(share)}
     decoded = decode_b64(body)
     if decoded is None:
         fail("a vmess link body is not base64; nothing was started.")
@@ -2091,7 +2106,7 @@ def server(protocol, share):
     return {"protocol": protocol, "settings": {"servers": [result]}}
 
 def hysteria(share, version):
-    auth = userinfo(share)[0]
+    auth = share["user"]
     settings = {"version": version, "address": share["host"],
                 "port": share["port"], "auth": auth}
     if get(share, "up"):

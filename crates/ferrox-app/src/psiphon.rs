@@ -4332,19 +4332,8 @@ impl Settings {
         } else {
             RELAY_BUFFER
         };
-        let keepalive = if flag(
-            settings,
-            "DisablePeriodicSshKeepAlive",
-            "AETHER_PSIPHON_DISABLE_KEEPALIVE",
-        ) || flag(
-            settings,
-            "DisableKeepAlive",
-            "AETHER_PSIPHON_DISABLE_KEEPALIVE",
-        ) {
-            None
-        } else {
-            Some(keepalive(settings))
-        };
+        // Disabling the periodic timer does not disable the reference's probe worker: a failed request or resumed app still asks for a liveness probe.
+        let keepalive = Some(keepalive(settings));
         let sponsor = text(settings, "sponsorId")
             .or_else(|| text(settings, "SponsorId"))
             .or_else(|| text(settings, "SponsorID"))
@@ -5314,6 +5303,15 @@ fn keepalive(settings: Option<&Json>) -> KeepAlive {
         timeout: millis("SSHKeepAlivePeriodicTimeoutMilliseconds", 30_000),
         probe_inactive: millis("SSHKeepAliveProbeInactivePeriodMilliseconds", 10_000),
         probe_timeout: millis("SSHKeepAliveProbeTimeoutMilliseconds", 5_000),
+        periodic: !flag(
+            settings,
+            "DisablePeriodicSshKeepAlive",
+            "AETHER_PSIPHON_DISABLE_KEEPALIVE",
+        ) && !flag(
+            settings,
+            "DisableKeepAlive",
+            "AETHER_PSIPHON_DISABLE_KEEPALIVE",
+        ),
     }
 }
 
@@ -17923,12 +17921,10 @@ mod tests {
         assert_eq!(settings.stagger, Duration::from_millis(250));
         assert!(settings.keepalive.is_some());
         let quiet = json::parse(r#"{"DisablePeriodicSshKeepAlive":true}"#).expect("settings");
-        assert!(
-            Settings::from_json(Some(&quiet))
-                .expect("settings")
-                .keepalive
-                .is_none()
-        );
+        let quiet = Settings::from_json(Some(&quiet)).expect("settings");
+        let quiet = quiet.keepalive.expect("probes stay available");
+        assert!(!quiet.periodic, "the periodic timer is off");
+        assert_eq!(quiet.probe_timeout, Duration::from_secs(5));
     }
 
     #[test]

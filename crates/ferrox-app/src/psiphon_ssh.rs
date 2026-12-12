@@ -64,6 +64,8 @@ pub(crate) struct KeepAlive {
     pub(crate) timeout: Duration,
     pub(crate) probe_inactive: Duration,
     pub(crate) probe_timeout: Duration,
+    /// Whether the periodic timer fires; a probe signal still sends when this is false.
+    pub(crate) periodic: bool,
 }
 
 impl KeepAlive {
@@ -3202,7 +3204,8 @@ fn ssh_keepalive(inner: &Weak<Inner>, config: KeepAlive) {
             }
             next = Instant::now() + config.period();
         } else if timed_out {
-            if inner.idle() >= config.inactive
+            if config.periodic
+                && inner.idle() >= config.inactive
                 && matches!(
                     send_keepalive(&inner, config.timeout, config.padding()),
                     KeepAliveSend::Failed
@@ -9198,6 +9201,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             probe_inactive: Duration::from_millis(0),
             probe_timeout: Duration::from_secs(2),
+            periodic: true,
         };
         let keepalive = std::thread::spawn(move || ssh_keepalive(&weak, config));
         for _ in 0..200 {
@@ -9241,6 +9245,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             probe_inactive: Duration::from_millis(0),
             probe_timeout: Duration::from_secs(2),
+            periodic: true,
         };
         let keepalive = std::thread::spawn(move || ssh_keepalive(&weak, config));
         session.signal_probe();
@@ -9278,6 +9283,7 @@ mod tests {
             timeout: Duration::from_millis(1),
             probe_inactive: Duration::from_millis(1),
             probe_timeout: Duration::from_millis(1),
+            periodic: true,
         };
         for _ in 0..1_000 {
             let period = keepalive.period();

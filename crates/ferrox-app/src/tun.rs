@@ -781,6 +781,7 @@ const FRAGMENT_MAX: usize = 65_535;
 
 impl Fragments {
     fn accept(&mut self, packet: &[u8]) -> Fragmented {
+        self.reap();
         let Some(Fragment {
             key,
             offset,
@@ -791,7 +792,6 @@ impl Fragments {
         else {
             return Fragmented::Whole;
         };
-        self.reap();
         let Some(end) = offset.checked_add(payload.len()) else {
             return Fragmented::Held;
         };
@@ -816,12 +816,15 @@ impl Fragments {
         } else {
             false
         };
-        if !present {
-            while self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES {
-                if !self.evict() {
-                    break;
-                }
+        while self.bytes.saturating_add(len) > FRAGMENT_BYTES
+            || (!present && self.sets.len() >= FRAGMENT_SETS)
+        {
+            if !self.evict() {
+                break;
             }
+        }
+        if self.bytes.saturating_add(len) > FRAGMENT_BYTES {
+            return Fragmented::Held;
         }
         let set = self.sets.entry(key).or_insert_with(FragmentSet::new);
         if offset == 0 {
@@ -6098,6 +6101,48 @@ mod tests {
         };
         let (_, body) = ip_head(&assembled).expect("a whole packet");
         assert_eq!(body, payload);
+    }
+
+    /// A whole packet still reaps an expired sibling set; otherwise a lone stale fragment lives for the handler's lifetime.
+    #[test]
+    fn a_whole_packet_reaps_an_expired_set() {
+        let mut fragments = Fragments::default();
+        let held = ipv4_fragment(11, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &[0u8; 8]);
+        assert!(matches!(fragments.accept(&held), Fragmented::Held));
+        for set in fragments.sets.values_mut() {
+            set.first_at = Instant::now()
+                .checked_sub(FRAGMENT_TTL + Duration::from_secs(1))
+                .expect("an instant before the TTL");
+        }
+        fragments.next_reap = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("an instant before the reap deadline");
+        let whole = datagram([10, 0, 0, 2], [10, 0, 0, 1], 51_500, 53, b"q");
+        assert!(matches!(fragments.accept(&whole), Fragmented::Whole));
+        assert!(
+            fragments.sets.is_empty(),
+            "an expired set dies on the next packet, whole or fragmented"
+        );
+    }
+
+    /// Growing a set that already exists still pays the byte cap; the old guard only evicted on a new key.
+    #[test]
+    fn growing_an_existing_set_respects_the_byte_cap() {
+        let mut fragments = Fragments::default();
+        for id in 0..5u16 {
+            let seed = ipv4_fragment(id, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &[0u8; 8]);
+            assert!(matches!(fragments.accept(&seed), Fragmented::Held));
+        }
+        let payload = vec![0u8; 65_500];
+        for id in 0..5u16 {
+            let grow = ipv4_fragment(id, [10, 0, 0, 2], [10, 0, 0, 1], 8, true, &payload);
+            assert!(matches!(fragments.accept(&grow), Fragmented::Held));
+        }
+        assert!(
+            fragments.bytes <= FRAGMENT_BYTES,
+            "growing existing sets must stay under the cap, got {}",
+            fragments.bytes
+        );
     }
 
     #[test]

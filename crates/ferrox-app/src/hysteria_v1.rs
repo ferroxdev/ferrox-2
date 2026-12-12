@@ -112,6 +112,10 @@ fn connect(dial: &Dial) -> Option<Session> {
     ) else {
         return None;
     };
+    // The ECH list is as much a contract on v1 as on v2; applying it here lets a cover name stand in for the real one before the ClientHello leaves.
+    if let Some(list) = dial.ech.as_deref() {
+        conn.as_mut().set_ech_config_list(list).ok()?;
+    }
     let xplus = XPlus::new(&dial.config.obfs_password);
     let sock = match dial
         .config
@@ -144,6 +148,14 @@ fn connect(dial: &Dial) -> Option<Session> {
     .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
+    // A configured name list is checked before the auth frame leaves, exactly as on v2.
+    if !dial.verify_names.is_empty()
+        && !conn
+            .peer_cert()
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
+    {
+        return None;
+    }
     let keep_alive = dial
         .config
         .quic
@@ -3037,52 +3049,7 @@ mod tests {
             .expect("timeout");
         let canary_port = canary.local_addr().expect("addr").port();
 
-        let minted =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("mints");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
-        let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
-        let identity = ferrox_core::tls::TlsServerConfig {
-            certs: vec![ferrox_core::tls::CertEntry {
-                cert_chain: roots.clone(),
-                key_der: minted.signing_key.serialize_der(),
-                key_kind: ferrox_core::tls::ServerKeyKind::Pkcs8,
-                reload: None,
-                ocsp: None,
-            }],
-            alpn: Vec::new(),
-            min_version: None,
-            max_version: None,
-            cipher_suites: Vec::new(),
-            curves: Vec::new(),
-            send_tickets: true,
-            reject_unknown_sni: false,
-            server_config_cache: std::sync::Arc::default(),
-            issuer: None,
-            ech_server_keys: None,
-            master_key_log: None,
-            kernel_tx: false,
-            kernel_rx: false,
-        };
-        let address = format!("127.0.0.1:{port}");
-        let serve: Serve = Arc::new(|_, _, _| {});
-        std::thread::spawn(move || {
-            serve_loop(
-                &address,
-                &["v1-auth".to_owned()],
-                &identity,
-                &serve,
-                &ferrox_core::hysteria::Config {
-                    version: 1,
-                    cc: ferrox_core::hysteria::Congestion::Bbr,
-                    udp_idle: 60,
-                    ..ferrox_core::hysteria::Config::default()
-                },
-                false,
-                None,
-            );
-        });
+        let (port, roots) = v1_server(60);
 
         let dial = Dial {
             host: "localhost".to_owned(),
@@ -3169,6 +3136,100 @@ mod tests {
             .recv_from(&mut buf)
             .expect("the carrier survives an unknown session");
         assert_eq!(&buf[..n], b"valid");
+    }
+
+    fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
+        let minted =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("mints");
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
+        let identity = ferrox_core::tls::TlsServerConfig {
+            certs: vec![ferrox_core::tls::CertEntry {
+                cert_chain: roots.clone(),
+                key_der: minted.signing_key.serialize_der(),
+                key_kind: ferrox_core::tls::ServerKeyKind::Pkcs8,
+                reload: None,
+                ocsp: None,
+            }],
+            alpn: Vec::new(),
+            min_version: None,
+            max_version: None,
+            cipher_suites: Vec::new(),
+            curves: Vec::new(),
+            send_tickets: true,
+            reject_unknown_sni: false,
+            server_config_cache: std::sync::Arc::default(),
+            issuer: None,
+            ech_server_keys: None,
+            master_key_log: None,
+            kernel_tx: false,
+            kernel_rx: false,
+        };
+        let address = format!("127.0.0.1:{port}");
+        let serve: Serve = Arc::new(|_, _, _| {});
+        std::thread::spawn(move || {
+            serve_loop(
+                &address,
+                &["v1-auth".to_owned()],
+                &identity,
+                &serve,
+                &ferrox_core::hysteria::Config {
+                    version: 1,
+                    cc: ferrox_core::hysteria::Congestion::Bbr,
+                    udp_idle,
+                    ..ferrox_core::hysteria::Config::default()
+                },
+                false,
+                None,
+            );
+        });
+        (port, roots)
+    }
+
+    #[test]
+    fn a_v1_dial_refuses_a_verify_name_the_leaf_does_not_carry() {
+        let (port, roots) = v1_server(30);
+        let dial = Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                version: 1,
+                auth: "v1-auth".to_owned(),
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(roots.into()),
+            ech: None,
+            verify_names: Arc::from(["not-localhost.invalid".to_owned()]),
+        };
+        assert!(
+            connect(&dial).is_none(),
+            "a configured peer name that the leaf does not carry refuses the dial before auth"
+        );
+    }
+
+    #[test]
+    fn a_v1_dial_applies_a_malformed_ech_list() {
+        let (port, roots) = v1_server(30);
+        let dial = Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                version: 1,
+                auth: "v1-auth".to_owned(),
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(roots.into()),
+            ech: Some(Arc::from([0u8, 1, 2, 3])),
+            verify_names: std::sync::Arc::default(),
+        };
+        assert!(
+            connect(&dial).is_none(),
+            "a configured ECH list is applied, not silently ignored"
+        );
     }
 
     #[test]
