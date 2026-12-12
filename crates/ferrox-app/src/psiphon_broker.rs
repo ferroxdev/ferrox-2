@@ -686,7 +686,11 @@ impl Client {
             .unwrap_or_else(|| Instant::now() + Duration::from_hours(100 * 365 * 24));
         self.transport.set_timeout(self.relay_timeout);
         self.transport.set_deadline(Some(deadline.min(cap)));
-        self.relay_packet_reply(connection_id, packet)
+        // Park the relay deadline in `offer_deadline` for the exchange: `refresh_offer_timeout` would otherwise clear it (it only knows the offer field), leaving every relay leg bounded solely by the per-exchange timeout with no absolute bound.
+        let previous = self.offer_deadline.replace(Some(deadline.min(cap)));
+        let reply = self.relay_packet_reply(connection_id, packet);
+        self.offer_deadline = previous;
+        reply
     }
 
     fn relay_packet_reply(
@@ -724,8 +728,11 @@ impl Client {
         let plain = if self.session.is_none() {
             self.handshake(round_trip)?
         } else {
-            let payload = self.send_packet(round_trip)?;
-            self.refresh_offer_timeout()?;
+            let payload = {
+                // Refresh before sealing: an expired offer deadline must fail without consuming the sending nonce the retained session still expects the peer to read next.
+                self.refresh_offer_timeout()?;
+                self.send_packet(round_trip)?
+            };
             let reply = match self.transport.round_trip(&payload) {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -827,6 +834,8 @@ impl Client {
                     self.session = None;
                 }
                 ReceivedPacket::Reset => {
+                    // A second verified reset is definitive: the broker discarded this session, so retaining it would send the next request into a dead session until some later reset or timeout clears it.
+                    self.session = None;
                     return Err("psiphon broker: session reset during handshake".to_owned());
                 }
             }
@@ -2203,6 +2212,7 @@ mod tests {
         transport: Option<snow::TransportState>,
         signing_seed: [u8; 32],
         reset_next: Arc<AtomicBool>,
+        resets_left: Arc<AtomicUsize>,
         forge_next: Arc<AtomicBool>,
         corrupt_next: Arc<AtomicBool>,
         handshakes: Arc<AtomicUsize>,
@@ -2225,6 +2235,7 @@ mod tests {
                 transport: None,
                 signing_seed,
                 reset_next: Arc::new(AtomicBool::new(false)),
+                resets_left: Arc::new(AtomicUsize::new(0)),
                 forge_next: Arc::new(AtomicBool::new(false)),
                 corrupt_next: Arc::new(AtomicBool::new(false)),
                 handshakes: Arc::new(AtomicUsize::new(0)),
@@ -2252,6 +2263,19 @@ mod tests {
 
         fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
             let packet = unwrap_session_packet(body, &self.receive, true)?;
+            if self.resets_left.load(Ordering::SeqCst) > 0
+                && self.resets_left.fetch_sub(1, Ordering::SeqCst) > 0
+            {
+                let reset = Value::Map(vec![
+                    (Value::UInt(1), Value::Bytes(packet.session_id.to_vec())),
+                    (
+                        Value::UInt(4),
+                        Value::Bytes(reset_session_token(&self.signing_seed, body)),
+                    ),
+                ]);
+                let record = record(SESSION_PACKET, &reset)?;
+                return obfuscate(&record, &self.send, false);
+            }
             let mut buffer = vec![0u8; MAX_MESSAGE];
             if self.transport.is_some()
                 && (self.reset_next.load(Ordering::SeqCst)
@@ -2415,6 +2439,97 @@ mod tests {
                 use_media_streams: false,
             },
         )
+    }
+
+    /// A relay leg bounded by an absolute deadline must still carry that deadline into the transport exchange: parking it only in `set_deadline` loses it when the session path refreshes the (unset) offer deadline.
+    #[test]
+    fn a_relay_deadline_reaches_the_transport_exchange() {
+        struct RecordingTransport {
+            inner: MockBroker,
+            current: Option<Instant>,
+            seen: Arc<std::sync::Mutex<Vec<Option<Instant>>>>,
+        }
+        impl Transport for RecordingTransport {
+            fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+                self.seen.lock().unwrap().push(self.current);
+                self.inner.round_trip(body)
+            }
+
+            fn set_timeout(&mut self, timeout: Duration) {
+                self.inner.set_timeout(timeout);
+            }
+
+            fn set_deadline(&mut self, deadline: Option<Instant>) {
+                self.current = deadline;
+            }
+        }
+        let root = [7u8; 32];
+        let seed = [11u8; 32];
+        let (broker, secret) = seeded_broker(root, seed);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = RecordingTransport {
+            inner: MockBroker::signed(root, secret, seed),
+            current: None,
+            seen: Arc::clone(&seen),
+        };
+        let mut client = Client::new(broker, Box::new(transport), [5u8; 32]).unwrap();
+        offer(&mut client).expect("offer establishes the session");
+        seen.lock().unwrap().clear();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        // The reply kind mismatches the relay expectation; the exchange itself is what is observed.
+        let _ = client.relay_packet_until(&[4u8; 32], b"packet", deadline);
+        let recorded = seen.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|seen| seen.is_some_and(|bound| bound <= deadline + Duration::from_secs(2))),
+            "some exchange ran under the relay deadline: {recorded:?}"
+        );
+    }
+
+    /// An expired offer deadline fails the established-session round trip before sealing: the retained session's sending nonce must not be consumed by a packet that is never sent.
+    #[test]
+    fn an_expired_offer_deadline_does_not_consume_the_sending_nonce() {
+        let (mut client, _, _, _) = reset_client();
+        offer(&mut client).expect("offer establishes the session");
+        let before = client
+            .session
+            .as_ref()
+            .expect("session")
+            .noise
+            .sending_nonce();
+        client.offer_deadline = Some(Instant::now());
+        assert!(
+            client.session_request(b"record").is_err(),
+            "the expired deadline refuses the round trip"
+        );
+        assert_eq!(
+            client
+                .session
+                .as_ref()
+                .expect("session retained")
+                .noise
+                .sending_nonce(),
+            before,
+            "no nonce was consumed"
+        );
+    }
+
+    /// Two verified resets during the handshake leave no session installed: the second reset is definitive server-side discard, and retaining the dead session would send the next request into it.
+    #[test]
+    fn a_second_reset_during_handshake_leaves_no_session() {
+        let root = [7u8; 32];
+        let seed = [11u8; 32];
+        let (broker, secret) = seeded_broker(root, seed);
+        let mock = MockBroker::signed(root, secret, seed);
+        let resets = Arc::clone(&mock.resets_left);
+        resets.store(2, Ordering::SeqCst);
+        let mut client = Client::new(broker, Box::new(mock), [5u8; 32]).unwrap();
+        assert!(offer(&mut client).is_err(), "double reset fails the offer");
+        assert!(
+            client.session.is_none(),
+            "no dead session is retained after the second reset"
+        );
     }
 
     #[test]

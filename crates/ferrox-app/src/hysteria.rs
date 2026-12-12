@@ -840,9 +840,15 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .map_or(0, |params| params.brutal_down);
     let (udp, advertised_cc_rx) = post_auth(&session, &dial.config.auth, cc_rx)?;
     session.udp_supported = udp;
-    session.cc_rx = advertised_cc_rx;
+    // The effective receive cap is the tighter of the configured request and the server's advertisement, with 0 meaning "that side named none" (mirroring the server's own negotiation): a missing, malformed, or overflowing advertisement must not silently unpace the lane the operator capped.
+    let effective_cc_rx = match (cc_rx, advertised_cc_rx) {
+        (0, advertised) => advertised,
+        (requested, 0) => requested,
+        (requested, advertised) => requested.min(advertised),
+    };
+    session.cc_rx = effective_cc_rx;
     session.rx_pacer =
-        (advertised_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
+        (effective_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective_cc_rx))));
     let brutal_up = dial.config.quic.as_ref().map_or(0, |params| {
         if params.cc == Some(ferrox_core::hysteria::Congestion::Brutal) {
             params.brutal_up
@@ -2888,9 +2894,10 @@ fn udp_reader(
         *heard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-        // Pace the downlink at the rate this client advertised, off the connection lock.
+        // Pace the downlink at the rate this client advertised, off the connection lock. An empty reply still costs one token, or a target answering empty datagrams loops recv→lock→send at line rate unpaced.
+        let charged = n.max(1);
         if let Some(pacer) = &pacer
-            && !pace_with(pacer, n, stop)
+            && !pace_with(pacer, charged, stop)
         {
             break;
         }
@@ -2900,7 +2907,7 @@ fn udp_reader(
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(n);
+                    .refund(charged);
             }
         };
         if stop.load(Ordering::Relaxed) {
@@ -2937,7 +2944,7 @@ fn udp_reader(
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(n);
+                    .refund(charged);
             }
             break;
         };
@@ -2951,12 +2958,12 @@ fn udp_reader(
         }
         crate::quic::flush_egress(&mut conn, sock);
         if let Some(pacer) = &pacer
-            && accepted < n
+            && accepted < charged
         {
             pacer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refund(n - accepted);
+                .refund(charged - accepted);
         }
     }
 }
@@ -3073,9 +3080,10 @@ pub(crate) fn serve_udp(
             continue;
         };
         last_uplink = Instant::now();
-        // Pace the uplink before taking the connection lock: the charge sleeps in slices and must not hold the session lock.
+        // Pace the uplink before taking the connection lock: the charge sleeps in slices and must not hold the session lock. An empty datagram still costs one token (the pacer's zero-charge bypass), or empty-datagram floods loop at line rate.
+        let charged = payload.len().max(1);
         if let Some(tx_pacer) = &session.tx_pacer
-            && !pace_with(tx_pacer, payload.len(), &stop)
+            && !pace_with(tx_pacer, charged, &stop)
         {
             break;
         }
@@ -3124,7 +3132,7 @@ pub(crate) fn serve_udp(
                 tx_pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(payload.len());
+                    .refund(charged);
             }
             continue;
         };
@@ -3138,12 +3146,12 @@ pub(crate) fn serve_udp(
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
         if let Some(tx_pacer) = &session.tx_pacer
-            && accepted < payload.len()
+            && accepted < charged
         {
             tx_pacer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refund(payload.len() - accepted);
+                .refund(charged - accepted);
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -3276,13 +3284,7 @@ fn client_reader(
                     Reply::Ready(destination, src, payload) => Some((destination, src, payload)),
                     Reply::Incomplete => None,
                     Reply::Stale => {
-                        // A reply for a retired association never delivered: refund its charge like the server-side drops, or stale-address traffic drains the bucket for replies that never reached the client.
-                        if let Some(pacer) = &session.rx_pacer {
-                            pacer
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .refund(message.payload.len().max(1));
-                        }
+                        // No refund: a wrong-session/wrong-address datagram is indistinguishable from a flood of them, and refunding makes the flood free (charge, refund, repeat at line rate). Legitimate late replies after a rotation cost their received bytes, like every other received datagram.
                         None
                     }
                 })
@@ -3299,7 +3301,7 @@ fn client_reader(
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(payload.len());
+                    .refund(payload.len().max(1));
             }
         }
     }
@@ -3348,11 +3350,8 @@ fn relay_datagrams(
     let now = Instant::now();
     let mut assembled = Vec::new();
     while let Ok(data) = conn.dgram_recv_buf() {
-        let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
-            continue;
-        };
-        // Charge the negotiated peer rate per fragment without sleeping under the connection lock: an unaffordable fragment is shed whole (UDP semantics; the sender retries), a partly affordable one is refunded. An empty fragment still costs one token.
-        let charged = message.payload.len().max(1);
+        // Charge the negotiated peer rate per wire datagram before decoding, without sleeping under the connection lock: an unaffordable datagram is shed whole, garbage keeps its charge like the client reader's, and header bytes count — a fragment's address field is peer-chosen work the payload-only charge never priced.
+        let charged = data.len().max(1);
         if let Some(pacer) = &inbound.rx_pacer {
             let taken = {
                 let mut bucket = pacer
@@ -3370,6 +3369,9 @@ fn relay_datagrams(
                 continue;
             }
         }
+        let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
+            continue;
+        };
         let session = message.session;
         let stopped = inbound
             .udp
@@ -3386,12 +3388,7 @@ fn relay_datagrams(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 if full {
-                    if let Some(pacer) = &inbound.rx_pacer {
-                        pacer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(charged);
-                    }
+                    // No refund: a vacant-session flood (fresh ids past the association cap) must pace, not charge-then-refund back to a full bucket.
                     continue;
                 }
                 if inbound.plan.as_ref().is_some_and(|plan| {
@@ -3399,21 +3396,9 @@ fn relay_datagrams(
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 }) {
-                    if let Some(pacer) = &inbound.rx_pacer {
-                        pacer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(charged);
-                    }
                     continue;
                 }
                 let Some(peer) = target_peer_blocking(message.address) else {
-                    if let Some(pacer) = &inbound.rx_pacer {
-                        pacer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(charged);
-                    }
                     continue;
                 };
                 let Some(opened) =
@@ -3441,18 +3426,8 @@ fn relay_datagrams(
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 });
-                // A completed datagram dropped here (blocked, or no target peer for its address) was never delivered: refund the assembled payload's charge (the sum of its fragments' charges), like the vacant-session drops above, or repeat drops drain the bucket for traffic that never flowed.
-                let refund = |inbound: &Inbound, len: usize| {
-                    if let Some(pacer) = &inbound.rx_pacer {
-                        pacer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(len);
-                    }
-                };
-                if blocked {
-                    refund(inbound, payload.len());
-                } else if let Some(peer) = target_peer(address) {
+                // Completed drops keep their wire charge: blocked, unresolvable, and undeliverable destinations are all peer-chosen, and refunding them makes dropped-datagram floods free exactly like vacant-session floods.
+                if !blocked && let Some(peer) = target_peer(address) {
                     if !flow.mapped && peer.is_ipv6() {
                         // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
                         retire = true;
@@ -3463,11 +3438,7 @@ fn relay_datagrams(
                         .is_ok()
                     {
                         flow.last = now;
-                    } else {
-                        refund(inbound, payload.len());
                     }
-                } else {
-                    refund(inbound, payload.len());
                 }
             }
             Ok(None) => {}
@@ -3491,12 +3462,6 @@ fn relay_datagrams(
                         opened.last = now;
                     }
                     inbound.udp.insert(session, opened);
-                } else if let Some(pacer) = &inbound.rx_pacer {
-                    // The reopen failed, so the datagram the retire held for it never left: refund its (assembled) charge.
-                    pacer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(payload.len());
                 }
             }
         }

@@ -325,7 +325,9 @@ pub(crate) fn unpin_dialled(_address: IpAddr) -> bool {
 pub(crate) fn live_capture() -> bool {
     capture()
         .lock()
-        .is_ok_and(|slot| slot.iter().any(|guard| guard.strong_count() > 0))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|guard| guard.strong_count() > 0)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -689,18 +691,25 @@ impl Guard {
             plan: plan.clone(),
             interface: interface.to_owned(),
         });
-        // Publish the pins and the live guard under one lock, so a concurrent last-owner drain sees this guard before it can drop its pins.
-        if let Ok(mut global) = installed_pins().lock() {
-            if let Ok(pinned) = guard.pinned.lock() {
-                for (key, route) in pinned.iter() {
-                    global.insert(*key, route.clone());
-                }
+        // Publish the pins and the live guard under one lock, so a concurrent last-owner drain sees this guard before it can drop its pins. Poison recovers: an install that silently skips registration returns an unregistered guard whose capture the dial paths then believe is absent.
+        {
+            let mut global = installed_pins()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pinned = guard
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, route) in pinned.iter() {
+                global.insert(*key, route.clone());
             }
-            if let Ok(mut slot) = capture().lock() {
-                slot.retain(|weak| weak.strong_count() > 0);
-                slot.push(Arc::downgrade(&guard));
-                CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            drop(pinned);
+            let mut slot = capture()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.retain(|weak| weak.strong_count() > 0);
+            slot.push(Arc::downgrade(&guard));
+            CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // A duplicated pin skipped the kernel add; its holder may have closed in that window, so restore any pin the table no longer carries. The registered key above keeps a later drop from deleting it.
         if let Ok(pinned) = guard.pinned.lock() {
@@ -1001,7 +1010,6 @@ impl Guard {
             for (key, _) in &pinned {
                 global.remove(key);
             }
-            global.clear();
         }
         for route in routes.into_iter().rev() {
             defer_delete(&mut manager, &route);
@@ -1405,7 +1413,11 @@ fn equivalent_pin(live: &Route, pin: &Route) -> bool {
         .is_none_or(|name| live.if_name().is_some_and(|live| live == name))
         && pin
             .if_index()
-            .is_none_or(|index| live.if_index() == Some(index));
+            .is_none_or(|index| live.if_index() == Some(index))
+        // An identity-less pin must not adopt just any live route to the same gateway: it is equivalent only to an equally identity-less live route.
+        && (pin.if_name().is_some()
+            || pin.if_index().is_some()
+            || (live.if_name().is_none() && live.if_index().is_none()));
     #[cfg(target_os = "linux")]
     // Kernel readback reports the main table as 254 where a freshly built pin carries 0: both are the main table (`is_main_table` already accepts either), so equivalence must too or a live readback never matches the pin it duplicates.
     let table = live.table() == pin.table() || (is_main_table(live) && is_main_table(pin));
@@ -1452,12 +1464,16 @@ fn defer_delete(manager: &mut RouteManager, route: &Route) {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn retry_pending(manager: &mut RouteManager) {
-    let routes = pending_deletes()
-        .lock()
-        .map_or_default(|mut pending| std::mem::take(&mut *pending));
-    let pinned = pending_pinned()
-        .lock()
-        .map_or_default(|mut pending| std::mem::take(&mut *pending));
+    let routes = std::mem::take(
+        &mut *pending_deletes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let pinned = std::mem::take(
+        &mut *pending_pinned()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     cleanup_routes(manager, routes, pinned);
 }
 
@@ -1469,10 +1485,14 @@ fn cleanup_routes(
 ) {
     let others: Vec<Arc<Guard>> = capture()
         .lock()
-        .map_or_default(|slot| slot.iter().filter_map(Weak::upgrade).collect());
-    let Ok(mut global) = installed_pins().lock() else {
-        return;
-    };
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    // Poison recovers rather than returning: `retry_pending` already took both queues into this call, and an early return here would drop those routes and pins on the floor.
+    let mut global = installed_pins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for route in routes.into_iter().rev() {
         let key = (route.destination(), route.prefix());
         if global.contains_key(&key) || another_holds(key.0, key.1, &others) {
@@ -1493,10 +1513,13 @@ fn cleanup_routes(
         defer_delete(manager, &route);
     }
     if others.is_empty() {
-        let live = capture().lock().map_or(true, |mut slot| {
+        let live = {
+            let mut slot = capture()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.retain(|weak| weak.strong_count() > 0);
             !slot.is_empty()
-        });
+        };
         if !live {
             for (_, route) in global.drain() {
                 defer_delete(manager, &route);
@@ -1510,12 +1533,14 @@ fn deferred_cleanup(routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>) {
     let _routes = route_write();
     let _operation = route_operation();
     let Ok(mut manager) = RouteManager::new() else {
-        if let Ok(mut pending) = pending_deletes().lock() {
-            pending.extend(routes);
-        }
-        if let Ok(mut pending) = pending_pinned().lock() {
-            pending.extend(pinned);
-        }
+        pending_deletes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(routes);
+        pending_pinned()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(pinned);
         schedule_retry();
         return;
     };
@@ -1536,18 +1561,22 @@ fn schedule_retry() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     let empty = pending_deletes()
                         .lock()
-                        .is_ok_and(|pending| pending.is_empty())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty()
                         && pending_pinned()
                             .lock()
-                            .is_ok_and(|pending| pending.is_empty());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty();
                     if empty {
                         RETRY.store(false, std::sync::atomic::Ordering::Release);
                         let still_empty = pending_deletes()
                             .lock()
-                            .is_ok_and(|pending| pending.is_empty())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty()
                             && pending_pinned()
                                 .lock()
-                                .is_ok_and(|pending| pending.is_empty());
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_empty();
                         if still_empty {
                             return;
                         }

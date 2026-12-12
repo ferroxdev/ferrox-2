@@ -36,6 +36,45 @@ data class EngineLaunch(
 
 data class EngineTraffic(val up: Long, val down: Long)
 
+internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
+    if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
+        ready.set(true)
+        // A warning before the up-line (e.g. the hybrid-stack fallback) must not fail the start forever: the up-line supersedes it, as the Rust twin's latch does.
+        failed.set(false)
+    }
+    if (
+        line.startsWith("tun handler ended") ||
+            (line.startsWith("tun inbound:") && !line.contains(" up (stack "))
+    ) {
+        failed.set(true)
+    }
+}
+
+/** Feed lines to `onLine` without ever materialising a whole newline-free stream: at most 8192 chars are retained per line, the rest is counted past and marked truncated. */
+internal fun forEachBoundedLine(reader: java.io.Reader, onLine: (String) -> Unit) {
+    val line = StringBuilder()
+    var truncated = false
+    while (true) {
+        val ch = reader.read()
+        if (ch == -1) {
+            if (line.isNotEmpty()) {
+                onLine(line.toString())
+            }
+            break
+        }
+        if (ch == '\n'.code) {
+            onLine(line.toString())
+            line.clear()
+            truncated = false
+        } else if (line.length < 8192) {
+            line.append(ch.toChar())
+        } else if (!truncated) {
+            line.append("\u2026[truncated]")
+            truncated = true
+        }
+    }
+}
+
 class Engine(
     private val context: Context,
     private val store: StoreRepository,
@@ -276,17 +315,6 @@ class Engine(
         }
     }
 
-    private fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
-        if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
-            ready.set(true)
-        }
-        if (
-            line.startsWith("tun handler ended") ||
-                (line.startsWith("tun inbound:") && !line.contains(" up (stack "))
-        ) {
-            failed.set(true)
-        }
-    }
 
     private fun startNativeLogPump(ready: AtomicBoolean, failed: AtomicBoolean, pid: Int) {
         val fd = runCatching { nativeTakeLogFd(pid) }.getOrDefault(-1)
@@ -303,13 +331,12 @@ class Engine(
         }
         val thread = Thread {
             runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().useLines { lines ->
-                    lines.forEach { raw ->
-                        // Cap line length like the Process pump: a newline-free 10 MB stream must not OOM the app process.
-                        val line = if (raw.length > 8192) raw.substring(0, 8192) + "…[truncated]" else raw
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
+                    forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
                         onLog(line)
                     }
+                }
                 }
             }.onFailure {
                 // A dead pump must fail the start fast instead of silently riding out the ready timeout.
@@ -477,12 +504,25 @@ class Engine(
             err.isDaemon = true
             out.start()
             err.start()
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+            val finished = try {
+                process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (error: InterruptedException) {
+                // An interrupted command must not leak the child: destroy it, restore the interrupt, and fail.
+                process.destroyForcibly()
+                Thread.currentThread().interrupt()
+                throw EngineException("engine command interrupted")
+            }
+            if (!finished) {
                 process.destroyForcibly()
                 throw EngineException("ferrox-app did not answer within ${timeoutMs / 1000} s")
             }
             out.join(1_000)
             err.join(1_000)
+            if (out.isAlive || err.isAlive) {
+                // A grandchild still holding a pipe keeps the reader (and its capped text) incomplete: truncated output is a failure, not a result.
+                process.destroyForcibly()
+                throw EngineException("engine command output incomplete")
+            }
             if (process.exitValue() != 0) {
                 throw EngineException(
                     stderr.get().trim().ifEmpty { "ferrox-app exited with ${process.exitValue()}" },
@@ -538,29 +578,11 @@ class Engine(
         val thread = Thread {
             bestEffort {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                    val line = StringBuilder()
-                    var truncated = false
-                    while (true) {
-                        val ch = reader.read()
-                        if (ch == -1) {
-                            if (line.isNotEmpty()) {
-                                noteTunLine(line.toString(), ready, failed)
-                                onLog(line.toString())
-                            }
-                            break
-                        }
-                        if (ch == '\n'.code) {
-                            noteTunLine(line.toString(), ready, failed)
-                            onLog(line.toString())
-                            line.clear()
-                            truncated = false
-                        } else if (line.length < 8192) {
-                            line.append(ch.toChar())
-                        } else if (!truncated) {
-                            line.append("…[truncated]")
-                            truncated = true
-                        }
+                    forEachBoundedLine(reader) { line ->
+                        noteTunLine(line, ready, failed)
+                        onLog(line)
                     }
+                }
                 }
             }
         }
