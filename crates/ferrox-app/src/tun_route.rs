@@ -818,6 +818,10 @@ impl Guard {
 
     /// Keep one dialled address on the best route that currently carries it, so a name resolved
     /// after the capture cannot send the proxy's own connection back into the device.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "pin ownership, stale replacement and restore in one serialized step"
+    )]
     fn pin(&self, address: IpAddr) -> Option<bool> {
         let bits = if address.is_ipv4() { 32 } else { 128 };
         let covered = |(outer, prefix): &(IpAddr, u8)| {

@@ -1739,7 +1739,7 @@ mod tests {
         let mut huge = vec![0x9a, 0x00, 0x0f, 0x42, 0x40];
         huge.resize(5 + 300_000, 0x00);
         assert_eq!(decode(&huge), None);
-        let mut fits = vec![0x9a, 0x00, 0x0f, 0x42, 0x40];
+        let mut fits = vec![0x9a, 0x00, 0x00, 0x03, 0xe8];
         fits.resize(5 + 1_000, 0x00);
         assert!(decode(&fits).is_some(), "a thousand items still decode");
     }
