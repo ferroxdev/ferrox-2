@@ -1844,6 +1844,17 @@ enum Standing {
     Cover,
 }
 
+/// One association's datagrams waiting on a background name resolution: raw wire datagrams in arrival order (already charged at drain), replayed through the same feed path once `target_peer` has the answer cached.
+struct PendingUdp {
+    address: String,
+    queued: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    deadline: Instant,
+}
+
+/// Global cap on queued-behind-resolution wire bytes per inbound.
+const MAX_PENDING_BYTES: usize = 256 * 1024;
+
 struct Inbound {
     conn: Arc<Mutex<QuicheConnection>>,
     client_cid: Vec<u8>,
@@ -1856,6 +1867,9 @@ struct Inbound {
     auth_fin: bool,
     wakes: Arc<Driver>,
     udp: HashMap<u32, UdpFlow>,
+    /// Datagrams queued behind a name resolution that has not landed yet: the sweep never blocks on a lookup for them.
+    pending: HashMap<u32, PendingUdp>,
+    pending_bytes: usize,
     /// The listener's `brutalDown`, answered as this client's `hysteria-cc-rx` hint.
     cc_rx: u64,
     /// This client's uplink cap, the listener's `brutalUp`; zero leaves its uplink bucket unpaced.
@@ -2773,7 +2787,9 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
         return addrs.first().copied();
     }
     let key = format!("{host}:{port}");
-    if resolving().insert(key.clone()) {
+    // Cap concurrent background resolutions: distinct fresh names from one authenticated client must not accumulate one live resolver thread per name (the installed-resolver branch bypasses the bounded system pool).
+    const RESOLVING_CAP: usize = 512;
+    if resolving().len() < RESOLVING_CAP && resolving().insert(key.clone()) {
         let host = host.to_owned();
         let guard_key = key.clone();
         let spawned = std::thread::Builder::new()
@@ -2943,23 +2959,13 @@ fn udp_reader(
             }
             break;
         };
-        let mut accepted = 0usize;
+        // Attempted sends keep their charge even when some fragments fail (see the client writer): refunding failed sends makes failure-mode floods free.
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
-            if conn.dgram_send(&wire).is_ok() {
-                accepted += frag.payload.len();
-            }
+            let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, sock);
-        if let Some(pacer) = &pacer
-            && accepted < charged
-        {
-            pacer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refund(charged - accepted);
-        }
     }
 }
 
@@ -3080,17 +3086,17 @@ pub(crate) fn serve_udp(
         if pinned.is_some_and(|held| held != src) {
             continue;
         }
-        let Some((dest, payload)) = crate::proxy::parse_socks_udp(&buf[..n]) else {
-            continue;
-        };
-        last_uplink = Instant::now();
-        // Pace the uplink before taking the connection lock: the charge sleeps in slices and must not hold the session lock. An empty datagram still costs one token (the pacer's zero-charge bypass), or empty-datagram floods loop at line rate.
-        let charged = payload.len().max(1);
+        // Pace before parsing, on the received frame size: garbage from the pinned source must cost tokens too, or a parse-failure flood loops recv→filter→parse at line rate unpaced. An empty frame still costs one token.
+        let charged = n.max(1);
         if let Some(tx_pacer) = &session.tx_pacer
             && !pace_with(tx_pacer, charged, &stop)
         {
             break;
         }
+        let Some((dest, payload)) = crate::proxy::parse_socks_udp(&buf[..n]) else {
+            continue;
+        };
+        last_uplink = Instant::now();
         let Ok(mut conn) = session.shared.lock() else {
             break;
         };
@@ -3140,23 +3146,13 @@ pub(crate) fn serve_udp(
             }
             continue;
         };
-        let mut accepted = 0usize;
+        // Attempted sends keep their charge even when some fragments fail: refunding failed sends makes failure-mode floods free (the fragment-build failure above refunds, as no send was attempted).
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
-            if conn.dgram_send(&wire).is_ok() {
-                accepted += frag.payload.len();
-            }
+            let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
-        if let Some(tx_pacer) = &session.tx_pacer
-            && accepted < charged
-        {
-            tx_pacer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refund(charged - accepted);
-        }
     }
     stop.store(true, Ordering::Relaxed);
     let _ = reader.join();
@@ -3279,8 +3275,8 @@ fn client_reader(
                 let _ = pace_datagram(session, data.len(), stop);
                 continue;
             };
-            // Charge per fragment at decode: incomplete-fragment floods are paced too, not only completed messages.
-            if !pace_datagram(session, message.payload.len(), stop) {
+            // Charge per fragment at decode by wire size (header/address included, like the garbage arm and the server relay): incomplete-fragment floods are paced too, not only completed messages, and a long-address 1-byte fragment no longer underpays by ~2 KiB of header work.
+            if !pace_datagram(session, data.len(), stop) {
                 continue;
             }
             let Some((destination, src, payload)) =
@@ -3301,12 +3297,8 @@ fn client_reader(
                 if let Ok(mut stamp) = last_reply.lock() {
                     *stamp = Instant::now();
                 }
-            } else if let Some(pacer) = &session.rx_pacer {
-                pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(payload.len().max(1));
             }
+            // A failed local relay send keeps its charge: the receive/decode work was performed, and refunding attempted sends makes failure-mode floods free.
         }
     }
 }
@@ -3350,130 +3342,229 @@ fn relay_datagrams(
     if !matches!(inbound.standing, Standing::Authed) {
         return;
     }
-    // The sweep's own instant stamps every association it touched, and the reassembly buffer is the sweep's rather than each fragmented datagram's.
     let now = Instant::now();
+    poll_pending(inbound, sock, shared, retired);
     let mut assembled = Vec::new();
     while let Ok(data) = conn.dgram_recv_buf() {
-        // Charge the negotiated peer rate per wire datagram before decoding, without sleeping under the connection lock: an unaffordable datagram is shed whole, garbage keeps its charge like the client reader's, and header bytes count — a fragment's address field is peer-chosen work the payload-only charge never priced.
-        let charged = data.len().max(1);
-        if let Some(pacer) = &inbound.rx_pacer {
-            let taken = {
-                let mut bucket = pacer
+        process_wire_datagram(
+            inbound,
+            sock,
+            shared,
+            data,
+            false,
+            now,
+            &mut assembled,
+            retired,
+        );
+    }
+}
+
+/// Queue one datagram behind its name resolution: bounded sessions and bytes, deadline from first queueing. The datagram was already charged at drain; replay never recharges.
+fn queue_pending(inbound: &mut Inbound, session: u32, address: &str, data: Vec<u8>) {
+    if inbound.udp.len() + inbound.pending.len() >= MAX_UDP_ASSOCIATIONS
+        && !inbound.pending.contains_key(&session)
+    {
+        return;
+    }
+    if inbound.pending_bytes + data.len() > MAX_PENDING_BYTES {
+        return;
+    }
+    let entry = inbound
+        .pending
+        .entry(session)
+        .or_insert_with(|| PendingUdp {
+            address: address.to_owned(),
+            queued: std::collections::VecDeque::new(),
+            bytes: 0,
+            deadline: Instant::now() + crate::budgets::dial(),
+        });
+    entry.bytes += data.len();
+    inbound.pending_bytes += data.len();
+    entry.queued.push_back(data);
+}
+
+/// Expire stale queues, then open associations whose names resolved in the background and replay their datagrams in order through the normal feed path. Never blocks: `target_peer` is literal/cache/background-only.
+fn poll_pending(
+    inbound: &mut Inbound,
+    sock: &Arc<crate::quic::Datagram>,
+    shared: &Arc<Mutex<QuicheConnection>>,
+    retired: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    let now = Instant::now();
+    let mut expired_bytes = 0usize;
+    inbound.pending.retain(|_, pend| {
+        if now >= pend.deadline {
+            expired_bytes += pend.bytes;
+            false
+        } else {
+            true
+        }
+    });
+    inbound.pending_bytes -= expired_bytes;
+    let ready: Vec<u32> = inbound
+        .pending
+        .keys()
+        .filter(|session| target_peer(&inbound.pending[*session].address).is_some())
+        .copied()
+        .collect();
+    for session in ready {
+        let Some(pend) = inbound.pending.remove(&session) else {
+            continue;
+        };
+        inbound.pending_bytes -= pend.bytes;
+        let Some(peer) = target_peer(&pend.address) else {
+            continue;
+        };
+        let Some(flow) = open_udp(shared, sock, session, peer, inbound.peer_pacer.clone()) else {
+            continue;
+        };
+        inbound.udp.insert(session, flow);
+        let mut assembled = Vec::new();
+        for raw in pend.queued {
+            process_wire_datagram(
+                inbound,
+                sock,
+                shared,
+                raw,
+                true,
+                now,
+                &mut assembled,
+                retired,
+            );
+        }
+    }
+}
+
+/// One received wire datagram: charge (unless a pending replay already paid at drain), decode, route to its association — opening it on a cache/literal hit, queueing behind a background resolution on a miss — then feed and deliver. Never blocks on resolution.
+#[allow(clippy::too_many_arguments)]
+fn process_wire_datagram(
+    inbound: &mut Inbound,
+    sock: &Arc<crate::quic::Datagram>,
+    shared: &Arc<Mutex<QuicheConnection>>,
+    data: Vec<u8>,
+    already_charged: bool,
+    now: Instant,
+    assembled: &mut Vec<u8>,
+    retired: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    // Charge the negotiated peer rate per wire datagram before decoding, without sleeping under the connection lock: an unaffordable datagram is shed whole, garbage keeps its charge like the client reader's, and header bytes count — a fragment's address field is peer-chosen work the payload-only charge never priced.
+    let charged = data.len().max(1);
+    if !already_charged && let Some(pacer) = &inbound.rx_pacer {
+        let taken = {
+            let mut bucket = pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bucket.try_reserve_partial(charged)
+        };
+        if taken < charged {
+            if taken > 0 {
+                pacer
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bucket.try_reserve_partial(charged)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refund(taken);
+            }
+            return;
+        }
+    }
+    let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
+        return;
+    };
+    let session = message.session;
+    let stopped = inbound
+        .udp
+        .get(&session)
+        .is_some_and(|flow| !association_live(flow));
+    if stopped && let Some(mut old) = inbound.udp.remove(&session) {
+        old.stop.store(true, Ordering::Relaxed);
+        if let Some(reader) = old.reader.take() {
+            retired.push(reader);
+        }
+    }
+    let full = inbound.udp.len() + inbound.pending.len() >= MAX_UDP_ASSOCIATIONS;
+    let flow = match inbound.udp.entry(session) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            if full {
+                // No refund: a vacant-session flood (fresh ids past the association cap) must pace, not charge-then-refund back to a full bucket.
+                return;
+            }
+            if inbound.plan.as_ref().is_some_and(|plan| {
+                asked_of(message.address)
+                    .is_some_and(|asked| plan.tier2_blocked(&asked, crate::router::Network::Udp))
+            }) {
+                return;
+            }
+            // Never resolve synchronously here: this runs on the listener sweep thread under the connection lock, so a fresh-name lookup would stall every route's accept/routing for its full duration, repeatable per datagram. Queue behind the background resolution `target_peer` already dedups instead; the next sweep or idle pass replays in order.
+            let Some(peer) = target_peer(message.address) else {
+                let address = message.address.to_owned();
+                queue_pending(inbound, session, &address, data);
+                return;
             };
-            if taken < charged {
-                if taken > 0 {
+            let Some(opened) = open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
+            else {
+                if !already_charged && let Some(pacer) = &inbound.rx_pacer {
                     pacer
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .refund(taken);
+                        .refund(charged);
                 }
-                continue;
-            }
+                return;
+            };
+            vacant.insert(opened)
         }
-        let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
-            continue;
-        };
-        let session = message.session;
-        let stopped = inbound
-            .udp
-            .get(&session)
-            .is_some_and(|flow| !association_live(flow));
-        if stopped && let Some(mut old) = inbound.udp.remove(&session) {
-            old.stop.store(true, Ordering::Relaxed);
-            if let Some(reader) = old.reader.take() {
-                retired.push(reader);
-            }
-        }
-        let full = inbound.udp.len() >= MAX_UDP_ASSOCIATIONS;
-        let flow = match inbound.udp.entry(session) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                if full {
-                    // No refund: a vacant-session flood (fresh ids past the association cap) must pace, not charge-then-refund back to a full bucket.
-                    continue;
-                }
-                if inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(message.address).is_some_and(|asked| {
-                        plan.tier2_blocked(&asked, crate::router::Network::Udp)
-                    })
-                }) {
-                    continue;
-                }
-                let Some(peer) = target_peer_blocking(message.address) else {
-                    continue;
-                };
-                let Some(opened) =
-                    open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
-                else {
-                    if let Some(pacer) = &inbound.rx_pacer {
-                        pacer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refund(charged);
-                    }
-                    continue;
-                };
-                vacant.insert(opened)
-            }
-        };
-        let whole = flow.defrag.feed_allow_empty(&message, &mut assembled);
-        let forged = whole.is_err();
-        let mut retire = false;
-        let mut reopen: Option<(SocketAddr, Vec<u8>)> = None;
-        match whole {
-            Ok(Some((address, payload))) => {
-                let blocked = inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(address).is_some_and(|asked| {
-                        plan.tier2_blocked(&asked, crate::router::Network::Udp)
-                    })
-                });
-                // Completed drops keep their wire charge: blocked, unresolvable, and undeliverable destinations are all peer-chosen, and refunding them makes dropped-datagram floods free exactly like vacant-session floods.
-                if !blocked && let Some(peer) = target_peer(address) {
-                    if !flow.mapped && peer.is_ipv6() {
-                        // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
-                        retire = true;
-                        reopen = Some((peer, payload.to_vec()));
-                    } else if flow
-                        .target
-                        .send_to(payload, target_addr(flow.mapped, peer))
-                        .is_ok()
-                    {
-                        flow.last = now;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(_) => flow.stop.store(true, Ordering::Relaxed),
-        }
-        if retire && let Some(mut old) = inbound.udp.remove(&session) {
-            old.stop.store(true, Ordering::Relaxed);
-            if let Some(reader) = old.reader.take() {
-                retired.push(reader);
-            }
-            if let Some((peer, payload)) = reopen
-                && let Some(opened) =
-                    open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
-            {
-                let mut opened = opened;
-                if opened
+    };
+    let whole = flow.defrag.feed_allow_empty(&message, assembled);
+    let forged = whole.is_err();
+    let mut retire = false;
+    let mut reopen: Option<(SocketAddr, Vec<u8>)> = None;
+    match whole {
+        Ok(Some((address, payload))) => {
+            let blocked = inbound.plan.as_ref().is_some_and(|plan| {
+                asked_of(address)
+                    .is_some_and(|asked| plan.tier2_blocked(&asked, crate::router::Network::Udp))
+            });
+            // Completed drops keep their wire charge: blocked, unresolvable, and undeliverable destinations are all peer-chosen, and refunding them makes dropped-datagram floods free exactly like vacant-session floods.
+            if !blocked && let Some(peer) = target_peer(address) {
+                if !flow.mapped && peer.is_ipv6() {
+                    // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
+                    retire = true;
+                    reopen = Some((peer, payload.to_vec()));
+                } else if flow
                     .target
-                    .send_to(&payload, target_addr(opened.mapped, peer))
+                    .send_to(payload, target_addr(flow.mapped, peer))
                     .is_ok()
                 {
-                    opened.last = now;
+                    flow.last = now;
                 }
-                inbound.udp.insert(session, opened);
             }
         }
-        if forged
-            && let Some(mut flow) = inbound.udp.remove(&session)
-            && let Some(reader) = flow.reader.take()
-        {
+        Ok(None) => {}
+        Err(_) => flow.stop.store(true, Ordering::Relaxed),
+    }
+    if retire && let Some(mut old) = inbound.udp.remove(&session) {
+        old.stop.store(true, Ordering::Relaxed);
+        if let Some(reader) = old.reader.take() {
             retired.push(reader);
         }
+        if let Some((peer, payload)) = reopen
+            && let Some(opened) = open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
+        {
+            let mut opened = opened;
+            if opened
+                .target
+                .send_to(&payload, target_addr(opened.mapped, peer))
+                .is_ok()
+            {
+                opened.last = now;
+            }
+            inbound.udp.insert(session, opened);
+        }
+    }
+    if forged
+        && let Some(mut flow) = inbound.udp.remove(&session)
+        && let Some(reader) = flow.reader.take()
+    {
+        retired.push(reader);
     }
 }
 
@@ -3705,6 +3796,8 @@ impl Router<'_> {
             auth_fin: false,
             wakes: Driver::with_drain(Arc::clone(&self.drain)),
             udp: HashMap::new(),
+            pending: HashMap::new(),
+            pending_bytes: 0,
             cc_rx: self.cc_rx,
             brutal_up: self.brutal_up,
             peer_pacer: None,
@@ -3906,6 +3999,8 @@ impl Router<'_> {
         streams.retain(|stream| !stream.is_finished());
         // One pass, one lock per route: the dead are dropped where they are found, the living take their turn of the wheel, and a datagram association idle past the timeout is told to stop so its reader ends within one poll.
         routes.retain(|key, inbound| {
+            // Replay resolutions that landed since the last datagram pass, before taking the connection lock: queued datagrams must not wait for the client's next packet to be delivered.
+            poll_pending(inbound, sock, &inbound.conn, retired);
             let Ok(mut conn) = inbound.conn.lock() else {
                 return true;
             };
@@ -3933,7 +4028,9 @@ impl Router<'_> {
                     .heard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if now.duration_since(flow.last.max(heard)) > *udp_idle {
+                // A reader that already ended (fragmentation failure, socket error) leaves a non-replying association until idle expiry: reap it now.
+                let reader_dead = flow.reader.as_ref().is_some_and(JoinHandle::is_finished);
+                if reader_dead || now.duration_since(flow.last.max(heard)) > *udp_idle {
                     flow.stop.store(true, Ordering::Relaxed);
                     if let Some(reader) = flow.reader.take() {
                         retired.push(reader);
@@ -5144,6 +5241,8 @@ mod tests {
             auth_fin: false,
             wakes: Driver::new(),
             udp: HashMap::new(),
+            pending: HashMap::new(),
+            pending_bytes: 0,
             cc_rx: 0,
             brutal_up: 0,
             peer_pacer: None,
@@ -5563,6 +5662,8 @@ mod tests {
             auth_fin: false,
             wakes: Driver::new(),
             udp: HashMap::new(),
+            pending: HashMap::new(),
+            pending_bytes: 0,
             cc_rx: 0,
             brutal_up: 0,
             peer_pacer: None,
@@ -5634,6 +5735,8 @@ mod tests {
                 auth_fin: false,
                 wakes: Driver::new(),
                 udp: HashMap::new(),
+                pending: HashMap::new(),
+                pending_bytes: 0,
                 cc_rx: 10_000_000,
                 brutal_up: 65_536,
                 peer_pacer: None,
@@ -5801,6 +5904,8 @@ mod tests {
                     auth_fin: false,
                     wakes: Driver::new(),
                     udp,
+                    pending: HashMap::new(),
+                    pending_bytes: 0,
                     cc_rx: 0,
                     brutal_up: 0,
                     peer_pacer: None,
@@ -6001,6 +6106,8 @@ mod tests {
                     auth_fin: false,
                     wakes: Driver::new(),
                     udp: HashMap::new(),
+                    pending: HashMap::new(),
+                    pending_bytes: 0,
                     cc_rx: 0,
                     brutal_up: 0,
                     peer_pacer: None,

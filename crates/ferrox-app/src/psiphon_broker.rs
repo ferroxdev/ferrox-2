@@ -669,6 +669,8 @@ impl Client {
         connection_id: &[u8],
         packet: &[u8],
     ) -> Result<Vec<u8>, String> {
+        // Clear the offer field too: a stale offer deadline would otherwise be resurrected by the next refresh and refuse this leg before sealing.
+        self.offer_deadline = None;
         self.transport.set_deadline(None);
         self.transport.set_timeout(self.relay_timeout);
         self.relay_packet_reply(connection_id, packet)
@@ -731,7 +733,14 @@ impl Client {
             let payload = {
                 // Refresh before sealing: an expired offer deadline must fail without consuming the sending nonce the retained session still expects the peer to read next.
                 self.refresh_offer_timeout()?;
-                self.send_packet(round_trip)?
+                match self.send_packet(round_trip) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        // Sealing may have consumed the sending nonce before failing to wrap: the streams cannot be trusted to resync, so the session goes (mirroring the transport-error arm below).
+                        self.session = None;
+                        return Err(error);
+                    }
+                }
             };
             let reply = match self.transport.round_trip(&payload) {
                 Ok(reply) => reply,
@@ -804,6 +813,16 @@ impl Client {
             let packet = unwrap_session_packet(&reply, &receive, false)?;
             if packet.session_id != session_id || packet.nonce != 0 {
                 return Err("psiphon broker: handshake session or nonce mismatch".to_owned());
+            }
+            if let Some(token) = &packet.reset_token {
+                // A broker that evicted us after message one answers with a verified reset instead of the ee reply: classify it here (restart once) instead of feeding the token bytes to the handshake.
+                if !valid_reset_session_token(&self.broker.public_key, token, &first) {
+                    return Err("psiphon broker: unverified session reset".to_owned());
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                return Err("psiphon broker: session reset during handshake".to_owned());
             }
             let length = noise
                 .read_message(&packet.payload, &mut buffer)

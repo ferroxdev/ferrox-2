@@ -187,12 +187,13 @@ impl PaddingSender {
                     })
                 }
                 Some(size) => {
-                    let mut header = [1u8, (size >> 8) as u8, size as u8];
-                    self.cipher.apply_keystream(&mut header);
-                    self.consumed += 3;
+                    // Fill before touching the keystream: an entropy failure here must leave the cipher position untouched so the snapshot restore stays exact.
                     self.filler.resize(size, 0);
                     getrandom::fill(&mut self.filler)
                         .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+                    let mut header = [1u8, (size >> 8) as u8, size as u8];
+                    self.cipher.apply_keystream(&mut header);
+                    self.consumed += 3;
                     Ok(PaddingPlan {
                         header,
                         header_len: 3,
@@ -1592,9 +1593,12 @@ impl MeekHttp {
         let raw_body = body;
         let mut sender = self.request_padding.take();
         let padded_on = sender.is_some();
+        let mut ever_acked = false;
+        let mut last_snapshot: Option<u64> = None;
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
-            let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
+            let mut cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
+            last_snapshot = cipher_snapshot;
             // Plan only the encrypted header (and an empty poll's bounded filler): the body rides the caller's own buffer, never a whole-body copy.
             let mut plan: Option<PaddingPlan> = match sender.as_mut() {
                 Some(sender) => Some(sender.plan(raw_body)?),
@@ -1630,7 +1634,10 @@ impl MeekHttp {
                     &mut sink,
                     max_wire_attempt,
                 ) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        ever_acked = true;
+                        break;
+                    }
                     Err(failure) => {
                         // The cumulative payload budget is spent: no Range resume can shrink a reply already delivered past the bound, so this is terminal, never retried.
                         if sink.exceeded {
@@ -1642,6 +1649,7 @@ impl MeekHttp {
                             });
                         }
                         server_acked |= failure.responded || sink.written > 0;
+                        ever_acked |= server_acked;
                         let resume = server_acked && !failure.rejected;
                         // A padded attempt that may have reached the server has moved its cipher; only a front rejection (never tunnelled) is safe to resend identical, with the snapshot restored. An answered attempt instead resumes by Range with an empty body, both ciphers continuing.
                         let retry = !self.preconnected
@@ -1696,6 +1704,9 @@ impl MeekHttp {
                             attempt_body = &[];
                         }
                         if repad && let Some(sender) = sender.as_mut() {
+                            // Snapshot the position the next attempt's plan starts from, so a later front-rejection of that attempt restores exactly its own pre-plan state — never a pre-first-attempt snapshot a server-acked attempt has already moved past.
+                            cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
+                            last_snapshot = cipher_snapshot;
                             plan = Some(sender.plan(attempt_body)?);
                         }
                     }
@@ -1710,8 +1721,24 @@ impl MeekHttp {
             Ok(sink.written)
         })();
         self.request_padding = sender;
+        if result.is_err()
+            && !ever_acked
+            && let (Some(sender), Some(snapshot)) = (self.request_padding.as_mut(), last_snapshot)
+            && sender.restore(snapshot).is_err()
+        {
+            // The sender cipher is at an unknown position vs the server: padding from here would emit garbage the peer strips into corruption. Drop padding for this client instead of desyncing silently.
+            self.request_padding = None;
+        }
         if let Some(sender) = self.request_padding.as_mut() {
             sender.finish_plan();
+        }
+        if result.is_err()
+            && let Some(receiver) = self.response_padding.as_mut()
+            && receiver.failed.is_none()
+            && matches!(receiver.state, PadState::Size { .. })
+        {
+            // Stopped mid-size: the next response's first bytes would be consumed as the missing size. Poison so reuse fails fast instead of misaligning silently.
+            receiver.poison("psiphon meek padding: truncated size".to_owned());
         }
         if result.is_err()
             && let Some(receiver) = self.response_padding.as_mut()
