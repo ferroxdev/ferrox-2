@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ferrox_core::kcp::{Config, ConnError, ConnMetadata, Connection, read_segment};
+use ferrox_core::kcp::{Config, ConnMetadata, Connection, read_segment};
 
 fn payload_megabytes() -> usize {
     let megabytes = std::env::args()
@@ -80,13 +80,21 @@ fn main() {
     let recv2 = Arc::clone(&received);
     let p1 = Arc::clone(&payload);
     let rconn = Arc::clone(&cconn);
-    let reader = thread::spawn(move || -> Result<(), ConnError> {
+    let reader = thread::spawn(move || -> Result<(), String> {
         let mut buf = vec![0u8; 1 << 20];
         rconn.set_read_deadline(Instant::now() + Duration::from_secs(60));
         loop {
-            let n = rconn.read(&mut buf)?;
-            let total = recv2.fetch_add(n, Ordering::SeqCst) + n;
-            if total >= p1.len() {
+            let n = rconn.read(&mut buf).map_err(|error| error.to_string())?;
+            let at = recv2.load(Ordering::SeqCst);
+            let end = at
+                .checked_add(n)
+                .filter(|end| *end <= p1.len())
+                .ok_or_else(|| format!("echo ran past the {} bytes sent", p1.len()))?;
+            if buf[..n] != p1[at..end] {
+                return Err(format!("echo mismatch at byte {at}"));
+            }
+            recv2.store(end, Ordering::SeqCst);
+            if end == p1.len() {
                 return Ok(());
             }
         }
@@ -112,12 +120,12 @@ fn main() {
         );
         std::process::exit(1);
     }
-    let mib = f64::from(u32::try_from(bytes / 1_000_000).unwrap_or(u32::MAX));
+    let megabytes = bytes as f64 / 1_000_000.0;
     println!(
         "rust: {} bytes in {:?} -> {:.2} MB/s",
         bytes,
         elapsed,
-        mib / elapsed.as_secs_f64()
+        megabytes / elapsed.as_secs_f64()
     );
 }
 

@@ -1021,6 +1021,12 @@ impl Resolver {
         self.lookup_inner(name, false, false)
     }
 
+    /// The same lookup for one query type's own family, not the strategy's pair.
+    pub(crate) fn lookup_family(self: &Arc<Self>, name: &str, v4: bool, v6: bool) -> Lookup {
+        let _guard = LookupGuard::enter();
+        self.lookup_with(name, v4, v6, false, false)
+    }
+
     pub(crate) fn families(&self) -> (bool, bool) {
         self.strategy.families()
     }

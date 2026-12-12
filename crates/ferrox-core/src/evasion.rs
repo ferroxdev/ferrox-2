@@ -462,14 +462,12 @@ pub fn inject_fake_client_hello(
     peer: SocketAddr,
     spoof: &SniSpoof,
 ) -> Result<bool, String> {
+    if !matches!((local.ip(), peer.ip()), (IpAddr::V4(_), IpAddr::V4(_))) {
+        return Ok(false);
+    }
     let payload = build_fake_client_hello(&spoof.fake_sni, &mut |buf| {
         getrandom::fill(buf).map_err(|error| error.to_string())
     })?;
-    if !matches!((local.ip(), peer.ip()), (IpAddr::V4(_), IpAddr::V4(_))) {
-        return Err(
-            "the decoy needs an IPv4 pair; this dial rewrites the first record instead".into(),
-        );
-    }
     let (ttl, md5) = match spoof.fooling {
         DecoyFooling::Ttl => (spoof.ttl, false),
         DecoyFooling::Auto | DecoyFooling::Md5 => (64, true),
@@ -737,6 +735,23 @@ mod tests {
         assert!(build_fake_client_hello("", &mut zeros()).is_err());
         assert!(build_fake_client_hello(&"a".repeat(FAKE_SNI_MAX + 1), &mut zeros()).is_err());
         assert!(build_fake_client_hello("a\u{1}b", &mut zeros()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_ipv4_pair_is_a_capability_boundary_not_an_error() {
+        let local: SocketAddr = "[2001:db8::1]:1234".parse().expect("local");
+        let peer: SocketAddr = "[2001:db8::2]:443".parse().expect("peer");
+        let spoof = SniSpoof {
+            fake_sni: "www.example.com".to_owned(),
+            sequence: 1,
+            method: SniMethod::Decoy,
+            fooling: DecoyFooling::Ttl,
+            ttl: 64,
+            mixed_case: false,
+        };
+        // A decoy needs an IPv4 pair; IPv6 asks the caller to fall back, it is not a failure.
+        assert_eq!(inject_fake_client_hello(-1, local, peer, &spoof), Ok(false));
     }
 
     #[test]

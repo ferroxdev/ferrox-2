@@ -95,6 +95,12 @@ impl fmt::Display for Rung {
 
 // Useful successes at the current rung before a cheaper one is re-probed.
 const DESCEND_AFTER_SUCCESSES: u32 = 16;
+// The success epoch wraps here; an attempt from before the wrap is old enough to ignore.
+const EPOCH_MASK: u32 = 0x00ff_ffff;
+
+fn next_epoch(epoch: u32) -> u32 {
+    (epoch + 1) & EPOCH_MASK
+}
 
 #[derive(Debug, Default)]
 struct LadderCounts {
@@ -102,6 +108,30 @@ struct LadderCounts {
     useful: [u64; 5],
     climbs: u64,
     descents: u64,
+}
+
+/// A rung a dial selects, tagged with the epoch its successes were earned under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    rung: Rung,
+    epoch: Option<u32>,
+}
+
+impl Probe {
+    #[must_use]
+    pub fn rung(self) -> Rung {
+        self.rung
+    }
+
+    fn honors(self, current: u32) -> bool {
+        self.epoch.is_none_or(|epoch| epoch == current)
+    }
+}
+
+impl From<Rung> for Probe {
+    fn from(rung: Rung) -> Self {
+        Self { rung, epoch: None }
+    }
 }
 
 #[derive(Debug)]
@@ -129,8 +159,14 @@ impl Ladder {
         (Rung::from_u8(packed as u8), (packed >> 8) as u32)
     }
 
-    fn pack(current: Rung, successes: u32) -> u64 {
-        (u64::from(successes) << 8) | u64::from(current.as_u8())
+    fn epoch(packed: u64) -> u32 {
+        (packed >> 40) as u32
+    }
+
+    fn pack(current: Rung, successes: u32, epoch: u32) -> u64 {
+        (u64::from(epoch & EPOCH_MASK) << 40)
+            | (u64::from(successes) << 8)
+            | u64::from(current.as_u8())
     }
 
     #[must_use]
@@ -139,17 +175,29 @@ impl Ladder {
     }
 
     #[must_use]
-    pub fn start_rung(&self) -> Rung {
-        let (current, successes) = Self::unpack(self.packed.load(Ordering::Relaxed));
-        if successes >= DESCEND_AFTER_SUCCESSES {
+    pub fn start_rung(&self) -> Probe {
+        let packed = self.packed.load(Ordering::Relaxed);
+        let (current, successes) = Self::unpack(packed);
+        let rung = if successes >= DESCEND_AFTER_SUCCESSES {
             current.previous().unwrap_or(current)
         } else {
             current
+        };
+        Probe {
+            rung,
+            epoch: Some(Self::epoch(packed)),
         }
     }
 
     #[must_use]
-    pub fn record_success(&self, rung: Rung, stage: Stage, explicit: bool) -> Option<(Rung, u32)> {
+    pub fn record_success(
+        &self,
+        attempt: impl Into<Probe>,
+        stage: Stage,
+        explicit: bool,
+    ) -> Option<(Rung, u32)> {
+        let probe = attempt.into();
+        let rung = probe.rung;
         let Ok(mut counts) = self.locked.lock() else {
             return None;
         };
@@ -160,17 +208,26 @@ impl Ladder {
         }
         counts.useful[rung.as_u8() as usize] =
             counts.useful[rung.as_u8() as usize].saturating_add(1);
-        let (current, successes) = Self::unpack(self.packed.load(Ordering::Relaxed));
+        let packed = self.packed.load(Ordering::Relaxed);
+        let (current, successes) = Self::unpack(packed);
+        let epoch = Self::epoch(packed);
         if rung == current {
+            if !probe.honors(epoch) {
+                return None;
+            }
             let successes = successes.saturating_add(1);
             self.packed
-                .store(Self::pack(current, successes), Ordering::Relaxed);
+                .store(Self::pack(current, successes, epoch), Ordering::Relaxed);
             None
         } else if rung < current
             && (explicit
                 || Some(rung) == current.previous() && successes >= DESCEND_AFTER_SUCCESSES)
         {
-            self.packed.store(Self::pack(rung, 0), Ordering::Relaxed);
+            if !probe.honors(epoch) {
+                return None;
+            }
+            self.packed
+                .store(Self::pack(rung, 0, next_epoch(epoch)), Ordering::Relaxed);
             counts.descents = counts.descents.saturating_add(1);
             Some((current, successes))
         } else {
@@ -180,26 +237,39 @@ impl Ladder {
 
     // The rung the walk moves to is the rung the ladder keeps, so report and next dial agree.
     #[must_use]
-    pub fn record_failure(&self, rung: Rung, failure: &Failure) -> Option<Rung> {
+    pub fn record_failure(&self, attempt: impl Into<Probe>, failure: &Failure) -> Option<Rung> {
+        let probe = attempt.into();
+        let rung = probe.rung;
         let Ok(mut counts) = self.locked.lock() else {
             return None;
         };
         counts.attempts[rung.as_u8() as usize] =
             counts.attempts[rung.as_u8() as usize].saturating_add(1);
+        let packed = self.packed.load(Ordering::Relaxed);
+        let (current, _) = Self::unpack(packed);
+        let epoch = Self::epoch(packed);
         if !failure.worth_retrying() {
-            let (current, _) = Self::unpack(self.packed.load(Ordering::Relaxed));
-            self.packed.store(Self::pack(current, 0), Ordering::Relaxed);
+            if probe.honors(epoch) {
+                self.packed
+                    .store(Self::pack(current, 0, next_epoch(epoch)), Ordering::Relaxed);
+            }
             return None;
         }
-        let (current, _) = Self::unpack(self.packed.load(Ordering::Relaxed));
         let Some(above) = rung.next() else {
-            self.packed.store(Self::pack(current, 0), Ordering::Relaxed);
+            if probe.honors(epoch) {
+                self.packed
+                    .store(Self::pack(current, 0, next_epoch(epoch)), Ordering::Relaxed);
+            }
             return None;
         };
         if above < current {
             return None;
         }
-        self.packed.store(Self::pack(above, 0), Ordering::Relaxed);
+        if !probe.honors(epoch) {
+            return None;
+        }
+        self.packed
+            .store(Self::pack(above, 0, next_epoch(epoch)), Ordering::Relaxed);
         if above != current {
             counts.climbs = counts.climbs.saturating_add(1);
         }
@@ -690,16 +760,14 @@ mod tests {
                 None
             );
         }
-        assert_eq!(ladder.start_rung(), Rung::Raw);
+        let probe = ladder.start_rung();
+        assert_eq!(probe.rung(), Rung::Raw);
         assert_eq!(
-            ladder.record_failure(
-                Rung::Raw,
-                &Failure::new(Stage::SocketConnected, Kind::Refused)
-            ),
+            ladder.record_failure(probe, &Failure::new(Stage::SocketConnected, Kind::Refused)),
             None
         );
         assert_eq!(
-            ladder.start_rung(),
+            ladder.start_rung().rung(),
             Rung::Ws,
             "the refused cheaper probe must not be retried on the old successes"
         );
@@ -752,15 +820,16 @@ mod tests {
                 ladder.record_success(Rung::Ws, Stage::FirstByte, false),
                 None
             );
-            assert_eq!(ladder.start_rung(), Rung::Ws);
+            assert_eq!(ladder.start_rung().rung(), Rung::Ws);
         }
         assert_eq!(
             ladder.record_success(Rung::Ws, Stage::FirstByte, false),
             None
         );
-        assert_eq!(ladder.start_rung(), Rung::Raw);
+        let probe = ladder.start_rung();
+        assert_eq!(probe.rung(), Rung::Raw);
         assert_eq!(
-            ladder.record_success(Rung::Raw, Stage::FirstByte, false),
+            ladder.record_success(probe, Stage::FirstByte, false),
             Some((Rung::Ws, 16))
         );
         assert_eq!(ladder.current(), Rung::Raw);
@@ -783,17 +852,66 @@ mod tests {
                 None
             );
         }
-        assert_eq!(ladder.start_rung(), Rung::Raw);
+        let probe = ladder.start_rung();
+        assert_eq!(probe.rung(), Rung::Raw);
         assert_eq!(
             ladder.record_failure(
-                Rung::Raw,
+                probe,
                 &Failure::new(Stage::SocketConnected, Kind::Unreachable),
             ),
             Some(Rung::Ws)
         );
         assert_eq!(ladder.current(), Rung::Ws);
-        assert_eq!(ladder.start_rung(), Rung::Ws);
+        assert_eq!(ladder.start_rung().rung(), Rung::Ws);
         assert_eq!(ladder.descents(), 0);
+    }
+
+    #[test]
+    fn a_delayed_probe_completion_cannot_clear_later_credit() {
+        let ladder = Ladder::new();
+        let unreachable = Failure::new(Stage::SocketConnected, Kind::Unreachable);
+        assert_eq!(
+            ladder.record_failure(Rung::Raw, &unreachable),
+            Some(Rung::Ws)
+        );
+        for _ in 0..16 {
+            assert_eq!(
+                ladder.record_success(Rung::Ws, Stage::FirstByte, false),
+                None
+            );
+        }
+        let first = ladder.start_rung();
+        let second = ladder.start_rung();
+        assert_eq!(first.rung(), Rung::Raw);
+        assert_eq!(second, first, "both dials select the same opportunity");
+        assert_eq!(ladder.record_failure(first, &unreachable), Some(Rung::Ws));
+        assert_eq!(
+            ladder.start_rung().rung(),
+            Rung::Ws,
+            "the first failure spent the credit"
+        );
+        for _ in 0..16 {
+            assert_eq!(
+                ladder.record_success(Rung::Ws, Stage::FirstByte, false),
+                None
+            );
+        }
+        assert_eq!(
+            ladder.start_rung().rung(),
+            Rung::Raw,
+            "new successes earn a new probe"
+        );
+        assert_eq!(
+            ladder.record_failure(second, &unreachable),
+            None,
+            "a completion from the old opportunity changes nothing"
+        );
+        assert_eq!(
+            ladder.start_rung().rung(),
+            Rung::Raw,
+            "the delayed failure must not clear the new credit"
+        );
+        assert_eq!(ladder.attempts(Rung::Raw), 3);
     }
 
     #[test]
@@ -812,7 +930,7 @@ mod tests {
                 None
             );
         }
-        assert_eq!(ladder.start_rung(), Rung::Ws);
+        assert_eq!(ladder.start_rung().rung(), Rung::Ws);
         assert_eq!(ladder.descents(), 0);
         assert_eq!(ladder.useful(Rung::Ws), 0);
         assert_eq!(ladder.attempts(Rung::Ws), 100);

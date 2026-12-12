@@ -54,6 +54,7 @@ pub fn fill_exact_with_head(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
         "chacha20 block counter would wrap; a nonce's keystream would repeat"
     );
+    head.fill(0);
     u64::from(crate::chacha::xor_blocks(
         key,
         nonce,
@@ -81,6 +82,7 @@ pub fn fill_exact_with_head_from(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
         "chacha20 block counter would wrap; a nonce's keystream would repeat"
     );
+    head.fill(0);
     u64::from(crate::chacha::xor_blocks_from(
         key,
         nonce,
@@ -203,6 +205,37 @@ mod tests {
         assert_eq!(got, want, "the head of an empty body");
         assert_eq!(generated, 1, "an empty body plus a head is one block");
         assert!(blocks_with_head_match(0, generated));
+    }
+
+    #[test]
+    fn the_head_ignores_what_the_caller_left_in_it() {
+        let key = [0x5au8; 32];
+        let nonce = [0xa7u8; 12];
+        for &len in &[0usize, 1, 63, 64, 65, 447, 448, 449, 511, 512, 1024, 4097] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(3))
+                .collect();
+
+            let mut zero_head = [0u8; 32];
+            let mut zero_body = plain.clone();
+            fill_exact_with_head(&key, &nonce, 3, &mut zero_head, &mut zero_body);
+
+            let mut dirty_head = [0xA5u8; 32];
+            let mut dirty_body = plain.clone();
+            fill_exact_with_head(&key, &nonce, 3, &mut dirty_head, &mut dirty_body);
+            assert_eq!(dirty_head, zero_head, "head len {len}");
+            assert_eq!(dirty_body, zero_body, "body len {len}");
+
+            let mut zero_head = [0u8; 32];
+            let mut zero_dst = vec![0u8; len];
+            fill_exact_with_head_from(&key, &nonce, 3, &mut zero_head, &plain, &mut zero_dst);
+
+            let mut dirty_head = [0xC3u8; 32];
+            let mut dirty_dst = vec![0u8; len];
+            fill_exact_with_head_from(&key, &nonce, 3, &mut dirty_head, &plain, &mut dirty_dst);
+            assert_eq!(dirty_head, zero_head, "from head len {len}");
+            assert_eq!(dirty_dst, zero_dst, "from body len {len}");
+        }
     }
 
     #[test]

@@ -914,8 +914,11 @@ mod tests {
     fn the_decode_probe_costs_the_frame_walk_and_nothing_else() {
         let mut sink = 0usize;
         for _ in 0..4096 {
-            let (frame, used) = decode(&NEW_DOMAIN, NewTail::Forward).expect("decodes");
-            sink += used + frame.data.map_or(0, <[u8]>::len) + usize::from(frame.id);
+            let (frame, used) =
+                decode(std::hint::black_box(&NEW_DOMAIN), NewTail::Forward).expect("decodes");
+            sink += std::hint::black_box(
+                used + frame.data.map_or(0, <[u8]>::len) + usize::from(frame.id),
+            );
         }
         assert_eq!(sink, 4096 * (NEW_DOMAIN.len() + 4 + 1), "the loop ran");
     }
@@ -934,7 +937,9 @@ mod tests {
         let mut buf = [0u8; 64];
         let mut sink = 0usize;
         for _ in 0..4096 {
-            sink += out.encode_into(Some(b"abcd"), &mut buf);
+            sink += std::hint::black_box(
+                out.encode_into(Some(b"abcd"), std::hint::black_box(&mut buf)),
+            );
         }
         assert_eq!(sink, 4096 * NEW_DOMAIN.len(), "the loop ran");
     }
@@ -947,9 +952,9 @@ mod tests {
         let mut header = Vec::with_capacity(8);
         let mut sink = 0usize;
         for _ in 0..4096 {
-            let at = out.encode_header_into(&mut header);
-            out.patch_payload_len(&mut header, at, CHUNK_MAX);
-            sink += header.len();
+            let at = out.encode_header_into(std::hint::black_box(&mut header));
+            out.patch_payload_len(std::hint::black_box(&mut header), at, CHUNK_MAX);
+            sink += std::hint::black_box(header.len());
         }
         assert_eq!(sink, 4096 * 8, "the loop ran");
     }

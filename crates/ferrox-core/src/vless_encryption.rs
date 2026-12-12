@@ -1797,6 +1797,12 @@ impl<S> EncryptedStream<S> {
         self.write.direct = true;
     }
 
+    /// True when this endpoint resumed a 0-RTT ticket instead of running a full handshake.
+    #[must_use]
+    pub fn is_zero_rtt(&self) -> bool {
+        self.read.zero_rtt.is_some()
+    }
+
     fn set_out_mask(&mut self, mask: HeaderMask) {
         self.write.out_mask = mask;
     }
