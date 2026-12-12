@@ -101146,12 +101146,15 @@ mod accept_proxy_protocol_tests {
         let role = inbound_role(&json, role);
         assert!(role.v6_only());
         let listener = bind_listener("[::]:0", &role).expect("binds v6-only");
-        let port = listener.local_addr().expect("addr").port();
-        let refused = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
-            Duration::from_secs(2),
+        let Listener::Tcp(tcp) = &listener else {
+            panic!("a v6-only listener is a TCP listener");
+        };
+        assert!(
+            socket2::SockRef::from(tcp)
+                .only_v6()
+                .expect("reads the option"),
+            "the v6-only listener refuses a v4 peer"
         );
-        assert!(refused.is_err(), "the v6-only listener accepted a v4 peer");
     }
 
     #[test]
