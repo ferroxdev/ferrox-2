@@ -17639,20 +17639,34 @@ fn relay_lanes_handoff<
     b: Half<B>,
     close: &Arc<dyn Fn() + Send + Sync>,
 ) -> Arc<RelayFinish> {
+    relay_lanes_on(a, b, close, lane_pool::submit)
+}
+
+/// A handoff whose two legs run on `submit`'s pool: SSH seats both legs of every flow at once, so its
+/// lanes must not queue behind another carrier's.
+fn relay_lanes_on<
+    A: Read + LaneWrite + Send + 'static + HalfShut,
+    B: Read + LaneWrite + Send + 'static + HalfShut,
+>(
+    a: Half<A>,
+    b: Half<B>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+    submit: fn(lane_pool::Step, lane_pool::Complete),
+) -> Arc<RelayFinish> {
     let a = Arc::new(a);
     let b = Arc::new(b);
     let flow = RelayFinish::new(false, Arc::clone(close), None);
     let (up_a, up_b, up_flow) = (Arc::clone(&a), Arc::clone(&b), Arc::clone(&flow));
     let mut forward = RelayBuf::new();
     let mut forward_at = Forward::new();
-    lane_pool::submit(
+    submit(
         Box::new(move || spill_lane_step(&up_a, &up_b, &mut forward, &mut forward_at, &up_flow)),
         Box::new(stream_lane_done(&flow)),
     );
     let mut backward = RelayBuf::new();
     let mut backward_at = Forward::new();
     let parked = Arc::clone(&flow);
-    lane_pool::submit(
+    submit(
         Box::new(move || spill_lane_step(&b, &a, &mut backward, &mut backward_at, &parked)),
         Box::new(stream_lane_done(&flow)),
     );
@@ -28194,7 +28208,12 @@ pub(crate) fn relay_ssh_stream(
     let _ = client.set_write_timeout(stall);
     let _ = upstream.set_write_timeout(stall);
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    let flow = relay_lanes_on(
+        Half::socket(upstream),
+        Half::socket(stream),
+        &close,
+        lane_pool::submit_codec,
+    );
     flow.then(move || {
         if let Some(finish) = finish {
             finish();
