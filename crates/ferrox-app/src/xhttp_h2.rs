@@ -665,30 +665,35 @@ impl Drop for ClientOwner {
 
 impl H2StreamOut {
     pub(crate) fn data(&self, payload: &[u8]) -> bool {
-        self.conn.send_data(self.stream, payload)
+        self.conn
+            .send_data(self.stream, self.state.as_deref(), payload)
     }
 
     /// Exact progress, with `WouldBlock` only when no byte of this offer was sent.
     pub(crate) fn data_progress(&self, payload: &[u8]) -> std::io::Result<usize> {
-        self.conn.send_data_progress(self.stream, payload)
+        self.conn
+            .send_data_progress(self.stream, self.state.as_deref(), payload)
     }
 
     /// The same offer for bodies built from several slices: each group is one frame, its parts
     /// written side by side, so a gRPC envelope and its payload stay one message in one frame.
     pub(crate) fn batch_parts(&self, groups: &[&[&[u8]]]) -> bool {
-        self.conn.send_grouped(self.stream, groups)
+        self.conn
+            .send_grouped(self.stream, self.state.as_deref(), groups)
     }
 
     /// The non-blocking offer: the whole batch or nothing, so a lane that finds no window parks
     /// instead of holding the worker the peer's credit is read on.
     pub(crate) fn try_batch_parts(&self, groups: &[&[&[u8]]]) -> Option<bool> {
-        self.conn.try_send_grouped(self.stream, groups)
+        self.conn
+            .try_send_grouped(self.stream, self.state.as_deref(), groups)
     }
 
     /// One relay offer that never blocks: the writer either takes the whole batch into its paced
     /// tail, parks the lane, or reports the connection gone.
     pub(crate) fn try_data_ready(&self, data: &[u8]) -> Option<bool> {
-        self.conn.try_send_one_ready(self.stream, data)
+        self.conn
+            .try_send_one_ready(self.stream, self.state.as_deref(), data)
     }
 
     pub(crate) fn frame_batch_capacity(&self) -> usize {
@@ -1578,7 +1583,7 @@ impl Write for H2StreamWriter {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
                 let body = &head[at + 4..];
-                if !body.is_empty() && !self.conn.send_data(self.stream, body) {
+                if !body.is_empty() && !self.conn.send_data(self.stream, None, body) {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
             }
@@ -1593,7 +1598,7 @@ impl Write for H2StreamWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.conn.send_data(self.stream, buf) {
+        if !self.conn.send_data(self.stream, None, buf) {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         Ok(buf.len())
@@ -1692,19 +1697,25 @@ impl H2Conn {
         self.refuse(E_COMPRESSION);
     }
 
-    fn send_data(&self, stream: u32, mut payload: &[u8]) -> bool {
+    fn send_data(&self, stream: u32, cached: Option<&H2Stream>, mut payload: &[u8]) -> bool {
         if payload.is_empty() {
             return true;
         }
-        let Some(state) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned()
-        else {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return false;
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return false;
+        }
         let max = self.max_frame.load(Ordering::SeqCst);
         let mut batch = DataBatch::new();
         while !payload.is_empty() {
@@ -1712,7 +1723,7 @@ impl H2Conn {
                 return false;
             }
             let fit = payload.len().min(max);
-            let Some(chunk) = self.credit(&state, fit as u64, &mut batch) else {
+            let Some(chunk) = self.credit(state, fit as u64, &mut batch) else {
                 return false;
             };
             batch.add(stream, &payload[..chunk]);
@@ -1722,19 +1733,30 @@ impl H2Conn {
     }
 
     /// The non-blocking offer reports accepted bytes, so a normal wait is never read as a break.
-    fn send_data_progress(&self, stream: u32, mut payload: &[u8]) -> std::io::Result<usize> {
+    fn send_data_progress(
+        &self,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        mut payload: &[u8],
+    ) -> std::io::Result<usize> {
         if payload.is_empty() {
             return Ok(0);
         }
-        let Some(state) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned()
-        else {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
         let max = self.max_frame.load(Ordering::SeqCst);
         let mut batch = DataBatch::new();
         let mut sent = 0;
@@ -1746,7 +1768,7 @@ impl H2Conn {
                 return batch.short(self);
             }
             let fit = payload.len().min(max);
-            let Some(chunk) = self.take_send_window(&state, fit as u64, false) else {
+            let Some(chunk) = self.take_send_window(state, fit as u64, false) else {
                 if self.dead.load(Ordering::SeqCst) || state.gone() {
                     return batch.short(self);
                 }
@@ -1769,16 +1791,22 @@ impl H2Conn {
         Ok(sent)
     }
 
-    fn send_grouped(&self, stream: u32, groups: &[&[&[u8]]]) -> bool {
-        let Some(state) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned()
-        else {
+    fn send_grouped(&self, stream: u32, cached: Option<&H2Stream>, groups: &[&[&[u8]]]) -> bool {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return false;
         };
+        if state.retired.load(Ordering::SeqCst) {
+            return false;
+        }
         let max = self.max_frame.load(Ordering::SeqCst);
         let mut batch = DataBatch::new();
         for group in groups {
@@ -1793,7 +1821,7 @@ impl H2Conn {
                     return false;
                 }
                 let want = need.min(max);
-                let Some(chunk) = self.credit(&state, want as u64, &mut batch) else {
+                let Some(chunk) = self.credit(state, want as u64, &mut batch) else {
                     return false;
                 };
                 let mut parts: [&[u8]; 4] = [&[]; 4];
@@ -1828,17 +1856,26 @@ impl H2Conn {
 
     /// One group offered through the writer's non-blocking path: the batch is accepted whole or
     /// not at all, so a partial socket write cannot make the next offer repeat a written prefix.
-    fn try_send_one_ready(&self, stream: u32, data: &[u8]) -> Option<bool> {
-        let Some(state) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned()
-        else {
+    fn try_send_one_ready(
+        &self,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        data: &[u8],
+    ) -> Option<bool> {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return Some(false);
         };
-        if self.dead.load(Ordering::SeqCst) || state.gone() {
+        if self.dead.load(Ordering::SeqCst) || state.retired.load(Ordering::SeqCst) || state.gone()
+        {
             return Some(false);
         }
         let total = data.len() as u64;
@@ -1899,17 +1936,26 @@ impl H2Conn {
 
     /// The whole batch off the two windows or none of it: a lane that offered bytes no window
     /// covers parks and retries, so a blocked sender never holds the worker its peer's credit runs on.
-    fn try_send_grouped(&self, stream: u32, groups: &[&[&[u8]]]) -> Option<bool> {
-        let Some(state) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&stream)
-            .cloned()
-        else {
+    fn try_send_grouped(
+        &self,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        groups: &[&[&[u8]]],
+    ) -> Option<bool> {
+        let owned = if cached.is_none() {
+            self.streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&stream)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(state) = cached.or(owned.as_deref()) else {
             return Some(false);
         };
-        if self.dead.load(Ordering::SeqCst) || state.gone() {
+        if self.dead.load(Ordering::SeqCst) || state.retired.load(Ordering::SeqCst) || state.gone()
+        {
             return Some(false);
         }
         let total: u64 = groups
@@ -8205,9 +8251,70 @@ mod tests {
                 .send_window
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = 65_535;
-            assert_eq!(conn.try_send_one_ready(1, &data), Some(true));
+            assert_eq!(conn.try_send_one_ready(1, None, &data), Some(true));
         }
         assert_eq!(slices.load(Ordering::SeqCst), 64);
+    }
+
+    /// The cached cell is the offer's only input: the id is absent from the table and the table
+    /// lock is held across the call, so a path that still read the table would block or miss.
+    #[test]
+    fn a_cached_offer_never_reads_the_stream_table() {
+        let (conn, written, _slices) = bare_conn();
+        let state = Arc::new(H2Stream {
+            state: Mutex::new(StreamState {
+                body: VecDeque::new(),
+                credit: VecDeque::new(),
+                queued_bytes: 0,
+                ended: false,
+                finished: false,
+                request_ended: false,
+                tunnel: false,
+                stopped: false,
+                abandoned: false,
+                status: None,
+                dead: false,
+                pending_credit: 0,
+            }),
+            cv: Condvar::new(),
+            send_window: Mutex::new(65_535),
+            responded: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+        });
+        *conn
+            .send_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 65_535;
+        let out = H2StreamOut {
+            conn: Arc::clone(&conn),
+            stream: 7,
+            state: Some(Arc::clone(&state)),
+            _owner: None,
+            client: false,
+        };
+        let part: &'static [u8] = b"ping";
+        let group: &'static [&'static [u8]] = &[part];
+        let held = conn.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let (sent, got) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || {
+            let _ = sent.send(out.try_batch_parts(&[group]));
+        });
+        let verdict = got.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        running.join().expect("the cached offer returns");
+        assert_eq!(
+            verdict.expect("the cached offer blocked on the stream table"),
+            Some(true),
+            "the cached cell served an id the table never held"
+        );
+        assert!(
+            !written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "the cached offer wrote its frame"
+        );
     }
 
     /// A SETTINGS payload whose length is not a multiple of six is a connection error
@@ -9255,7 +9362,10 @@ mod tests {
     fn a_data_window_leaves_as_one_write() {
         let payload: Vec<u8> = (0..4 * 16_384u32).map(|i| (i % 251) as u8).collect();
         let (conn, written, slices) = streaming_conn(payload.len());
-        assert!(conn.send_data(1, &payload), "the whole window is sent");
+        assert!(
+            conn.send_data(1, None, &payload),
+            "the whole window is sent"
+        );
         assert_eq!(
             slices.load(Ordering::SeqCst),
             1,
@@ -9276,7 +9386,7 @@ mod tests {
         for len in [1, 16_383, 16_384, 16_385, 20_000, 65_535, 65_536] {
             let payload: Vec<u8> = (0..len as u32).map(|i| (i % 251) as u8).collect();
             let (conn, written, slices) = streaming_conn(len);
-            assert!(conn.send_data(1, &payload), "the window is sent");
+            assert!(conn.send_data(1, None, &payload), "the window is sent");
             let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
             assert_eq!(
                 *bytes,
@@ -9439,7 +9549,7 @@ mod tests {
             // Starts after the old observer gave up, so only a loaded-runner budget passes.
             std::thread::sleep(Duration::from_secs(4));
             let began = std::time::Instant::now();
-            let sent_ok = sender.send_data(1, b"ping");
+            let sent_ok = sender.send_data(1, None, b"ping");
             let _ = sent.send((sent_ok, began.elapsed()));
         });
         // Both windows are zero and the stream is live, so false is the relay-stall timeout.
@@ -9495,7 +9605,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let sender = Arc::clone(&conn);
-        let running = crate::budgets::spawn(move || sender.send_data(1, b"ping"));
+        let running = crate::budgets::spawn(move || sender.send_data(1, None, b"ping"));
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while conn.send_conn.try_lock().is_ok() {
             assert!(
@@ -9663,7 +9773,7 @@ mod tests {
         let (sent, got) = std::sync::mpsc::channel();
         let sender = Arc::clone(&conn);
         let running = crate::budgets::spawn(move || {
-            let _ = sent.send(sender.send_data(1, b"ping"));
+            let _ = sent.send(sender.send_data(1, None, b"ping"));
         });
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while conn.send_conn.try_lock().is_ok() {
@@ -10184,7 +10294,7 @@ mod tests {
         let began = Instant::now();
         let sender = Arc::clone(&conn);
         let running = crate::budgets::spawn(move || {
-            let sent_any = sender.send_data(1, b"ping");
+            let sent_any = sender.send_data(1, None, b"ping");
             let _ = sent.send((sent_any, began.elapsed()));
         });
         std::thread::sleep(Duration::from_millis(50));
