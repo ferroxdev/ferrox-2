@@ -3248,7 +3248,6 @@ mod resolver_tests {
         );
     }
 
-    #[test]
     /// The bootstrap substitute obeys the same family strategy as configured answers, on both lookup flavours: a useIP4 policy never dials a bootstrap IPv6 (and vice versa).
     #[test]
     fn a_bootstrap_substitute_respects_the_family_strategy() {
@@ -3272,6 +3271,7 @@ mod resolver_tests {
         );
     }
 
+    #[test]
     fn a_private_answer_for_a_public_name_yields_to_the_bootstrap() {
         let hijack: IpAddr = "10.10.34.36".parse().unwrap();
         let global: IpAddr = "192.0.2.34".parse().unwrap();
