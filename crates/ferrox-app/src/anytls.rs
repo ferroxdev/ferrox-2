@@ -383,6 +383,11 @@ impl AdoptedFrame {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
 }
 
 impl Drop for AdoptedFrame {
@@ -2434,11 +2439,7 @@ mod tests {
             base,
             "the adopted frame is the queued allocation"
         );
-        assert_eq!(
-            adopted.bytes().capacity(),
-            capacity,
-            "and its capacity, uncopied"
-        );
+        assert_eq!(adopted.capacity(), capacity, "and its capacity, uncopied");
         assert_eq!(adopted.bytes().len(), 1024);
         assert!(adopted.bytes().iter().all(|&byte| byte == 0x5a));
         assert!(
