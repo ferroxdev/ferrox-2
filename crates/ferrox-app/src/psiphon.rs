@@ -3034,9 +3034,15 @@ fn read_nul(client: &mut TcpStream, out: &mut [u8]) -> Option<usize> {
                 return None;
             }
             let take = nul + 1;
-            let mut consumed = [0u8; 256];
-            client.read_exact(&mut consumed[..take]).ok()?;
-            out[filled..filled + nul].copy_from_slice(&consumed[..nul]);
+            if filled + take <= out.len() {
+                let past = out[filled + nul];
+                client.read_exact(&mut out[filled..filled + take]).ok()?;
+                out[filled + nul] = past;
+            } else {
+                let mut consumed = [0u8; 256];
+                client.read_exact(&mut consumed[..take]).ok()?;
+                out[filled..filled + nul].copy_from_slice(&consumed[..nul]);
+            }
             return Some(filled + nul);
         }
         let room = limit.saturating_sub(filled);
@@ -3046,9 +3052,7 @@ fn read_nul(client: &mut TcpStream, out: &mut [u8]) -> Option<usize> {
             client.read_exact(&mut consumed[..take]).ok()?;
             return None;
         }
-        let mut consumed = [0u8; 256];
-        client.read_exact(&mut consumed[..peeked]).ok()?;
-        out[filled..filled + peeked].copy_from_slice(&consumed[..peeked]);
+        client.read_exact(&mut out[filled..filled + peeked]).ok()?;
         filled += peeked;
     }
 }

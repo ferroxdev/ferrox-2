@@ -567,9 +567,16 @@ impl Rc4 {
 
 /// Every MAC byte reaches this fold, so a wrong padding length or stream position fails the tag rather than branching on a secret.
 fn tag_is(got: &[u8], want: &[u8]) -> Result<(), TlsError> {
-    let mut fold = got.len() ^ want.len();
-    for (got, want) in got.iter().zip(want) {
-        fold |= usize::from(got ^ want);
+    let mut fold = (got.len() ^ want.len()) as u64;
+    let common = got.len().min(want.len());
+    let (got, want) = (&got[..common], &want[..common]);
+    let (got_words, got_tail) = got.as_chunks::<8>();
+    let (want_words, want_tail) = want.as_chunks::<8>();
+    for (got, want) in got_words.iter().zip(want_words) {
+        fold |= u64::from_ne_bytes(*got) ^ u64::from_ne_bytes(*want);
+    }
+    for (got, want) in got_tail.iter().zip(want_tail) {
+        fold |= u64::from(*got ^ *want);
     }
     if fold != 0 {
         return Err(TlsError::Other("record failed authentication".to_owned()));
@@ -1253,5 +1260,74 @@ mod tests {
             direction.authenticate(23, &content).expect("valid pad"),
             payload.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order12_tag_cost {
+    use super::*;
+
+    fn tag_old(got: &[u8], want: &[u8]) -> bool {
+        let mut fold = got.len() ^ want.len();
+        for (got, want) in got.iter().zip(want) {
+            fold |= usize::from(got ^ want);
+        }
+        fold == 0
+    }
+
+    #[inline(never)]
+    fn tag_fast(got: &[u8], want: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(
+                tag_is(std::hint::black_box(got), std::hint::black_box(want)).is_ok(),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn tag_old_probe(got: &[u8], want: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(tag_old(
+                std::hint::black_box(got),
+                std::hint::black_box(want),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn every_tag_width_reads_the_same_verdict() {
+        let mut word = 0x9e37_79b9_7f4a_7c15u64;
+        for len in 0..=32usize {
+            let mut got = vec![0u8; len];
+            let mut want = vec![0u8; len];
+            for at in 0..len {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                got[at] = word as u8;
+                want[at] = word as u8;
+            }
+            assert_eq!(
+                tag_fast(&got, &want, 4),
+                tag_old_probe(&got, &want, 4),
+                "len {len}"
+            );
+            if let Some(first) = got.first_mut() {
+                *first ^= 1;
+            }
+            assert_eq!(
+                tag_fast(&got, &want, 4),
+                tag_old_probe(&got, &want, 4),
+                "forged len {len}"
+            );
+        }
+        let got = [1u8; 32];
+        let want = [2u8; 32];
+        assert_eq!(tag_fast(&got, &want, 4), tag_old_probe(&got, &want, 4));
+        assert!(tag_is(&got, &want).is_err());
     }
 }

@@ -719,10 +719,22 @@ fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Op
 }
 
 /// Bounded IPv4/IPv6 fragment reassembly: a fragment carries no complete transport header, so hold its bytes until the datagram is whole instead of dropping it in `ip_head`.
-#[derive(Default)]
 struct Fragments {
     sets: HashMap<FragmentKey, FragmentSet>,
     bytes: usize,
+    expired: Vec<FragmentKey>,
+    next_reap: Instant,
+}
+
+impl Default for Fragments {
+    fn default() -> Self {
+        Self {
+            sets: HashMap::new(),
+            bytes: 0,
+            expired: Vec::new(),
+            next_reap: Instant::now() + FRAGMENT_TTL,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -738,6 +750,8 @@ struct FragmentSet {
     parts: BTreeMap<usize, Vec<u8>>,
     total: Option<usize>,
     first_at: Instant,
+    covered: usize,
+    max_end: usize,
 }
 
 impl FragmentSet {
@@ -747,6 +761,8 @@ impl FragmentSet {
             parts: BTreeMap::new(),
             total: None,
             first_at: Instant::now(),
+            covered: 0,
+            max_end: 0,
         }
     }
 }
@@ -784,35 +800,37 @@ impl Fragments {
         if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
             return Fragmented::Held;
         }
-        if let Some(set) = self.sets.get(&key)
-            && set
+        let present = if let Some(set) = self.sets.get(&key) {
+            if set
                 .parts
                 .get(&offset)
                 .is_some_and(|existing| existing.as_slice() == payload)
-        {
-            return Fragmented::Held;
-        }
-        if self
-            .sets
-            .get(&key)
-            .is_some_and(|set| overlap(&set.parts, offset, len))
-        {
-            self.discard(key);
-            return Fragmented::Held;
-        }
-        while !self.sets.contains_key(&key)
-            && (self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES)
-        {
-            if !self.evict() {
-                break;
+            {
+                return Fragmented::Held;
+            }
+            if overlap(&set.parts, offset, len) {
+                self.discard(key);
+                return Fragmented::Held;
+            }
+            true
+        } else {
+            false
+        };
+        if !present {
+            while self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES {
+                if !self.evict() {
+                    break;
+                }
             }
         }
         let set = self.sets.entry(key).or_insert_with(FragmentSet::new);
         if offset == 0 {
-            set.header = Some(header);
+            set.header = Some(header.to_vec());
         }
         if len > 0 {
             set.parts.insert(offset, payload.to_vec());
+            set.covered += len;
+            set.max_end = set.max_end.max(end);
             self.bytes += len;
         }
         if !more {
@@ -824,9 +842,7 @@ impl Fragments {
         let Some(set) = self.sets.remove(&key) else {
             return Fragmented::Held;
         };
-        self.bytes = self
-            .bytes
-            .saturating_sub(set.parts.values().map(Vec::len).sum());
+        self.bytes = self.bytes.saturating_sub(set.covered);
         let Some(header) = set.header else {
             return Fragmented::Held;
         };
@@ -844,21 +860,15 @@ impl Fragments {
         let set = self.sets.get(&key)?;
         let total = set.total?;
         set.header.as_ref()?;
-        let mut cursor = 0;
-        for (at, bytes) in &set.parts {
-            if *at != cursor || cursor + bytes.len() > total {
-                return None;
-            }
-            cursor += bytes.len();
-        }
-        (cursor == total).then_some(total)
+        (set.covered == total
+            && set.max_end == total
+            && set.parts.first_key_value().is_some_and(|(at, _)| *at == 0))
+        .then_some(total)
     }
 
     fn discard(&mut self, key: FragmentKey) {
         if let Some(set) = self.sets.remove(&key) {
-            self.bytes = self
-                .bytes
-                .saturating_sub(set.parts.values().map(Vec::len).sum());
+            self.bytes = self.bytes.saturating_sub(set.covered);
         }
     }
 
@@ -877,24 +887,36 @@ impl Fragments {
 
     fn reap(&mut self) {
         let now = Instant::now();
-        let expired: Vec<FragmentKey> = self
-            .sets
-            .iter()
-            .filter(|(_, set)| now.duration_since(set.first_at) >= FRAGMENT_TTL)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
+        if now < self.next_reap {
+            return;
+        }
+        let mut expired = std::mem::take(&mut self.expired);
+        expired.clear();
+        expired.extend(
+            self.sets
+                .iter()
+                .filter(|(_, set)| now.duration_since(set.first_at) >= FRAGMENT_TTL)
+                .map(|(key, _)| *key),
+        );
+        for key in expired.drain(..) {
             self.discard(key);
         }
+        self.expired = expired;
+        self.next_reap = self
+            .sets
+            .values()
+            .map(|set| set.first_at + FRAGMENT_TTL)
+            .min()
+            .unwrap_or(now + FRAGMENT_TTL);
     }
 }
 
-/// One parsed fragment: its key, the payload offset and more flag, the rebuilt header, and the bytes it carries.
+/// One parsed fragment: its key, the payload offset and more flag, the rebuilt header, and the bytes it carries. The header borrows the packet until a fragment is actually kept.
 struct Fragment<'a> {
     key: FragmentKey,
     offset: usize,
     more: bool,
-    header: Vec<u8>,
+    header: &'a [u8],
     payload: &'a [u8],
 }
 
@@ -929,7 +951,7 @@ fn fragment(packet: &[u8]) -> Option<Fragment<'_>> {
                 key,
                 offset,
                 more,
-                header: packet[..ihl].to_vec(),
+                header: &packet[..ihl],
                 payload: &packet[ihl..total],
             })
         }
@@ -957,7 +979,7 @@ fn fragment(packet: &[u8]) -> Option<Fragment<'_>> {
                 key,
                 offset,
                 more,
-                header: packet[..40].to_vec(),
+                header: &packet[..40],
                 payload: &packet[48..end],
             })
         }
@@ -970,7 +992,8 @@ fn overlap(parts: &BTreeMap<usize, Vec<u8>>, offset: usize, len: usize) -> bool 
     let end = offset + len;
     parts
         .range(..end)
-        .any(|(at, bytes)| at + bytes.len() > offset)
+        .next_back()
+        .is_some_and(|(at, bytes)| at + bytes.len() > offset)
 }
 
 /// Turn a reassembled header back into a whole packet: clear the fragment fields and fix the length and checksum.
@@ -3796,6 +3819,7 @@ impl Handler {
     #[allow(clippy::too_many_lines)]
     fn accept_flow(&mut self, ip: &IpHead, tcp: &TcpHead<'_>, key: FlowKey) -> io::Result<()> {
         let peer_shift = window_shift(tcp.options);
+        let offered_mss = peer_mss(tcp.options);
         let existing = self.flows.table().get(&key).cloned();
         if let Some(flow) = existing {
             // A retransmitted SYN keeps its flow and only needs the SYN-ACK again; a SYN with a different ISN on a live tuple is ignored, so a forged one cannot tear the flow down.
@@ -3843,7 +3867,6 @@ impl Handler {
         let Some(server_isn) = initial_sequence(syn_seq) else {
             return Ok(());
         };
-        let offered_mss = peer_mss(tcp.options);
         let device_mss = self.device.mss(remote_ip);
         let mss = Arc::new(AtomicU32::new(
             offered_mss.map_or(device_mss, |offered| offered.min(device_mss)),
@@ -8984,5 +9007,357 @@ mod tests {
             1_460,
             "the report was for the flow that left"
         );
+    }
+    #[cfg(test)]
+    mod math_order12_tun_cost {
+        use super::super::*;
+        use super::ipv4_fragment;
+
+        fn outcome(value: Fragmented) -> (u8, Vec<u8>) {
+            match value {
+                Fragmented::Whole => (0, Vec::new()),
+                Fragmented::Held => (1, Vec::new()),
+                Fragmented::Assembled(bytes) => (2, bytes),
+            }
+        }
+
+        fn reap_old(fragments: &mut Fragments) {
+            let now = Instant::now();
+            let expired: Vec<FragmentKey> = fragments
+                .sets
+                .iter()
+                .filter(|(_, set)| now.duration_since(set.first_at) >= FRAGMENT_TTL)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in expired {
+                fragments.discard(key);
+            }
+        }
+
+        fn accept_old(fragments: &mut Fragments, packet: &[u8]) -> Fragmented {
+            let Some(Fragment {
+                key,
+                offset,
+                more,
+                header,
+                payload,
+            }) = fragment(packet)
+            else {
+                return Fragmented::Whole;
+            };
+            let header = header.to_vec();
+            reap_old(fragments);
+            let Some(end) = offset.checked_add(payload.len()) else {
+                return Fragmented::Held;
+            };
+            let len = payload.len();
+            let version = packet[0] >> 4;
+            if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
+                return Fragmented::Held;
+            }
+            if let Some(set) = fragments.sets.get(&key)
+                && set
+                    .parts
+                    .get(&offset)
+                    .is_some_and(|existing| existing.as_slice() == payload)
+            {
+                return Fragmented::Held;
+            }
+            if fragments
+                .sets
+                .get(&key)
+                .is_some_and(|set| overlap_old(&set.parts, offset, len))
+            {
+                fragments.discard(key);
+                return Fragmented::Held;
+            }
+            while !fragments.sets.contains_key(&key)
+                && (fragments.sets.len() >= FRAGMENT_SETS || fragments.bytes + len > FRAGMENT_BYTES)
+            {
+                if !fragments.evict() {
+                    break;
+                }
+            }
+            let set = fragments.sets.entry(key).or_insert_with(FragmentSet::new);
+            if offset == 0 {
+                set.header = Some(header);
+            }
+            if len > 0 {
+                set.parts.insert(offset, payload.to_vec());
+                set.covered += len;
+                set.max_end = set.max_end.max(end);
+                fragments.bytes += len;
+            }
+            if !more {
+                set.total = Some(end);
+            }
+            let Some(total) = complete_old(&fragments.sets, key) else {
+                return Fragmented::Held;
+            };
+            let Some(set) = fragments.sets.remove(&key) else {
+                return Fragmented::Held;
+            };
+            fragments.bytes = fragments
+                .bytes
+                .saturating_sub(set.parts.values().map(Vec::len).sum());
+            let Some(header) = set.header else {
+                return Fragmented::Held;
+            };
+            let mut assembled = Vec::with_capacity(header.len() + total);
+            assembled.extend_from_slice(&header);
+            for bytes in set.parts.values() {
+                assembled.extend_from_slice(bytes);
+            }
+            normalize(&mut assembled, version, total, key.protocol);
+            Fragmented::Assembled(assembled)
+        }
+
+        fn complete_old(
+            sets: &std::collections::HashMap<FragmentKey, FragmentSet>,
+            key: FragmentKey,
+        ) -> Option<usize> {
+            let set = sets.get(&key)?;
+            let total = set.total?;
+            set.header.as_ref()?;
+            let mut cursor = 0;
+            for (at, bytes) in &set.parts {
+                if *at != cursor || cursor + bytes.len() > total {
+                    return None;
+                }
+                cursor += bytes.len();
+            }
+            (cursor == total).then_some(total)
+        }
+
+        fn overlap_old(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            offset: usize,
+            len: usize,
+        ) -> bool {
+            let end = offset + len;
+            parts
+                .range(..end)
+                .any(|(at, bytes)| at + bytes.len() > offset)
+        }
+
+        #[inline(never)]
+        fn accept_fast_probe(script: &[Vec<u8>], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let mut fragments = Fragments::default();
+                for packet in script {
+                    let (kind, bytes) = outcome(fragments.accept(std::hint::black_box(packet)));
+                    total = total.wrapping_add(u64::from(kind) << 32 | bytes.len() as u64);
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn accept_old_probe(script: &[Vec<u8>], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let mut fragments = Fragments::default();
+                for packet in script {
+                    let (kind, bytes) =
+                        outcome(accept_old(&mut fragments, std::hint::black_box(packet)));
+                    total = total.wrapping_add(u64::from(kind) << 32 | bytes.len() as u64);
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn complete_fast_probe(key: FragmentKey, rounds: usize) -> u64 {
+            let mut fragments = Fragments::default();
+            fragments.sets.insert(
+                key,
+                FragmentSet {
+                    header: Some(Vec::new()),
+                    parts: (0..1024).map(|at| (at, vec![at as u8])).collect(),
+                    total: Some(1024),
+                    first_at: Instant::now(),
+                    covered: 1024,
+                    max_end: 1024,
+                },
+            );
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                total =
+                    total.wrapping_add(
+                        fragments.complete(std::hint::black_box(key)).unwrap_or(0) as u64
+                    );
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn complete_old_probe(key: FragmentKey, rounds: usize) -> u64 {
+            let mut fragments = Fragments::default();
+            fragments.sets.insert(
+                key,
+                FragmentSet {
+                    header: Some(Vec::new()),
+                    parts: (0..1024).map(|at| (at, vec![at as u8])).collect(),
+                    total: Some(1024),
+                    first_at: Instant::now(),
+                    covered: 1024,
+                    max_end: 1024,
+                },
+            );
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                total = total.wrapping_add(
+                    complete_old(&fragments.sets, std::hint::black_box(key)).unwrap_or(0) as u64,
+                );
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn overlap_fast_probe(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            rounds: usize,
+        ) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                for offset in 0..parts.len() {
+                    total = total.wrapping_add(u64::from(overlap(
+                        std::hint::black_box(parts),
+                        offset,
+                        1,
+                    )));
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn overlap_old_probe(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            rounds: usize,
+        ) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                for offset in 0..parts.len() {
+                    total = total.wrapping_add(u64::from(overlap_old(
+                        std::hint::black_box(parts),
+                        offset,
+                        1,
+                    )));
+                }
+            }
+            total
+        }
+
+        #[test]
+        fn the_same_fragments_are_kept_and_assembled_once() {
+            let payload = [0xA5u8; 32];
+            let mut script = Vec::new();
+            for id in 0..16u32 {
+                let id = u16::try_from(id).expect("id");
+                script.push(ipv4_fragment(
+                    id,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 1],
+                    0,
+                    true,
+                    &payload[..16],
+                ));
+                script.push(ipv4_fragment(
+                    id,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 1],
+                    16,
+                    false,
+                    &payload[16..],
+                ));
+            }
+            assert_eq!(accept_fast_probe(&script, 4), accept_old_probe(&script, 4));
+        }
+
+        #[test]
+        fn completeness_is_the_same_verdict_in_constant_time() {
+            let key = FragmentKey {
+                source: "10.0.0.2".parse().unwrap(),
+                destination: "10.0.0.1".parse().unwrap(),
+                id: 7,
+                protocol: 17,
+            };
+            assert_eq!(complete_fast_probe(key, 8), complete_old_probe(key, 8));
+        }
+
+        #[test]
+        fn overlap_is_the_same_verdict_from_the_last_part() {
+            let parts: std::collections::BTreeMap<usize, Vec<u8>> =
+                (0..1024).map(|at| (at, vec![at as u8])).collect();
+            assert_eq!(overlap_fast_probe(&parts, 4), overlap_old_probe(&parts, 4));
+        }
+
+        #[inline(never)]
+        fn reap_fast_probe(rounds: usize) -> usize {
+            let mut fragments = Fragments::default();
+            for id in 0..64u16 {
+                fragments.sets.insert(
+                    FragmentKey {
+                        source: "10.0.0.2".parse().unwrap(),
+                        destination: "10.0.0.1".parse().unwrap(),
+                        id: u32::from(id),
+                        protocol: 17,
+                    },
+                    FragmentSet::new(),
+                );
+            }
+            for _ in 0..rounds {
+                fragments.reap();
+            }
+            fragments.sets.len()
+        }
+
+        #[inline(never)]
+        fn reap_old_probe(rounds: usize) -> usize {
+            let mut fragments = Fragments::default();
+            for id in 0..64u16 {
+                fragments.sets.insert(
+                    FragmentKey {
+                        source: "10.0.0.2".parse().unwrap(),
+                        destination: "10.0.0.1".parse().unwrap(),
+                        id: u32::from(id),
+                        protocol: 17,
+                    },
+                    FragmentSet::new(),
+                );
+            }
+            for _ in 0..rounds {
+                reap_old(&mut fragments);
+            }
+            fragments.sets.len()
+        }
+
+        #[test]
+        fn a_live_set_skips_the_expiry_walk() {
+            assert_eq!(reap_fast_probe(64), reap_old_probe(64));
+        }
+
+        #[test]
+        fn a_duplicate_fragment_does_not_copy_its_header() {
+            let payload = [0xA5u8; 32];
+            let packet = ipv4_fragment(7, [10, 0, 0, 2], [10, 0, 0, 1], 0, true, &payload[..16]);
+            let mut fast = Fragments::default();
+            fast.accept(&packet);
+            let (_, fast_counts) = ferrox_core::alloc_count::measure(|| fast.accept(&packet));
+            let mut old = Fragments::default();
+            accept_old(&mut old, &packet);
+            let (_, old_counts) =
+                ferrox_core::alloc_count::measure(|| accept_old(&mut old, &packet));
+            assert_eq!(
+                fast_counts.allocs, 0,
+                "the duplicate copied a header: {fast_counts:?}"
+            );
+            assert!(
+                old_counts.allocs > 0,
+                "the old path copied no header: {old_counts:?}"
+            );
+        }
     }
 }

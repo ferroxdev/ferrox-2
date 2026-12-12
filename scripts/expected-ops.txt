@@ -231,7 +231,8 @@ append_pem 562
 # dependency and the KCP carrier, moving the thin-LTO frame 54 Ir; dns.rs and
 # this decide path are untouched. ops.yml run 47760846975 measured it.
 # Re-blessed by #344: root rejection and bounded name packing changed the decide path.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53457328 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 53457308 by math-order12: read_wire_name's exact capacity removes 20 Ir from this probe; the CI ops run measured it.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53457308 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
