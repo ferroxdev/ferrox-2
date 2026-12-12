@@ -2850,13 +2850,18 @@ impl Read for SessionReader {
             }
             if !st.upload_attached && st.last_seen.elapsed() >= crate::budgets::relay_stall() {
                 eprintln!(
-                    "echo-trace: reader-stall {} next_seq={} readers={} packets={} post_bound={} age_ms={}",
+                    "echo-trace: reader-stall {} next_seq={} readers={} packets={} post_bound={} age_ms={} | CT headfail={} session={} refused={} closed={} again={}",
                     self.id,
                     st.next_seq,
                     st.readers,
                     st.packets.len(),
                     st.post_bound,
-                    st.last_seen.elapsed().as_millis()
+                    st.last_seen.elapsed().as_millis(),
+                    CT_HEADFAIL.load(Ordering::Relaxed),
+                    CT_SESSION.load(Ordering::Relaxed),
+                    CT_REFUSED.load(Ordering::Relaxed),
+                    CT_CLOSED.load(Ordering::Relaxed),
+                    CT_AGAIN.load(Ordering::Relaxed),
                 );
                 st.ended = true;
                 self.session.cv.notify_all();
@@ -3141,6 +3146,44 @@ fn check_request(head: &[u8], path: &str) -> Option<()> {
     Some(())
 }
 
+static CT_HEADFAIL: AtomicU64 = AtomicU64::new(0);
+static CT_SESSION: AtomicU64 = AtomicU64::new(0);
+static CT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static CT_CLOSED: AtomicU64 = AtomicU64::new(0);
+static CT_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+struct Recorder<R> {
+    inner: R,
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl<R: std::io::Read> std::io::Read for Recorder<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        let mut seen = self.seen.lock().expect("recorder");
+        if seen.len() < 64 {
+            let take = (64 - seen.len()).min(n);
+            seen.extend_from_slice(&out[..take]);
+        }
+        Ok(n)
+    }
+}
+
+impl<R: crate::proxy::RelayPoll> crate::proxy::RelayPoll for Recorder<R> {
+    fn arm_relay_poll(&mut self) {
+        self.inner.arm_relay_poll();
+    }
+    fn arm_head_poll(&mut self) {
+        self.inner.arm_head_poll();
+    }
+    fn arm_head_poll_for(&mut self, left: std::time::Duration) {
+        self.inner.arm_head_poll_for(left);
+    }
+    fn pump_control(&mut self) -> Option<bool> {
+        self.inner.pump_control()
+    }
+}
+
 // The same accept over halves that cannot peek: pipelined bytes arrive as a prefix. One connection serves requests until a session takes it or a request ends it, so a packet-up uplink does not pay a new connection per POST.
 pub(crate) fn accept_split_with_settings<
     R: Read + Send + 'static + crate::proxy::RelayPoll,
@@ -3151,19 +3194,51 @@ pub(crate) fn accept_split_with_settings<
     settings: &XhttpSettings,
     fd: Option<crate::proxy::WaitFd>,
 ) -> Option<(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter)> {
-    let mut read = ChainReader::new(Vec::new(), read);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut read = ChainReader::new(
+        Vec::new(),
+        Recorder {
+            inner: read,
+            seen: seen.clone(),
+        },
+    );
     // The head's own clock, because nothing arms the socket before the first read: a partial head that stops must end at its budget.
     crate::proxy::RelayPoll::arm_head_poll(&mut read);
-    let (mut head, at) =
-        crate::proxy::read_exact_head(&mut read, HEAD_LIMIT, crate::budgets::head_arrival())?;
+    let Some((mut head, at)) =
+        crate::proxy::read_exact_head(&mut read, HEAD_LIMIT, crate::budgets::head_arrival())
+    else {
+        CT_HEADFAIL.fetch_add(1, Ordering::Relaxed);
+        let s = seen.lock().expect("recorder").clone();
+        eprintln!(
+            "echo-trace: headfail len={} first={:?}",
+            s.len(),
+            String::from_utf8_lossy(&s[..s.len().min(48)])
+        );
+        return None;
+    };
     // The accept hands `accept_core` a head it parses and a tail it keeps, so this is the one reader whose tail still needs its own owner.
     let prefix = head.split_off(at);
     // The session lands in a boxed window whose own arm is a no-op, so the socket gets its poll quantum here, once the head is in.
     crate::proxy::RelayPoll::arm_relay_poll(&mut read);
     match accept_core(&head, prefix, Upload::Read(read), write, settings, None, fd) {
-        Served::Session(reader, writer) => Some((reader, writer)),
-        Served::Refused | Served::Closed | Served::Deferred => None,
+        Served::Session(reader, writer) => {
+            CT_SESSION.fetch_add(1, Ordering::Relaxed);
+            Some((reader, writer))
+        }
+        Served::Refused => {
+            CT_REFUSED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Served::Closed => {
+            CT_CLOSED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Served::Deferred => {
+            CT_CLOSED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
         Served::Again(next, next_write, carry) => {
+            CT_AGAIN.fetch_add(1, Ordering::Relaxed);
             // The request is served, so the rest of this connection is a keep-alive tail: a pooled connection left idle waits up to the head budget, and that wait belongs to a goroutine, not a setup lane.
             let settings = settings.clone();
             crate::proxy::spawn_carried(move || {
