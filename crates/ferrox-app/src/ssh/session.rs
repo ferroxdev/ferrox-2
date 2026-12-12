@@ -541,8 +541,19 @@ impl LaneWrite for SshChannel {
         }
     }
 
-    fn wait_room(&mut self, _turn: Duration) {
-        std::thread::sleep(budgets::RELAY_POLL);
+    fn wait_room(&mut self, turn: Duration) {
+        let Ok(inner) = self.state.inner.lock() else {
+            return;
+        };
+        if inner.remote_window > 0 || inner.closed || inner.failed.is_some() {
+            return;
+        }
+        drop(
+            self.state
+                .ready
+                .wait_timeout(inner, turn)
+                .map(|(inner, _)| inner),
+        );
     }
 }
 
