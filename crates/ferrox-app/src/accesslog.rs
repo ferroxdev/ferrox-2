@@ -637,8 +637,10 @@ fn sync_parent_dir(path: &str) -> Result<(), String> {
         let parent = std::path::Path::new(path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+            .map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            );
         let dir = std::fs::File::open(&parent)
             .map_err(|error| format!("cannot open access log directory `{path}`: {error}"))?;
         dir.sync_all()
@@ -651,7 +653,7 @@ fn sync_parent_dir(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static PARENT_SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<SinkWriter>, String> {

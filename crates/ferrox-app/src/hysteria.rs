@@ -2765,6 +2765,9 @@ impl Drop for ResolvingGuard {
     }
 }
 
+/// Cap on concurrent background resolutions: distinct fresh names from one authenticated client must not accumulate one live resolver thread per name (the installed-resolver branch bypasses the bounded system pool).
+const RESOLVING_CAP: usize = 512;
+
 fn resolving() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
     RESOLVING
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -2787,8 +2790,6 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
         return addrs.first().copied();
     }
     let key = format!("{host}:{port}");
-    // Cap concurrent background resolutions: distinct fresh names from one authenticated client must not accumulate one live resolver thread per name (the installed-resolver branch bypasses the bounded system pool).
-    const RESOLVING_CAP: usize = 512;
     if resolving().len() < RESOLVING_CAP && resolving().insert(key.clone()) {
         let host = host.to_owned();
         let guard_key = key.clone();
@@ -2812,6 +2813,7 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
 }
 
 /// Resolve a new association's name before opening it, so the client's first datagram is not spent teaching the cache its answer.
+#[cfg(test)]
 fn target_peer_blocking(address: &str) -> Option<SocketAddr> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Some(addr);
@@ -3293,10 +3295,10 @@ fn client_reader(
             };
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-            if crate::proxy::send_to_two(relay, front, tail, src).is_ok() {
-                if let Ok(mut stamp) = last_reply.lock() {
-                    *stamp = Instant::now();
-                }
+            if crate::proxy::send_to_two(relay, front, tail, src).is_ok()
+                && let Ok(mut stamp) = last_reply.lock()
+            {
+                *stamp = Instant::now();
             }
             // A failed local relay send keeps its charge: the receive/decode work was performed, and refunding attempted sends makes failure-mode floods free.
         }
@@ -3436,7 +3438,11 @@ fn poll_pending(
 }
 
 /// One received wire datagram: charge (unless a pending replay already paid at drain), decode, route to its association — opening it on a cache/literal hit, queueing behind a background resolution on a miss — then feed and deliver. Never blocks on resolution.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one datagram's full route: charge, decode, open-or-queue, feed, deliver"
+)]
 fn process_wire_datagram(
     inbound: &mut Inbound,
     sock: &Arc<crate::quic::Datagram>,
@@ -4033,7 +4039,7 @@ impl Router<'_> {
                 let reader_dead = flow
                     .reader
                     .as_ref()
-                    .is_some_and(|reader| reader.is_finished());
+                    .is_some_and(std::thread::JoinHandle::is_finished);
                 if reader_dead || now.duration_since(flow.last.max(heard)) > *udp_idle {
                     flow.stop.store(true, Ordering::Relaxed);
                     if let Some(reader) = flow.reader.take() {
