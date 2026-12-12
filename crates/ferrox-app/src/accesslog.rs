@@ -630,6 +630,30 @@ pub(crate) fn restart() -> Result<(), String> {
     Ok(())
 }
 
+/// Sync the parent directory after creating a log file, so the new directory entry itself survives the power loss the file syncs are meant to bound. Best-effort on non-unix (no portable equivalent); failures are install errors like the tightening above.
+fn sync_parent_dir(path: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = std::path::Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = std::fs::File::open(&parent)
+            .map_err(|error| format!("cannot open access log directory `{path}`: {error}"))?;
+        dir.sync_all()
+            .map_err(|error| format!("cannot sync access log directory `{path}`: {error}"))?;
+        #[cfg(test)]
+        PARENT_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+static PARENT_SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<SinkWriter>, String> {
     match access {
         Some("-") => Ok(Some(SinkWriter::Stdout(std::io::stdout()))),
@@ -641,6 +665,7 @@ fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<Sink
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.mode(0o600);
             }
+            let existed = std::fs::metadata(path).is_ok();
             let mut file = options
                 .open(path)
                 .map_err(|error| format!("cannot open access log `{path}`: {error}"))?;
@@ -656,6 +681,9 @@ fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<Sink
                 if !tightened {
                     return Err(format!("cannot tighten access log `{path}` to owner-only"));
                 }
+            }
+            if !existed {
+                sync_parent_dir(path)?;
             }
             // A previous process killed mid-write leaves a torn final line: terminate it now so the first new record is not spliced onto the fragment. The tail check reads through a separate handle so a write-only log file still opens. Skipped on restart: the live writer may be mid-flush on the same path, and its own abandon path terminates the torn head without splitting a record.
             if terminate_torn
@@ -2377,6 +2405,34 @@ mod tests {
             whole,
             "the landed bytes are the batch byte for byte: nothing duplicated, nothing lost"
         );
+    }
+
+    /// Creating a log file syncs its parent directory once (the new entry must survive the power loss the file syncs bound); reopening an existing log does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_log_file_syncs_its_parent_directory_once() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-dirsync-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let before = PARENT_SYNCS.load(std::sync::atomic::Ordering::Relaxed);
+        install(&access_root(&path)).expect("installs");
+        assert_eq!(
+            PARENT_SYNCS.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1,
+            "creation syncs the parent directory"
+        );
+        install(&access_root(&path)).expect("reinstalls");
+        assert_eq!(
+            PARENT_SYNCS.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1,
+            "an existing file needs no directory sync"
+        );
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A write-only (`0o200`) access log still opens: the writer no longer demands read access for the torn-tail check, which reads through its own best-effort handle (without read permission that check is skipped, but opening the log must not fail).

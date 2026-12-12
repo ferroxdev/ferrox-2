@@ -1505,6 +1505,9 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     0
                 };
                 let end = frame.len().saturating_sub(padding);
+                if end < at {
+                    return Err(format!("reading {host} {path}: invalid frame padding"));
+                }
                 let part = frame.get(at..end).unwrap_or_default();
                 if block.len().saturating_add(part.len()) > MAX_HEADER_BLOCK {
                     return Err(format!(
@@ -1557,6 +1560,9 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     0
                 };
                 let end = frame.len().saturating_sub(padding);
+                if end < at {
+                    return Err(format!("reading {host} {path}: invalid frame padding"));
+                }
                 let add = end.saturating_sub(at);
                 if reply.body.len().saturating_add(add) > MAX_BODY {
                     return Err(format!(

@@ -35,7 +35,8 @@ const READ_ROOM: usize = 16 * 1024;
 const PREFACE: usize = 24;
 const SETTINGS_INITIAL_WINDOW: u16 = 0x4;
 const SETTINGS_ENABLE_CONNECT: u16 = 0x8;
-const FRAME_CAP: usize = 1 << 20;
+/// h2's default maximum frame size: neither side advertises `SETTINGS_MAX_FRAME_SIZE`, so the 16 KiB default binds every peer frame — accepting 1 MiB here would let an unauthenticated peer pin ~1 MiB per connection (×256 slots) by dripping one endless frame body.
+const FRAME_CAP: usize = 16 * 1024;
 const FRAME_HEAD: usize = 9;
 /// The largest body written head-and-body in one call, control or small DATA; a larger one keeps two writes.
 const INLINE_ROOM: usize = 512;

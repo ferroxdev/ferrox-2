@@ -3259,18 +3259,24 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
             let mut end = block.len();
             if flags & F_PADDED != 0 {
                 let Some(&pad) = block.first() else {
-                    return true;
+                    conn.refuse(E_PROTOCOL);
+                    return false;
                 };
                 start = 1;
                 end = match block.len().checked_sub(pad as usize) {
                     Some(end) if end >= start => end,
-                    _ => return true,
+                    _ => {
+                        // Padding past the frame end is a protocol error, not a frame to swallow: silently dropping it desyncs the HPACK dynamic table for everything after.
+                        conn.refuse(E_PROTOCOL);
+                        return false;
+                    }
                 };
             }
             if flags & F_PRIORITY != 0 {
                 start += 5;
                 if start > end {
-                    return true;
+                    conn.refuse(E_PROTOCOL);
+                    return false;
                 }
             }
             block.truncate(end);
@@ -4926,18 +4932,24 @@ fn pump_frame(
             let mut end = block.len();
             if flags & F_PADDED != 0 {
                 let Some(&pad) = block.first() else {
-                    return true;
+                    conn.refuse(E_PROTOCOL);
+                    return false;
                 };
                 start = 1;
                 end = match block.len().checked_sub(pad as usize) {
                     Some(end) if end >= start => end,
-                    _ => return true,
+                    _ => {
+                        // Padding past the frame end is a protocol error, not a frame to swallow: silently dropping it desyncs the HPACK dynamic table for everything after.
+                        conn.refuse(E_PROTOCOL);
+                        return false;
+                    }
                 };
             }
             if flags & F_PRIORITY != 0 {
                 start += 5;
                 if start > end {
-                    return true;
+                    conn.refuse(E_PROTOCOL);
+                    return false;
                 }
             }
             block.truncate(end);

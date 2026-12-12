@@ -3414,6 +3414,65 @@ mod resolver_tests {
         );
     }
 
+    /// Client destinations keep the configured resolver's private answer; edge semantics substitute the bootstrap global one. Same installed resolver, same name — the two Destination accessors must disagree exactly there.
+    #[test]
+    fn a_client_destination_keeps_the_private_answer_the_edge_semantics_substitutes() {
+        if !crate::conn::in_a_quiet_process(
+            "dnsapp::resolver_tests::a_client_destination_keeps_the_private_answer_the_edge_semantics_substitutes",
+        ) {
+            return;
+        }
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+        std::thread::spawn(move || {
+            let mut query = vec![0u8; 4096];
+            while let Ok((read, from)) = socket.recv_from(&mut query) {
+                let Ok(question) = parse_query(&query[..read]) else {
+                    continue;
+                };
+                if let Ok(answer) = ip_answer(&question, 0, 60, &[vec![10, 0, 0, 9]]) {
+                    let _ = socket.send_to(&answer, from);
+                }
+            }
+        });
+        install(&root(&format!(
+            r#"{{"dns":{{"servers":["udp://127.0.0.1:{port}"]}}}}"#
+        )))
+        .expect("installs");
+        {
+            let mut cache = Resolver::bootstrap_cache().lock().expect("cache");
+            cache.insert(
+                "example.com".to_owned(),
+                (
+                    Some((vec!["192.0.2.34".parse().unwrap()], 60)),
+                    Instant::now() + Duration::from_secs(300),
+                ),
+            );
+        }
+        let dest = crate::proxy::Destination::Name("example.com".to_owned(), 443);
+        let edge = dest.socket().expect("edge resolves via bootstrap");
+        let client = dest
+            .socket_client()
+            .expect("client resolves via configured");
+        install(&root("{}")).expect("clears");
+        {
+            let mut cache = Resolver::bootstrap_cache().lock().expect("cache");
+            cache.remove("example.com");
+        }
+        assert_eq!(edge.port(), 443);
+        assert_eq!(
+            edge.ip(),
+            "192.0.2.34".parse::<IpAddr>().unwrap(),
+            "edge semantics substitute the bootstrap global answer"
+        );
+        assert_eq!(
+            client.ip(),
+            "10.0.0.9".parse::<IpAddr>().unwrap(),
+            "client semantics keep the configured private answer"
+        );
+    }
+
     #[test]
     fn install_takes_the_resolver_from_a_tun_hijack() {
         if !crate::conn::in_a_quiet_process(
