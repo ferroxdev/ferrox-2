@@ -1069,7 +1069,7 @@ PY
       client_perf_pid=$!
       # Per-comm scheduler hops: a software context-switches counter, sampled once per switch,
       # because this perf rejects tracepoint data but reads its own software-event files.
-      perf record -e context-switches -a -c 1 \
+      perf record -e context-switches -a -c 1 -g --call-graph fp \
         -o "$PROFILE_DIR/$cell.cli.sched.data" -- sleep 600 &
       client_sched_pid=$!
       if wait "$bench_pid"; then code=0; else code=$?; fi
