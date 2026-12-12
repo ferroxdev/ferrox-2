@@ -258,7 +258,7 @@ struct Transport {
     io: Connection,
     alive: AtomicBool,
     channels: Mutex<HashMap<u32, Arc<ChannelState>>>,
-    recycle: Mutex<Vec<Vec<u8>>>,
+    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Transport {
