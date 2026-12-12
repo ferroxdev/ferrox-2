@@ -1066,12 +1066,25 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SshOut>, String> {
     if let Some(password) = password {
         methods.push(AuthMethod::Password(password));
     }
-    for text in key_texts {
-        methods.push(AuthMethod::Key(
-            PrivateKey::parse(text.as_bytes())
-                .map_err(|error| format!("ssh outbound private key: {error}"))?,
-        ));
-    }
+    let keys = match key_texts
+        .iter()
+        .map(|text| PrivateKey::parse(text.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            let joined = if key_texts.len() > 1 {
+                PrivateKey::parse(key_texts.join("\n").as_bytes()).ok()
+            } else {
+                None
+            };
+            match joined {
+                Some(key) => vec![key],
+                None => return Err(format!("ssh outbound private key: {error}")),
+            }
+        }
+    };
+    methods.extend(keys.into_iter().map(AuthMethod::Key));
     let host_keys = strings("host_key", field("host_key"), false)?;
     let pins = if host_keys.is_empty() {
         Vec::new()

@@ -189,6 +189,8 @@ selftest_gaps() {
     || { echo "selftest: Snell lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine tuic-raw-down-8)" == sing-box ]] \
     || { echo "selftest: TUIC lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine ssh-raw-down-8)" == sing-box ]] \
+    || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
   [[ "$(matrix_scenario_shards warp-gool-down-8)" == 1 ]] \
@@ -224,6 +226,13 @@ selftest_gaps() {
     || { echo "selftest: sing-box stopped serving AnyTLS" >&2; failed=1; }
   matrix_server_serves sing-box snell-raw-down-8 \
     || { echo "selftest: sing-box stopped serving Snell" >&2; failed=1; }
+  matrix_server_serves sshd ssh-raw-down-8 \
+    || { echo "selftest: sshd stopped serving SSH" >&2; failed=1; }
+  matrix_server_serves ferrox ssh-raw-down-8 \
+    && { echo "selftest: ferrox was taken for an SSH server" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core ssh-raw-down-8 client \
+    | grep -q "no SSH client" \
+    || { echo "selftest: the xray-core SSH client skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core snell-raw-down-8 client \
     | grep -q "no Snell client" \
     || { echo "selftest: the xray-core Snell client skip lost its reason" >&2; failed=1; }
@@ -702,6 +711,39 @@ matrix_start_server() {
   server_pid=$!
 }
 
+# The SSH cells are served by the host's sshd so the client is measured against the
+# reference implementation it must interoperate with, not a second copy of itself.
+matrix_start_sshd() {
+  local logdir="$1" port="$2" bin
+  local dir="$logdir/sshd"
+  mkdir -p "$dir"
+  ssh-keygen -t ed25519 -f "$dir/hostkey" -N '' -q
+  {
+    echo "Port $port"
+    echo "ListenAddress 127.0.0.1"
+    echo "HostKey $dir/hostkey"
+    echo "PidFile $dir/sshd.pid"
+    echo "UsePAM no"
+    echo "PasswordAuthentication no"
+    echo "KbdInteractiveAuthentication no"
+    echo "PubkeyAuthentication yes"
+    echo "AuthorizedKeysFile $dir/authorized_keys"
+    echo "StrictModes no"
+    echo "AllowUsers $MATRIX_SSH_USER"
+    echo "AllowTcpForwarding yes"
+    echo "GatewayPorts no"
+    echo "PermitOpen any"
+    echo "PrintMotd no"
+    echo "LogLevel VERBOSE"
+  } >"$dir/sshd_config"
+  cp "$MATRIX_SSH_KEY.pub" "$dir/authorized_keys"
+  chmod 600 "$dir/authorized_keys"
+  bin="$(command -v sshd || true)"
+  [[ -n "$bin" ]] || bin=/usr/sbin/sshd
+  "$bin" -D -f "$dir/sshd_config" -E "$dir/sshd.log" >>"$logdir/server.log" 2>&1 &
+  server_pid=$!
+}
+
 matrix_wait_tcp() {
   python3 - "$1" "$2" <<'PY'
 import socket, sys, time
@@ -746,10 +788,21 @@ trap 'matrix_stop_server' EXIT
 trap 'matrix_stop_server; exit 124' INT TERM
 
 servers=()
+serve_ssh=0
 for want in ferrox xray-core sing-box; do
   if engine_path "$want" >/dev/null; then servers+=("$want"); fi
 done
 ((${#servers[@]})) || fail "no server engine: the grid needs ferrox or xray-core"
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]] \
+  && command -v ssh-keygen >/dev/null 2>&1 \
+  && { command -v sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]]; }; then
+  mkdir -p "$out/ssh"
+  export MATRIX_SSH_KEY="$out/ssh/clientkey"
+  export MATRIX_SSH_USER="$(id -un)"
+  [[ -f "$MATRIX_SSH_KEY" ]] || ssh-keygen -t ed25519 -f "$MATRIX_SSH_KEY" -N '' -q
+  servers+=(sshd)
+  serve_ssh=1
+fi
 echo "servers: ${servers[*]}" >>"$out/commands.sh"
 
 while read -r id traffic connections iterations payload duration_ms; do
@@ -759,6 +812,10 @@ while read -r id traffic connections iterations payload duration_ms; do
   fi
   if ! scenario_kept "$id"; then
     echo "# $id: skipped by --only/--exclude" >>"$out/commands.sh"
+    continue
+  fi
+  if [[ "$id" == ssh-* ]] && (( serve_ssh == 0 )); then
+    skip_scenario_cells "$id" "this host has no sshd to serve the SSH fixture"
     continue
   fi
   note "cell $id ($traffic $connections flows)"
@@ -1011,17 +1068,31 @@ PY
       } >>"$out/commands.sh"
       continue
     fi
-    server_bin="$(engine_path "$server")"
-    matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
-    if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
-      cells_failed+=("$cell (server $server never listened on $readyport)")
-      status=1
-      {
-        echo "=== $cell: $server did not become ready; server.log (last 40 lines) ==="
-        tail -n 40 "$celldir/server.log" 2>/dev/null || true
-      } >&2
-      matrix_stop_server
-      continue
+    if [[ "$server" == sshd ]]; then
+      matrix_start_sshd "$celldir" "$srvport"
+      if ! matrix_wait_tcp 127.0.0.1 "$srvport" || ! kill -0 "$server_pid" 2>/dev/null; then
+        cells_failed+=("$cell (sshd never listened on $srvport)")
+        status=1
+        {
+          echo "=== $cell: sshd did not become ready; sshd.log (last 40 lines) ==="
+          tail -n 40 "$celldir/sshd/sshd.log" 2>/dev/null || true
+        } >&2
+        matrix_stop_server
+        continue
+      fi
+    else
+      server_bin="$(engine_path "$server")"
+      matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
+      if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
+        cells_failed+=("$cell (server $server never listened on $readyport)")
+        status=1
+        {
+          echo "=== $cell: $server did not become ready; server.log (last 40 lines) ==="
+          tail -n 40 "$celldir/server.log" 2>/dev/null || true
+        } >&2
+        matrix_stop_server
+        continue
+      fi
     fi
     if matrix_udp_carrier "$id" && ! matrix_wait_udp 127.0.0.1 "$srvport"; then
       echo "::warning::$cell: $server has not bound udp/$srvport yet; the harness will say if it cannot carry" >&2
