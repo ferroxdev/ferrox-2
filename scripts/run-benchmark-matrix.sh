@@ -476,7 +476,9 @@ build_engine_args() {
     [[ "$dialect" == "xray" ]] || engine_args+=(--dialect "$label=$dialect")
   done
 }
-[[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
+if [[ -z "${PROFILE_DIR:-}" ]]; then
+  [[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
+fi
 ferrox_present=0
 for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_present=1; done
 [[ "$ferrox_present" == "1" ]] || fail "no ferrox engine: the matrix gates nothing without it"
@@ -839,6 +841,9 @@ while read -r id traffic connections iterations payload duration_ms; do
   reference_engine="$(matrix_reference_engine "$id")"
   needs_reference=1
   if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
+    needs_reference=0
+  fi
+  if [[ -n "${PROFILE_DIR:-}" ]]; then
     needs_reference=0
   fi
   reference_first=()
