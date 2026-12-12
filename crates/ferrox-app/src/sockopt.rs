@@ -2041,11 +2041,12 @@ mod tests {
     fn a_v6only_listener_refuses_a_v4_peer() {
         use std::net::{SocketAddrV6, TcpListener as StdTcpListener, TcpStream};
 
-        // Hold the IPv4 port so a bind without v6only first would collide.
+        // Hold a v4 loopback port so a dual-stack bind of the same port would collide, making a
+        // successful v6-only bind proof that the option landed before the bind.
         let reservation =
-            StdTcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("reserves a v4 port");
+            StdTcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserves a v4 port");
         let port = reservation.local_addr().expect("addr").port();
-        let _listener = bind_tcp(
+        let listener = bind_tcp(
             SocketAddr::V6(SocketAddrV6::new(
                 std::net::Ipv6Addr::UNSPECIFIED,
                 port,
@@ -2056,9 +2057,16 @@ mod tests {
             false,
         )
         .expect("binds a v6-only listener on the reserved port");
-        drop(reservation);
+        assert!(
+            socket2::SockRef::from(&listener)
+                .only_v6()
+                .expect("reads the option"),
+            "a v6-only listener carries the option"
+        );
+        // The reservation stays on 127.0.0.1, so a v4 dial to another loopback address reaches no
+        // listener and is refused without racing another test for a freed port.
         let refused = TcpStream::connect_timeout(
-            &SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            &SocketAddr::from(([127, 0, 0, 2], port)),
             Duration::from_secs(2),
         );
         assert!(refused.is_err(), "a v6-only listener accepted a v4 peer");
