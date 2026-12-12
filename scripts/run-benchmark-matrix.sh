@@ -1041,7 +1041,7 @@ PY
     vendor="$cpu_class"
     [[ "$vendor" == "any" ]] && vendor="$(cpu_vendor)"
     single_engine_args=()
-    if (( needs_reference == 0 )); then
+    if (( needs_reference == 0 )) || [[ -n "${PROFILE_DIR:-}" ]]; then
       single_engine_args+=(--allow-single-engine)
     fi
     bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"
