@@ -1240,6 +1240,11 @@ fn measure_once(
         dialect,
         request.traffic.udp(),
     )?;
+    let config_text = if matches!(dialect, Dialect::Xray) {
+        config_text.replacen('{', "{\"log\":{\"loglevel\":\"debug\"},", 1)
+    } else {
+        config_text
+    };
     {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
