@@ -19,6 +19,7 @@ fn payload_megabytes() -> usize {
     megabytes
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let megabytes = payload_megabytes();
 
@@ -120,6 +121,7 @@ fn main() {
         );
         std::process::exit(1);
     }
+    #[allow(clippy::cast_precision_loss)] // byte counts stay below 2^52
     let megabytes = bytes as f64 / 1_000_000.0;
     println!(
         "rust: {} bytes in {:?} -> {:.2} MB/s",
