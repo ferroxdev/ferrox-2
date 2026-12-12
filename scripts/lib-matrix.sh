@@ -108,7 +108,7 @@ matrix_warp_needs_external_reference() {
 # standalone protocols name the engine that carries them at this pin.
 matrix_reference_engine() {
   case "$1" in
-    hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-*) printf '%s\n' sing-box ;;
+    hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -167,6 +167,10 @@ filed_gap_bases() {
 
 matrix_server_serves() {
   case "$1:$2" in
+    sshd:ssh-*) return 0 ;;
+    sshd:*) return 1 ;;
+    ferrox:ssh-*) return 1 ;;
+    xray-core:ssh-*) return 1 ;;
     xray-core:hysteria-v1-*) return 1 ;;
     sing-box:hysteria-v1-*) return 0 ;;
     sing-box:wireguard-*) return 0 ;;
@@ -335,6 +339,22 @@ matrix_engine_skip_reason() {
         ferrox | sing-box) ;;
         *)
           printf '%s\n' "$engine at this pin has no Snell client"
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  if [[ "$id" == ssh-* ]]; then
+    if [[ "$role" == server ]]; then
+      if [[ "$engine" != sshd ]]; then
+        printf '%s\n' "the matrix serves SSH with a loopback sshd, not $engine"
+        return 0
+      fi
+    else
+      case "$engine" in
+        ferrox | sing-box) ;;
+        *)
+          printf '%s\n' "$engine at this pin has no SSH client"
           return 0
           ;;
       esac
@@ -1475,11 +1495,16 @@ socks_server() { echo "\"protocol\": \"socks\", \"settings\": {\"auth\": \"noaut
 socks_client() { echo "\"tag\": \"proxy\", \"protocol\": \"socks\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1}]}"; }
 http_server() { echo "\"protocol\": \"http\", \"settings\": {}"; }
 http_client() { echo "\"tag\": \"proxy\", \"protocol\": \"http\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1}]}"; }
+ssh_server() { echo "\"protocol\": \"socks\", \"settings\": {\"auth\": \"noauth\"}"; }
+ssh_client() {
+  echo "\"tag\": \"proxy\", \"protocol\": \"ssh\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"user\": \"${MATRIX_SSH_USER:-root}\", \"private_key_path\": \"${MATRIX_SSH_KEY:?matrix ssh key is unset}\"}]}"
+}
 
 scenario_config() {
   local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" cover_json=""
   if [[ -n "$cover" ]]; then cover_json="$(cover_inbound "$cover")"; fi
   case "$1" in
+    ssh-*) server_config "$(ssh_server)" "$(ssh_client "$port")" "$port" ;;
     shadowtls-*) shadowtls_server_config "$1" "$port" "$cover" "$inner" ;;
     anytls-tls-raw-*) server_config "$(anytls_server), $(tls_server_settings)" "$(anytls_client "$port"), $(tls_client_settings)" "$port" ;;
     snell-v6-raw-*) server_config "$(snell_server 6)" "$(snell_client 6 "$port")" "$port" ;;
@@ -1650,6 +1675,10 @@ standard_scenarios() {
   echo "tuic-raw-up-1 upload 1 2048 65536"
   echo "tuic-raw-duplex-8 full-duplex 8 128 65536"
   echo "tuic-raw-udp-8 udp 8 64 1200 0"
+  echo "ssh-raw-down-1 download 1 2048 65536"
+  echo "ssh-raw-down-8 download 8 256 65536"
+  echo "ssh-raw-up-1 upload 1 2048 65536"
+  echo "ssh-raw-duplex-8 full-duplex 8 128 65536"
   echo "shadowtls-tls-raw-down-1 download 1 2048 65536"
   echo "shadowtls-tls-raw-down-8 download 8 256 65536"
   echo "shadowtls-tls-raw-down-64 download 64 64 65536"

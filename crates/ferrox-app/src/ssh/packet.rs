@@ -1,11 +1,12 @@
-//! SSH transport framing and key exchange: AES-CTR with HMAC, the binary packet protocol,
-//! curve25519 KEX, and the negotiated algorithms both sides share.
+//! SSH transport framing and key exchange: AES-CTR with HMAC or encrypt-then-MAC, AES-GCM,
+//! the binary packet protocol, curve25519 KEX, and the negotiated algorithms both sides share.
 
 use std::io::{self, Read, Write};
 
 use crate::json::Json;
 use base64::Engine as _;
 use ctr::cipher::{KeyIvInit, StreamCipher as _};
+use ferrox_core::aesgcm::{Aes128Gcm, Aes256Gcm};
 use ring::hmac;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
@@ -79,12 +80,25 @@ impl Algorithms {
         let ciphers = supported_list(
             "cipher",
             field("cipher"),
-            &["aes128-ctr", "aes192-ctr", "aes256-ctr"],
+            &[
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+            ],
         )?;
         let macs = supported_list(
             "mac",
             field("mac"),
-            &["hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"],
+            &[
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha1-etm@openssh.com",
+                "hmac-sha2-256",
+                "hmac-sha2-512",
+                "hmac-sha1",
+            ],
         )?;
         let host_keys = match host_key_algorithms {
             None | Some([]) => default_host_keys(),
@@ -191,10 +205,22 @@ fn supported_list(name: &str, value: Option<&Json>, fallback: &[&str]) -> io::Re
                     "curve25519-sha256" | "curve25519-sha256@libssh.org"
                 )
             }
-            "cipher" => matches!(entry.as_str(), "aes128-ctr" | "aes192-ctr" | "aes256-ctr"),
+            "cipher" => matches!(
+                entry.as_str(),
+                "aes128-gcm@openssh.com"
+                    | "aes256-gcm@openssh.com"
+                    | "aes128-ctr"
+                    | "aes192-ctr"
+                    | "aes256-ctr"
+            ),
             "mac" => matches!(
                 entry.as_str(),
-                "hmac-sha2-256" | "hmac-sha2-512" | "hmac-sha1"
+                "hmac-sha2-256-etm@openssh.com"
+                    | "hmac-sha2-512-etm@openssh.com"
+                    | "hmac-sha1-etm@openssh.com"
+                    | "hmac-sha2-256"
+                    | "hmac-sha2-512"
+                    | "hmac-sha1"
             ),
             _ => true,
         };
@@ -257,11 +283,16 @@ impl Cipher {
 struct MacKey {
     context: hmac::Context,
     len: usize,
+    etm: bool,
 }
 
 impl MacKey {
     fn new(name: &str, key: &[u8]) -> io::Result<Self> {
-        let (algorithm, len) = match name {
+        let (base, etm) = match name.strip_suffix("-etm@openssh.com") {
+            Some(base) => (base, true),
+            None => (name, false),
+        };
+        let (algorithm, len) = match base {
             "hmac-sha2-256" => (hmac::HMAC_SHA256, 32),
             "hmac-sha2-512" => (hmac::HMAC_SHA512, 64),
             "hmac-sha1" => (hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, 20),
@@ -270,6 +301,7 @@ impl MacKey {
         Ok(Self {
             context: hmac::Context::with_key(&hmac::Key::new(algorithm, key)),
             len,
+            etm,
         })
     }
 
@@ -283,21 +315,85 @@ impl MacKey {
     }
 }
 
+enum GcmAes {
+    Aes128(Aes128Gcm),
+    Aes256(Aes256Gcm),
+}
+
+struct Gcm {
+    cipher: GcmAes,
+    iv: [u8; 12],
+}
+
+impl Gcm {
+    fn new(name: &str, key: &[u8], iv: &[u8]) -> io::Result<Self> {
+        let iv: [u8; 12] = iv
+            .try_into()
+            .map_err(|_| truncated("aes-gcm iv is short"))?;
+        let cipher = match name {
+            "aes128-gcm@openssh.com" => {
+                let key: [u8; 16] = key
+                    .try_into()
+                    .map_err(|_| truncated("aes128-gcm key is short"))?;
+                GcmAes::Aes128(Aes128Gcm::new(&key))
+            }
+            "aes256-gcm@openssh.com" => {
+                let key: [u8; 32] = key
+                    .try_into()
+                    .map_err(|_| truncated("aes256-gcm key is short"))?;
+                GcmAes::Aes256(Aes256Gcm::new(&key))
+            }
+            other => return Err(unsupported(format!("the cipher {other} is not carried"))),
+        };
+        Ok(Self { cipher, iv })
+    }
+
+    fn seal(&mut self, length: &[u8; 4], body: &mut [u8]) -> [u8; 16] {
+        let tag = match &self.cipher {
+            GcmAes::Aes128(cipher) => cipher.seal_in_place(&self.iv, length, body),
+            GcmAes::Aes256(cipher) => cipher.seal_in_place(&self.iv, length, body),
+        };
+        self.advance();
+        tag
+    }
+
+    fn open(&mut self, length: &[u8; 4], body: &mut [u8], tag: &[u8; 16]) -> bool {
+        let opened = match &self.cipher {
+            GcmAes::Aes128(cipher) => cipher.open_in_place(&self.iv, length, body, tag).is_some(),
+            GcmAes::Aes256(cipher) => cipher.open_in_place(&self.iv, length, body, tag).is_some(),
+        };
+        self.advance();
+        opened
+    }
+
+    fn advance(&mut self) {
+        let mut counter = [0u8; 8];
+        counter.copy_from_slice(&self.iv[4..]);
+        let counter = u64::from_be_bytes(counter).wrapping_add(1);
+        self.iv[4..].copy_from_slice(&counter.to_be_bytes());
+    }
+}
+
 struct Keys {
-    cipher: Cipher,
-    mac: MacKey,
+    cipher: Option<Cipher>,
+    mac: Option<MacKey>,
+    gcm: Option<Gcm>,
+}
+
+fn is_aead(name: &str) -> bool {
+    matches!(name, "aes128-gcm@openssh.com" | "aes256-gcm@openssh.com")
 }
 
 fn cipher_key_len(name: &str) -> usize {
     match name {
-        "aes256-ctr" => 32,
+        "aes256-ctr" | "aes256-gcm@openssh.com" => 32,
         "aes192-ctr" => 24,
         _ => 16,
     }
 }
 
 fn mac_key_len(name: &str) -> usize {
-    match name {
+    match name.strip_suffix("-etm@openssh.com").unwrap_or(name) {
         "hmac-sha2-512" => 64,
         "hmac-sha1" => 20,
         _ => 32,
@@ -339,7 +435,6 @@ fn keys_for(
     exchange: &[u8; 32],
     session_id: &[u8; 32],
 ) -> io::Result<Keys> {
-    let iv = derive(encoded_k, exchange, session_id, letters[0], 16);
     let key = derive(
         encoded_k,
         exchange,
@@ -347,6 +442,15 @@ fn keys_for(
         letters[1],
         cipher_key_len(cipher_name),
     );
+    if is_aead(cipher_name) {
+        let iv = derive(encoded_k, exchange, session_id, letters[0], 12);
+        return Ok(Keys {
+            cipher: None,
+            mac: None,
+            gcm: Some(Gcm::new(cipher_name, &key, &iv)?),
+        });
+    }
+    let iv = derive(encoded_k, exchange, session_id, letters[0], 16);
     let mac = derive(
         encoded_k,
         exchange,
@@ -355,8 +459,9 @@ fn keys_for(
         mac_key_len(mac_name),
     );
     Ok(Keys {
-        cipher: Cipher::new(cipher_name, &key, &iv)?,
-        mac: MacKey::new(mac_name, &mac)?,
+        cipher: Some(Cipher::new(cipher_name, &key, &iv)?),
+        mac: Some(MacKey::new(mac_name, &mac)?),
+        gcm: None,
     })
 }
 
@@ -364,6 +469,7 @@ pub(super) struct PacketWriter {
     io: crate::conn::Connection,
     cipher: Option<Cipher>,
     mac: Option<MacKey>,
+    gcm: Option<Gcm>,
     sequence: u32,
     block: usize,
     packet_len: usize,
@@ -376,6 +482,7 @@ impl PacketWriter {
             io,
             cipher: None,
             mac: None,
+            gcm: None,
             sequence: 0,
             block: 8,
             packet_len: 0,
@@ -384,8 +491,9 @@ impl PacketWriter {
     }
 
     fn activate(&mut self, keys: Keys) {
-        self.cipher = Some(keys.cipher);
-        self.mac = Some(keys.mac);
+        self.cipher = keys.cipher;
+        self.mac = keys.mac;
+        self.gcm = keys.gcm;
         self.block = 16;
     }
 
@@ -415,8 +523,16 @@ impl PacketWriter {
         self.finish()
     }
 
+    fn cleartext_length(&self) -> bool {
+        self.gcm.is_some() || self.mac.as_ref().is_some_and(|mac| mac.etm)
+    }
+
     fn begin(&mut self, payload: usize) {
-        let padding = padding_len(payload, self.block);
+        let padding = if self.cleartext_length() {
+            padding_len_clear(payload, self.block)
+        } else {
+            padding_len(payload, self.block)
+        };
         self.packet_len = 5 + payload + padding;
         self.scratch.reserve(self.packet_len + 32);
         self.scratch.extend_from_slice(
@@ -431,17 +547,37 @@ impl PacketWriter {
         let pad_start = self.scratch.len();
         self.scratch.resize(self.packet_len, 0);
         random_fill(&mut self.scratch[pad_start..])?;
+        if let Some(gcm) = self.gcm.as_mut() {
+            let (length, body) = self.scratch[..self.packet_len].split_at_mut(4);
+            let mut length_bytes = [0u8; 4];
+            length_bytes.copy_from_slice(length);
+            let tag = gcm.seal(&length_bytes, body);
+            self.sequence = self.sequence.wrapping_add(1);
+            self.scratch.extend_from_slice(&tag);
+            return self.io.write_all(&self.scratch);
+        }
+        let etm = self.mac.as_ref().is_some_and(|mac| mac.etm);
         let mut tag = [0u8; 64];
         let tag_len = if let Some(mac) = self.mac.as_ref() {
-            mac.tag(self.sequence, &[&self.scratch[..self.packet_len]], &mut tag);
+            if etm {
+                if let Some(cipher) = self.cipher.as_mut() {
+                    cipher.apply(&mut self.scratch[4..self.packet_len]);
+                }
+                mac.tag(self.sequence, &[&self.scratch[..self.packet_len]], &mut tag);
+            } else {
+                mac.tag(self.sequence, &[&self.scratch[..self.packet_len]], &mut tag);
+                if let Some(cipher) = self.cipher.as_mut() {
+                    cipher.apply(&mut self.scratch[..self.packet_len]);
+                }
+            }
             mac.len
         } else {
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.apply(&mut self.scratch[..self.packet_len]);
+            }
             0
         };
         self.sequence = self.sequence.wrapping_add(1);
-        if let Some(cipher) = self.cipher.as_mut() {
-            cipher.apply(&mut self.scratch[..self.packet_len]);
-        }
         self.scratch.extend_from_slice(&tag[..tag_len]);
         self.io.write_all(&self.scratch)
     }
@@ -449,6 +585,14 @@ impl PacketWriter {
 
 const fn padding_len(payload: usize, block: usize) -> usize {
     let mut padding = block - ((payload + 5) % block);
+    if padding < 4 {
+        padding += block;
+    }
+    padding
+}
+
+const fn padding_len_clear(payload: usize, block: usize) -> usize {
+    let mut padding = block - ((payload + 1) % block);
     if padding < 4 {
         padding += block;
     }
@@ -484,6 +628,7 @@ pub(super) struct PacketReader {
     io: crate::conn::Connection,
     cipher: Option<Cipher>,
     mac: Option<MacKey>,
+    gcm: Option<Gcm>,
     sequence: u32,
     block: usize,
     spare: Option<Vec<u8>>,
@@ -496,6 +641,7 @@ impl PacketReader {
             io,
             cipher: None,
             mac: None,
+            gcm: None,
             sequence: 0,
             block: 8,
             spare: None,
@@ -504,8 +650,9 @@ impl PacketReader {
     }
 
     fn activate(&mut self, keys: Keys) {
-        self.cipher = Some(keys.cipher);
-        self.mac = Some(keys.mac);
+        self.cipher = keys.cipher;
+        self.mac = keys.mac;
+        self.gcm = keys.gcm;
         self.block = 16;
     }
 
@@ -523,6 +670,10 @@ impl PacketReader {
     }
 
     pub(super) fn recv(&mut self) -> io::Result<Packet> {
+        if self.gcm.is_some() {
+            return self.recv_gcm();
+        }
+        let etm = self.mac.as_ref().is_some_and(|mac| mac.etm);
         let mut buffer = self.spare.take().unwrap_or_default();
         if buffer.len() < self.block {
             buffer.resize(self.block, 0);
@@ -531,8 +682,10 @@ impl PacketReader {
         if taken < self.block {
             self.io.read_exact(&mut buffer[taken..self.block])?;
         }
-        if let Some(cipher) = self.cipher.as_mut() {
-            cipher.apply(&mut buffer[..self.block]);
+        if !etm {
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.apply(&mut buffer[..self.block]);
+            }
         }
         let length = u32::from_be_bytes(
             buffer[..4]
@@ -556,19 +709,87 @@ impl PacketReader {
             self.io
                 .read_exact(&mut buffer[self.block + taken..framed])?;
         }
-        if let Some(cipher) = self.cipher.as_mut() {
-            cipher.apply(&mut buffer[self.block..total]);
-        }
-        if let Some(mac) = self.mac.as_ref() {
-            let mut tag = [0u8; 64];
-            mac.tag(self.sequence, &[&buffer[..total]], &mut tag);
-            if !constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
-                return Err(truncated("ssh packet mac mismatch"));
+        if etm {
+            if let Some(mac) = self.mac.as_ref() {
+                let mut tag = [0u8; 64];
+                mac.tag(self.sequence, &[&buffer[..total]], &mut tag);
+                if !constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
+                    return Err(truncated("ssh packet mac mismatch"));
+                }
+            }
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.apply(&mut buffer[4..total]);
+            }
+        } else {
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.apply(&mut buffer[self.block..total]);
+            }
+            if let Some(mac) = self.mac.as_ref() {
+                let mut tag = [0u8; 64];
+                mac.tag(self.sequence, &[&buffer[..total]], &mut tag);
+                if !constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
+                    return Err(truncated("ssh packet mac mismatch"));
+                }
             }
         }
         self.sequence = self.sequence.wrapping_add(1);
         let padding = usize::from(buffer[4]);
-        if padding < 4 || padding + 5 > total {
+        if padding < 4 || padding + 5 >= total {
+            return Err(truncated("invalid ssh padding"));
+        }
+        Ok(Packet {
+            buffer,
+            start: 5,
+            end: total - padding,
+        })
+    }
+
+    fn recv_gcm(&mut self) -> io::Result<Packet> {
+        let mut buffer = self.spare.take().unwrap_or_default();
+        if buffer.len() < 4 {
+            buffer.resize(4, 0);
+        }
+        let taken = self.take_pending(&mut buffer[..4]);
+        if taken < 4 {
+            self.io.read_exact(&mut buffer[taken..4])?;
+        }
+        let length = u32::from_be_bytes(
+            buffer[..4]
+                .try_into()
+                .map_err(|_| truncated("short packet"))?,
+        );
+        let length = usize::try_from(length).map_err(|_| truncated("packet too long"))?;
+        let total = length
+            .checked_add(4)
+            .ok_or_else(|| truncated("packet too long"))?;
+        if length < 5 || total < 16 || total > MAX_PACKET {
+            return Err(truncated("invalid ssh packet length"));
+        }
+        let framed = total + 16;
+        if buffer.len() < framed {
+            buffer.resize(framed, 0);
+        }
+        let taken = self.take_pending(&mut buffer[4..framed]);
+        if taken < framed - 4 {
+            self.io.read_exact(&mut buffer[4 + taken..framed])?;
+        }
+        let mut length_bytes = [0u8; 4];
+        length_bytes.copy_from_slice(&buffer[..4]);
+        let (head, tail) = buffer.split_at_mut(total);
+        let tag: [u8; 16] = tail[..16]
+            .try_into()
+            .map_err(|_| truncated("short packet tag"))?;
+        let opened = self
+            .gcm
+            .as_mut()
+            .ok_or_else(|| truncated("the ssh cipher is not active"))?
+            .open(&length_bytes, &mut head[4..], &tag);
+        if !opened {
+            return Err(truncated("ssh packet mac mismatch"));
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let padding = usize::from(buffer[4]);
+        if padding < 4 || padding + 5 >= total {
             return Err(truncated("invalid ssh padding"));
         }
         Ok(Packet {
@@ -687,10 +908,18 @@ fn negotiate(packet: &[u8], algorithms: &Algorithms) -> io::Result<Negotiated> {
         .ok_or_else(|| unsupported("the server offers no carried cipher".to_owned()))?;
     let read_cipher = pick(&algorithms.ciphers, cipher_s2c)
         .ok_or_else(|| unsupported("the server offers no carried cipher".to_owned()))?;
-    let write_mac = pick(&algorithms.macs, mac_c2s)
-        .ok_or_else(|| unsupported("the server offers no carried MAC".to_owned()))?;
-    let read_mac = pick(&algorithms.macs, mac_s2c)
-        .ok_or_else(|| unsupported("the server offers no carried MAC".to_owned()))?;
+    let write_mac = if is_aead(&write_cipher) {
+        String::new()
+    } else {
+        pick(&algorithms.macs, mac_c2s)
+            .ok_or_else(|| unsupported("the server offers no carried MAC".to_owned()))?
+    };
+    let read_mac = if is_aead(&read_cipher) {
+        String::new()
+    } else {
+        pick(&algorithms.macs, mac_s2c)
+            .ok_or_else(|| unsupported("the server offers no carried MAC".to_owned()))?
+    };
     if !has_name(compress_c2s, "none") || !has_name(compress_s2c, "none") {
         return Err(unsupported("the server requires compression".to_owned()));
     }
@@ -844,8 +1073,16 @@ mod tests {
                 "curve25519-sha256".to_owned(),
                 "curve25519-sha256@libssh.org".to_owned(),
             ],
-            ciphers: vec!["aes128-ctr".to_owned(), "aes256-ctr".to_owned()],
-            macs: vec!["hmac-sha2-256".to_owned(), "hmac-sha1".to_owned()],
+            ciphers: vec![
+                "aes128-gcm@openssh.com".to_owned(),
+                "aes128-ctr".to_owned(),
+                "aes256-ctr".to_owned(),
+            ],
+            macs: vec![
+                "hmac-sha2-256-etm@openssh.com".to_owned(),
+                "hmac-sha2-256".to_owned(),
+                "hmac-sha1".to_owned(),
+            ],
             host_keys: vec!["ecdsa-sha2-nistp256".to_owned(), "ssh-ed25519".to_owned()],
         }
     }
@@ -881,6 +1118,18 @@ mod tests {
     }
 
     #[test]
+    fn cleartext_length_packets_pad_the_encrypted_body_only() {
+        assert_eq!(padding_len_clear(0, 16), 15);
+        assert_eq!(padding_len_clear(3, 16), 12);
+        assert_eq!(padding_len_clear(10, 16), 5);
+        assert_eq!(padding_len_clear(11, 16), 4);
+        assert_eq!(padding_len_clear(12, 16), 19);
+        for payload in 0..64 {
+            assert_eq!((payload + 1 + padding_len_clear(payload, 16)) % 16, 0);
+        }
+    }
+
+    #[test]
     fn kexinit_names_the_lists_in_preference_order() {
         let message = algorithms().kexinit();
         assert_eq!(message[0], MSG_KEXINIT);
@@ -895,19 +1144,19 @@ mod tests {
         );
         assert_eq!(
             take_str(&message, &mut at).unwrap(),
-            b"aes128-ctr,aes256-ctr"
+            b"aes128-gcm@openssh.com,aes128-ctr,aes256-ctr"
         );
         assert_eq!(
             take_str(&message, &mut at).unwrap(),
-            b"aes128-ctr,aes256-ctr"
+            b"aes128-gcm@openssh.com,aes128-ctr,aes256-ctr"
         );
         assert_eq!(
             take_str(&message, &mut at).unwrap(),
-            b"hmac-sha2-256,hmac-sha1"
+            b"hmac-sha2-256-etm@openssh.com,hmac-sha2-256,hmac-sha1"
         );
         assert_eq!(
             take_str(&message, &mut at).unwrap(),
-            b"hmac-sha2-256,hmac-sha1"
+            b"hmac-sha2-256-etm@openssh.com,hmac-sha2-256,hmac-sha1"
         );
         assert_eq!(take_str(&message, &mut at).unwrap(), b"none");
         assert_eq!(take_str(&message, &mut at).unwrap(), b"none");
@@ -965,13 +1214,39 @@ mod tests {
         let server = server_kex(
             "curve25519-sha256",
             "ssh-ed25519",
-            "aes128-gcm@openssh.com",
-            "aes128-gcm@openssh.com",
+            "chacha20-poly1305@openssh.com",
+            "chacha20-poly1305@openssh.com",
             "hmac-sha2-256",
             "hmac-sha2-256",
             false,
         );
         let error = negotiate(&server, &algorithms()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn etm_macs_are_carried() {
+        let mac = MacKey::new("hmac-sha2-256-etm@openssh.com", &[7u8; 32]).expect("carries");
+        assert!(mac.etm);
+        assert_eq!(mac.len, 32);
+        assert!(!MacKey::new("hmac-sha2-256", &[7u8; 32]).unwrap().etm);
+    }
+
+    #[test]
+    fn an_aead_cipher_negotiates_without_a_common_mac() {
+        let server = server_kex(
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes128-gcm@openssh.com",
+            "aes128-gcm@openssh.com",
+            "",
+            "",
+            false,
+        );
+        let negotiated = negotiate(&server, &algorithms()).expect("negotiates");
+        assert_eq!(negotiated.write_cipher, "aes128-gcm@openssh.com");
+        assert_eq!(negotiated.read_cipher, "aes128-gcm@openssh.com");
+        assert!(negotiated.write_mac.is_empty());
+        assert!(negotiated.read_mac.is_empty());
     }
 }
