@@ -2,6 +2,7 @@
 //! the binary packet protocol, curve25519 KEX, and the negotiated algorithms both sides share.
 
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
 
 use crate::json::Json;
 use base64::Engine as _;
@@ -622,6 +623,13 @@ impl Packet {
     pub(super) fn into_buffer(self) -> Vec<u8> {
         self.buffer
     }
+
+    /// The whole allocation and the payload range of a `CHANNEL_DATA` body, so the queue
+    /// can keep the buffer without copying the payload out.
+    pub(super) fn into_channel_data(self, length: usize) -> (Vec<u8>, usize, usize) {
+        let start = self.start + 9;
+        (self.buffer, start, start + length)
+    }
 }
 
 pub(super) struct PacketReader {
@@ -633,10 +641,11 @@ pub(super) struct PacketReader {
     block: usize,
     spare: Option<Vec<u8>>,
     pending: Vec<u8>,
+    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl PacketReader {
-    pub(super) fn new(io: crate::conn::Connection) -> Self {
+    pub(super) fn new(io: crate::conn::Connection, recycle: Arc<Mutex<Vec<Vec<u8>>>>) -> Self {
         Self {
             io,
             cipher: None,
@@ -646,6 +655,7 @@ impl PacketReader {
             block: 8,
             spare: None,
             pending: Vec::new(),
+            recycle,
         }
     }
 
@@ -662,6 +672,13 @@ impl PacketReader {
         }
     }
 
+    fn take_buffer(&mut self) -> Vec<u8> {
+        self.spare
+            .take()
+            .or_else(|| self.recycle.lock().ok().and_then(|mut pool| pool.pop()))
+            .unwrap_or_default()
+    }
+
     fn take_pending(&mut self, out: &mut [u8]) -> usize {
         let taken = self.pending.len().min(out.len());
         out[..taken].copy_from_slice(&self.pending[..taken]);
@@ -674,7 +691,7 @@ impl PacketReader {
             return self.recv_gcm();
         }
         let etm = self.mac.as_ref().is_some_and(|mac| mac.etm);
-        let mut buffer = self.spare.take().unwrap_or_default();
+        let mut buffer = self.take_buffer();
         if buffer.len() < self.block {
             buffer.resize(self.block, 0);
         }
@@ -743,7 +760,7 @@ impl PacketReader {
     }
 
     fn recv_gcm(&mut self) -> io::Result<Packet> {
-        let mut buffer = self.spare.take().unwrap_or_default();
+        let mut buffer = self.take_buffer();
         if buffer.len() < 4 {
             buffer.resize(4, 0);
         }
@@ -1064,6 +1081,28 @@ fn random_fill(out: &mut [u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn a_channel_data_packet_hands_its_own_buffer_to_the_queue() {
+        let payload: Vec<u8> = (0u8..32).collect();
+        let mut buffer = vec![0u8; 14 + payload.len()];
+        buffer[5] = MSG_CHANNEL_DATA;
+        buffer[6..10].copy_from_slice(&7u32.to_be_bytes());
+        buffer[10..14].copy_from_slice(&32u32.to_be_bytes());
+        buffer[14..].copy_from_slice(&payload);
+        let base = buffer.as_ptr();
+        let capacity = buffer.capacity();
+        let packet = Packet {
+            buffer,
+            start: 5,
+            end: 14 + payload.len(),
+        };
+        let (buffer, start, end) = packet.into_channel_data(payload.len());
+        assert_eq!(buffer.as_ptr(), base);
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!((start, end), (14, 14 + payload.len()));
+        assert_eq!(&buffer[start..end], payload.as_slice());
+    }
 
     fn algorithms() -> Algorithms {
         Algorithms {
