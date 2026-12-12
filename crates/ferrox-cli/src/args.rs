@@ -36,7 +36,7 @@ pub enum Outbound {
     Config,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Psiphon {
     pub bin: String,
     pub dir: String,
@@ -86,7 +86,7 @@ pub struct Psiphon {
     pub share_http: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub action: Action,
     pub outbound: Option<Outbound>,
