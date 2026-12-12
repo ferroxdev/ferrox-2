@@ -18714,8 +18714,9 @@ mod fallback_merge_tests {
             ],
         );
         assert_eq!(kept, vec!["192.0.2.34:443".parse::<SocketAddr>().unwrap()]);
-        assert!(
-            public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]).is_empty()
+        assert_eq!(
+            public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]),
+            Vec::<SocketAddr>::new()
         );
     }
 
