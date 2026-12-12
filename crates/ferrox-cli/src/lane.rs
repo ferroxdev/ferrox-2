@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 use crate::args::die;
 use crate::config::{Ports, front_listeners, fronts, port_of};
 use crate::paths::{
@@ -345,7 +350,88 @@ fn config_dir_is_private(_path: &Path) -> bool {
     true
 }
 
-pub fn lock(paths: &Paths) -> Result<File, String> {
+#[cfg(unix)]
+pub struct LaneLock {
+    file: Option<File>,
+    key: PathBuf,
+}
+
+#[cfg(not(unix))]
+pub type LaneLock = File;
+
+#[cfg(unix)]
+fn held_lanes() -> &'static Mutex<HashSet<PathBuf>> {
+    static HELD: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(unix)]
+fn try_record_lock(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn lock_inherited(file: File) -> Result<File, (File, String)> {
+    // A forked child shares this description until it execs, so wait that out while keeping the old flock for an older binary.
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                return Err((
+                    file,
+                    format!(
+                        "another ferrox-cli up is starting this lane ({error}); nothing was started."
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn acquire_record(path: &Path) -> Result<(File, PathBuf), String> {
+    let key = path.to_path_buf();
+    let mut held = held_lanes().lock().unwrap_or_else(PoisonError::into_inner);
+    if held.contains(&key) {
+        return Err("another ferrox-cli up is starting this lane (already held in this process); nothing was started.".to_owned());
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    try_record_lock(&file).map_err(|error| {
+        format!("another ferrox-cli up is starting this lane ({error}); nothing was started.")
+    })?;
+    held.insert(key.clone());
+    Ok((file, key))
+}
+
+#[cfg(unix)]
+impl Drop for LaneLock {
+    fn drop(&mut self) {
+        let mut held = held_lanes().lock().unwrap_or_else(PoisonError::into_inner);
+        held.remove(&self.key);
+        // Closing any fd releases this process's fcntl lock, so close only after the key is gone.
+        drop(self.file.take());
+    }
+}
+
+pub fn lock(paths: &Paths) -> Result<LaneLock, String> {
     if paths
         .conf_dir
         .symlink_metadata()
@@ -367,17 +453,43 @@ pub fn lock(paths: &Paths) -> Result<File, String> {
         ));
     }
     let path = paths.pid_file.with_extension("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    file.try_lock().map_err(|error| {
-        format!("another ferrox-cli up is starting this lane ({error}); nothing was started.")
-    })?;
-    Ok(file)
+    #[cfg(all(unix, target_vendor = "apple"))]
+    {
+        acquire_record(&path).map(|(file, key)| LaneLock {
+            file: Some(file),
+            key,
+        })
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        let (file, key) = acquire_record(&path)?;
+        match lock_inherited(file) {
+            Ok(file) => Ok(LaneLock {
+                file: Some(file),
+                key,
+            }),
+            Err((file, error)) => {
+                let mut held = held_lanes().lock().unwrap_or_else(PoisonError::into_inner);
+                held.remove(&key);
+                drop(file);
+                Err(error)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        file.try_lock().map_err(|error| {
+            format!("another ferrox-cli up is starting this lane ({error}); nothing was started.")
+        })?;
+        Ok(file)
+    }
 }
 
 fn port_lock_path(paths: &Paths) -> PathBuf {
@@ -1313,5 +1425,64 @@ mod tests {
             Listener::new("[::]", 1080).addresses(),
             [SocketAddr::from((Ipv6Addr::LOCALHOST, 1080))]
         );
+    }
+
+    #[cfg(unix)]
+    fn lock_root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ferrox-lane-{name}-{}", std::process::id()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_lane_lock_in_this_process_is_refused() {
+        let root = lock_root("held");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let held = lock(&paths).unwrap();
+        assert!(lock(&paths).is_err());
+        drop(held);
+        assert!(lock(&paths).is_ok());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_does_not_keep_the_lane_lock() {
+        let root = lock_root("fork");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let held = lock(&paths).unwrap();
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe { libc::usleep(20_000) };
+            unsafe { libc::_exit(0) };
+        }
+        drop(held);
+        let again = lock(&paths);
+        let mut status = 0;
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        assert!(
+            again.is_ok(),
+            "a child forked while the lane was held must not pin the lock"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_flock_holder_is_still_refused() {
+        let root = lock_root("older");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        drop(lock(&paths).unwrap());
+        let path = paths.pid_file.with_extension("lock");
+        let older = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        older.try_lock().unwrap();
+        assert!(lock(&paths).is_err());
+        drop(older);
+        assert!(lock(&paths).is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

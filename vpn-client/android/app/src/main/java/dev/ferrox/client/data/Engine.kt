@@ -166,7 +166,7 @@ class Engine(
                     current = launch
                     if (generation != startGeneration.get()) {
                         if (current === launch) current = null
-                        runCatching { nativeStop(pid) }
+                        bestEffort { nativeStop(pid) }
                         configFile.delete()
                         throw EngineException("engine start was cancelled")
                     }
@@ -174,7 +174,7 @@ class Engine(
                     return launch
                 }
                 onLog("spawned engine did not become ready on 127.0.0.1:$socksPort")
-                runCatching { nativeStop(pid) }
+                bestEffort { nativeStop(pid) }
             }
         }
         val launches = resolveLaunches(settings)
@@ -256,8 +256,8 @@ class Engine(
         if (process != null) {
             stopProcess(process, launch.stopFile)
         } else {
-            runCatching { launch.stopFile.writeText("stop") }
-            if (spawnLoaded) runCatching { nativeStop(launch.pidValue) }
+            bestEffort { launch.stopFile.writeText("stop") }
+            if (spawnLoaded) bestEffort { nativeStop(launch.pidValue) }
             launch.stopFile.delete()
         }
         launch.configFile.delete()
@@ -268,7 +268,7 @@ class Engine(
         for (name in listOf("geosite.dat", "geoip.dat")) {
             val target = File(dir, name)
             if (target.isFile && target.length() > 0) continue
-            runCatching {
+            bestEffort {
                 context.assets.open("geo/$name").use { input ->
                     target.outputStream().use { out -> input.copyTo(out) }
                 }
@@ -292,13 +292,13 @@ class Engine(
         val fd = runCatching { nativeTakeLogFd(pid) }.getOrDefault(-1)
         if (fd < 0) {
             // No log pump will ever drain this engine: its pipe fills and wedges it (and the TUN-ready line never arrives). Stop it like a pump-start failure instead of leaking a live, unreadable child.
-            runCatching { nativeStop(pid) }
+            bestEffort { nativeStop(pid) }
             return
         }
         val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: run {
             // The fd was already taken from the native slot; leaving it open leaks it for the process life.
-            runCatching { nativeCloseFd(fd) }
-            runCatching { nativeStop(pid) }
+            bestEffort { nativeCloseFd(fd) }
+            bestEffort { nativeStop(pid) }
             return
         }
         val thread = Thread {
@@ -320,8 +320,8 @@ class Engine(
         thread.isDaemon = true
         val started = runCatching { thread.start() }
         if (started.isFailure) {
-            runCatching { descriptor.close() }
-            runCatching { nativeStop(pid) }
+            bestEffort { descriptor.close() }
+            bestEffort { nativeStop(pid) }
         }
     }
 

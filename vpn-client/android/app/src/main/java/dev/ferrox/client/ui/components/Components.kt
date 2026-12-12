@@ -1,5 +1,6 @@
 package dev.ferrox.client.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -58,12 +60,18 @@ fun SectionCard(
 ) {
     OutlinedCard(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+        ),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (title != null) {
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -188,10 +196,10 @@ fun StatTile(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Text(
                 label,
                 style = MaterialTheme.typography.labelSmall,
@@ -199,7 +207,7 @@ fun StatTile(
             )
             Text(
                 value,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
             )
@@ -221,6 +229,59 @@ fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier) {
         ) {
             Box(Modifier.size(7.dp).background(color, CircleShape))
             Text(text, style = MaterialTheme.typography.labelMedium, color = color)
+        }
+    }
+}
+
+/// Downlink as a filled area, uplink as a line over the same baseline and scale, so one chart reads both directions.
+@Composable
+fun TrafficChart(
+    up: List<Long>,
+    down: List<Long>,
+    modifier: Modifier = Modifier,
+) {
+    val upColor = MaterialTheme.colorScheme.primary
+    val downColor = MaterialTheme.colorScheme.secondary
+    Canvas(modifier) {
+        val count = maxOf(up.size, down.size)
+        if (count < 2) return@Canvas
+        val max = maxOf(down.maxOrNull() ?: 0L, up.maxOrNull() ?: 0L).coerceAtLeast(1L).toFloat()
+        val step = size.width / (count - 1)
+        fun line(values: List<Long>): Path {
+            val path = Path()
+            values.forEachIndexed { index, value ->
+                val x = index * step
+                val y = size.height - (value / max) * size.height
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            return path
+        }
+        val downLine = line(down)
+        if (down.size >= 2) {
+            val fill = Path().apply {
+                addPath(downLine)
+                lineTo((down.size - 1) * step, size.height)
+                lineTo(0f, size.height)
+                close()
+            }
+            drawPath(
+                path = fill,
+                brush = Brush.verticalGradient(
+                    listOf(downColor.copy(alpha = 0.30f), Color.Transparent),
+                ),
+            )
+            drawPath(
+                path = downLine,
+                color = downColor,
+                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+        if (up.size >= 2) {
+            drawPath(
+                path = line(up),
+                color = upColor,
+                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
         }
     }
 }
