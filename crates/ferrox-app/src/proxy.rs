@@ -18555,6 +18555,20 @@ pub(crate) fn global_first(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+/// A public name only ever dials a global answer: on a hijacked network the system resolver
+/// returns one private address, and a dialler that keeps it spends its first attempt on a
+/// poisoned socket. A literal or a LAN name keeps every answer it was given.
+pub(crate) fn public_global_only(host: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let ranked = global_first(addrs);
+    if !is_public_hostname(host) {
+        return ranked;
+    }
+    ranked
+        .into_iter()
+        .filter(|addr| is_global_ip(addr.ip()))
+        .collect()
+}
+
 pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
@@ -18587,7 +18601,8 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     if addrs.is_empty() {
         return None;
     }
-    Some(with_system_fallback(host, port, addrs))
+    let merged = with_system_fallback(host, port, addrs);
+    (!merged.is_empty()).then_some(merged)
 }
 
 fn merge_unique(ranked: &mut Vec<SocketAddr>, extra: Vec<SocketAddr>) {
@@ -18605,13 +18620,13 @@ pub(crate) fn with_system_fallback(
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
     if !is_public_hostname(host) || ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
-        return ranked;
+        return public_global_only(host, ranked);
     }
     // A tun-hijack resolver that is not live yet cannot be queried without crossing the physical underlay in cleartext, and the system stub is equally unreachable except through that underlay: neither stage may run until capture lands.
     if crate::dnsapp::installed().is_some_and(|resolver| resolver.is_tun_hijack())
         && !crate::tun_route::live_capture()
     {
-        return ranked;
+        return public_global_only(host, ranked);
     }
     let mut merged = ranked;
     if let Some(resolver) = crate::dnsapp::installed()
@@ -18650,12 +18665,12 @@ pub(crate) fn with_system_fallback(
             merge_unique(&mut merged, system);
         }
     }
-    global_first(merged)
+    public_global_only(host, merged)
 }
 
 #[cfg(test)]
 mod fallback_merge_tests {
-    use super::{SocketAddr, global_first, is_global_ip, merge_unique};
+    use super::{SocketAddr, global_first, is_global_ip, merge_unique, public_global_only};
 
     #[test]
     fn a_carrier_dns64_of_a_private_answer_is_not_global() {
@@ -18686,6 +18701,31 @@ mod fallback_merge_tests {
         assert_eq!(
             global_first(merged)[0],
             "192.0.2.34:443".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_public_name_drops_the_hijacked_answer_beside_the_real_one() {
+        let kept = public_global_only(
+            "edge.example",
+            vec![
+                "10.10.34.36:443".parse().unwrap(),
+                "192.0.2.34:443".parse().unwrap(),
+            ],
+        );
+        assert_eq!(kept, vec!["192.0.2.34:443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]),
+            Vec::<SocketAddr>::new()
+        );
+    }
+
+    #[test]
+    fn a_lan_name_keeps_its_private_answer() {
+        let kept = public_global_only("printer.local", vec!["192.168.1.20:443".parse().unwrap()]);
+        assert_eq!(
+            kept,
+            vec!["192.168.1.20:443".parse::<SocketAddr>().unwrap()]
         );
     }
 }
