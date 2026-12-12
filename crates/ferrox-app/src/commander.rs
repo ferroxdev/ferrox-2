@@ -2746,6 +2746,19 @@ mod tests {
         assert!(waited.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
+    /// A PING whose body is not the fixed eight octets is a frame-size connection error, not an ACK of whatever length arrived (RFC 9113 6.7).
+    #[test]
+    fn a_ping_with_a_short_body_is_refused() {
+        let (mut client, waited) = api_connection(Duration::from_millis(200));
+        served_settings(&mut client);
+        client
+            .write_all(&h2::frame_head(4, h2::T_PING, 0, 0))
+            .expect("writes the head");
+        client.write_all(&[0u8; 4]).expect("writes the body");
+        assert_eq!(goaway_code(&mut client), h2::E_FRAME_SIZE);
+        assert!(waited.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
     #[test]
     fn more_open_calls_than_the_advertised_cap_are_refused() {
         let (mut client, waited) = handler_connection(Duration::from_millis(500));
