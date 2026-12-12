@@ -198,7 +198,26 @@ impl EventSink {
     }
 
     pub fn emit(&self, event: Event) {
-        let _ = self.tx.send(event);
+        // Bounded channel (see `event_channel`): log lines drop newest-first when the GUI stalls instead of growing memory without bound behind it; rarer control events get a short grace window, then drop rather than stall the service loop behind a dead window.
+        if matches!(event, Event::Log(_)) {
+            let _ = self.tx.try_send(event);
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut event = event;
+        loop {
+            match self.tx.try_send(event) {
+                Ok(()) => return,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    event = returned;
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            }
+        }
     }
 
     pub fn log(&self, level: LogLevel, source: &str, message: impl Into<String>) {
@@ -213,6 +232,7 @@ impl EventSink {
 
 /// A `(EventSink, Receiver<Event>)` pair.
 pub fn event_channel() -> (EventSink, Receiver<Event>) {
-    let (tx, rx) = mpsc::channel();
+    // Bounded: an engine log flood against a stalled GUI must not accumulate without bound in this process.
+    let (tx, rx) = mpsc::sync_channel(256);
     (EventSink::new(tx), rx)
 }

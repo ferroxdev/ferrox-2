@@ -850,10 +850,18 @@ fn decode_target(
                 if users.is_none_or(|users| users.portal_allowed(portal.tag())) {
                     (SocketAddr::from(([0, 0, 0, 0], 0)), false, Some(portal))
                 } else {
-                    (crate::proxy::resolve_endpoint(host, port)?, false, None)
+                    (
+                        crate::proxy::resolve_client_endpoint(host, port)?,
+                        false,
+                        None,
+                    )
                 }
             } else {
-                (crate::proxy::resolve_endpoint(host, port)?, false, None)
+                (
+                    crate::proxy::resolve_client_endpoint(host, port)?,
+                    false,
+                    None,
+                )
             }
         }
     })
