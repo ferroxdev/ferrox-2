@@ -5354,6 +5354,96 @@ mod tests {
         stop_flows(&mut inbound, retired);
     }
 
+    /// A first datagram naming an uncached hostname never blocks the sweep on resolution: it queues behind the background lookup and replays in order once the answer lands in the cache.
+    #[test]
+    fn a_datagram_behind_an_unresolved_name_queues_and_replays() {
+        let (mut client, server) = socket_pair(|_| {});
+        let server_addr = server.addr;
+        let shared = Arc::new(Mutex::new(server.conn));
+        let sock = Arc::new(server.sock);
+        let mut inbound = inbound(&shared);
+        let mut retired = Vec::new();
+        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target_addr = target.local_addr().expect("addr");
+        target
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("arms");
+        let host = format!("pending-replay-{}.invalid", std::process::id());
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            42,
+            &format!("{host}:443"),
+            b"queued",
+        );
+        assert!(
+            inbound.pending.contains_key(&42),
+            "the datagram waits behind resolution instead of blocking on it"
+        );
+        assert!(
+            !inbound.udp.contains_key(&42),
+            "no association is opened yet"
+        );
+        crate::proxy::remember_lookup(&host, 443, &[target_addr.ip()]);
+        // The next sweep pass opens the association and replays before the fresh datagram.
+        let target_text = target_addr.to_string();
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            43,
+            &target_text,
+            b"second",
+        );
+        let mut room = [0u8; 64];
+        let (n, _) = target
+            .recv_from(&mut room)
+            .expect("the queued payload replays");
+        assert_eq!(&room[..n], b"queued");
+        let (n, _) = target
+            .recv_from(&mut room)
+            .expect("the fresh payload follows");
+        assert_eq!(&room[..n], b"second");
+        assert!(inbound.pending.is_empty(), "the queue drained on replay");
+        stop_flows(&mut inbound, retired);
+    }
+
+    /// Background resolutions are capped: a flood of distinct fresh names cannot accumulate one live resolver thread per name.
+    #[test]
+    fn background_resolutions_are_capped() {
+        const CAP: usize = 512;
+        {
+            let mut resolving = resolving();
+            for i in 0..CAP {
+                resolving.insert(format!("cap-seed-{i}.invalid:443"));
+            }
+        }
+        let result = target_peer("cap-fresh-name.invalid:443");
+        let seeded = {
+            let resolving = resolving();
+            let still = resolving
+                .iter()
+                .filter(|key| key.starts_with("cap-seed-"))
+                .count();
+            let fresh_present = resolving.contains("cap-fresh-name.invalid:443");
+            (still, fresh_present)
+        };
+        {
+            let mut resolving = resolving();
+            resolving.retain(|key| !key.starts_with("cap-seed-"));
+        }
+        assert!(result.is_none(), "over the cap no resolution is started");
+        assert_eq!(seeded.0, CAP, "the seeded entries are untouched");
+        assert!(!seeded.1, "the fresh name was not admitted");
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_finished_reader_retires_its_association() {
