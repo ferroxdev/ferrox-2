@@ -714,8 +714,11 @@ matrix_start_server() {
 # The SSH cells are served by the host's sshd so the client is measured against the
 # reference implementation it must interoperate with, not a second copy of itself.
 matrix_start_sshd() {
-  local logdir="$1" port="$2" bin
-  local dir="$logdir/sshd"
+  local logdir="$1" port="$2" bin dir
+  case "$logdir" in
+    /*) dir="$logdir/sshd" ;;
+    *) dir="$PWD/$logdir/sshd" ;;
+  esac
   mkdir -p "$dir"
   ssh-keygen -t ed25519 -f "$dir/hostkey" -N '' -q
   {
@@ -797,7 +800,10 @@ if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGW
   && command -v ssh-keygen >/dev/null 2>&1 \
   && { command -v sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]]; }; then
   mkdir -p "$out/ssh"
-  export MATRIX_SSH_KEY="$out/ssh/clientkey"
+  case "$out" in
+    /*) export MATRIX_SSH_KEY="$out/ssh/clientkey" ;;
+    *) export MATRIX_SSH_KEY="$PWD/$out/ssh/clientkey" ;;
+  esac
   export MATRIX_SSH_USER="$(id -un)"
   [[ -f "$MATRIX_SSH_KEY" ]] || ssh-keygen -t ed25519 -f "$MATRIX_SSH_KEY" -N '' -q
   servers+=(sshd)
