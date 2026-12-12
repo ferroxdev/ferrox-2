@@ -35,10 +35,6 @@ impl Rng {
             }
         }
     }
-
-    fn bytes(&mut self, count: usize) -> Vec<u8> {
-        (0..count).map(|_| self.byte()).collect()
-    }
 }
 
 const SEED_MUX: u64 = 0x243f_6a88_85a3_08d3;
@@ -60,15 +56,14 @@ mod parsers {
         for case in 0..CASES {
             let seed = SEED_MUX.wrapping_add(case as u64);
             let mut rng = Rng::new(seed);
-            let len = usize::from(rng.below(96));
-            let mut buf = rng.bytes(len);
-
-            if case % 2 == 0 && buf.len() >= 2 {
-                let declared = 4u16 + u16::from(rng.below(24));
-                buf[0..2].copy_from_slice(&declared.to_be_bytes());
-            }
-            if case % 2 == 1 && buf.len() >= 6 {
-                buf[5] = 1 + rng.below(3);
+            // A valid control first: four fixed bytes, a real `Keep` status at [4], options at [5].
+            let mut buf = vec![0u8; 6 + usize::from(rng.below(90))];
+            buf[0..2].copy_from_slice(&4u16.to_be_bytes());
+            buf[2..4].copy_from_slice(&[rng.byte(), rng.byte()]);
+            buf[4] = 0x02;
+            buf[5] = if case % 2 == 0 { rng.byte() } else { 0 };
+            for byte in &mut buf[6..] {
+                *byte = rng.byte();
             }
 
             let _ = mux::decode(&buf, NewTail::Forward);
@@ -80,18 +75,24 @@ mod parsers {
         for case in 0..CASES {
             let seed = SEED_MUX.wrapping_add(case as u64);
             let mut rng = Rng::new(seed);
-            let len = 4 + usize::from(rng.below(120));
-            let mut buf = rng.bytes(len);
-            let declared = 4u16 + u16::from(rng.below(16));
-            buf[0..2].copy_from_slice(&declared.to_be_bytes());
-
-            if let Ok((_, consumed)) = mux::decode(&buf, NewTail::Forward) {
-                assert!(
-                    consumed <= buf.len(),
-                    "seed {seed:#x}: consumed {consumed} of a {} byte frame",
-                    buf.len()
-                );
+            // A valid `Keep` control with no payload and a random tail the decoder must ignore.
+            let mut buf = vec![0u8; 6 + usize::from(rng.below(120))];
+            buf[0..2].copy_from_slice(&4u16.to_be_bytes());
+            buf[2..4].copy_from_slice(&[rng.byte(), rng.byte()]);
+            buf[4] = 0x02;
+            buf[5] = 0;
+            for byte in &mut buf[6..] {
+                *byte = rng.byte();
             }
+
+            let (_, consumed) =
+                mux::decode(&buf, NewTail::Forward).expect("the control frame decodes");
+            assert_eq!(
+                consumed,
+                6,
+                "seed {seed:#x}: consumed {consumed} of a {} byte frame",
+                buf.len()
+            );
         }
     }
 

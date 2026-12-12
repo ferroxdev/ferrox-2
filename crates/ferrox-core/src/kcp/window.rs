@@ -362,7 +362,7 @@ impl AckList {
 
     pub fn add(&mut self, number: u32, timestamp: u32) {
         if self.entries.len() >= self.limit {
-            // A full list must still carry a new number inside the window: evict a duplicate of a segment already listed (a retransmission), and let a distinct one grow the list, which the receive window already bounds.
+            // A full list must still carry a new number inside the window: evict a duplicate of a segment already listed (a retransmission), else the oldest entry — distinct numbers under a sliding window (app reads advance it) are NOT bounded by the window, and growing past the limit is a peer-controlled memory/CPU exhaustion (every later `clear` scans all entries).
             let evict = self
                 .entries
                 .iter()
@@ -372,7 +372,8 @@ impl AckList {
                         .windows(2)
                         .position(|pair| pair[0].number == pair[1].number)
                         .map(|at| at + 1)
-                });
+                })
+                .or(Some(0));
             if let Some(at) = evict {
                 self.entries.remove(at);
             }
@@ -910,6 +911,20 @@ mod tests {
             acked.extend_from_slice(&seg.numbers);
         });
         assert!(acked.contains(&8), "the new number was dropped");
+    }
+
+    /// Distinct numbers under a sliding window (never cleared, as a peer that keeps `sending_next` pinned forces) stay bounded by the limit: the oldest entry is evicted instead of growing the list without bound.
+    #[test]
+    fn distinct_numbers_under_a_sliding_window_stay_bounded() {
+        let mut l = AckList::for_window(8);
+        for n in 0..100_000u32 {
+            l.add(n, n);
+        }
+        assert!(
+            l.entries.len() <= 8 + ACK_DUPLICATE_ALLOWANCE,
+            "entries stay bounded at the limit, got {}",
+            l.entries.len()
+        );
     }
 
     #[test]

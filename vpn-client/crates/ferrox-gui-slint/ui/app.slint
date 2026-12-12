@@ -124,22 +124,22 @@ export global Theme {
     in-out property <bool> force-dark: false;
     in-out property <bool> force-light: false;
     out property <bool> dark: force-dark || (!force-light && Palette.color-scheme == ColorScheme.dark);
-    out property <color> bg: dark ? #080b11 : #f3f6fb;
-    out property <color> panel: dark ? #10151e : #ffffff;
-    out property <color> panel-alt: dark ? #161d29 : #eef3fa;
-    out property <color> text: dark ? #eef3fb : #101828;
-    out property <color> muted: dark ? #9aa7ba : #55617a;
-    out property <color> accent: #5b8cff;
-    out property <color> accent-pressed: #3f6fe8;
-    out property <color> accent-soft: dark ? #1a2b4d : #e7efff;
-    out property <color> on-accent: #ffffff;
-    out property <color> success: dark ? #36d399 : #0f9d6a;
-    out property <color> warning: dark ? #f4c15d : #b7791f;
-    out property <color> danger: dark ? #fb7185 : #e11d48;
-    out property <color> border: dark ? #202a38 : #dde5f0;
-    out property <color> hover: dark ? #182130 : #edf3fc;
-    out property <color> selected: dark ? #15243a : #e6efff;
-    out property <color> shadow: dark ? #00000055 : #1d2b4412;
+    out property <color> bg: dark ? #070810 : #f6f7fc;
+    out property <color> panel: dark ? #0d0f18 : #ffffff;
+    out property <color> panel-alt: dark ? #151824 : #f2f4fa;
+    out property <color> text: dark ? #e8ebf6 : #11131b;
+    out property <color> muted: dark ? #aeb4c7 : #4b5163;
+    out property <color> accent: dark ? #8f98ff : #4a4fb8;
+    out property <color> accent-pressed: dark ? #727cf0 : #3a3f9e;
+    out property <color> accent-soft: dark ? #1c2140 : #e2e3ff;
+    out property <color> on-accent: dark ? #11143c : #ffffff;
+    out property <color> success: dark ? #63e3c3 : #0a7a63;
+    out property <color> warning: dark ? #ffc66e : #9a6400;
+    out property <color> danger: dark ? #ff7e85 : #b3261e;
+    out property <color> border: dark ? #1e2230 : #e3e6ef;
+    out property <color> hover: dark ? #151824 : #eceff7;
+    out property <color> selected: dark ? #1a2040 : #e2e3ff;
+    out property <color> shadow: dark ? #00000066 : #1d2b4412;
 }
 
 export global Icons {
@@ -258,7 +258,7 @@ component PrimaryButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
-    border-radius: 9px;
+    border-radius: 11px;
     background: !enabled ? Theme.panel-alt : danger ? (touch.has-hover ? #ef4444 : Theme.danger) : (touch.has-hover ? Theme.accent-pressed : Theme.accent);
     animate background { duration: 120ms; }
     border-width: primary-focus.has-focus ? 2px : 0px;
@@ -381,11 +381,11 @@ component IconButton inherits Rectangle {
 
 component Card inherits Rectangle {
     background: Theme.panel;
-    border-radius: 12px;
+    border-radius: 16px;
     border-width: 1px;
     border-color: Theme.border;
     drop-shadow-color: Theme.shadow;
-    drop-shadow-blur: 16px;
+    drop-shadow-blur: 20px;
     drop-shadow-offset-y: 4px;
 }
 

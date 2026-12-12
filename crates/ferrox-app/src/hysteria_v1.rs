@@ -437,7 +437,18 @@ struct Lane {
 
 /// The client's UDP uplink over Hysteria v1: one connection and one datagram session per association, with a companion reader driving replies back into the socks frame.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::IpAddr>) {
+pub(crate) fn serve_udp(
+    relay: &UdpSocket,
+    dial: &Dial,
+    peer: Option<std::net::IpAddr>,
+    cancel: Option<&AtomicBool>,
+) {
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return;
+    }
+    if cancel.is_some() {
+        let _ = relay.set_read_timeout(Some(UDP_POLL));
+    }
     let Some(session) = connect(dial) else {
         return;
     };
@@ -450,11 +461,13 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
         client: OnceLock::new(),
     });
     let stop = Arc::new(AtomicBool::new(false));
+    let last_reply = Arc::new(Mutex::new(Instant::now()));
     let reader = std::thread::spawn({
         let session = session.clone();
         let lane = Arc::clone(&lane);
         let stop = Arc::clone(&stop);
-        move || client_reader(&session, &lane, &stop, &reply)
+        let last_reply = Arc::clone(&last_reply);
+        move || client_reader(&session, &lane, &stop, &reply, &last_reply)
     });
     let mut buf = vec![0u8; UDP_TARGET_BUF];
     let mut wire = Vec::with_capacity(UDP_TARGET_BUF + 64);
@@ -463,7 +476,12 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let mut stream: Option<Flow> = None;
     let mut session_id: Option<u32> = None;
     // As on the v2 lane: a quiet uplink window alone does not end the association while its reader still delivers replies.
+    let mut last_uplink = Instant::now();
+    let idle_budget = crate::budgets::udp_idle();
     loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            break;
+        }
         let (n, src) = match relay.recv_from(&mut buf) {
             Ok(found) => found,
             Err(ref error)
@@ -473,6 +491,12 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
                 ) =>
             {
                 if stop.load(Ordering::Relaxed) || reader.is_finished() {
+                    break;
+                }
+                let reply_quiet = last_reply
+                    .lock()
+                    .map_or(true, |stamp| stamp.elapsed() >= idle_budget);
+                if last_uplink.elapsed() >= idle_budget && reply_quiet {
                     break;
                 }
                 continue;
@@ -489,6 +513,7 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
         let Some((dest, payload)) = crate::proxy::parse_socks_udp(&buf[..n]) else {
             continue;
         };
+        last_uplink = Instant::now();
         if pinned.is_none() {
             let _ = lane.client.set(src);
         }
@@ -608,7 +633,13 @@ fn open_udp_flow(session: &Session, host: &str, port: u16) -> Option<(Flow, u32)
     Some((flow, session_id))
 }
 
-fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpSocket) {
+fn client_reader(
+    session: &Session,
+    lane: &Lane,
+    stop: &AtomicBool,
+    relay: &UdpSocket,
+    last_reply: &Arc<Mutex<Instant>>,
+) {
     // A reply's head is the longest socks head (22 bytes) and its body is the arena's slice: no 64 KiB buffer, no copy of the body.
     let mut reply_head = Vec::with_capacity(22);
     // One reassembly buffer for the whole association: it is the arena the defrag hands back, so a reply does not open a fresh `Vec` per datagram.
@@ -663,9 +694,11 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             };
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
-            if crate::proxy::send_to_two(relay, front, tail, src).is_err()
-                && let Some(pacer) = &session.rx_pacer
-            {
+            if crate::proxy::send_to_two(relay, front, tail, src).is_ok() {
+                if let Ok(mut stamp) = last_reply.lock() {
+                    *stamp = Instant::now();
+                }
+            } else if let Some(pacer) = &session.rx_pacer {
                 pacer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

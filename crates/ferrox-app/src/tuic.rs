@@ -42,6 +42,21 @@ const MAX_ASSOCIATIONS_PER_SESSION: usize = 256;
 const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_TUIC_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
+/// QUIC reactor workers an inbound spreads its peers across, so a flow's four-tuple keeps it on
+/// one while a concurrent burst lands on several cores.
+#[cfg(unix)]
+const MAX_TUIC_SERVER_WORKERS: usize = 32;
+
+/// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
+/// connection's single pump, so a burst spreads across lanes to use more than one core; a
+/// co-located server shares this machine's cores, so the client claims half of them and
+/// multiplexes further flows onto the lanes it has.
+fn lanes_for_burst() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    (cores / 2).clamp(1, LANES_PER_KEY)
+}
 const MAX_RESOLVING_PER_SESSION: usize = 32;
 const MAX_RESOLVE_PAYLOADS: usize = 4;
 const RESOLVE_QUEUE: usize = 256;
@@ -351,7 +366,8 @@ impl Drop for Lane {
 }
 
 /// How a caller picks a lane: a fresh connection, any live lane, or a live lane with bidi stream
-/// credit so concurrent TCP flows multiplex onto one connection instead of opening one apiece.
+/// credit so concurrent TCP flows share a connection's pump, opening another only once a lane
+/// already carries its share of flows.
 #[derive(Clone, Copy)]
 enum LaneWant {
     #[cfg(test)]
@@ -376,8 +392,8 @@ impl TuicOut {
         self.lease(LaneWant::Shared)
     }
 
-    /// A TCP flow takes a live lane with stream credit, so concurrent flows share one connection's
-    /// pump rather than opening a connection each.
+    /// A TCP flow takes the least-loaded live lane with stream credit, opening a connection of its
+    /// own once every lane already carries its share so a concurrent burst's pumps run on separate cores.
     fn lane_flow(&self) -> Option<LaneLease> {
         self.lease(LaneWant::Flow)
     }
@@ -429,11 +445,23 @@ impl TuicOut {
                 .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
                 .map(Arc::clone),
             LaneWant::Shared => pool.iter().find(|lane| live(lane)).map(Arc::clone),
-            LaneWant::Flow => pool
-                .iter()
-                .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
-                .min_by_key(|lane| lane.leases.load(Ordering::Acquire))
-                .map(Arc::clone),
+            LaneWant::Flow => {
+                let best = pool
+                    .iter()
+                    .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
+                    .min_by_key(|lane| lane.leases.load(Ordering::Acquire));
+                match best {
+                    // Every live lane is busy and the burst has cores to spare, so a new flow opens a connection of its own rather than queueing behind one pump.
+                    Some(lane)
+                        if lane.leases.load(Ordering::Acquire) >= 1
+                            && pool.len() < lanes_for_burst() =>
+                    {
+                        None
+                    }
+                    Some(lane) => Some(Arc::clone(lane)),
+                    None => None,
+                }
+            }
         };
         if let Some(lane) = pick {
             lane.leases.fetch_add(1, Ordering::AcqRel);
@@ -1665,6 +1693,7 @@ fn users(inbound: &Json) -> Vec<User> {
     users
 }
 
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(crate) fn serve_inbound(
     address: &str,
     inbound: &Json,
@@ -1690,20 +1719,22 @@ pub(crate) fn serve_inbound(
         eprintln!("unreadable tuic identity in {path}: serves nothing");
         return false;
     };
-    let Ok(socket) = quic::bind_datagram(address) else {
+    #[cfg(unix)]
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MAX_TUIC_SERVER_WORKERS);
+    #[cfg(not(unix))]
+    let workers = 1;
+    let Ok(socks) = quic::bind_datagram_workers(address, workers) else {
         eprintln!("tuic inbound in {path} cannot bind {address}: serves nothing");
         return false;
     };
-    let Ok(local) = socket.local_addr() else {
+    let Some(first) = socks.first() else {
         return false;
     };
-    let Some(mut template) = quic::tls_config(&identity) else {
-        eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
+    let Ok(local) = first.local_addr() else {
         return false;
     };
-    if !quic::tune_without_early_data(&mut template, wire::ALPN) {
-        return false;
-    }
     let setting = |name: &str| {
         inbound
             .get("settings")
@@ -1715,46 +1746,74 @@ pub(crate) fn serve_inbound(
     let heartbeat = setting("heartbeat").unwrap_or(HEARTBEAT);
     let auth_timeout = setting("auth_timeout").unwrap_or(AUTH_TIMEOUT);
     let udp_timeout = setting("udp_timeout").unwrap_or(UDP_IDLE);
-    if let Some(name) = inbound
+    let cc = inbound
         .get("settings")
         .and_then(|node| {
             node.get("congestion_control")
                 .or_else(|| node.get("congestionControl"))
         })
         .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    if let Some(name) = cc
+        && !matches!(name, "cubic" | "new_reno" | "reno" | "bbr")
     {
-        if !matches!(name, "cubic" | "new_reno" | "reno" | "bbr") {
-            eprintln!("tuic congestion_control `{name}` is not carried");
-            return false;
-        }
-        if template.set_cc_algorithm_name(quiche_cc(name)).is_err() {
-            eprintln!("tuic congestion_control `{name}` is not carried");
-            return false;
-        }
+        eprintln!("tuic congestion_control `{name}` is not carried");
+        return false;
     }
-    template.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
-    if inbound.get("settings").is_some_and(|node| {
+    let zero_rtt = inbound.get("settings").is_some_and(|node| {
         bool_field(node, "zero_rtt_handshake") || bool_field(node, "zeroRttHandshake")
-    }) {
-        template.enable_early_data();
-    }
+    });
+    let build = || -> Option<quiche::Config> {
+        let mut template = quic::tls_config(&identity)?;
+        if !quic::tune_without_early_data(&mut template, wire::ALPN) {
+            return None;
+        }
+        if let Some(name) = cc {
+            template.set_cc_algorithm_name(quiche_cc(name)).ok()?;
+        }
+        template.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
+        if zero_rtt {
+            template.enable_early_data();
+        }
+        Some(template)
+    };
     let signal = stop.as_ref().map(|stop| stop.shared());
     let meter = proxy::inbound_meter(inbound);
+    let mut templates = Vec::with_capacity(socks.len());
+    for _ in &socks {
+        let Some(template) = build() else {
+            eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
+            return false;
+        };
+        templates.push(template);
+    }
+    let mut handles = Vec::with_capacity(socks.len());
+    for (sock, template) in socks.into_iter().zip(templates) {
+        let users = users.clone();
+        let signal = signal.clone();
+        let meter = meter.clone();
+        let plan = plan.clone();
+        let sock = Arc::new(Datagram::plain(sock));
+        handles.push(thread::spawn(move || {
+            run(
+                sock,
+                local,
+                users,
+                template,
+                freedom,
+                heartbeat,
+                auth_timeout,
+                udp_timeout,
+                meter,
+                signal,
+                plan,
+            );
+        }));
+    }
     thread::spawn(move || {
-        run(
-            Arc::new(Datagram::plain(socket)),
-            local,
-            users,
-            template,
-            freedom,
-            heartbeat,
-            auth_timeout,
-            udp_timeout,
-            meter,
-            signal,
-            plan,
-        );
+        for handle in handles {
+            let _ = handle.join();
+        }
         if let Some(stop) = stop {
             stop.mark_closed();
         }
