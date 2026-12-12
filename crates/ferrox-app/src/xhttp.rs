@@ -2180,6 +2180,7 @@ struct SessionState {
     next_seq: u64,
     ended: bool,
     downlink: bool,
+    post_bound: bool,
     readers: u64,
     last_seen: std::time::Instant,
     /// The 200 a plain H1 POST owed, written by whichever half ends the session.
@@ -2345,6 +2346,7 @@ fn fresh_session(id: &str) -> Arc<Session> {
             next_seq: 0,
             ended: false,
             downlink: false,
+            post_bound: false,
             readers: 0,
             last_seen: std::time::Instant::now(),
             response: None,
@@ -2566,6 +2568,10 @@ fn bound_session(sid: &str, stream: Option<&StreamOut>, downlink: bool) -> Optio
         let mut st = session.state.lock().expect("session lock");
         st.downlink = true;
         session.cv.notify_all();
+    } else {
+        let mut st = session.state.lock().expect("session lock");
+        st.post_bound = true;
+        st.last_seen = std::time::Instant::now();
     }
     Some(session)
 }
@@ -2844,11 +2850,12 @@ impl Read for SessionReader {
             }
             if !st.upload_attached && st.last_seen.elapsed() >= crate::budgets::relay_stall() {
                 eprintln!(
-                    "echo-trace: reader-stall {} next_seq={} readers={} packets={} age_ms={}",
+                    "echo-trace: reader-stall {} next_seq={} readers={} packets={} post_bound={} age_ms={}",
                     self.id,
                     st.next_seq,
                     st.readers,
                     st.packets.len(),
+                    st.post_bound,
                     st.last_seen.elapsed().as_millis()
                 );
                 st.ended = true;
@@ -3595,7 +3602,6 @@ pub(crate) fn accept_core<
             Served::Closed
         }
         (Some(sid), Some(seq)) => {
-            eprintln!("echo-trace: post-enter {sid} seq={seq} method={method}");
             if settings.mode_source == ModeSource::Stated && settings.mode != XhttpMode::PacketUp {
                 eprintln!("echo-trace: post-wrong-mode {sid}");
                 emit_400(&mut write);
@@ -3714,9 +3720,6 @@ pub(crate) fn accept_core<
                 end_session_handle(sid, &SessionHandle::of(&session));
                 emit_500(&mut write);
                 return Served::Closed;
-            }
-            if seq_num <= 1 {
-                eprintln!("echo-trace: post-ok {sid} seq={seq_num} len={plen}");
             }
             plain_ok(&mut write, settings, &padded);
             if resumable
@@ -8125,6 +8128,7 @@ mod tests {
                 next_seq: 0,
                 ended: true,
                 downlink: false,
+                post_bound: false,
                 readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
@@ -8151,6 +8155,7 @@ mod tests {
                 next_seq: 0,
                 ended: true,
                 downlink: false,
+                post_bound: false,
                 readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
@@ -8181,6 +8186,7 @@ mod tests {
                 next_seq: 0,
                 ended: false,
                 downlink: false,
+                post_bound: false,
                 readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
@@ -8214,6 +8220,7 @@ mod tests {
                 next_seq: 0,
                 ended: false,
                 downlink: false,
+                post_bound: false,
                 readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
