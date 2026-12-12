@@ -7279,7 +7279,7 @@ fn direct_freedom() -> Option<&'static Arc<FreedomOut>> {
 }
 
 impl FreedomOut {
-    fn is_plain(&self) -> bool {
+    pub(crate) fn is_plain(&self) -> bool {
         self.redirect.is_none()
             && self.domain == FreedomDomain::AsIs
             && self.proxy_protocol == 0
@@ -9793,7 +9793,7 @@ fn serve_vless_raw(
         fallbacks,
         &MuxIo {
             dial: dial_or_report,
-            resolve: resolve_endpoint,
+            resolve: resolve_client_endpoint,
         },
     );
 }
@@ -10165,7 +10165,7 @@ fn serve_sealed_raw<
             }
             served
         },
-        |host, port| direct_resolve(redirect, host, port, &resolve_endpoint),
+        |host, port| direct_resolve(redirect, host, port, &resolve_client_endpoint),
     ) else {
         return;
     };
@@ -10520,7 +10520,7 @@ pub(crate) fn serve_mux_tunnel(
     let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new(reader, writer, close));
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = match target {
@@ -10546,7 +10546,7 @@ fn serve_direct_mux_tunnel(
     let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new(reader, writer, close));
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = direct_mux_address(target, &io.resolve)?;
@@ -10924,7 +10924,7 @@ fn serve_sealed_mux<S>(
     let wire = MuxWire::Stream { stream, close };
     let io = MuxIo {
         dial: dial_or_report,
-        resolve: resolve_endpoint,
+        resolve: resolve_client_endpoint,
     };
     let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
         let address = direct_mux_address(target, &io.resolve)?;
@@ -11459,13 +11459,8 @@ fn dial_network(network: &FallbackNetwork, addr: Option<SocketAddr>) -> Option<F
 /// The row's host resolved, kept to the family the row's kind spelled: `tcp4` refuses an
 /// address the resolver books for both, the verifier the dialer puts behind a mine-shield.
 fn family_addr(family: u8, host: &str, port: u16) -> Option<SocketAddr> {
-    resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })?
-    .into_iter()
-    .find(|addr| {
+    // Through the installed resolver like every edge dial (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a fallback dest name must not leak to the LAN resolver or trust its hijacked answer.
+    resolve_edge_addrs(host, port)?.into_iter().find(|addr| {
         family == 0
             || family == u8::from(addr.is_ipv4()) * 4
             || family == u8::from(addr.is_ipv6()) * 6
@@ -11958,11 +11953,11 @@ fn install_dns_route(route: Option<Arc<RouteShared>>, outbound: Option<&Outbound
 
 /// The outbound a DNS server address takes, resolved once through the same rules every other
 /// flow uses. A missing route means the resolver's own dial.
-fn dns_outbound(
+pub(crate) fn dns_outbound(
     dest: &Destination,
     network: crate::router::Network,
     tag: Option<&str>,
-) -> Option<Outbound> {
+) -> Option<(Outbound, Option<ProbeTarget>)> {
     // A lookup already holding the DNS guard cannot route itself again; the transport's own dial answers it instead of recursing through the script.
     if crate::router_script::dns_held() {
         return None;
@@ -11974,35 +11969,23 @@ fn dns_outbound(
     };
     match route {
         Some(shared) => {
-            let plan = RoutePlan::new(shared, tag.map(str::to_owned), None, false);
-            Some(plan.pick(dest, network, None, None).clone())
+            let plan = RoutePlan::new(shared.clone(), tag.map(str::to_owned), None, false);
+            let (picked, picked_tag) =
+                plan.lane_with_protocol(dest, network, None, FlowFacts::default());
+            let out = picked.clone();
+            // The picked lane's dial settings (dialerProxy hop, sendThrough, sockopt, strategies) travel with the target: the DNS lanes serve on spawned threads where the calling thread's settings thread-locals do not exist, and dialing without them would reach the edge directly — leaking the client IP the hop exists to conceal.
+            let effective_tag = picked_tag
+                .as_deref()
+                .or(shared.default_tag.as_deref())
+                .unwrap_or("");
+            let settings = shared.probe_target_with(effective_tag, out.clone());
+            Some((out, Some(settings)))
         }
-        None => outbound,
+        None => outbound.map(|outbound| (outbound, None)),
     }
 }
 
-pub(crate) fn dns_socket(host: &str, port: u16) -> Option<SocketAddr> {
-    // The SOCKS datagram frame carries an address, so a name resolves before the route sees it — bounded, like the sibling every other caller uses.
-    dns_socket_bounded(host, port, crate::budgets::dial())
-}
-
-pub(crate) fn dns_socket_bounded(
-    host: &str,
-    port: u16,
-    budget: std::time::Duration,
-) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(SocketAddr::new(ip, port));
-    }
-    resolve_bounded(host, port, budget, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(std::iter::Iterator::collect)
-    })
-    .and_then(|addrs| addrs.first().copied())
-}
-
-fn dns_destination(host: &str, port: u16) -> Destination {
+pub(crate) fn dns_destination(host: &str, port: u16) -> Destination {
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => Destination::Address(SocketAddr::new(ip, port)),
         Err(_) => Destination::Name(host.to_owned(), port),
@@ -12019,7 +12002,7 @@ pub(crate) fn dns_stream(
     timeout: Duration,
 ) -> Result<Option<Connection>, String> {
     let dest = dns_destination(host, port);
-    let Some(out) = dns_outbound(&dest, crate::router::Network::Tcp, tag) else {
+    let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Tcp, tag) else {
         return Ok(None);
     };
     // Freedom is the system dial under another name, so the direct path is shorter and the same.
@@ -12028,18 +12011,24 @@ pub(crate) fn dns_stream(
     {
         return Ok(None);
     }
-    dns_stream_with(&out, dest, timeout)
+    dns_stream_with(&out, settings.as_ref(), dest, timeout)
         .map(Some)
         .ok_or_else(|| "dns stream: the routed dial failed".to_owned())
 }
 
-fn dns_stream_with(out: &Outbound, dest: Destination, timeout: Duration) -> Option<Connection> {
-    tunnel_stream(out, dest, timeout, Front::Socks, "ferrox-dns")
+fn dns_stream_with(
+    out: &Outbound,
+    settings: Option<&ProbeTarget>,
+    dest: Destination,
+    timeout: Duration,
+) -> Option<Connection> {
+    tunnel_stream_with(out, dest, timeout, Front::Socks, "ferrox-dns", settings)
 }
 
 /// A stream that speaks through one outbound without a front in front of it: the health probe's
 /// own request, or the DNS lane's frames. The client end is returned once the server half has
 /// accepted it, so a dial that never arrives cannot leave a serving thread behind.
+#[cfg(test)]
 fn tunnel_stream(
     out: &Outbound,
     dest: Destination,
@@ -12152,7 +12141,7 @@ pub(crate) fn dns_udp(
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
     let dest = dns_destination(host, port);
-    if let Some(out) = dns_outbound(&dest, crate::router::Network::Udp, tag) {
+    if let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Udp, tag) {
         if matches!(out, Outbound::Block(_)) {
             return Ok(Some(Vec::new()));
         }
@@ -12163,11 +12152,13 @@ pub(crate) fn dns_udp(
         }
         let target =
             resolve_endpoint(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
-        return dns_udp_with(&out, target, query, timeout)
+        return dns_udp_with(&out, settings.as_ref(), target, query, timeout)
             .map(Some)
             .ok_or_else(|| "dns udp: the routed query failed".to_owned());
     }
-    let target = dns_socket(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
+    let target = resolve_edge_addrs(host, port)
+        .and_then(|addrs| addrs.into_iter().next())
+        .ok_or_else(|| "dns udp: no endpoint".to_owned())?;
     dns_udp_target(target, tag, query, timeout)
 }
 
@@ -12179,7 +12170,7 @@ pub(crate) fn dns_udp_target(
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
     let dest = Destination::Address(target);
-    let Some(out) = dns_outbound(&dest, crate::router::Network::Udp, tag) else {
+    let Some((out, settings)) = dns_outbound(&dest, crate::router::Network::Udp, tag) else {
         return Ok(None);
     };
     if let Outbound::Freedom(freedom) = &out
@@ -12187,13 +12178,14 @@ pub(crate) fn dns_udp_target(
     {
         return Ok(None);
     }
-    dns_udp_with(&out, target, query, timeout)
+    dns_udp_with(&out, settings.as_ref(), target, query, timeout)
         .map(Some)
         .ok_or_else(|| "dns udp: the routed query failed".to_owned())
 }
 
 fn dns_udp_with(
     out: &Outbound,
+    settings: Option<&ProbeTarget>,
     target: SocketAddr,
     query: &[u8],
     timeout: Duration,
@@ -12220,7 +12212,18 @@ fn dns_udp_with(
         .name("ferrox-dns".to_owned())
         .spawn({
             let out = out.clone();
-            move || serve_udp_lane(&lane, &out, None, None, None)
+            let source = settings.and_then(|settings| settings.source);
+            let sockopts = settings.and_then(|settings| settings.sockopts.clone());
+            let strategy = settings.and_then(|settings| settings.strategy);
+            let tag = settings.and_then(|settings| settings.tag.clone());
+            move || {
+                // The picked lane's dial settings must ride into this thread: `serve_udp_lane` reads them from thread-locals, and without the guards the dial leaves directly, bypassing e.g. a dialerProxy hop.
+                let _source = SendThroughGuard::enter(source);
+                let _sockopts = DialSockoptsGuard::enter(sockopts);
+                let _strategy = TargetStrategyGuard::enter(strategy);
+                let _tag = OutboundTag::enter(tag.as_deref());
+                serve_udp_lane(&lane, &out, None, None, None);
+            }
         })
         .ok()?;
     let mut framed = Vec::with_capacity(3 + 1 + 4 + 2 + query.len());
@@ -12236,16 +12239,6 @@ pub(crate) fn resolve_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     resolve_name(host, port, false)
 }
 
-/// A shutdown-aware lookup: the caller's stop ends the wait, so a listener close is not held by a slow resolver.
-pub(crate) fn resolve_endpoint_watching(
-    host: &str,
-    port: u16,
-    stop: Option<&AtomicBool>,
-) -> Option<SocketAddr> {
-    resolve_name_watching(host, port, false, stop)
-}
-
-/// A client-requested destination: the configured resolver is authoritative, so its private/filtered/no answer stands — never the bootstrap set's public answer substituted (`resolve_endpoint`'s edge semantics). With no resolver installed the bounded system answer is the only one there is.
 pub(crate) fn resolve_client_endpoint_watching(
     host: &str,
     port: u16,
@@ -12285,6 +12278,11 @@ pub(crate) fn resolve_client_endpoint_watching(
     let first = addrs.first().copied();
     remember_lookup(host, port, &addrs);
     first
+}
+
+/// The client-semantics endpoint for resolver slots that take a plain function: the configured resolver is authoritative (see `resolve_client_endpoint_watching`).
+pub(crate) fn resolve_client_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+    resolve_client_endpoint_watching(host, port, None)
 }
 
 fn resolve_name(host: &str, port: u16, local: bool) -> Option<SocketAddr> {
@@ -13850,7 +13848,8 @@ fn handle_mux_frame(
             if let Some(session) = udp.get(&frame.id).cloned() {
                 let dest = match frame.target.and_then(|t| MuxTarget::of(&t)) {
                     Some(target) if direct_vless && !session.routed => {
-                        let Some(address) = direct_mux_address(&target, &resolve_endpoint) else {
+                        let Some(address) = direct_mux_address(&target, &resolve_client_endpoint)
+                        else {
                             return;
                         };
                         if direct_blocked(crate::router::Network::Udp, address) {
@@ -14287,7 +14286,7 @@ fn handle_mux_udp_new(
         return send_mux_end(out.wire, out.staging, frame.id);
     };
     let target = if direct_vless {
-        let Some(address) = direct_mux_address(&target, &resolve_endpoint) else {
+        let Some(address) = direct_mux_address(&target, &resolve_client_endpoint) else {
             end_mux_udp_then(frame.id, udp, global, || {
                 send_mux_end(out.wire, out.staging, frame.id);
             });
@@ -16813,7 +16812,8 @@ fn relay_vless<S>(
         + 'static,
 {
     let redirect = direct_freedom().and_then(|freedom| freedom.redirect.as_ref());
-    let resolve = |host: &str, port: u16| direct_resolve(redirect, host, port, &resolve_endpoint);
+    let resolve =
+        |host: &str, port: u16| direct_resolve(redirect, host, port, &resolve_client_endpoint);
     // With a table on, the reference's first read and its verdict name the flow as a header or a probe.
     if fallbacks.is_some() {
         let mut window = [0u8; PROBE_READ];
@@ -18353,8 +18353,16 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     if addrs.is_empty() {
         return None;
     }
-    for addr in &addrs {
-        crate::tun_route::pin_dialled(addr.ip());
+    // A refused pin means a stale kernel route owns that address: dialing it would leave by the dead gateway (and, under capture, around the tunnel), so those candidates are dropped rather than dialed unpinned.
+    let addrs: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| {
+            crate::tun_route::pin_dialled_outcome(addr.ip())
+                != crate::tun_route::PinOutcome::Refused
+        })
+        .collect();
+    if addrs.is_empty() {
+        return None;
     }
     Some(with_system_fallback(host, port, addrs))
 }
@@ -18374,6 +18382,12 @@ pub(crate) fn with_system_fallback(
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
     if !is_public_hostname(host) || ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
+        return ranked;
+    }
+    // A tun-hijack resolver that is not live yet cannot be queried without crossing the physical underlay in cleartext, and the system stub is equally unreachable except through that underlay: neither stage may run until capture lands.
+    if crate::dnsapp::installed().is_some_and(|resolver| resolver.is_tun_hijack())
+        && !crate::tun_route::live_capture()
+    {
         return ranked;
     }
     let mut merged = ranked;
@@ -18398,8 +18412,10 @@ pub(crate) fn with_system_fallback(
                 .collect(),
         );
     }
-    // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline.
-    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
+    // The system stage is bounded like every other lookup here: an unbounded getaddrinfo parks the dial past the caller's deadline. Under a live capture the stub query would be captured back into our own hijack resolver, so the stage is skipped there too.
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && !crate::tun_route::live_capture()
+    {
         let budget = crate::dnsapp::system_budget(crate::budgets::dial());
         if !budget.is_zero()
             && let Some(system) = resolve_bounded(host, port, budget, |host, port| {
@@ -18461,8 +18477,11 @@ pub(crate) fn resolve_outbound_with_options_source(
     let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
     let resolved =
         resolve_outbound_watching(options, address, port, stop.as_deref(), source, false);
-    if let Some(server) = resolved {
-        crate::tun_route::pin_dialled(server.ip());
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
     }
     resolved
 }
@@ -18474,8 +18493,11 @@ fn resolve_outbound_stopping(
 ) -> Option<SocketAddr> {
     let options = dial_options();
     let resolved = resolve_outbound_watching(options.as_deref(), address, port, stop, None, true);
-    if let Some(server) = resolved {
-        crate::tun_route::pin_dialled(server.ip());
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
     }
     resolved
 }
@@ -18616,7 +18638,15 @@ pub(crate) fn resolve_outbound_with(
         },
         None => (std::borrow::Cow::Borrowed(address), port),
     };
-    resolve_name(address.as_ref(), port, true)
+    let resolved = resolve_name(address.as_ref(), port, true);
+    // Pin like every sibling resolver: an unpinned edge answer can be captured by a TUN route installed after resolution.
+    if let Some(server) = resolved
+        && crate::tun_route::pin_dialled_outcome(server.ip())
+            == crate::tun_route::PinOutcome::Refused
+    {
+        return None;
+    }
+    resolved
 }
 
 fn browser_host<'a>(
@@ -19589,8 +19619,8 @@ fn serve_hysteria_flow(
 /// The `hysteria` inbound: v2 over the hysteria transport, users' passwords as auths; v1 over the binary control stream; other versions refused.
 /// Probe-bind the inbound's UDP port before reporting it served: `serve_loop` binds inside its thread, so without this an occupied port still answers `true` and the API registers a phantom inbound. The probe socket drops before the thread binds (a narrow race remains, but the occupied-port case — the fallible-add contract — is refused here).
 fn hysteria_port_free(address: &str, path: &str) -> bool {
-    use std::net::ToSocketAddrs as _;
-    let mut resolved = match address.to_socket_addrs() {
+    // Through the bind resolver every other listener uses (installed-first, bounded): a bare system resolve would leak a hostname listen address to the stub resolver at startup, and probing only the first candidate misses an occupied later one the serve loop may pick.
+    let resolved = match crate::sockopt::resolve_bind_addrs(address) {
         Ok(addrs) => addrs,
         Err(error) => {
             eprintln!(
@@ -19599,17 +19629,22 @@ fn hysteria_port_free(address: &str, path: &str) -> bool {
             return false;
         }
     };
-    let Some(addr) = resolved.next() else {
+    if resolved.is_empty() {
         eprintln!("hysteria inbound in {path}: {address} resolves to nothing; serves nothing");
         return false;
-    };
-    match std::net::UdpSocket::bind(addr) {
-        Ok(_) => true,
-        Err(error) => {
-            eprintln!("hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing");
-            false
+    }
+    for addr in &resolved {
+        match std::net::UdpSocket::bind(*addr) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "hysteria inbound in {path}: cannot bind {addr}: {error}; serves nothing"
+                );
+                return false;
+            }
         }
     }
+    true
 }
 
 fn serve_hysteria_inbound(
@@ -34119,12 +34154,12 @@ fn applied_redirect() -> Option<&'static FreedomRedirect> {
 
 /// Resolve a direct request through the redirect before the lookup.
 fn direct_request_resolve(host: &str, port: u16) -> Option<SocketAddr> {
-    direct_resolve(applied_redirect(), host, port, &resolve_endpoint)
+    direct_resolve(applied_redirect(), host, port, &resolve_client_endpoint)
 }
 
 /// The address a direct request dials after its redirect.
 fn direct_dial_target(asked: SocketAddr) -> Option<SocketAddr> {
-    redirect_dial_target(applied_redirect(), asked, &resolve_endpoint)
+    redirect_dial_target(applied_redirect(), asked, &resolve_client_endpoint)
 }
 
 /// The address a policy rule compares: a v4-mapped v6 address is the v4 address it sends to.
@@ -34152,7 +34187,7 @@ pub(crate) fn direct_blocked(network: crate::router::Network, target: SocketAddr
 fn freedom_or_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     match direct_freedom() {
         Some(freedom) => freedom_socket(freedom, &Destination::Name(host.to_owned(), port)),
-        None => resolve_endpoint(host, port),
+        None => resolve_client_endpoint(host, port),
     }
 }
 
@@ -39665,7 +39700,7 @@ fn pool_dest(dest: Destination) -> Option<SocketAddr> {
     }
     match dest {
         Destination::Address(address) => Some(address),
-        Destination::Name(host, port) => resolve_endpoint(&host, port),
+        Destination::Name(host, port) => resolve_client_endpoint(&host, port),
     }
 }
 
@@ -47582,7 +47617,7 @@ fn decode_trojan_request_index(
             } else {
                 let target = match trojan_ipv4(host) {
                     Some(ip) => SocketAddr::new(IpAddr::V4(ip), port),
-                    None => resolve_endpoint(std::str::from_utf8(host).ok()?, port)?,
+                    None => resolve_client_endpoint(std::str::from_utf8(host).ok()?, port)?,
                 };
                 (TrojanTarget::Address(target), name_end + 2)
             }
@@ -47718,7 +47753,7 @@ fn parse_socks_addr_rest(buf: &[u8], atyp: u8) -> Option<(SocketAddr, usize)> {
             let port: [u8; 2] = buf.get(1 + len..3 + len)?.try_into().ok()?;
             let host = std::str::from_utf8(name).ok()?;
             // The name and the port go to the resolver as they are: the authority the datagram named is never spelled out.
-            let addr = resolve_endpoint(host, u16::from_be_bytes(port))?;
+            let addr = resolve_client_endpoint(host, u16::from_be_bytes(port))?;
             Some((addr, 3 + len))
         }
         4 => {
@@ -77230,7 +77265,7 @@ mod tests {
                 None,
                 &MuxIo {
                     dial,
-                    resolve: resolve_endpoint,
+                    resolve: resolve_client_endpoint,
                 },
             );
         });
@@ -77306,7 +77341,7 @@ mod tests {
                 None,
                 &MuxIo {
                     dial,
-                    resolve: resolve_endpoint,
+                    resolve: resolve_client_endpoint,
                 },
             );
         });
@@ -84557,6 +84592,7 @@ mod tests {
         hysteria_client_once();
     }
 
+    #[allow(clippy::too_many_lines, reason = "one scripted client/server exchange")]
     fn hysteria_client_once() {
         let echo_port = echo_loop();
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -84611,9 +84647,11 @@ mod tests {
                 true,
                 false,
             );
-            let Some((got, _, cmd, target, _)) =
-                decode_request_bounded_gated(&mut flow, |_, _, _, _, _| true, resolve_endpoint)
-            else {
+            let Some((got, _, cmd, target, _)) = decode_request_bounded_gated(
+                &mut flow,
+                |_, _, _, _, _| true,
+                resolve_client_endpoint,
+            ) else {
                 return;
             };
             assert!(same_vless_user(&got, &id) && cmd == 1);
@@ -99787,7 +99825,8 @@ mod dns_lane_tests {
             port: 0,
             rules: direct_rule(),
         });
-        let got = dns_udp_with(&dns, target, &query, Duration::from_secs(2)).expect("lane answers");
+        let got =
+            dns_udp_with(&dns, None, target, &query, Duration::from_secs(2)).expect("lane answers");
         server.join().expect("server ends");
         assert_eq!(got, answer);
     }
@@ -99837,9 +99876,13 @@ mod dns_lane_tests {
             port: 0,
             rules: direct_rule(),
         });
-        let mut stream =
-            dns_stream_with(&dns, Destination::Address(target), Duration::from_secs(2))
-                .expect("lane opens");
+        let mut stream = dns_stream_with(
+            &dns,
+            None,
+            Destination::Address(target),
+            Duration::from_secs(2),
+        )
+        .expect("lane opens");
         let head = (query.len() as u16).to_be_bytes();
         std::io::Write::write_all(&mut stream, &head).expect("length leaves");
         std::io::Write::write_all(&mut stream, &query).expect("query leaves");
@@ -100215,7 +100258,7 @@ mod dns_lane_tests {
             },
             &MuxIo {
                 dial,
-                resolve: resolve_endpoint,
+                resolve: resolve_client_endpoint,
             },
         );
 

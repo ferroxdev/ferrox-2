@@ -218,19 +218,20 @@ pub(crate) fn prefixed(block: &[u8], prefix: u8) -> Option<(usize, &[u8])> {
     if first < max {
         return Some((first, &block[1..]));
     }
-    let mut value = max;
+    let mut value = max as u64;
     let mut shift = 0u32;
     let mut rest = &block[1..];
     loop {
         let byte = *rest.first()?;
         rest = &rest[1..];
-        value += usize::from(byte & 0x7F) << shift;
+        // Accumulate in u64: on a 32-bit target the usize shift wraps before the cap check below can refuse, turning an overlong integer into a small bogus one.
+        value += u64::from(byte & 0x7F) << shift;
         shift += 7;
-        if shift > 28 || value > HEAD_CAP {
+        if shift > 28 || value > HEAD_CAP as u64 {
             return None;
         }
         if byte & 0x80 == 0 {
-            return Some((value, rest));
+            return Some((value as usize, rest));
         }
     }
 }
