@@ -2641,9 +2641,8 @@ mod tests {
         );
         let hs_len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) + u32::from(dup_len);
         hello[1..4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
-        let refused = match parse_client_hello(&hello) {
-            Err(error) => error,
-            Ok(_) => panic!("a duplicated extension refuses the hello"),
+        let Err(refused) = parse_client_hello(&hello) else {
+            panic!("a duplicated extension refuses the hello");
         };
         assert!(
             matches!(&refused, TlsError::Other(msg) if msg.contains("duplicate server_name")),
@@ -3808,9 +3807,8 @@ mod tests {
             reply_update: false,
             eof: false,
         };
-        let refused = match session.read_finished() {
-            Err(error) => error,
-            Ok(_) => panic!("the oversized length is refused, not waited out"),
+        let Err(refused) = session.read_finished() else {
+            panic!("the oversized length is refused, not waited out");
         };
         assert!(
             matches!(&refused, TlsError::Other(msg) if msg.contains("wrong length")),
