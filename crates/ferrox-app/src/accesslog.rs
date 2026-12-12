@@ -650,7 +650,9 @@ fn open_access(access: Option<&str>, terminate_torn: bool) -> Result<Option<Sink
                 use std::os::fd::AsRawFd as _;
                 use std::os::unix::fs::MetadataExt as _;
                 let tightened = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } == 0
-                    && file.metadata().is_ok_and(|meta| meta.mode() & 0o077 == 0);
+                    && file
+                        .metadata()
+                        .is_ok_and(|meta| meta.mode().trailing_zeros() >= 6);
                 if !tightened {
                     return Err(format!("cannot tighten access log `{path}` to owner-only"));
                 }

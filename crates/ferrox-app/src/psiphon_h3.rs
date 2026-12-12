@@ -698,10 +698,10 @@ impl H3 {
                                 if *wire > max_wire {
                                     return Err("psiphon h3 response is too large".to_owned());
                                 }
-                                let accept = match (self.response.status, range_from) {
-                                    (200, None | Some(0)) | (206, Some(_)) => true,
-                                    _ => false,
-                                };
+                                let accept = matches!(
+                                    (self.response.status, range_from),
+                                    (200, None | Some(0)) | (206, Some(_))
+                                );
                                 if !streaming || accept {
                                     sink.write_all(&slice[..read]).map_err(|error| {
                                         format!("psiphon h3 response body: {error}")

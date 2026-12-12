@@ -840,12 +840,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .map_or(0, |params| params.brutal_down);
     let (udp, advertised_cc_rx) = post_auth(&session, &dial.config.auth, cc_rx)?;
     session.udp_supported = udp;
-    // The effective receive cap is the tighter of the configured request and the server's advertisement, with 0 meaning "that side named none" (mirroring the server's own negotiation): a missing, malformed, or overflowing advertisement must not silently unpace the lane the operator capped.
-    let effective_cc_rx = match (cc_rx, advertised_cc_rx) {
-        (0, advertised) => advertised,
-        (requested, 0) => requested,
-        (requested, advertised) => requested.min(advertised),
-    };
+    let effective_cc_rx = effective_cc_rx(cc_rx, advertised_cc_rx);
     session.cc_rx = effective_cc_rx;
     session.rx_pacer =
         (effective_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective_cc_rx))));
@@ -2995,6 +2990,15 @@ fn rotate(lane: &Lane, state: &mut LaneState, association: Association, source: 
     let _ = lane.source.set(source);
 }
 
+/// The effective receive cap: the tighter of the configured request and the server's advertisement, with 0 meaning "that side named none" (mirroring the server's own negotiation). A missing, malformed, or overflowing advertisement must not silently unpace the lane the operator capped.
+fn effective_cc_rx(requested: u64, advertised: u64) -> u64 {
+    match (requested, advertised) {
+        (0, advertised) => advertised,
+        (requested, 0) => requested,
+        (requested, advertised) => requested.min(advertised),
+    }
+}
+
 /// The client's UDP uplink over the hysteria carrier: read the relay socket, put every datagram on the connection's datagram lane, and let a companion thread drive the connection and carry replies back. One destination at a time — a change rotates the association's destination and address under the same session id: the server routes by the address field, and a reply is matched against both, so a late packet for the retired destination is dropped rather than relabelled. The relay's read timeout, `budgets::udp_idle()`, is already armed where the front was raised, so silence ends the loop and retires the association with its reader; a server that refused the lane in auth is answered in silence, as the references do. Salamander obfuscation, when the outbound names it, is already wrapped at the `quic::Datagram` seam by `connect`, so no byte of this path changes when the password is set.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn serve_udp(
@@ -4345,6 +4349,17 @@ mod tests {
             Some(addr),
             "the first datagram spends the cache, not a miss"
         );
+    }
+
+    /// The effective client receive cap never exceeds the configured request and never vanishes when the advertisement is absent or malformed (0): the operator's `brutal_down` stands unless the server advertises tighter.
+    #[test]
+    fn the_effective_cc_rx_never_exceeds_the_request() {
+        assert_eq!(effective_cc_rx(0, 0), 0);
+        assert_eq!(effective_cc_rx(0, 500), 500);
+        assert_eq!(effective_cc_rx(1_000_000, 0), 1_000_000);
+        assert_eq!(effective_cc_rx(1_000_000, 250_000), 250_000);
+        assert_eq!(effective_cc_rx(250_000, 1_000_000), 250_000);
+        assert_eq!(effective_cc_rx(1_000_000, u64::MAX), 1_000_000);
     }
 
     /// Reserves are atomic: a second writer cannot spend tokens the first already took, and a refund returns unaccepted bytes.

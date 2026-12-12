@@ -2011,10 +2011,7 @@ impl MeekHttp {
 
     /// Whether a status carries the body slice this attempt asked for: a plain 200 only when nothing was already written, a resume only as 206. A mismatched 200/206 carries the wrong slice and must be discarded, never appended.
     fn meek_accepted(status: u16, range_from: Option<u64>) -> bool {
-        match (status, range_from) {
-            (200, None | Some(0)) | (206, Some(_)) => true,
-            _ => false,
-        }
+        matches!((status, range_from), (200, None | Some(0)) | (206, Some(_)))
     }
 
     /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
