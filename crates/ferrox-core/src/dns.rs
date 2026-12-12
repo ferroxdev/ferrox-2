@@ -181,12 +181,13 @@ fn read_u32(msg: &[u8], at: usize) -> Option<u32> {
 
 /// The name packed the way the reference's builder packs it: a root one zero
 /// byte, otherwise every label prefixed and a zero byte after the last.
-fn packed_name_len(name: &[u8]) -> Option<usize> {
+fn pack_name(out: &mut Vec<u8>, name: &[u8]) -> Option<()> {
     if name.is_empty() {
         return None;
     }
     if name == b"." {
-        return Some(1);
+        out.push(0);
+        return Some(());
     }
     let labels = name.strip_suffix(b".").unwrap_or(name);
     if labels.is_empty() {
@@ -202,19 +203,7 @@ fn packed_name_len(name: &[u8]) -> Option<usize> {
         if wire > 255 {
             return None;
         }
-    }
-    Some(wire)
-}
-
-fn pack_name(out: &mut Vec<u8>, name: &[u8]) -> Option<()> {
-    packed_name_len(name)?;
-    if name == b"." {
-        out.push(0);
-        return Some(());
-    }
-    let labels = name.strip_suffix(b".").unwrap_or(name);
-    for label in labels.split(|&byte| byte == b'.') {
-        out.push(label.len() as u8);
+        out.push(len as u8);
         out.extend_from_slice(label);
     }
     out.push(0);
@@ -475,30 +464,17 @@ pub fn ip_answer(
         28 => 16,
         _ => 4,
     };
-    let pointer = packed_answer_name(question.name());
-    let mut total = HEADER
-        .checked_add(packed_name_len(question.name())?)?
-        .checked_add(4)?;
-    for ip in records {
-        let matches = ip.len() == width
-            || (width == 4
-                && ip.len() == 16
-                && <[u8; 16]>::try_from(ip.as_slice())
-                    .is_ok_and(|raw| std::net::Ipv6Addr::from(raw).to_ipv4_mapped().is_some()))
-            || (width == 16 && ip.len() == 4);
-        if !matches {
-            continue;
-        }
-        total = total.checked_add(pointer.len() + 10 + width)?;
-        if total > MESSAGE_MAX {
-            return None;
-        }
-    }
-    let mut out = Vec::with_capacity(total);
+    let capacity = HEADER
+        .saturating_add(question.name().len())
+        .saturating_add(6)
+        .saturating_add(records.len().saturating_mul(16 + width))
+        .min(MESSAGE_MAX + 1);
+    let mut out = Vec::with_capacity(capacity);
     write_header(&mut out, question.id, rcode, 1, 0);
     pack_name(&mut out, question.name())?;
     out.extend_from_slice(&question.qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
+    let pointer = packed_answer_name(question.name());
     let mut answers = 0usize;
     for ip in records {
         let mapped_v4;
@@ -530,6 +506,9 @@ pub fn ip_answer(
         out.extend_from_slice(&(ip.len() as u16).to_be_bytes());
         out.extend_from_slice(ip);
         answers += 1;
+        if out.len() > MESSAGE_MAX {
+            return None;
+        }
     }
     // The answer count is patched once the records are packed, so the list is walked once instead of counted and then packed.
     out[6..8].copy_from_slice(&u16::try_from(answers).ok()?.to_be_bytes());
