@@ -15472,16 +15472,21 @@ fn serve_vless_xhttp(
     };
     if !h2 {
         chained.arm_relay_poll();
-        // An H1 stream-up GET waits for its POST, the POST for the session's end: neither keeps a setup lane.
-        if settings.mode == crate::xhttp::XhttpMode::StreamUp {
-            let settings = settings.clone();
-            let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
-            spawn_carried(move || {
-                serve_session_xhttp(chained, stream, &settings, &users, freedom, None, fd);
-            });
-            return;
-        }
-        return serve_session_xhttp(chained, stream, settings, users, freedom, None, None);
+        // An H1 GET waits for the POST that carries its header, and every mode but stream-up reads
+        // that POST on another socket; a setup lane held across that wait outlives the accept burst
+        // and starves the pool the POSTs need, so the session runs off the lane instead. Only
+        // stream-up carries its upload on this same socket, so only it keeps the wait key.
+        let keep = if settings.mode == crate::xhttp::XhttpMode::StreamUp {
+            fd
+        } else {
+            None
+        };
+        let settings = settings.clone();
+        let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
+        spawn_carried(move || {
+            serve_session_xhttp(chained, stream, &settings, &users, freedom, None, keep);
+        });
+        return;
     }
     chained.arm_relay_poll();
     #[cfg(test)]
