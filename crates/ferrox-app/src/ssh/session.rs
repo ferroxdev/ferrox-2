@@ -453,8 +453,8 @@ impl Read for SshChannel {
             return Ok(0);
         }
         let armed = self.state.armed.load(Ordering::Relaxed);
+        let transport = self.state.transport.upgrade();
         loop {
-            let mut recycled = Vec::new();
             let mut inner = self.state.inner.lock().map_err(poison)?;
             let mut take = 0;
             while take < buf.len() {
@@ -472,8 +472,10 @@ impl Read for SshChannel {
                 take += moved.0;
                 if moved.2
                     && let Some(chunk) = inner.data.pop_front()
+                    && let Some(transport) = &transport
                 {
-                    recycled.push(chunk.buffer);
+                    // The reader drops the pool lock before taking the channel.
+                    transport.recycle_buffer(chunk.buffer);
                 }
                 if moved.0 < moved.1 || take == buf.len() {
                     break;
@@ -492,13 +494,11 @@ impl Read for SshChannel {
                     0
                 };
                 drop(inner);
-                if let Some(transport) = self.state.transport.upgrade() {
-                    for buffer in recycled {
-                        transport.recycle_buffer(buffer);
-                    }
-                    if adjust > 0 && opened {
-                        transport.window_adjust(remote, adjust);
-                    }
+                if adjust > 0
+                    && opened
+                    && let Some(transport) = &transport
+                {
+                    transport.window_adjust(remote, adjust);
                 }
                 return Ok(take);
             }
