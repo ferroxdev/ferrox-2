@@ -36945,16 +36945,16 @@ fn serve_udp_lane_with(
                 crate::hysteria::serve_udp(relay, &dial, peer, stop);
             }
         }
-        Outbound::Tuic(tuic) => tuic.serve_udp(relay, associate, peer),
+        Outbound::Tuic(tuic) => tuic.serve_udp(relay, associate, peer, stop),
         Outbound::Snell(snell) => snell.serve_udp(relay, associate, peer, stop),
         Outbound::Foxy(foxy) => match foxy.carrier {
             // One tunnel for all destinations: later ones ride the first one opened.
             crate::foxy::Carrier::H3 => serve_socks_udp_foxy_ip(relay, foxy, associate, peer),
             _ => serve_socks_udp_foxy(relay, foxy, associate, peer),
         },
-        Outbound::WireGuard(wireguard) => wireguard.serve_udp(relay, associate, peer),
-        Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer),
-        Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer),
+        Outbound::WireGuard(wireguard) => wireguard.serve_udp(relay, associate, peer, stop),
+        Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
+        Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
             serve_socks_udp_freedom(relay, out, source, sockopts, associate, peer, stop);
         }

@@ -796,7 +796,11 @@ impl MasqueOut {
         relay: &UdpSocket,
         associate: Option<&Connection>,
         peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
     ) {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return;
+        }
         match self.ensure_leased() {
             Ok((inner, _lease)) => {
                 if !wg_stack::client_udp(
@@ -808,6 +812,7 @@ impl MasqueOut {
                     peer,
                     &|host, port| self.resolve_name(&inner, host, port).into_iter().collect(),
                     0,
+                    cancel,
                 ) {
                     eprintln!("masque: the UDP relay port is already in use");
                 }

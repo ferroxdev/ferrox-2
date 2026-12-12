@@ -192,8 +192,8 @@ static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 const MAX_LINE: usize = 4096;
 
 /// Append one line and flush it at once: the writer batch then holds at most the in-flight line (plus a retained suffix behind a failing sink, bounded in `flush_batch`), so a SIGKILL's loss is the channel queue plus this line, not a full batch.
-fn push_line(writer: &mut Option<SinkWriter>, batch: &mut String, line: &str) {
-    batch.push_str(line);
+fn push_line(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>, line: &str) {
+    batch.extend_from_slice(line.as_bytes());
     let _ = flush_batch(writer, batch);
 }
 
@@ -206,7 +206,7 @@ fn terminate_line(writer: &mut Option<SinkWriter>) {
 }
 
 /// Write what the sink accepts, retaining the unwritten suffix for the next flush to the same writer. Returns whether the batch fully drained; a partial write leaves the file mid-line until a later flush completes it. Writes are segmented at line boundaries (≤ `MAX_LINE` each): a SIGKILL mid-flush then tears at most the one line in flight, and a pipe/stdout sink receives each segment as one atomic ≤`PIPE_BUF` write.
-fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
+fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
     let mut written_any = false;
     if let Some(w) = writer.as_mut() {
         let mut written = 0usize;
@@ -220,7 +220,7 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
             {
                 seg_end = written + pos + 1;
             }
-            match w.write(&batch.as_bytes()[written..seg_end]) {
+            match w.write(&batch[written..seg_end]) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     written_any = true;
@@ -229,12 +229,8 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
             }
         }
         if written > 0 {
-            // A partial write can stop inside a multi-byte char: drain only to the last char boundary at or before `written` (the partial char stays for the next flush) instead of panicking and killing the writer thread.
-            let mut cut = written;
-            while cut > 0 && !batch.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            batch.drain(..cut);
+            // Byte-exact drain: exactly the bytes the sink accepted leave the batch, so a write stopping mid-char retains the char's remaining bytes for the next flush instead of re-sending the whole char after its torn head already landed.
+            batch.drain(..written);
         }
         // A sink that never accepts again must not grow the retained suffix without bound: drop the oldest complete lines (64 KiB retained tail) instead of the whole batch at a megabyte.
         if batch.len() > 64 * 1024 {
@@ -242,7 +238,7 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
                 let _ = w.write_all(b"\n");
             }
             while batch.len() > 64 * 1024 {
-                if let Some(pos) = batch.find('\n') {
+                if let Some(pos) = batch.iter().position(|byte| *byte == b'\n') {
                     batch.drain(..=pos);
                 } else {
                     batch.clear();
@@ -259,29 +255,33 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut String) -> bool {
 }
 
 /// Abandon a retained suffix at a writer switch or stop. The torn partial line is terminated on the old writer; complete lines behind it are carried (returned) for the next writer instead of being discarded with it. With `carry_back` false (shutdown) the complete remainder is written best-effort to the old writer before returning.
-fn abandon_suffix(writer: &mut Option<SinkWriter>, batch: &mut String, carry_back: bool) -> String {
+fn abandon_suffix(
+    writer: &mut Option<SinkWriter>,
+    batch: &mut Vec<u8>,
+    carry_back: bool,
+) -> Vec<u8> {
     if flush_batch(writer, batch) || batch.is_empty() {
         batch.clear();
-        return String::new();
+        return Vec::new();
     }
-    let Some(pos) = batch.find('\n') else {
+    let Some(pos) = batch.iter().position(|byte| *byte == b'\n') else {
         terminate_line(writer);
         batch.clear();
-        return String::new();
+        return Vec::new();
     };
-    let mut head = batch[..=pos].to_string();
+    let mut head = batch[..=pos].to_vec();
     if !flush_batch(writer, &mut head) {
         terminate_line(writer);
     }
-    let carry = batch[pos + 1..].to_string();
+    let carry = batch[pos + 1..].to_vec();
     batch.clear();
     if carry_back {
         carry
     } else {
         if let Some(w) = writer.as_mut() {
-            let _ = w.write_all(carry.as_bytes());
+            let _ = w.write_all(&carry);
         }
-        String::new()
+        Vec::new()
     }
 }
 
@@ -348,7 +348,7 @@ fn spawn_writer_sink(writer: SinkWriter) -> Option<SinkWorker> {
         .stack_size(256 * 1024)
         .spawn(move || {
             let _done = DoneGuard(thread_done);
-            let mut batch = String::new();
+            let mut batch: Vec<u8> = Vec::new();
             let mut current: Option<SinkWriter> = Some(writer);
             loop {
                 match rx.recv() {
@@ -2106,9 +2106,13 @@ mod tests {
             taken: std::sync::Arc::clone(&taken),
             failed: false,
         })));
-        let mut batch = String::from("abcdef\n");
+        let mut batch = b"abcdef\n".to_vec();
         flush_batch(&mut writer, &mut batch);
-        assert_eq!(batch, "def\n", "the unwritten suffix survives the failure");
+        assert_eq!(
+            batch,
+            b"def\n".to_vec(),
+            "the unwritten suffix survives the failure"
+        );
         let received = taken.lock().expect("taken").clone();
         assert_eq!(received, b"abc");
         let mut healthy: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(std::io::sink())));
@@ -2140,7 +2144,7 @@ mod tests {
             sizes: std::sync::Arc::clone(&sizes),
         })));
         let line = format!("{}\n", "x".repeat(511));
-        let mut batch = String::new();
+        let mut batch: Vec<u8> = Vec::new();
         for _ in 0..20 {
             push_line(&mut writer, &mut batch, &line);
         }
@@ -2268,9 +2272,9 @@ mod tests {
             failures: 2,
         })));
         received.lock().expect("received").extend_from_slice(b"abc");
-        let mut batch = "def\nline2\nline3\n".to_string();
+        let mut batch = b"def\nline2\nline3\n".to_vec();
         let carry = abandon_suffix(&mut writer, &mut batch, true);
-        assert_eq!(carry, "line2\nline3\n");
+        assert_eq!(carry, b"line2\nline3\n".to_vec());
         assert_eq!(
             received.lock().expect("received").clone(),
             b"abc\n",
@@ -2296,19 +2300,29 @@ mod tests {
         let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(Dribble(
             std::sync::Arc::clone(&received),
         ))));
-        let mut batch = "a".repeat(4095);
-        batch.push('é');
-        batch.push('\n');
-        batch.push_str(&"b".repeat(5000));
-        batch.push('\n');
+        let mut batch = vec![b'a'; 4095];
+        batch.extend_from_slice("é".as_bytes());
+        batch.push(b'\n');
+        batch.extend_from_slice(&vec![b'b'; 5000]);
+        batch.push(b'\n');
         let whole = batch.clone();
         assert!(flush_batch(&mut writer, &mut batch), "drains fully");
-        assert_eq!(received.lock().expect("bytes").clone(), whole.as_bytes());
+        assert_eq!(received.lock().expect("bytes").clone(), whole);
     }
 
     /// A partial write that stops inside a multi-byte char and then errors must not panic the writer thread: the suffix from the last char boundary is retained for the next flush.
     #[test]
     fn flush_batch_partial_write_then_error_mid_char_retains_the_suffix() {
+        struct CollectWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CollectWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("bytes").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         struct Halting(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Halting {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2331,23 +2345,38 @@ mod tests {
         let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(Halting(
             std::sync::Arc::clone(&received),
         ))));
-        let mut batch = "a".repeat(4095);
-        batch.push('é');
-        batch.push('\n');
-        batch.push_str(&"b".repeat(5000));
-        batch.push('\n');
+        let mut batch = vec![b'a'; 4095];
+        batch.extend_from_slice("é".as_bytes());
+        batch.push(b'\n');
+        batch.extend_from_slice(&vec![b'b'; 5000]);
+        batch.push(b'\n');
         let whole = batch.clone();
         assert!(
             !flush_batch(&mut writer, &mut batch),
             "the error leaves a suffix retained"
         );
-        assert!(
-            batch.starts_with('é'),
-            "the retained suffix begins at the last char boundary, not mid-char: {:?}…",
-            &batch[..batch.len().min(8)]
+        assert_eq!(
+            batch.len(),
+            whole.len() - 4096,
+            "exactly the accepted 4096 bytes left the batch"
         );
-        assert_eq!(batch.len(), whole.len() - 4095);
-        assert_eq!(received.lock().expect("bytes").len(), 4096);
+        assert_eq!(
+            batch[0], 0xA9,
+            "the retained suffix starts at the é continuation byte whose lead the sink already took"
+        );
+        assert_eq!(
+            received.lock().expect("bytes").clone(),
+            whole[..4096].to_vec()
+        );
+        let mut healthy: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(CollectWriter(
+            std::sync::Arc::clone(&received),
+        ))));
+        assert!(flush_batch(&mut healthy, &mut batch), "the suffix drains");
+        assert_eq!(
+            received.lock().expect("bytes").clone(),
+            whole,
+            "the landed bytes are the batch byte for byte: nothing duplicated, nothing lost"
+        );
     }
 
     /// A write-only (`0o200`) access log still opens: the writer no longer demands read access for the torn-tail check, which reads through its own best-effort handle (without read permission that check is skipped, but opening the log must not fail).
@@ -2594,10 +2623,10 @@ mod tests {
         let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(BytesWriter(
             std::sync::Arc::clone(&segments),
         ))));
-        let mut batch = String::new();
+        let mut batch: Vec<u8> = Vec::new();
         let line = format!("{}\n", "y".repeat(511));
         for _ in 0..20 {
-            batch.push_str(&line);
+            batch.extend_from_slice(line.as_bytes());
         }
         assert!(flush_batch(&mut writer, &mut batch));
         let recorded = segments.lock().expect("segments");
@@ -2768,8 +2797,8 @@ mod tests {
             }
         }
         let mut writer: Option<SinkWriter> = Some(SinkWriter::Other(Box::new(FailWriter)));
-        let mut batch = String::with_capacity(2 * 1024 * 1024);
-        batch.push_str(&"x".repeat(2 * 1024 * 1024));
+        let mut batch = Vec::with_capacity(2 * 1024 * 1024);
+        batch.extend_from_slice(&vec![b'x'; 2 * 1024 * 1024]);
         let clean = flush_batch(&mut writer, &mut batch);
         assert!(!clean);
         assert_eq!(batch.len(), 0);
@@ -3080,7 +3109,7 @@ mod math_order8_cost {
         })));
         let mut total = 0usize;
         for _ in 0..rounds {
-            let mut current = batch.to_owned();
+            let mut current = batch.as_bytes().to_vec();
             super::flush_batch(&mut writer, &mut current);
             total = total.wrapping_add(current.len());
         }

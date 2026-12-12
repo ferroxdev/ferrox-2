@@ -3394,6 +3394,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
     peer: Option<IpAddr>,
     resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
     headroom: usize,
+    cancel: Option<&AtomicBool>,
 ) -> bool {
     let to_tunnel: ToTunnel = to_tunnel.clone().into();
     let Ok(local) = relay.local_addr() else {
@@ -3416,6 +3417,9 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
     let mut owned = vec![port];
     let mut quiet = StdInstant::now();
     'lane: loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            break;
+        }
         while let Ok(packet) = reply_rx.try_recv() {
             'packet: {
                 let Some(datagram) = udp_from_packet(packet.packet()) else {
@@ -6664,12 +6668,49 @@ mod client_tests {
                 crate::proxy::control_peer(Some(&associate)),
                 &resolve_one,
                 0,
+                None,
             );
             let _ = done_tx.send(());
         });
         let returned = done_rx.recv_timeout(Duration::from_secs(5));
         crate::budgets::clear();
         returned.expect("a closed control socket ends the lane");
+        assert!(!routes.lock().expect("routes").contains_key(&port));
+    }
+
+    /// A preset split-lane cancel ends the lane on its first pass instead of parking until the idle budget, with no control connection to notice.
+    #[test]
+    fn a_cancelled_client_datagram_lane_returns_immediately() {
+        crate::budgets::apply(&crate::config::Budgets {
+            udp_idle: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let relay = UdpSocket::bind("127.0.0.1:0").expect("relay");
+        let port = relay.local_addr().expect("address").port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_relay = relay.try_clone().expect("clone");
+        let thread_config = config();
+        let routes: UdpRoutes = Arc::default();
+        let thread_routes = Arc::clone(&routes);
+        let cancel = Arc::new(AtomicBool::new(true));
+        crate::budgets::spawn(move || {
+            let (to_tunnel, _) = std::sync::mpsc::channel();
+            client_udp(
+                &thread_relay,
+                &thread_config,
+                &to_tunnel,
+                &thread_routes,
+                None,
+                None,
+                &resolve_one,
+                0,
+                Some(&cancel),
+            );
+            let _ = done_tx.send(());
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(5));
+        crate::budgets::clear();
+        returned.expect("a preset cancel ends the lane without waiting out the idle budget");
         assert!(!routes.lock().expect("routes").contains_key(&port));
     }
 
@@ -6697,6 +6738,7 @@ mod client_tests {
                 None,
                 &resolve_one,
                 0,
+                None,
             );
             let _ = done_tx.send(());
         });
@@ -6728,6 +6770,7 @@ mod client_tests {
                 None,
                 &resolve_one,
                 0,
+                None,
             );
         });
         let port = relay_address.port();
@@ -6900,6 +6943,7 @@ mod client_tests {
                     wanted.clone()
                 },
                 0,
+                None,
             );
         });
         let port = relay_address.port();
@@ -7008,6 +7052,7 @@ mod client_tests {
                     wanted.clone()
                 },
                 0,
+                None,
             );
         });
         let port = relay_address.port();
@@ -7473,6 +7518,7 @@ mod client_tests {
                 None,
                 &resolve,
                 0,
+                None,
             );
         });
         for _ in 0..100 {
