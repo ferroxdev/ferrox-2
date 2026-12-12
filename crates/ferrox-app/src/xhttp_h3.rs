@@ -3261,9 +3261,9 @@ mod tests {
         assert_eq!(got, b"hello");
     }
 
-    /// A sid names a session only on the connection that opened it: a replay elsewhere is reset before an answer, and the owner keeps carrying data.
+    /// A second downlink for a sid is reset before an answer while one is already live, and the live one keeps carrying data.
     #[test]
-    fn a_session_replayed_on_another_connection_is_refused() {
+    fn a_second_downlink_on_another_connection_is_refused() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
         let port = serve_inbound(
@@ -3329,6 +3329,59 @@ mod tests {
             .read_exact(&mut got)
             .expect("the owner's session echoes again");
         assert_eq!(&got, b"two");
+    }
+
+    /// xray's packet-up splits one session across two connections: the upload POST and the downlink
+    /// GET carry the same sid on different QUIC connections, and both must be served.
+    #[test]
+    fn a_packet_up_on_another_connection_shares_the_live_session() {
+        let (identity, roots) = minted_identity("localhost");
+        let settings = dual_settings(XhttpMode::PacketUp);
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
+        let session = settings.session_id();
+        let down = block_from_text(
+            &crate::xhttp::downlink_head("localhost", &settings, &session),
+            "localhost",
+            "https",
+        );
+        let up = block_from_text(
+            &crate::xhttp::dial_head("localhost", &settings, &session, None),
+            "localhost",
+            "https",
+        );
+        let owner = client(port, roots.clone());
+        let uploader = client(port, roots);
+        let (mut downlink, _) = owner.open(&down, true).expect("the session downlink opens");
+        let (_answer, mut upload) = uploader
+            .open(&up, false)
+            .expect("the packet-up POST opens on its own connection");
+        assert!(upload.data(b"hello"));
+        upload.finish();
+
+        let mut got = [0u8; 5];
+        let mut at = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while at < got.len() {
+            match downlink.read(&mut got[at..]) {
+                Ok(0) => panic!("the downlink ended after {at} bytes"),
+                Ok(n) => at += n,
+                Err(error) if crate::proxy::is_timeout(&error) => {}
+                Err(error) => panic!("the downlink reads: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the packet-up POST on a second connection was refused"
+            );
+        }
+        assert_eq!(&got, b"hello");
     }
 
     #[test]
