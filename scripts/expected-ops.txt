@@ -419,7 +419,10 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # Re-blessed 389911 by deeper-wins: 23a62ddd (#245) added the pending-delay flush
 # around the hello path, so the same 256 turns retire 767 more instructions; the
 # probe still answers 256 * whole.len() and its bytes are unmoved.
-ferrox_core::finalmask::tests::merged_hello_probe 389911 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 389655 by #88: the forwarded-hello branch and its tests moved the
+# probe's loop alignment by one padding instruction a turn (256 total). The cut
+# path the probe takes is untouched, same bytes, same 256 * whole.len() answer.
+ferrox_core::finalmask::tests::merged_hello_probe 389655 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no

@@ -250,7 +250,10 @@ pub fn base_schedule() -> Vec<Turn> {
 
 pub fn new_client_schedule() -> io::Result<Vec<Turn>> {
     let choice = random_index(CLIENT_BURST_CHOICES.len())?;
-    let selected_burst = CLIENT_BURST_CHOICES[choice];
+    Ok(client_schedule(CLIENT_BURST_CHOICES[choice]))
+}
+
+fn client_schedule(selected_burst: usize) -> Vec<Turn> {
     let mut schedule = base_schedule();
 
     for (index, (play_index, regular, burst)) in CLIENT_BURSTS.iter().enumerate() {
@@ -263,12 +266,15 @@ pub fn new_client_schedule() -> io::Result<Vec<Turn>> {
         turn.send_min_length = range.0;
         turn.send_max_length = range.1;
     }
-    Ok(schedule)
+    schedule
 }
 
 pub fn new_server_schedule() -> io::Result<Vec<Turn>> {
-    let profile_index = random_index(SERVER_BRANCH_MASKS.len())?;
-    let profile = SERVER_BRANCH_MASKS[profile_index];
+    let profile = SERVER_BRANCH_MASKS[random_index(SERVER_BRANCH_MASKS.len())?];
+    Ok(server_schedule(profile))
+}
+
+fn server_schedule(profile: u32) -> Vec<Turn> {
     let mut schedule = base_schedule();
 
     for (index, (small, large)) in SERVER_BRANCHES.iter().enumerate() {
@@ -281,7 +287,7 @@ pub fn new_server_schedule() -> io::Result<Vec<Turn>> {
         turn.send_min_length = range.0;
         turn.send_max_length = range.1;
     }
-    Ok(schedule)
+    schedule
 }
 
 #[cfg(test)]
@@ -302,6 +308,24 @@ mod tests {
             assert_ne!(schedule.len(), 0);
             assert_eq!(schedule[0].direction, Direction::ClientToServer);
             assert!(validate_schedule(&schedule, 2).is_ok());
+        }
+    }
+
+    #[test]
+    fn every_burst_choice_and_server_mask_validates_without_a_draw() {
+        for choice in 0..CLIENT_BURSTS.len() {
+            let schedule = client_schedule(choice);
+            assert!(
+                validate_schedule(&schedule, 2).is_ok(),
+                "client burst {choice} must validate under the two-byte acknowledgement"
+            );
+        }
+        for profile in SERVER_BRANCH_MASKS {
+            let schedule = server_schedule(*profile);
+            assert!(
+                validate_schedule(&schedule, 2).is_ok(),
+                "server mask {profile:#x} must validate under the two-byte acknowledgement"
+            );
         }
     }
 
