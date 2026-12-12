@@ -2206,6 +2206,67 @@ pub(crate) fn bind_datagram(address: &str) -> std::io::Result<UdpSocket> {
     bind_datagram_gro(address, true)
 }
 
+/// Bind `workers` datagram sockets to `address`, all sharing the port, so the kernel spreads each
+/// peer's flow across them. A platform without `SO_REUSEPORT`, an ephemeral port, or a single
+/// worker falls back to one socket.
+pub(crate) fn bind_datagram_workers(
+    address: &str,
+    workers: usize,
+) -> std::io::Result<Vec<UdpSocket>> {
+    let count = worker_sockets(address, workers);
+    let mut socks = Vec::with_capacity(count);
+    for _ in 0..count {
+        match bind_worker_socket(address, count > 1) {
+            Ok(sock) => socks.push(armed_lane(sock, true)),
+            // A refused share keeps the sockets already bound serving; a first refusal falls back to one plain bind.
+            Err(error) => {
+                if socks.is_empty() {
+                    let plain = bind_worker_socket(address, false).map_err(|_| error)?;
+                    socks.push(armed_lane(plain, true));
+                }
+                break;
+            }
+        }
+    }
+    Ok(socks)
+}
+
+/// How many sockets a worker group binds: its `workers` when the port can be shared, one otherwise.
+fn worker_sockets(address: &str, workers: usize) -> usize {
+    #[cfg(unix)]
+    {
+        if workers > 1 && fixed_port(address) {
+            return workers;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (address, workers);
+    1
+}
+
+/// One socket in a shared worker group: `SO_REUSEPORT` when the group shares, a plain bind otherwise.
+fn bind_worker_socket(address: &str, share: bool) -> std::io::Result<UdpSocket> {
+    let flow = crate::proxy::flow_sockopts();
+    #[cfg(unix)]
+    {
+        if share {
+            return crate::sockopt::bind_datagram_sharing(flow.as_deref(), address);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = share;
+    crate::sockopt::bind_datagram(flow.as_deref(), address)
+}
+
+/// Whether `address` names a port a second socket can share; `:0` would hand each worker its own port.
+#[cfg(unix)]
+fn fixed_port(address: &str) -> bool {
+    address
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+}
+
 /// A socket for a lane that reads one datagram per `recv_from`: GRO stays off, because a
 /// coalesced burst would be truncated to the caller's buffer.
 pub(crate) fn bind_datagram_plain(address: &str) -> std::io::Result<UdpSocket> {
