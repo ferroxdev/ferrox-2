@@ -667,12 +667,11 @@ fn read_loop(
             }
             continue;
         }
-        let (keep, leftover) = match packet.kind() {
-            Some(MSG_CHANNEL_DATA) => queue_channel_data(transport, packet),
-            _ => {
-                let keep = dispatch(transport, &packet);
-                (keep, Some(packet.into_buffer()))
-            }
+        let (keep, leftover) = if packet.kind() == Some(MSG_CHANNEL_DATA) {
+            queue_channel_data(transport, packet)
+        } else {
+            let keep = dispatch(transport, &packet);
+            (keep, Some(packet.into_buffer()))
         };
         if let Some(buffer) = leftover {
             reader.recycle(buffer);
