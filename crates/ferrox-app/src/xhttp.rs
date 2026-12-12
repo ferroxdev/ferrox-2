@@ -2562,13 +2562,27 @@ impl Session {
     fn push_packet(&self, seq: u64, payload: Vec<u8>, cap: usize) -> bool {
         let mut st = self.state.lock().expect("session lock");
         if st.ended {
+            eprintln!("echo-trace: push {} seq={seq} REFUSED-ended", self.id);
             return false;
         }
         if seq < st.next_seq || st.packets.contains_key(&seq) {
             return true;
         }
         if st.packets.len() >= cap {
+            eprintln!(
+                "echo-trace: push {} seq={seq} REFUSED-cap len={}",
+                self.id,
+                st.packets.len()
+            );
             return false;
+        }
+        if seq <= 1 {
+            eprintln!(
+                "echo-trace: push {} seq={seq} ok len={} next={}",
+                self.id,
+                payload.len(),
+                st.next_seq
+            );
         }
         st.packets.insert(seq, payload);
         st.last_seen = std::time::Instant::now();
@@ -2788,6 +2802,14 @@ impl Read for SessionReader {
                 return Ok(buf.len());
             }
             if st.ended || st.upload_done {
+                eprintln!(
+                    "echo-trace: reader {} eof next_seq={} ended={} upload_done={} packets={}",
+                    self.id,
+                    st.next_seq,
+                    st.ended,
+                    st.upload_done,
+                    st.packets.len()
+                );
                 return Ok(0);
             }
             if !st.upload_attached && st.last_seen.elapsed() >= crate::budgets::relay_stall() {
@@ -3387,6 +3409,7 @@ pub(crate) fn accept_core<
         return Served::Closed;
     };
 
+    eprintln!("echo-trace: xhttp req {method} {target}");
     if !path_covers(settings.path.as_str(), bare_path(target)) {
         emit_404(&mut write);
         return Served::Closed;
@@ -3426,6 +3449,7 @@ pub(crate) fn accept_core<
         return Served::Closed;
     }
     let (sid, seq) = extract_meta(text, target, settings);
+    eprintln!("echo-trace: xhttp meta sid={sid:?} seq={seq:?}");
 
     match (sid, seq) {
         (None, None) => {
