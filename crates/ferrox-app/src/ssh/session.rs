@@ -32,7 +32,7 @@ const OPEN_BUDGET: Duration = Duration::from_secs(10);
 /// The window this side grants the server per channel: two megabytes, adjusted at half.
 const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
 /// The largest payload the server may send in one `CHANNEL_DATA`.
-const LOCAL_MAX_PACKET: u32 = 32 * 1024;
+const LOCAL_MAX_PACKET: u32 = 64 * 1024;
 /// The largest `CHANNEL_DATA` payload this side sends in one packet.
 const MAX_SEND: usize = 32 * 1024;
 
