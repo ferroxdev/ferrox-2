@@ -889,8 +889,6 @@ front-tun  tun::tests::math_order12_tun_cost::completeness_is_the_same_verdict_i
 front-tun  tun::tests::math_order12_tun_cost::completeness_is_the_same_verdict_in_constant_time  ferrox_app::tun::tests::math_order12_tun_cost::complete_old_probe
 front-tun  tun::tests::math_order12_tun_cost::overlap_is_the_same_verdict_from_the_last_part  ferrox_app::tun::tests::math_order12_tun_cost::overlap_fast_probe
 front-tun  tun::tests::math_order12_tun_cost::overlap_is_the_same_verdict_from_the_last_part  ferrox_app::tun::tests::math_order12_tun_cost::overlap_old_probe
-front-tun  tun::tests::math_order12_tun_cost::one_syn_walk_reads_the_same_scale_and_mss  ferrox_app::tun::tests::math_order12_tun_cost::syn_fast_probe
-front-tun  tun::tests::math_order12_tun_cost::one_syn_walk_reads_the_same_scale_and_mss  ferrox_app::tun::tests::math_order12_tun_cost::syn_old_probe
 shadowsocks-2022  shadowsocks2022::math_order12_psk_cost::the_raw_key_skips_the_decoder  ferrox_core::shadowsocks2022::math_order12_psk_cost::psk_fast
 shadowsocks-2022  shadowsocks2022::math_order12_psk_cost::the_raw_key_skips_the_decoder  ferrox_core::shadowsocks2022::math_order12_psk_cost::psk_old
 security-utls  tls::shaped::record::math_order12_tag_cost::every_tag_width_reads_the_same_verdict  ferrox_core::tls::shaped::record::math_order12_tag_cost::tag_fast
@@ -899,3 +897,5 @@ shadowsocks  shadowsocks::math_order12_rc4_cost::the_schedule_reads_the_key_in_t
 shadowsocks  shadowsocks::math_order12_rc4_cost::the_schedule_reads_the_key_in_the_same_order  ferrox_core::shadowsocks::math_order12_rc4_cost::rc4_old
 carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_same_bytes_in_fewer_allocation_steps  ferrox_app::psiphon_dns::math_order12_decode_cost::decode_fast
 carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_same_bytes_in_fewer_allocation_steps  ferrox_app::psiphon_dns::math_order12_decode_cost::decode_old
+front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_fast_probe
+front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_old_probe

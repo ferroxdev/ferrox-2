@@ -1019,22 +1019,18 @@ fn percent_decode(s: &str) -> String {
         return s.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let Some(hit) = crate::foxy::octet_in(bytes, at, b'%') else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        if hit + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_val(bytes[hit + 1]), hex_val(bytes[hit + 2]))
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
             out.push(high << 4 | low);
-            at = hit + 3;
-        } else {
-            out.push(b'%');
-            at = hit + 1;
+            i += 3;
+            continue;
         }
+        out.push(bytes[i]);
+        i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
