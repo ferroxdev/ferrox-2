@@ -1314,7 +1314,7 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
 
 /// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
 fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
-    let mut name = String::new();
+    let mut name = String::with_capacity(msg.len().min(255));
     let mut cursor = *at;
     let mut after = None;
     let mut pointers = 0u32;

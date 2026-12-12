@@ -314,9 +314,14 @@ impl Rc4 {
             *cell = at as u8;
         }
         let mut j: u8 = 0;
+        let mut key_at = 0usize;
         for i in 0..256 {
-            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            j = j.wrapping_add(s[i]).wrapping_add(key[key_at]);
             s.swap(i, usize::from(j));
+            key_at += 1;
+            if key_at == key.len() {
+                key_at = 0;
+            }
         }
         Some(Self { s, i: 0, j: 0 })
     }
@@ -1153,5 +1158,59 @@ mod method_parse_cost {
         }
         let name = " CHACHA20-IETF-POLY1305 ";
         assert_eq!(parse_fast(name, 512), parse_lower(name, 512));
+    }
+}
+
+#[cfg(test)]
+mod math_order12_rc4_cost {
+    use super::*;
+
+    fn schedule_old(key: &[u8]) -> [u8; 256] {
+        let mut s = [0u8; 256];
+        for (at, cell) in s.iter_mut().enumerate() {
+            *cell = at as u8;
+        }
+        let mut j: u8 = 0;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, usize::from(j));
+        }
+        s
+    }
+
+    #[inline(never)]
+    fn rc4_fast(key: &[u8], rounds: usize) -> u8 {
+        let mut total = 0u8;
+        for _ in 0..rounds {
+            let stream = Rc4::new(std::hint::black_box(key)).expect("schedules");
+            total = total.wrapping_add(stream.s[0] ^ stream.s[255] ^ stream.i ^ stream.j);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn rc4_old(key: &[u8], rounds: usize) -> u8 {
+        let mut total = 0u8;
+        for _ in 0..rounds {
+            let s = schedule_old(std::hint::black_box(key));
+            total = total.wrapping_add(s[0] ^ s[255]);
+        }
+        total
+    }
+
+    #[test]
+    fn the_schedule_reads_the_key_in_the_same_order() {
+        for len in 1..=256usize {
+            let key: Vec<u8> = (0..len)
+                .map(|at| (at as u8).wrapping_mul(37) ^ 0x5a)
+                .collect();
+            assert_eq!(
+                schedule_old(&key),
+                Rc4::new(&key).expect("schedules").s,
+                "len {len}"
+            );
+        }
+        let key = [0x11u8; 16];
+        assert_eq!(rc4_fast(&key, 8), rc4_old(&key, 8));
     }
 }

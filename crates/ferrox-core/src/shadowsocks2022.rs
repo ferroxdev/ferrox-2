@@ -59,14 +59,14 @@ impl std::fmt::Display for Method {
 #[must_use]
 pub fn parse_psk(password: &str, key_len: usize) -> Option<Vec<u8>> {
     let clean = password.trim();
-    if let Some(decoded) = crate::b64::decode(clean.as_bytes())
-        && decoded.len() == key_len
-    {
-        return Some(decoded);
-    }
     let raw = clean.as_bytes();
     if raw.len() == key_len {
         return Some(raw.to_vec());
+    }
+    if let Some(decoded) = crate::b64::decode(raw)
+        && decoded.len() == key_len
+    {
+        return Some(decoded);
     }
     None
 }
@@ -1002,5 +1002,89 @@ mod method_parse_cost {
         }
         let name = " 2022-BLAKE3-CHACHA20-POLY1305 ";
         assert_eq!(parse_fast(name, 512), parse_lower(name, 512));
+    }
+}
+
+#[cfg(test)]
+mod math_order12_psk_cost {
+    use super::*;
+
+    fn old_parse_psk(password: &str, key_len: usize) -> Option<Vec<u8>> {
+        let clean = password.trim();
+        if let Some(decoded) = crate::b64::decode(clean.as_bytes())
+            && decoded.len() == key_len
+        {
+            return Some(decoded);
+        }
+        let raw = clean.as_bytes();
+        if raw.len() == key_len {
+            return Some(raw.to_vec());
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn psk_fast(password: &str, key_len: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                parse_psk(
+                    std::hint::black_box(password),
+                    std::hint::black_box(key_len),
+                )
+                .map_or(0, |key| key.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn psk_old(password: &str, key_len: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_parse_psk(
+                    std::hint::black_box(password),
+                    std::hint::black_box(key_len),
+                )
+                .map_or(0, |key| key.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_raw_key_skips_the_decoder() {
+        let raw = "0123456789abcdef";
+        assert_eq!(psk_fast(raw, 16, 8), psk_old(raw, 16, 8));
+        for password in [
+            raw,
+            "MDEyMzQ1Njc4OWFiY2RlZg==",
+            " MDEyMzQ1Njc4OWFiY2RlZg== ",
+            "0123 4567 89ab cdef",
+            "short",
+            "",
+        ] {
+            assert_eq!(
+                parse_psk(password, 16),
+                old_parse_psk(password, 16),
+                "{password}"
+            );
+            assert_eq!(
+                parse_psk(password, 32),
+                old_parse_psk(password, 32),
+                "{password}"
+            );
+        }
+        let (_, fast) = crate::alloc_count::measure(|| parse_psk(raw, 16));
+        let (_, old) = crate::alloc_count::measure(|| old_parse_psk(raw, 16));
+        assert_eq!(
+            fast.allocs, 1,
+            "the raw key is the only allocation: {fast:?}"
+        );
+        assert_eq!(
+            old.allocs, 2,
+            "the old path decoded and then copied: {old:?}"
+        );
     }
 }

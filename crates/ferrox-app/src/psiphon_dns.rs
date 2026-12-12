@@ -1721,7 +1721,7 @@ fn parse_reply(
 
 /// Decode a name, following compression pointers, into lowercase labels joined by dots with a trailing dot. The second value is the offset just past the name as it was written, so a caller can read the record head that follows.
 fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(msg.len().min(255) + 1);
     let mut at = at;
     let mut next = None;
     let mut hops = 0;
@@ -1761,7 +1761,9 @@ fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
         if !out.is_empty() {
             out.push(b'.');
         }
-        out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
+        let written = out.len();
+        out.extend_from_slice(&msg[at + 1..end]);
+        out[written..].make_ascii_lowercase();
         at = end;
     }
     out.push(b'.');
@@ -3245,5 +3247,120 @@ mod literal_cost {
             expand_fast(replacement, &captures, 4),
             expand_old(replacement, &captures, 4)
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order12_decode_cost {
+    use super::*;
+
+    fn old_decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        let mut at = at;
+        let mut next = None;
+        let mut hops = 0;
+        loop {
+            let length = usize::from(
+                *msg.get(at)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS name"))?,
+            );
+            if length & 0xc0 == 0xc0 {
+                let low = *msg
+                    .get(at + 1)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS name"))?;
+                let pointer = ((length & 0x3f) << 8) | usize::from(low);
+                if next.is_none() {
+                    next = Some(at + 2);
+                }
+                hops += 1;
+                if hops > 10 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS name loops"));
+                }
+                at = pointer;
+                continue;
+            }
+            if length & 0xc0 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad DNS name"));
+            }
+            if length == 0 {
+                if next.is_none() {
+                    next = Some(at + 1);
+                }
+                break;
+            }
+            let end = at
+                .checked_add(1 + length)
+                .filter(|end| *end <= msg.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS label"))?;
+            if !out.is_empty() {
+                out.push(b'.');
+            }
+            out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
+            at = end;
+        }
+        out.push(b'.');
+        Ok((out, next.unwrap_or(at)))
+    }
+
+    fn wire_name(labels: usize) -> Vec<u8> {
+        let mut msg = Vec::new();
+        for at in 0..labels {
+            msg.push(9);
+            msg.extend_from_slice(format!("Label{at:04}").as_bytes());
+        }
+        msg.push(0);
+        msg
+    }
+
+    #[inline(never)]
+    fn decode_fast(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                decode_name(std::hint::black_box(msg), 0)
+                    .expect("decodes")
+                    .0
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_old(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_decode_name(std::hint::black_box(msg), 0)
+                    .expect("decodes")
+                    .0
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_name_decodes_the_same_bytes_in_fewer_allocation_steps() {
+        let msg = wire_name(16);
+        assert_eq!(decode_fast(&msg, 4), decode_old(&msg, 4));
+        let (fast, fast_counts) = ferrox_core::alloc_count::measure(|| decode_name(&msg, 0));
+        let (old, old_counts) = ferrox_core::alloc_count::measure(|| old_decode_name(&msg, 0));
+        assert_eq!(fast, old);
+        assert_eq!(fast_counts.allocs, 1, "one exact buffer: {fast_counts:?}");
+        assert!(old_counts.allocs > 1, "the old path regrew: {old_counts:?}");
+        for labels in 0..=24 {
+            let msg = wire_name(labels);
+            let mut at = 0;
+            assert_eq!(
+                decode_name(&msg, 0).unwrap(),
+                old_decode_name(&msg, 0).unwrap()
+            );
+            assert_eq!(
+                decode_name(&msg, 0).unwrap().1,
+                old_decode_name(&msg, 0).unwrap().1
+            );
+            let _ = &mut at;
+        }
     }
 }

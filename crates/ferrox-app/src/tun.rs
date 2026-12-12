@@ -514,70 +514,45 @@ struct TcpHead<'a> {
     options: &'a [u8],
 }
 
-/// The shift a SYN's window-scale option asks for (RFC 7323), or `None` when it carries none; a shift past fourteen is taken as fourteen, because that is the largest scale the option can carry.
-fn window_shift(options: &[u8]) -> Option<u8> {
-    const END: u8 = 0;
-    const NOP: u8 = 1;
-    const WINDOW_SCALE: u8 = 3;
-    let mut at = 0;
-    while at < options.len() {
-        match options[at] {
-            END => break,
-            NOP => at += 1,
-            kind => {
-                let len = usize::from(*options.get(at + 1)?);
-                if len < 2 {
-                    return None;
-                }
-                let end = at.checked_add(len)?;
-                if end > options.len() {
-                    return None;
-                }
-                if kind == WINDOW_SCALE && len == 3 {
-                    return Some(options[at + 2].min(14));
-                }
-                at = end;
-            }
-        }
-    }
-    None
-}
-
-/// A server initial sequence no peer can predict. Without OS entropy there is no safe sequence: a clock-derived one is predictable from the client's own.
-fn initial_sequence(_client: u32) -> Option<u32> {
-    let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).ok()?;
-    Some(u32::from_ne_bytes(raw))
-}
-
-/// The MSS a SYN offers, or `None` when it carries none or a malformed one.
-fn peer_mss(options: &[u8]) -> Option<u32> {
+/// The window-scale shift and the MSS a SYN offers, read in one walk of the options; a shift past fourteen is taken as fourteen, and a zero MSS is no MSS, exactly as the two single-option walks read them.
+fn syn_options(options: &[u8]) -> (Option<u8>, Option<u32>) {
     const END: u8 = 0;
     const NOP: u8 = 1;
     const MSS: u8 = 2;
+    const WINDOW_SCALE: u8 = 3;
+    let mut shift = None;
+    let mut mss = None;
+    let mut mss_seen = false;
     let mut at = 0;
     while at < options.len() {
         match options[at] {
             END => break,
             NOP => at += 1,
             kind => {
-                let len = usize::from(*options.get(at + 1)?);
-                if len < 2 {
-                    return None;
+                let Some(len) = options.get(at + 1).map(|len| usize::from(*len)) else {
+                    break;
+                };
+                let Some(end) = at.checked_add(len) else {
+                    break;
+                };
+                if len < 2 || end > options.len() {
+                    break;
                 }
-                let end = at.checked_add(len)?;
-                if end > options.len() {
-                    return None;
+                if kind == WINDOW_SCALE && len == 3 {
+                    shift = Some(options[at + 2].min(14));
+                } else if kind == MSS && len == 4 && !mss_seen {
+                    let offered = u32::from(u16::from_be_bytes([options[at + 2], options[at + 3]]));
+                    mss = (offered != 0).then_some(offered);
+                    mss_seen = true;
                 }
-                if kind == MSS && len == 4 {
-                    let mss = u32::from(u16::from_be_bytes([options[at + 2], options[at + 3]]));
-                    return (mss != 0).then_some(mss);
+                if shift.is_some() && mss_seen {
+                    break;
                 }
                 at = end;
             }
         }
     }
-    None
+    (shift, mss)
 }
 
 /// The windows we advertise are scaled by this shift: five turns the sixteen-bit field into two mebibytes, past the band-delay product of the fastest link the bench drives and no further than the upstream socket holds.
@@ -738,6 +713,8 @@ struct FragmentSet {
     parts: BTreeMap<usize, Vec<u8>>,
     total: Option<usize>,
     first_at: Instant,
+    covered: usize,
+    max_end: usize,
 }
 
 impl FragmentSet {
@@ -747,6 +724,8 @@ impl FragmentSet {
             parts: BTreeMap::new(),
             total: None,
             first_at: Instant::now(),
+            covered: 0,
+            max_end: 0,
         }
     }
 }
@@ -784,27 +763,27 @@ impl Fragments {
         if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
             return Fragmented::Held;
         }
-        if let Some(set) = self.sets.get(&key)
-            && set
+        let present = if let Some(set) = self.sets.get(&key) {
+            if set
                 .parts
                 .get(&offset)
                 .is_some_and(|existing| existing.as_slice() == payload)
-        {
-            return Fragmented::Held;
-        }
-        if self
-            .sets
-            .get(&key)
-            .is_some_and(|set| overlap(&set.parts, offset, len))
-        {
-            self.discard(key);
-            return Fragmented::Held;
-        }
-        while !self.sets.contains_key(&key)
-            && (self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES)
-        {
-            if !self.evict() {
-                break;
+            {
+                return Fragmented::Held;
+            }
+            if overlap(&set.parts, offset, len) {
+                self.discard(key);
+                return Fragmented::Held;
+            }
+            true
+        } else {
+            false
+        };
+        if !present {
+            while self.sets.len() >= FRAGMENT_SETS || self.bytes + len > FRAGMENT_BYTES {
+                if !self.evict() {
+                    break;
+                }
             }
         }
         let set = self.sets.entry(key).or_insert_with(FragmentSet::new);
@@ -813,6 +792,8 @@ impl Fragments {
         }
         if len > 0 {
             set.parts.insert(offset, payload.to_vec());
+            set.covered += len;
+            set.max_end = set.max_end.max(end);
             self.bytes += len;
         }
         if !more {
@@ -824,9 +805,7 @@ impl Fragments {
         let Some(set) = self.sets.remove(&key) else {
             return Fragmented::Held;
         };
-        self.bytes = self
-            .bytes
-            .saturating_sub(set.parts.values().map(Vec::len).sum());
+        self.bytes = self.bytes.saturating_sub(set.covered);
         let Some(header) = set.header else {
             return Fragmented::Held;
         };
@@ -844,21 +823,15 @@ impl Fragments {
         let set = self.sets.get(&key)?;
         let total = set.total?;
         set.header.as_ref()?;
-        let mut cursor = 0;
-        for (at, bytes) in &set.parts {
-            if *at != cursor || cursor + bytes.len() > total {
-                return None;
-            }
-            cursor += bytes.len();
-        }
-        (cursor == total).then_some(total)
+        (set.covered == total
+            && set.max_end == total
+            && set.parts.first_key_value().is_some_and(|(at, _)| *at == 0))
+        .then_some(total)
     }
 
     fn discard(&mut self, key: FragmentKey) {
         if let Some(set) = self.sets.remove(&key) {
-            self.bytes = self
-                .bytes
-                .saturating_sub(set.parts.values().map(Vec::len).sum());
+            self.bytes = self.bytes.saturating_sub(set.covered);
         }
     }
 
@@ -970,7 +943,8 @@ fn overlap(parts: &BTreeMap<usize, Vec<u8>>, offset: usize, len: usize) -> bool 
     let end = offset + len;
     parts
         .range(..end)
-        .any(|(at, bytes)| at + bytes.len() > offset)
+        .next_back()
+        .is_some_and(|(at, bytes)| at + bytes.len() > offset)
 }
 
 /// Turn a reassembled header back into a whole packet: clear the fragment fields and fix the length and checksum.
@@ -3795,7 +3769,7 @@ impl Handler {
 
     #[allow(clippy::too_many_lines)]
     fn accept_flow(&mut self, ip: &IpHead, tcp: &TcpHead<'_>, key: FlowKey) -> io::Result<()> {
-        let peer_shift = window_shift(tcp.options);
+        let (peer_shift, offered_mss) = syn_options(tcp.options);
         let existing = self.flows.table().get(&key).cloned();
         if let Some(flow) = existing {
             // A retransmitted SYN keeps its flow and only needs the SYN-ACK again; a SYN with a different ISN on a live tuple is ignored, so a forged one cannot tear the flow down.
@@ -3843,7 +3817,6 @@ impl Handler {
         let Some(server_isn) = initial_sequence(syn_seq) else {
             return Ok(());
         };
-        let offered_mss = peer_mss(tcp.options);
         let device_mss = self.device.mss(remote_ip);
         let mss = Arc::new(AtomicU32::new(
             offered_mss.map_or(device_mss, |offered| offered.min(device_mss)),
@@ -4640,23 +4613,23 @@ mod tests {
     #[test]
     fn a_window_scale_is_read_past_the_options_a_client_sends() {
         assert_eq!(
-            window_shift(&[]),
+            syn_options(&[]).0,
             None,
             "a SYN without options scales nothing"
         );
-        assert_eq!(window_shift(&[1, 3, 3, 7]), Some(7));
+        assert_eq!(syn_options(&[1, 3, 3, 7]).0, Some(7));
         assert_eq!(
-            window_shift(&[4, 2, 1, 3, 3, 7]),
+            syn_options(&[4, 2, 1, 3, 3, 7]).0,
             Some(7),
             "SACK, a NOP, then the scale"
         );
         assert_eq!(
-            window_shift(&[1, 3, 3, 15]),
+            syn_options(&[1, 3, 3, 15]).0,
             Some(14),
             "a shift past fourteen is taken as fourteen"
         );
-        assert_eq!(window_shift(&[3]), None, "a truncated option is refused");
-        assert_eq!(window_shift(&[3, 3]), None, "a missing shift is refused");
+        assert_eq!(syn_options(&[3]).0, None, "a truncated option is refused");
+        assert_eq!(syn_options(&[3, 3]).0, None, "a missing shift is refused");
     }
 
     #[test]
@@ -4840,8 +4813,8 @@ mod tests {
 
     #[test]
     fn an_mss_option_of_zero_is_absent() {
-        assert_eq!(peer_mss(&[2, 4, 0x05, 0xdc]), Some(1500));
-        assert_eq!(peer_mss(&[2, 4, 0, 0]), None);
+        assert_eq!(syn_options(&[2, 4, 0x05, 0xdc]).1, Some(1500));
+        assert_eq!(syn_options(&[2, 4, 0, 0]).1, None);
         let (options, _) = syn_ack_options(0, false);
         assert_ne!(
             u16::from_be_bytes([options[2], options[3]]),
@@ -6185,7 +6158,7 @@ mod tests {
             [2, 4, 0x05, 0xb4],
             "a SYN without options still learns the MSS, and no scale"
         );
-        assert_eq!(window_shift(rtcp.options), None, "no scale was offered");
+        assert_eq!(syn_options(rtcp.options).0, None, "no scale was offered");
     }
 
     /// A flow over a device the test drives by hand, with both cursors where the assertions below read them.
@@ -6409,7 +6382,7 @@ mod tests {
         let options = [
             2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 3, 7,
         ];
-        assert_eq!(window_shift(&options), Some(7));
+        assert_eq!(syn_options(&options).0, Some(7));
         let syn = build_tcp_packet_options(
             ([10, 0, 0, 2], 44444),
             ([10, 0, 0, 1], 8080),
@@ -6437,7 +6410,7 @@ mod tests {
             &[2, 4, 0x05, 0xb4],
             "an MSS of 1460 for a 1500-byte device"
         );
-        assert_eq!(window_shift(rtcp.options), Some(OUR_WINDOW_SHIFT));
+        assert_eq!(syn_options(rtcp.options).0, Some(OUR_WINDOW_SHIFT));
         assert_eq!(
             tcp_checksum(&[10, 0, 0, 1], &[10, 0, 0, 2], &reply[IPV4_HEADER..rn]),
             0,
@@ -8984,5 +8957,372 @@ mod tests {
             1_460,
             "the report was for the flow that left"
         );
+    }
+    #[cfg(test)]
+    mod math_order12_tun_cost {
+        use super::super::*;
+        use super::ipv4_fragment;
+
+        fn outcome(value: Fragmented) -> (u8, Vec<u8>) {
+            match value {
+                Fragmented::Whole => (0, Vec::new()),
+                Fragmented::Held => (1, Vec::new()),
+                Fragmented::Assembled(bytes) => (2, bytes),
+            }
+        }
+
+        fn accept_old(fragments: &mut Fragments, packet: &[u8]) -> Fragmented {
+            let Some(Fragment {
+                key,
+                offset,
+                more,
+                header,
+                payload,
+            }) = fragment(packet)
+            else {
+                return Fragmented::Whole;
+            };
+            fragments.reap();
+            let Some(end) = offset.checked_add(payload.len()) else {
+                return Fragmented::Held;
+            };
+            let len = payload.len();
+            let version = packet[0] >> 4;
+            if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
+                return Fragmented::Held;
+            }
+            if let Some(set) = fragments.sets.get(&key)
+                && set
+                    .parts
+                    .get(&offset)
+                    .is_some_and(|existing| existing.as_slice() == payload)
+            {
+                return Fragmented::Held;
+            }
+            if fragments
+                .sets
+                .get(&key)
+                .is_some_and(|set| overlap_old(&set.parts, offset, len))
+            {
+                fragments.discard(key);
+                return Fragmented::Held;
+            }
+            while !fragments.sets.contains_key(&key)
+                && (fragments.sets.len() >= FRAGMENT_SETS || fragments.bytes + len > FRAGMENT_BYTES)
+            {
+                if !fragments.evict() {
+                    break;
+                }
+            }
+            let set = fragments.sets.entry(key).or_insert_with(FragmentSet::new);
+            if offset == 0 {
+                set.header = Some(header);
+            }
+            if len > 0 {
+                set.parts.insert(offset, payload.to_vec());
+                fragments.bytes += len;
+            }
+            if !more {
+                set.total = Some(end);
+            }
+            let Some(total) = complete_old(&fragments.sets, key) else {
+                return Fragmented::Held;
+            };
+            let Some(set) = fragments.sets.remove(&key) else {
+                return Fragmented::Held;
+            };
+            fragments.bytes = fragments
+                .bytes
+                .saturating_sub(set.parts.values().map(Vec::len).sum());
+            let Some(header) = set.header else {
+                return Fragmented::Held;
+            };
+            let mut assembled = Vec::with_capacity(header.len() + total);
+            assembled.extend_from_slice(&header);
+            for bytes in set.parts.values() {
+                assembled.extend_from_slice(bytes);
+            }
+            normalize(&mut assembled, version, total, key.protocol);
+            Fragmented::Assembled(assembled)
+        }
+
+        fn complete_old(
+            sets: &std::collections::HashMap<FragmentKey, FragmentSet>,
+            key: FragmentKey,
+        ) -> Option<usize> {
+            let set = sets.get(&key)?;
+            let total = set.total?;
+            set.header.as_ref()?;
+            let mut cursor = 0;
+            for (at, bytes) in &set.parts {
+                if *at != cursor || cursor + bytes.len() > total {
+                    return None;
+                }
+                cursor += bytes.len();
+            }
+            (cursor == total).then_some(total)
+        }
+
+        fn overlap_old(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            offset: usize,
+            len: usize,
+        ) -> bool {
+            let end = offset + len;
+            parts
+                .range(..end)
+                .any(|(at, bytes)| at + bytes.len() > offset)
+        }
+
+        #[inline(never)]
+        fn accept_fast_probe(script: &[Vec<u8>], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let mut fragments = Fragments::default();
+                for packet in script {
+                    let (kind, bytes) = outcome(fragments.accept(std::hint::black_box(packet)));
+                    total = total.wrapping_add(u64::from(kind) << 32 | bytes.len() as u64);
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn accept_old_probe(script: &[Vec<u8>], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let mut fragments = Fragments::default();
+                for packet in script {
+                    let (kind, bytes) =
+                        outcome(accept_old(&mut fragments, std::hint::black_box(packet)));
+                    total = total.wrapping_add(u64::from(kind) << 32 | bytes.len() as u64);
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn complete_fast_probe(key: FragmentKey, rounds: usize) -> u64 {
+            let mut fragments = Fragments::default();
+            fragments.sets.insert(
+                key,
+                FragmentSet {
+                    header: Some(Vec::new()),
+                    parts: (0..1024).map(|at| (at, vec![at as u8])).collect(),
+                    total: Some(1024),
+                    first_at: Instant::now(),
+                    covered: 1024,
+                    max_end: 1024,
+                },
+            );
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                total =
+                    total.wrapping_add(
+                        fragments.complete(std::hint::black_box(key)).unwrap_or(0) as u64
+                    );
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn complete_old_probe(key: FragmentKey, rounds: usize) -> u64 {
+            let mut fragments = Fragments::default();
+            fragments.sets.insert(
+                key,
+                FragmentSet {
+                    header: Some(Vec::new()),
+                    parts: (0..1024).map(|at| (at, vec![at as u8])).collect(),
+                    total: Some(1024),
+                    first_at: Instant::now(),
+                    covered: 1024,
+                    max_end: 1024,
+                },
+            );
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                total = total.wrapping_add(
+                    complete_old(&fragments.sets, std::hint::black_box(key)).unwrap_or(0) as u64,
+                );
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn overlap_fast_probe(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            rounds: usize,
+        ) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                for offset in 0..parts.len() {
+                    total = total.wrapping_add(u64::from(overlap(
+                        std::hint::black_box(parts),
+                        offset,
+                        1,
+                    )));
+                }
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn overlap_old_probe(
+            parts: &std::collections::BTreeMap<usize, Vec<u8>>,
+            rounds: usize,
+        ) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                for offset in 0..parts.len() {
+                    total = total.wrapping_add(u64::from(overlap_old(
+                        std::hint::black_box(parts),
+                        offset,
+                        1,
+                    )));
+                }
+            }
+            total
+        }
+
+        fn old_shift(options: &[u8]) -> Option<u8> {
+            const END: u8 = 0;
+            const NOP: u8 = 1;
+            const WINDOW_SCALE: u8 = 3;
+            let mut at = 0;
+            while at < options.len() {
+                match options[at] {
+                    END => break,
+                    NOP => at += 1,
+                    kind => {
+                        let len = usize::from(*options.get(at + 1)?);
+                        if len < 2 {
+                            return None;
+                        }
+                        let end = at.checked_add(len)?;
+                        if end > options.len() {
+                            return None;
+                        }
+                        if kind == WINDOW_SCALE && len == 3 {
+                            return Some(options[at + 2].min(14));
+                        }
+                        at = end;
+                    }
+                }
+            }
+            None
+        }
+
+        fn old_mss(options: &[u8]) -> Option<u32> {
+            const END: u8 = 0;
+            const NOP: u8 = 1;
+            const MSS: u8 = 2;
+            let mut at = 0;
+            while at < options.len() {
+                match options[at] {
+                    END => break,
+                    NOP => at += 1,
+                    kind => {
+                        let len = usize::from(*options.get(at + 1)?);
+                        if len < 2 {
+                            return None;
+                        }
+                        let end = at.checked_add(len)?;
+                        if end > options.len() {
+                            return None;
+                        }
+                        if kind == MSS && len == 4 {
+                            let mss =
+                                u32::from(u16::from_be_bytes([options[at + 2], options[at + 3]]));
+                            return (mss != 0).then_some(mss);
+                        }
+                        at = end;
+                    }
+                }
+            }
+            None
+        }
+
+        #[inline(never)]
+        fn syn_fast_probe(options: &[u8], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let (shift, mss) = syn_options(std::hint::black_box(options));
+                total = total.wrapping_add(
+                    u64::from(shift.unwrap_or(0)) << 32 | u64::from(mss.unwrap_or(0)),
+                );
+            }
+            total
+        }
+
+        #[inline(never)]
+        fn syn_old_probe(options: &[u8], rounds: usize) -> u64 {
+            let mut total = 0u64;
+            for _ in 0..rounds {
+                let (shift, mss) = (
+                    old_shift(std::hint::black_box(options)),
+                    old_mss(std::hint::black_box(options)),
+                );
+                total = total.wrapping_add(
+                    u64::from(shift.unwrap_or(0)) << 32 | u64::from(mss.unwrap_or(0)),
+                );
+            }
+            total
+        }
+
+        #[test]
+        fn the_same_fragments_are_kept_and_assembled_once() {
+            let payload = [0xA5u8; 32];
+            let mut script = Vec::new();
+            for id in 0..16u32 {
+                script.push(ipv4_fragment(
+                    id,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 1],
+                    0,
+                    true,
+                    &payload[..16],
+                ));
+                script.push(ipv4_fragment(
+                    id,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 1],
+                    16,
+                    false,
+                    &payload[16..],
+                ));
+            }
+            assert_eq!(accept_fast_probe(&script, 4), accept_old_probe(&script, 4));
+        }
+
+        #[test]
+        fn completeness_is_the_same_verdict_in_constant_time() {
+            let key = FragmentKey {
+                source: "10.0.0.2".parse().unwrap(),
+                destination: "10.0.0.1".parse().unwrap(),
+                id: 7,
+                protocol: 17,
+            };
+            assert_eq!(complete_fast_probe(key, 8), complete_old_probe(key, 8));
+        }
+
+        #[test]
+        fn overlap_is_the_same_verdict_from_the_last_part() {
+            let parts: std::collections::BTreeMap<usize, Vec<u8>> =
+                (0..1024).map(|at| (at, vec![at as u8])).collect();
+            assert_eq!(overlap_fast_probe(&parts, 4), overlap_old_probe(&parts, 4));
+        }
+
+        #[test]
+        fn one_syn_walk_reads_the_same_scale_and_mss() {
+            let options = [1, 3, 3, 7, 2, 4, 0x05, 0xdc, 1, 1, 4, 2, 0, 0];
+            assert_eq!(syn_fast_probe(&options, 8), syn_old_probe(&options, 8));
+            for len in 0..=options.len() {
+                assert_eq!(
+                    syn_options(&options[..len]),
+                    (old_shift(&options[..len]), old_mss(&options[..len])),
+                    "len {len}"
+                );
+            }
+        }
     }
 }
