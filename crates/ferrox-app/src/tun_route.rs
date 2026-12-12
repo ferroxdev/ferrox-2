@@ -878,7 +878,24 @@ impl Guard {
         let added = match manager.add(&route) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                held_by_another_except(address, bits, self)
+                if held_by_another_except(address, bits, self) {
+                    true
+                } else {
+                    // No live guard holds this pin: the conflicting kernel route is a stale pin from a dead guard (its delete was deferred). Replace it — deleting the live route and retrying once — instead of re-keeping the stale route and refusing every dial to this edge until some later cleanup.
+                    if let Ok(Some(live_route)) = manager.find_route(&address) {
+                        let _ = manager.delete(&live_route);
+                    }
+                    if let Ok(mut global) = installed_pins().lock() {
+                        global.remove(&key);
+                    }
+                    match manager.add(&route) {
+                        Ok(()) => true,
+                        Err(retry) if retry.kind() == io::ErrorKind::AlreadyExists => {
+                            held_by_another_except(address, bits, self)
+                        }
+                        Err(_) => false,
+                    }
+                }
             }
             Err(error) => {
                 let restored = match existing.as_ref() {
@@ -1502,8 +1519,8 @@ fn cleanup_routes(
         defer_delete(manager, &route);
     }
     for (key, route) in pinned {
-        if !others.is_empty() || another_pin_holds(key, &others) {
-            // Another guard lives: re-queue instead of discarding — dropping the entry here would strand the stale pin in the kernel until the last guard drains, bypassing capture meanwhile.
+        if another_pin_holds(key, &others) {
+            // Another live guard holds this pin: re-queue instead of discarding — dropping the entry here would strand the stale pin in the kernel until the last guard drains, bypassing capture meanwhile. (Any live guard existing is not enough: an unrelated guard must not keep a dead guard's pin queued forever.)
             pending_pinned()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
