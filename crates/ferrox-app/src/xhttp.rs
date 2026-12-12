@@ -3492,6 +3492,7 @@ pub(crate) fn accept_core<
             if settings.mode_source == ModeSource::Stated
                 && !matches!(settings.mode, XhttpMode::StreamOne | XhttpMode::StreamUp)
             {
+                eprintln!("echo-trace: nonepair-stated method={method}");
                 emit_400(&mut write);
                 return Served::Closed;
             }
@@ -3540,6 +3541,7 @@ pub(crate) fn accept_core<
                 );
             }
             if settings.mode != XhttpMode::StreamUp && settings.mode_source == ModeSource::Stated {
+                eprintln!("echo-trace: post-noseq {sid} method={method}");
                 emit_400(&mut write);
                 return Served::Closed;
             }
@@ -3593,7 +3595,9 @@ pub(crate) fn accept_core<
             Served::Closed
         }
         (Some(sid), Some(seq)) => {
+            eprintln!("echo-trace: post-enter {sid} seq={seq} method={method}");
             if settings.mode_source == ModeSource::Stated && settings.mode != XhttpMode::PacketUp {
+                eprintln!("echo-trace: post-wrong-mode {sid}");
                 emit_400(&mut write);
                 return Served::Closed;
             }
@@ -3604,14 +3608,21 @@ pub(crate) fn accept_core<
             if !synthetic
                 && (repeated_content_length(text) || (length.is_some() && encoding.is_some()))
             {
+                eprintln!(
+                    "echo-trace: post-ambig {sid} len={} te={}",
+                    length.is_some(),
+                    encoding.is_some()
+                );
                 emit_400(&mut write);
                 return Served::Closed;
             }
             let Ok(seq_num) = seq.parse::<u64>() else {
+                eprintln!("echo-trace: post-seqbad {sid} seq={seq}");
                 emit_500(&mut write);
                 return Served::Closed;
             };
             let Some(session) = bound_session(sid, h2.as_ref(), false) else {
+                eprintln!("echo-trace: post-bindrefused {sid} seq={seq_num}");
                 return Served::Refused;
             };
             // The body arrives whatever the placement carries the packet in: an unread one would leave the next request's head sitting in its bytes.
@@ -3620,6 +3631,7 @@ pub(crate) fn accept_core<
             let mut resumable = true;
             if let Some(n) = content_length(text) {
                 if n > settings.sc_max_each_post {
+                    eprintln!("echo-trace: post-413cl {sid} seq={seq_num} n={n}");
                     emit_413(&mut write);
                     return Served::Closed;
                 }
@@ -3629,6 +3641,7 @@ pub(crate) fn accept_core<
                     n,
                     crate::budgets::head_arrival(),
                 ) else {
+                    eprintln!("echo-trace: post-bodyfail {sid} seq={seq_num} n={n}");
                     return Served::Closed;
                 };
                 carry = carry_tail(prefix, pre);
@@ -3667,10 +3680,14 @@ pub(crate) fn accept_core<
                 match drained {
                     Drained::Done(buf) => body = buf,
                     Drained::Over => {
+                        eprintln!("echo-trace: post-drain-over {sid} seq={seq_num}");
                         emit_413(&mut write);
                         return Served::Closed;
                     }
-                    Drained::Broken => return Served::Closed,
+                    Drained::Broken => {
+                        eprintln!("echo-trace: post-drain-broken {sid} seq={seq_num}");
+                        return Served::Closed;
+                    }
                 }
             } else {
                 carry = prefix;
@@ -3680,19 +3697,26 @@ pub(crate) fn accept_core<
                 _ => Some(body),
             };
             let Some(payload) = payload else {
+                eprintln!("echo-trace: post-payloadnone {sid} seq={seq_num}");
                 crate::proxy::echo_trace("serve packet undecodable");
                 emit_400(&mut write);
                 return Served::Closed;
             };
             if payload.len() > settings.sc_max_each_post {
+                eprintln!("echo-trace: post-413pl {sid} seq={seq_num} len={}", payload.len());
                 emit_413(&mut write);
                 return Served::Closed;
             }
+            let plen = payload.len();
             if !session.push_packet(seq_num, payload, settings.sc_max_buffered) {
                 // A refused packet is a lost one — the reader waits on strict sequence — so the session is over; keeping it alive would park its reader on a sequence that can never arrive.
+                eprintln!("echo-trace: post-pushrefused {sid} seq={seq_num} len={plen}");
                 end_session_handle(sid, &SessionHandle::of(&session));
                 emit_500(&mut write);
                 return Served::Closed;
+            }
+            if seq_num <= 1 {
+                eprintln!("echo-trace: post-ok {sid} seq={seq_num} len={plen}");
             }
             plain_ok(&mut write, settings, &padded);
             if resumable
@@ -3705,6 +3729,7 @@ pub(crate) fn accept_core<
             Served::Closed
         }
         (None, Some(_)) => {
+            eprintln!("echo-trace: seq-nosid method={method}");
             emit_405(&mut write);
             Served::Closed
         }
