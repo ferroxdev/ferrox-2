@@ -768,11 +768,11 @@ impl Resolver {
     where
         F: FnOnce() -> Option<(Vec<IpAddr>, u32)>,
     {
+        if !crate::proxy::is_public_hostname(name) {
+            return found;
+        }
         match found {
-            Some((ips, ttl))
-                if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip))
-                    || !crate::proxy::is_public_hostname(name) =>
-            {
+            Some((ips, ttl)) if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) => {
                 Some((ips, ttl))
             }
             other => match candidate() {
@@ -4657,5 +4657,33 @@ mod math_order9_globals_first_cost {
         let ips = sample();
         assert_eq!(Resolver::globals_first(ips.clone()), old_globals_first(ips));
         assert_eq!(globals_new_probe(32), globals_old_probe(32));
+    }
+}
+
+#[cfg(test)]
+mod a_literal_name_never_asks_the_bootstrap_set {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_literal_name_never_asks_the_bootstrap_set() {
+        let asked = Cell::new(false);
+        let found = Resolver::prefer_bootstrap("192.0.2.9", None, || {
+            asked.set(true);
+            Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
+        });
+        assert!(!asked.get(), "a literal must not enter the bootstrap set");
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn a_public_name_with_no_answer_still_asks_the_bootstrap_set() {
+        let asked = Cell::new(false);
+        let found = Resolver::prefer_bootstrap("antpeak.com", None, || {
+            asked.set(true);
+            Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
+        });
+        assert!(asked.get(), "a public name still asks the bootstrap set");
+        assert!(found.is_some());
     }
 }
