@@ -214,7 +214,7 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
             let window_end = (written + MAX_LINE).min(batch.len());
             let mut seg_end = window_end;
             if seg_end < batch.len()
-                && let Some(pos) = batch.as_bytes()[written..seg_end]
+                && let Some(pos) = batch[written..seg_end]
                     .iter()
                     .rposition(|byte| *byte == b'\n')
             {

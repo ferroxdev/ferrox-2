@@ -7064,7 +7064,7 @@ mod tests {
         let relay = std::net::UdpSocket::bind("127.0.0.1:0").expect("relay");
         let relay_address = relay.local_addr().expect("relay address");
         let thread_relay = relay.try_clone().expect("clone");
-        std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None));
+        std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None, None));
         std::thread::sleep(Duration::from_secs(1));
         let app = std::net::UdpSocket::bind("127.0.0.1:0").expect("app");
         app.set_read_timeout(Some(Duration::from_secs(20)))
@@ -7097,7 +7097,7 @@ mod tests {
         let relay = std::net::UdpSocket::bind("127.0.0.1:0").expect("relay");
         let relay_address = relay.local_addr().expect("relay address");
         let thread_relay = relay.try_clone().expect("clone");
-        std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None));
+        std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None, None));
         std::thread::sleep(Duration::from_secs(1));
         let app = std::net::UdpSocket::bind("127.0.0.1:0").expect("app");
         app.set_read_timeout(Some(Duration::from_secs(20)))
