@@ -6135,7 +6135,7 @@ fn domain_entry(bytes: &[u8], wanted: &[&str]) -> Result<Option<DomainEntry>, St
                     reader.skip(wire)?;
                 } else if let Some(attr) = domain_attribute(reader.bytes()?)? {
                     // Retain only attributes the rule names (once each): collecting every attr would let one entry retain unbounded count before the wanted check runs.
-                    if wanted.contains(&attr.as_ref()) && !attrs.iter().any(|have| *have == attr) {
+                    if wanted.contains(&attr.as_ref()) && !attrs.contains(&attr) {
                         attrs.push(attr);
                     }
                 }
