@@ -75,6 +75,58 @@ internal fun forEachBoundedLine(reader: java.io.Reader, onLine: (String) -> Unit
     }
 }
 
+/**
+ * Copy a stream to a unique sibling temp, sync it, optionally mark it executable, then rename it over the target.
+ * Any failure (including an expected-length mismatch) leaves the target byte-identical and removes the temp.
+ */
+internal fun copyAtomically(
+    openSource: () -> java.io.InputStream,
+    target: java.io.File,
+    expectedLength: Long = -1L,
+    executable: Boolean = false,
+): Boolean {
+    val dir = target.parentFile ?: return false
+    val tmp = java.io.File(dir, "${target.name}.tmp-${System.nanoTime()}")
+    try {
+        var copied = 0L
+        openSource().use { input ->
+            tmp.outputStream().use { out ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    copied += read
+                }
+                out.flush()
+                out.fd.sync()
+            }
+        }
+        if (expectedLength >= 0 && copied != expectedLength) {
+            tmp.delete()
+            return false
+        }
+        if (executable) tmp.setExecutable(true, true)
+        if (!tmp.renameTo(target)) {
+            tmp.delete()
+            return false
+        }
+        return true
+    } catch (error: Exception) {
+        bestEffort { tmp.delete() }
+        return false
+    }
+}
+
+/** Close a finished child's pipes and give its reader threads a bounded moment to notice, on every command exit path. */
+internal fun closeAndJoinReaders(process: Process, readers: List<Thread>, timeoutMs: Long) {
+    bestEffort { process.inputStream.close() }
+    bestEffort { process.errorStream.close() }
+    for (reader in readers) {
+        runCatching { reader.join(timeoutMs) }
+    }
+}
+
 class Engine(
     private val context: Context,
     private val store: StoreRepository,
@@ -86,6 +138,13 @@ class Engine(
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val tunnelStartLock = Any()
+
+    // Serializes staged-file publication (geo assets, extracted binary) so concurrent starts/commands cannot interleave copies into one target.
+    private val extractLock = Any()
+
+    // The live process log pump and its gate: cleared in stop() so a wedged grandchild-held pipe cannot log into a successor session.
+    @Volatile private var logPump: Thread? = null
+    @Volatile private var logPumpLive: AtomicBoolean? = null
 
     private var spawnLoaded: Boolean = false
 
@@ -155,6 +214,26 @@ class Engine(
         settings: Settings,
         tun: ParcelFileDescriptor?,
     ): EngineLaunch {
+        // Own the tunnel fd from entry: dup once and fail fast on a closed descriptor, so neither path can alias a reused number if the service closes its end mid-start. The dup closes after the spawn/exec verdict on both paths (the child holds its own copy by then).
+        val tunOwned = try {
+            tunOwned?.dup()
+        } catch (error: Exception) {
+            throw EngineException("tunnel descriptor is closed: ${error.message}")
+        }
+        try {
+            return launchOwned(config, socksPort, metricsPort, settings, tunOwned)
+        } finally {
+            tunOwned?.close()
+        }
+    }
+
+    private fun launchOwned(
+        config: EngineConfig,
+        socksPort: Int,
+        metricsPort: Int,
+        settings: Settings,
+        tunOwned: ParcelFileDescriptor?,
+    ): EngineLaunch {
         val generation = startGeneration.get()
         val configFile = store.writeConfig(
             "ferrox-client-${System.currentTimeMillis()}.json",
@@ -163,9 +242,8 @@ class Engine(
         ensureGeoAssets()
         val stopFile = File(store.stateDir, "engine-${System.nanoTime()}.stop")
         stopFile.delete()
-        var running: Process? = null
         var lastError: Exception? = null
-        val timeoutMs = if (tun != null) 120_000L else 60_000L
+        val timeoutMs = if (tunOwned != null) 120_000L else 60_000L
         if (spawnLoaded) {
             val envPairs = arrayOf(
                 "FERROX_CONF_DIR=${store.configDir.absolutePath}",
@@ -177,17 +255,11 @@ class Engine(
             val binary = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
             val pid = if (binary.isFile) {
                 runCatching {
-                    // Hand the engine a dup of the tunnel fd, never the service's own number: the service may close its ParcelFileDescriptor on another thread while the spawn is in flight, and a bare Int would then alias whatever reuses the freed number (our own pipes included). The dup is ours to close the moment the spawn returns; the child holds its own copy after exec.
-                    val tunDup = tun?.dup()
-                    try {
-                        nativeSpawn(
-                            arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
-                            envPairs,
-                            tunDup?.fd ?: -1,
-                        )
-                    } finally {
-                        tunDup?.close()
-                    }
+                    nativeSpawn(
+                        arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
+                        envPairs,
+                        tunOwned?.fd ?: -1,
+                    )
                 }.getOrElse { error ->
                     onLog("engine spawn failed: ${error.message}")
                     -1
@@ -199,7 +271,7 @@ class Engine(
                 val tunReady = AtomicBoolean(false)
                 val tunFailed = AtomicBoolean(false)
                 startNativeLogPump(tunReady, tunFailed, pid)
-                if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed, generation)) {
+                if (awaitReady(socksPort, null, pid, timeoutMs, tunOwned != null, tunReady, tunFailed, generation)) {
                     val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
                     // Publish before the generation re-check: a stop() landing in between must find this launch (and stop it), and a stop() that already passed sees the generation bump below.
                     current = launch
@@ -231,9 +303,9 @@ class Engine(
                 File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
             builder.environment()["FERROX_STOP_FILE"] = stopFile.absolutePath
             builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
-            if (tun != null) builder.environment()["FERROX_TUN_FD"] = tun.fd.toString()
+            if (tunOwned != null) builder.environment()["FERROX_TUN_FD"] = tunOwned.fd.toString()
             val process = try {
-                startInheritingTunnel(builder, tun)
+                startInheritingTunnel(builder, tunOwned)
             } catch (error: Exception) {
                 onLog("engine launch via $label failed: ${error.message}")
                 if (lastError == null) {
@@ -250,7 +322,7 @@ class Engine(
                     process,
                     processPid(process),
                     timeoutMs,
-                    tun != null,
+                    tunOwned != null,
                     tunReady,
                     tunFailed,
                     generation,
@@ -265,8 +337,8 @@ class Engine(
                     configFile.delete()
                     throw EngineException("engine start was cancelled")
                 }
-                running = process
-                break
+                onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
+                return launch
             }
             onLog("engine via $label did not become ready on 127.0.0.1:$socksPort")
             if (lastError == null) {
@@ -276,19 +348,14 @@ class Engine(
             }
             stopProcess(process, stopFile)
         }
-        val started = running
-        if (started == null) {
-            configFile.delete()
-            stopFile.delete()
-            throw EngineException(lastError?.message ?: "cannot start ferrox-app")
-        }
-        val launch = EngineLaunch(started, processPid(started), socksPort, configFile, stopFile, metricsPort)
-        onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
-        return launch
+        configFile.delete()
+        stopFile.delete()
+        throw EngineException(lastError?.message ?: "cannot start ferrox-app")
     }
 
     fun stop() {
         startGeneration.incrementAndGet()
+        logPumpLive?.set(false)
         val launch = current ?: return
         current = null
         val process = launch.process
@@ -300,18 +367,19 @@ class Engine(
             launch.stopFile.delete()
         }
         launch.configFile.delete()
+        logPump?.let { pump -> runCatching { pump.join(1_000) } }
+        logPump = null
+        logPumpLive = null
     }
 
     private fun ensureGeoAssets() {
         val dir = File(store.stateDir, "assets").apply { mkdirs() }
         for (name in listOf("geosite.dat", "geoip.dat")) {
-            val target = File(dir, name)
-            if (target.isFile && target.length() > 0) continue
-            bestEffort {
-                context.assets.open("geo/$name").use { input ->
-                    target.outputStream().use { out -> input.copyTo(out) }
-                }
+            // Stage atomically every launch: a torn in-place copy from a killed first run must never satisfy a length-only validity check forever.
+            val ok = synchronized(extractLock) {
+                copyAtomically({ context.assets.open("geo/$name") }, File(dir, name))
             }
+            if (!ok) onLog("engine: could not stage geo asset $name")
         }
     }
 
@@ -501,18 +569,25 @@ class Engine(
             val err = Thread { stderr.set(readCappedText(process.errorStream)) }
             out.isDaemon = true
             err.isDaemon = true
-            out.start()
-            err.start()
+            try {
+                out.start()
+                err.start()
+            } catch (error: Exception) {
+                process.destroyForcibly()
+                throw EngineException("engine command reader failed to start: ${error.message}")
+            }
             val finished = try {
                 process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             } catch (error: InterruptedException) {
-                // An interrupted command must not leak the child: destroy it, restore the interrupt, and fail.
+                // An interrupted command must not leak the child or its readers: destroy it, close the pipes, give readers a bounded moment, restore the interrupt, and fail.
                 process.destroyForcibly()
+                closeAndJoinReaders(process, listOf(out, err), 1_000L)
                 Thread.currentThread().interrupt()
                 throw EngineException("engine command interrupted")
             }
             if (!finished) {
                 process.destroyForcibly()
+                closeAndJoinReaders(process, listOf(out, err), 1_000L)
                 throw EngineException("ferrox-app did not answer within ${timeoutMs / 1000} s")
             }
             out.join(1_000)
@@ -520,6 +595,7 @@ class Engine(
             if (out.isAlive || err.isAlive) {
                 // A grandchild still holding a pipe keeps the reader (and its capped text) incomplete: truncated output is a failure, not a result.
                 process.destroyForcibly()
+                closeAndJoinReaders(process, listOf(out, err), 1_000L)
                 throw EngineException("engine command output incomplete")
             }
             if (process.exitValue() != 0) {
@@ -574,19 +650,29 @@ class Engine(
     }
 
     private fun startLogPump(process: Process, ready: AtomicBoolean, failed: AtomicBoolean) {
+        val live = AtomicBoolean(true)
+        logPumpLive = live
         val thread = Thread {
-            bestEffort {
+            runCatching {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
-                        onLog(line)
+                        if (live.get()) onLog(line)
                     }
                 }
+            }.onFailure {
+                // A dead pump must fail the start fast instead of silently riding out the ready timeout (mirrors the native pump).
+                failed.set(true)
             }
         }
         thread.name = "ferrox-engine-log"
         thread.isDaemon = true
-        thread.start()
+        logPump = thread
+        val started = runCatching { thread.start() }
+        if (started.isFailure) {
+            failed.set(true)
+            bestEffort { process.destroyForcibly() }
+        }
     }
 
     private fun awaitReady(
@@ -655,15 +741,22 @@ class Engine(
                 launches += "bundled via linker64" to listOf(linker.absolutePath, native.absolutePath)
             }
             val target = File(context.filesDir, "engine/ferrox-app")
-            val stale = !target.isFile ||
+            val stale = !target.isFile || !target.canExecute() ||
                 target.length() != native.length() ||
                 target.lastModified() < native.lastModified()
+            var extractedOk = !stale
             if (stale) {
                 target.parentFile?.mkdirs()
-                bestEffort { native.copyTo(target, overwrite = true) }
-                bestEffort { target.setExecutable(true, true) }
+                extractedOk = synchronized(extractLock) {
+                    copyAtomically(
+                        { native.inputStream() },
+                        target,
+                        native.length(),
+                        executable = true,
+                    )
+                }
             }
-            if (target.isFile && target.canExecute()) {
+            if (extractedOk && target.isFile && target.canExecute()) {
                 launches += "extracted copy" to listOf(target.absolutePath)
             }
         }
