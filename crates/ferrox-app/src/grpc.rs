@@ -433,7 +433,24 @@ impl<R: Read> GrpcReader<R> {
 
     fn settings(&self, flags: u8, body: &[u8]) -> bool {
         if flags & F_ACK != 0 {
-            return true;
+            return body.is_empty();
+        }
+        if body.len() % 6 != 0 {
+            return false;
+        }
+        // Validate every entry before mutating any state: an out-of-range INITIAL_WINDOW_SIZE or MAX_FRAME_SIZE is a connection error, and partial application would drift the stored window negative on the next delta.
+        let mut at = 0;
+        while at + 6 <= body.len() {
+            let id = u16::from_be_bytes([body[at], body[at + 1]]);
+            let value =
+                u32::from_be_bytes([body[at + 2], body[at + 3], body[at + 4], body[at + 5]]);
+            if id == S_WINDOW && u64::from(value) > WINDOW_MAX {
+                return false;
+            }
+            if id == S_MAX_FRAME && !(16_384..=(1 << 24) - 1).contains(&value) {
+                return false;
+            }
+            at += 6;
         }
         let mut at = 0;
         let _gate = self
@@ -496,7 +513,7 @@ impl<R: Read> GrpcReader<R> {
 
     fn ping(&self, flags: u8, body: &[u8]) -> bool {
         if body.len() != 8 {
-            return true;
+            return false;
         }
         if flags & F_ACK == 0 {
             self.emit(T_PING, F_ACK, 0, body)
@@ -582,6 +599,9 @@ impl<R: Read> GrpcReader<R> {
     }
 
     fn serve_headers(&mut self, id: u32, flags: u8, gate: &Gate) -> Option<()> {
+        if id == 0 {
+            return None;
+        }
         if self.answered {
             if id != self.stream {
                 return self.refuse(id).then_some(());
@@ -1040,22 +1060,32 @@ impl<R: Read> GrpcReader<R> {
                 Some(())
             }
             T_SETTINGS => {
-                if id == 0 && !self.settings(flags, &frame) {
-                    None
-                } else {
+                if id == 0 && self.settings(flags, &frame) {
                     Some(())
+                } else {
+                    None
                 }
             }
             T_PING => {
-                if id == 0 && !self.ping(flags, &frame) {
-                    None
-                } else {
+                if id == 0 && self.ping(flags, &frame) {
                     Some(())
+                } else {
+                    None
                 }
             }
             T_WINDOW => {
-                self.window(id, frame.get(..4).unwrap_or(&[]));
-                Some(())
+                if self.window(id, &frame) {
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            T_GOAWAY => {
+                if id == 0 {
+                    Some(())
+                } else {
+                    None
+                }
             }
             // A GOAWAY still carries this stream's body; END_STREAM ends it.
             _ => Some(()),
@@ -1110,13 +1140,13 @@ impl<R: Read> GrpcReader<R> {
         Some(())
     }
 
-    fn window(&self, id: u32, body: &[u8]) {
+    fn window(&self, id: u32, body: &[u8]) -> bool {
         if body.len() != 4 {
-            return;
+            return false;
         }
         let inc = u64::from(u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7FFF_FFFF);
         if inc == 0 {
-            return;
+            return false;
         }
         let mut send = self
             .shared
@@ -1131,9 +1161,10 @@ impl<R: Read> GrpcReader<R> {
                 .saturating_add(i64::try_from(inc).unwrap_or(i64::MAX))
                 .min(i64::try_from(WINDOW_MAX).unwrap_or(i64::MAX));
         } else {
-            return;
+            return true;
         }
         self.shared.wake.notify_all();
+        true
     }
 }
 
@@ -1141,6 +1172,8 @@ impl<R: Read> GrpcReader<R> {
     /// Settles on the payload in hand, on the end, or on the lane's timeout: the range the caller may
     /// take from the message buffer, so a window hands it on where it lies instead of staging it.
     fn ready(&mut self) -> std::io::Result<Option<(usize, usize)>> {
+        // Consecutive pumps that produce no payload (control-frame floods) must not pin this read: yield after a burst, like the post-END pump cap.
+        let mut unproductive = 0usize;
         loop {
             if self.msg_at < self.pay_end {
                 return Ok(Some((self.msg_at, self.pay_end)));
@@ -1159,6 +1192,21 @@ impl<R: Read> GrpcReader<R> {
             if self.pump()?.is_none() {
                 self.eof = true;
                 return self.end();
+            }
+            if self.msg_at < self.pay_end {
+                unproductive = 0;
+            } else {
+                unproductive += 1;
+                if unproductive >= POST_END_BURST {
+                    return Err(std::io::Error::new(
+                        if self.poll {
+                            std::io::ErrorKind::WouldBlock
+                        } else {
+                            std::io::ErrorKind::InvalidData
+                        },
+                        "control frame burst without payload",
+                    ));
+                }
             }
         }
     }
@@ -5955,6 +6003,112 @@ mod tests {
         let pumped = reader.shared.pong.load(Ordering::SeqCst);
         assert!(pumped > 0 && pumped < total, "pumped {pumped} of {total}");
         assert!(request_ended(&reader));
+    }
+
+    /// A flood of payload-free control frames before the DATA message must yield the read after a burst instead of pinning it, then resume and deliver.
+    #[test]
+    fn a_control_frame_burst_before_data_yields_then_resumes() {
+        let mut wire = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        for seq in 1..=64u64 {
+            wire.extend_from_slice(&frame(T_PING, F_ACK, 0, &seq.to_be_bytes()));
+        }
+        wire.extend_from_slice(&frame(T_DATA, 0, 1, &message(b"ping")));
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        reader.poll = true;
+        let mut got = [0u8; 8];
+        let error = reader.read(&mut got).expect_err("the burst must yield");
+        assert!(crate::proxy::is_timeout(&error), "{error:?}");
+        let pumped = reader.shared.pong.load(Ordering::SeqCst);
+        assert!(
+            pumped > 0 && pumped < 64,
+            "pumped {pumped} of 64 pings before yielding"
+        );
+        assert_eq!(reader.read(&mut got).expect("resumes"), 4);
+        assert_eq!(&got[..4], b"ping");
+    }
+
+    /// Malformed connection frames (bad lengths, zero window increment, wrong-stream control frames) end the read instead of being ACKed or ignored into a following valid message.
+    #[test]
+    fn malformed_connection_frames_end_the_read() {
+        let head = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        let data = frame(T_DATA, 0, 1, &message(b"ping"));
+        for malformed in [
+            frame(T_SETTINGS, 0, 0, &[0, 0, 0, 1, 255]),
+            frame(T_SETTINGS, F_ACK, 0, &[0u8; 6]),
+            frame(T_PING, 0, 0, &[0u8; 7]),
+            frame(T_PING, 0, 1, &[0u8; 8]),
+            frame(T_WINDOW, 0, 1, &[0u8; 5]),
+            frame(T_WINDOW, 0, 1, &[0u8; 4]),
+            frame(T_GOAWAY, 0, 1, &[0u8; 8]),
+        ] {
+            let mut wire = head.clone();
+            wire.extend_from_slice(&malformed);
+            wire.extend_from_slice(&data);
+            let (mut reader, writer) = connect_split(
+                std::io::Cursor::new(wire),
+                Sink::default(),
+                "127.0.0.1",
+                "/x",
+            )
+            .expect("dials");
+            drop(writer);
+            let mut got = [0u8; 8];
+            let outcome = reader.read(&mut got);
+            assert!(
+                outcome.is_err() || outcome.expect("read") == 0,
+                "malformed frame must end the read, got payload instead: {outcome:?}"
+            );
+        }
+    }
+
+    /// An out-of-range INITIAL_WINDOW_SIZE is a connection error applied atomically: nothing is stored, so later deltas cannot drift the send window negative.
+    #[test]
+    fn an_out_of_range_initial_window_setting_is_rejected_atomically() {
+        let mut wire = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        let mut entry = vec![0u8, 4];
+        entry.extend_from_slice(&u32::MAX.to_be_bytes());
+        wire.extend_from_slice(&frame(T_SETTINGS, 0, 0, &entry));
+        wire.extend_from_slice(&frame(T_DATA, 0, 1, &message(b"ping")));
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        let mut got = [0u8; 8];
+        assert!(
+            reader.read(&mut got).is_err(),
+            "the invalid window setting ends the read"
+        );
+        assert_eq!(
+            reader.shared.send.lock().expect("send").stream,
+            65_535,
+            "no partial application drifted the stream window"
+        );
     }
 
     /// `END_STREAM` is only a normal request end once the body it closed has been handed out: a

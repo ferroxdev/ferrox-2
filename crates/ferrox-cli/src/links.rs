@@ -119,6 +119,18 @@ fn split(link: &str) -> Result<Share, String> {
     } else {
         (userinfo.to_owned(), host)
     };
+    if host.is_empty() && !legacy {
+        return Err("a share link needs a host; nothing was started.".to_owned());
+    }
+    if matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "vless" | "trojan" | "tuic" | "anytls" | "shadowtls" | "naive"
+    ) && userinfo.is_empty()
+    {
+        return Err(
+            "a share link needs credentials for this scheme; nothing was started.".to_owned(),
+        );
+    }
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -158,6 +170,10 @@ fn userinfo(share: &Share) -> (&str, Option<&str>) {
 }
 
 pub fn outbound(link: &str) -> Result<Value, String> {
+    // Bound the untrusted input before any parsing allocates proportionally to it (the GUI parser caps at 8 KiB/line; CLI argv has no such bound in code).
+    if link.len() > 64 * 1024 {
+        return Err("a share link above 64 KiB is refused; nothing was started.".to_owned());
+    }
     let link = link.trim();
     let scheme = link
         .split_once("://")
@@ -269,7 +285,7 @@ fn stream_from_share(share: &Share) -> Value {
         "ws" | "websocket" => {
             let mut path = get(share, "path").unwrap_or("/").to_owned();
             let mut ws = json!({"path": path.clone()});
-            if let Some(ed) = get(share, "ed").and_then(|ed| ed.parse::<u64>().ok()) {
+            if let Some(ed) = get(share, "ed").and_then(|ed| ed.parse::<u32>().ok()) {
                 let separator = if path.contains('?') { '&' } else { '?' };
                 path.push(separator);
                 path.push_str("ed=");
@@ -418,12 +434,13 @@ fn vmess(link: &str) -> Result<Value, String> {
         .and_then(|n| u16::try_from(n).ok())
         .filter(|port| *port != 0)
         .ok_or_else(|| "a vmess link port is not a port; nothing was started.".to_owned())?;
-    let net = text("net");
+    let net = text("net").to_ascii_lowercase();
+    let tls_on = text("tls").eq_ignore_ascii_case("tls");
     let mut stream = json!({
-        "network": if net.is_empty() { "tcp" } else { net },
-        "security": if text("tls") == "tls" { "tls" } else { "none" }
+        "network": if net.is_empty() { "tcp" } else { net.as_str() },
+        "security": if tls_on { "tls" } else { "none" }
     });
-    if text("tls") == "tls" {
+    if tls_on {
         let mut tls =
             json!({"serverName": if text("sni").is_empty() { text("host") } else { text("sni") }});
         if !text("alpn").is_empty() {
@@ -434,7 +451,7 @@ fn vmess(link: &str) -> Result<Value, String> {
         }
         stream["tlsSettings"] = tls;
     }
-    match net {
+    match net.as_str() {
         "ws" => {
             stream["wsSettings"] = json!({
                 "path": if text("path").is_empty() { "/" } else { text("path") },
@@ -549,7 +566,8 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
     if !user.is_empty() {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
-    json!({"protocol": protocol, "settings": {"servers": [server]}})
+    // Carry the link's TLS/carrier settings: downstream supports TLS on both lanes, and dropping them here would dial plaintext under a link that asked for TLS.
+    json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)})
 }
 
 fn hysteria_outbound(share: &Share, version: u8) -> Value {
@@ -580,6 +598,9 @@ fn hysteria_outbound(share: &Share, version: u8) -> Value {
     }
     if let Some(obfs_password) = get(share, "obfs-password") {
         tls["obfs-password"] = Value::String(obfs_password.to_owned());
+    }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
     json!({
         "protocol": "hysteria",
@@ -619,6 +640,9 @@ fn tuic_outbound(share: &Share) -> Value {
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
     }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
     json!({
         "protocol": "tuic",
         "settings": settings,
@@ -636,6 +660,9 @@ fn anytls_outbound(share: &Share) -> Value {
     }
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
     let mut settings = json!({
         "servers": [{
@@ -666,12 +693,15 @@ fn shadowtls_outbound(share: &Share) -> Value {
         "server_port": share.port,
         "password": password,
     });
-    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u64>().ok()) {
         server["version"] = Value::from(version);
     }
     let mut tls = json!({"serverName": sni});
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
     json!({
         "protocol": "shadowtls",
@@ -687,7 +717,7 @@ fn snell_outbound(share: &Share) -> Value {
         share.userinfo.clone()
     };
     let version = get(share, "version")
-        .and_then(|value| value.parse::<u32>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4);
     let mut settings = json!({
         "version": version,
@@ -777,6 +807,9 @@ fn naive_outbound(share: &Share) -> Value {
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
     }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
     json!({
         "protocol": "naive",
         "settings": {
@@ -854,7 +887,7 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
     }
     if let Some(keepalive) = get(share, "persistentkeepalive")
         .or_else(|| get(share, "keepalive"))
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
     {
         settings["peers"][0]["keepAlive"] = json!(keepalive);
     }
@@ -979,6 +1012,65 @@ mod tests {
             value["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
             "AB12CD"
         );
+    }
+
+    /// The bespoke TLS builders (hysteria, tuic, anytls, shadowtls, naive) carry the pin too: dropping it would silently widen trust to any CA-valid certificate for that host.
+    #[test]
+    fn a_tls_pin_survives_the_bespoke_builders() {
+        for link in [
+            "hysteria2://pw@example.com:443?pinnedPeerCertSha256=AB12",
+            "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12",
+            "anytls://pw@example.com:443?pinnedPeerCertSha256=AB12",
+            "shadowtls://pw@example.com:443?pinnedPeerCertSha256=AB12",
+            "naive+https://user:pass@example.com:443?pinnedPeerCertSha256=AB12",
+        ] {
+            let value = outbound(link).expect("parses");
+            assert_eq!(
+                value["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"], "AB12",
+                "{link}"
+            );
+        }
+    }
+
+    /// A socks/http link's TLS request reaches the outbound: dialing plaintext under a link that asked for TLS exposes credentials the link meant to protect.
+    #[test]
+    fn a_socks_link_keeps_its_tls_settings() {
+        let value =
+            outbound("socks://u:p@example.com:1080?security=tls&sni=edge.example").expect("parses");
+        assert_eq!(value["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["serverName"],
+            "edge.example"
+        );
+    }
+
+    /// The base64 VMess spellings are case-insensitive like the standard URI path: `TLS`/`WS` must not downgrade to plaintext TCP.
+    #[test]
+    fn a_vmess_base64_link_honors_uppercase_net_and_tls() {
+        let json = r#"{"v":"2","add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"WS","path":"/ws","host":"cdn.example","tls":"TLS"}"#;
+        let link = format!("vmess://{}", encode_base64(json.as_bytes()));
+        let value = outbound(&link).expect("parses");
+        assert_eq!(value["streamSettings"]["network"], "ws");
+        assert_eq!(value["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "cdn.example"
+        );
+    }
+
+    /// An empty host or empty credentials is a malformed link, not a dialable outbound to a null address.
+    #[test]
+    fn a_link_needs_a_host_and_credentials() {
+        assert!(outbound("vless://11111111-1111-1111-1111-111111111111@:443").is_err());
+        assert!(outbound("trojan://@example.com:443").is_err());
+        assert!(outbound("vless://@example.com:443").is_err());
+    }
+
+    /// An oversized link refuses before parsing allocates proportionally to it.
+    #[test]
+    fn an_oversized_link_is_refused() {
+        let link = format!("vless://{}@example.com:443", "u".repeat(70_000));
+        assert!(outbound(&link).is_err());
     }
 
     /// Canonical camelCase share parameters (serviceName, allowInsecure) and uppercase values convert the same as their lowercase spellings.

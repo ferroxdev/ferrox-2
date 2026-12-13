@@ -175,6 +175,10 @@ fn inbound_ports(field: &Json) -> Vec<u16> {
             eprintln!("port range `{piece}` descends, piece skipped");
             continue;
         }
+        if ports.len() as u64 + u64::from(to) - u64::from(from) + 1 > 65_536 {
+            eprintln!("port range `{piece}` exceeds the port ceiling, piece skipped");
+            continue;
+        }
         ports.extend(from..=to);
     }
     ports
