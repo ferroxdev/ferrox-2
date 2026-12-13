@@ -68,6 +68,7 @@ enum Transport {
     Tls,
     Doh { cleartext: bool },
     Doq,
+    Auto,
     Local,
     Fake,
 }
@@ -108,6 +109,7 @@ struct Server {
     v4: bool,
     v6: bool,
     req_id: AtomicU16,
+    auto_tcp: AtomicBool,
 }
 
 impl Server {
@@ -372,7 +374,7 @@ impl Pool {
                 job.force_local || server.local_dial || server.transport == Transport::Local;
             // Resolve a routed UDP hostname before the asset read guard, so a slow resolver cannot hold a refresh out. Through the installed resolver (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a routed server's name must not leak to the LAN stub resolver or be redirected by its answer before the tunnel exists.
             let target: Result<Option<SocketAddr>, ()> = if !direct
-                && server.transport == Transport::Udp
+                && matches!(server.transport, Transport::Udp | Transport::Auto)
                 && !resolver.cached(job.index, &job.name, job.v4, job.v6)
             {
                 match server.endpoint.as_ref() {
@@ -594,6 +596,7 @@ impl Resolver {
                 v4: true,
                 v6: true,
                 req_id: AtomicU16::new(0),
+                auto_tcp: AtomicBool::new(false),
             });
         }
         let mut hosts = parse_hosts(dns.get("hosts"))?;
@@ -694,6 +697,7 @@ impl Resolver {
                     v4: true,
                     v6: true,
                     req_id: AtomicU16::new(0),
+                    auto_tcp: AtomicBool::new(false),
                 }],
                 hosts: Vec::new(),
                 needs_lower: false,
@@ -1634,49 +1638,51 @@ impl Resolver {
         let Some(query) = build_query(id, name.as_bytes(), qtype, Some(edns)) else {
             return Lookup::Failed;
         };
+        let datagram = |target: Result<Option<SocketAddr>, ()>, timeout: Duration| match target {
+            Ok(Some(target)) => {
+                match crate::proxy::dns_udp_target(target, server.tag.as_deref(), &query, timeout) {
+                    Ok(Some(answer)) => Ok(answer),
+                    Ok(None) => crate::dnsnet::udp_target(target, &query, timeout),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(None) => crate::dnsnet::udp(
+                &endpoint.host,
+                endpoint.port,
+                &query,
+                server.tag.as_deref(),
+                None,
+                timeout,
+                server.local_dial || force_local,
+            ),
+            Err(()) => Err("dns endpoint lookup failed".to_owned()),
+        };
+        let stream = |timeout: Duration| {
+            crate::dnsnet::tcp(
+                &endpoint.host,
+                endpoint.port,
+                &query,
+                server.tag.as_deref(),
+                None,
+                timeout,
+                server.local_dial || force_local,
+            )
+        };
+        let is_truncated = |answer: &[u8]| {
+            parse_answer(answer).is_some_and(|answer| answer.truncated)
+                || truncated_reply(&query, answer)
+        };
         let response = match &server.transport {
             Transport::Udp => {
-                let routed = match target {
-                    Ok(Some(target)) => match crate::proxy::dns_udp_target(
-                        target,
-                        server.tag.as_deref(),
-                        &query,
-                        timeout,
-                    ) {
-                        Ok(Some(answer)) => Ok(answer),
-                        Ok(None) => crate::dnsnet::udp_target(target, &query, timeout),
-                        Err(error) => Err(error),
-                    },
-                    Ok(None) => crate::dnsnet::udp(
-                        &endpoint.host,
-                        endpoint.port,
-                        &query,
-                        server.tag.as_deref(),
-                        None,
-                        timeout,
-                        server.local_dial || force_local,
-                    ),
-                    Err(()) => Err("dns endpoint lookup failed".to_owned()),
-                };
-                let Ok(answer) = routed else {
+                let Ok(answer) = datagram(target, timeout) else {
                     return Lookup::Failed;
                 };
-                if parse_answer(&answer).is_some_and(|answer| answer.truncated)
-                    || truncated_reply(&query, &answer)
-                {
+                if is_truncated(&answer) {
                     let timeout = system_budget(server.timeout);
                     if timeout.is_zero() {
                         return Lookup::Failed;
                     }
-                    let Ok(answer) = crate::dnsnet::tcp(
-                        &endpoint.host,
-                        endpoint.port,
-                        &query,
-                        server.tag.as_deref(),
-                        None,
-                        timeout,
-                        server.local_dial || force_local,
-                    ) else {
+                    let Ok(answer) = stream(timeout) else {
                         return Lookup::Failed;
                     };
                     answer
@@ -1685,18 +1691,40 @@ impl Resolver {
                 }
             }
             Transport::Tcp => {
-                match crate::dnsnet::tcp(
-                    &endpoint.host,
-                    endpoint.port,
-                    &query,
-                    server.tag.as_deref(),
-                    None,
-                    timeout,
-                    server.local_dial || force_local,
-                ) {
-                    Ok(answer) => answer,
-                    Err(_) => return Lookup::Failed,
+                let Ok(answer) = stream(timeout) else {
+                    return Lookup::Failed;
+                };
+                answer
+            }
+            Transport::Auto => {
+                let prefer_tcp = server.auto_tcp.load(Ordering::Relaxed);
+                let mut chosen = None;
+                let mut tcp_tried = false;
+                if prefer_tcp {
+                    if let Ok(answer) = stream(timeout) {
+                        chosen = Some((answer, true));
+                    }
+                    tcp_tried = true;
                 }
+                if chosen.is_none()
+                    && let Ok(answer) = datagram(target, timeout)
+                    && !is_truncated(&answer)
+                {
+                    chosen = Some((answer, false));
+                }
+                if chosen.is_none()
+                    && !tcp_tried
+                    && let timeout = system_budget(server.timeout)
+                    && !timeout.is_zero()
+                    && let Ok(answer) = stream(timeout)
+                {
+                    chosen = Some((answer, true));
+                }
+                let Some((answer, tcp)) = chosen else {
+                    return Lookup::Failed;
+                };
+                server.auto_tcp.store(tcp, Ordering::Relaxed);
+                answer
             }
             Transport::Tls => {
                 match crate::dnsnet::tls(
@@ -1890,35 +1918,43 @@ impl Resolver {
             let Some(query) = build_query(id, name.as_bytes(), qtype, Some(edns)) else {
                 continue;
             };
+            let datagram = |timeout: Duration| {
+                crate::dnsnet::udp(
+                    &endpoint.host,
+                    endpoint.port,
+                    &query,
+                    server.tag.as_deref(),
+                    None,
+                    timeout,
+                    server.local_dial,
+                )
+            };
+            let stream = |timeout: Duration| {
+                crate::dnsnet::tcp(
+                    &endpoint.host,
+                    endpoint.port,
+                    &query,
+                    server.tag.as_deref(),
+                    None,
+                    timeout,
+                    server.local_dial,
+                )
+            };
+            let is_truncated = |answer: &[u8]| {
+                parse_answer(answer).is_some_and(|answer| answer.truncated)
+                    || truncated_reply(&query, answer)
+            };
             let answer_packet = match &server.transport {
                 Transport::Udp => {
-                    let Ok(answer) = crate::dnsnet::udp(
-                        &endpoint.host,
-                        endpoint.port,
-                        &query,
-                        server.tag.as_deref(),
-                        None,
-                        timeout,
-                        server.local_dial,
-                    ) else {
+                    let Ok(answer) = datagram(timeout) else {
                         continue;
                     };
-                    if parse_answer(&answer).is_some_and(|answer| answer.truncated)
-                        || truncated_reply(&query, &answer)
-                    {
+                    if is_truncated(&answer) {
                         let retry_timeout = system_budget(server.timeout);
                         if retry_timeout.is_zero() {
                             continue;
                         }
-                        match crate::dnsnet::tcp(
-                            &endpoint.host,
-                            endpoint.port,
-                            &query,
-                            server.tag.as_deref(),
-                            None,
-                            retry_timeout,
-                            server.local_dial,
-                        ) {
+                        match stream(retry_timeout) {
                             Ok(answer) => answer,
                             Err(_) => continue,
                         }
@@ -1926,19 +1962,39 @@ impl Resolver {
                         answer
                     }
                 }
-                Transport::Tcp => {
-                    match crate::dnsnet::tcp(
-                        &endpoint.host,
-                        endpoint.port,
-                        &query,
-                        server.tag.as_deref(),
-                        None,
-                        timeout,
-                        server.local_dial,
-                    ) {
-                        Ok(answer) => answer,
-                        Err(_) => continue,
+                Transport::Tcp => match stream(timeout) {
+                    Ok(answer) => answer,
+                    Err(_) => continue,
+                },
+                Transport::Auto => {
+                    let prefer_tcp = server.auto_tcp.load(Ordering::Relaxed);
+                    let mut chosen = None;
+                    let mut tcp_tried = false;
+                    if prefer_tcp {
+                        if let Ok(answer) = stream(timeout) {
+                            chosen = Some((answer, true));
+                        }
+                        tcp_tried = true;
                     }
+                    if chosen.is_none()
+                        && let Ok(answer) = datagram(timeout)
+                        && !is_truncated(&answer)
+                    {
+                        chosen = Some((answer, false));
+                    }
+                    if chosen.is_none()
+                        && !tcp_tried
+                        && let retry_timeout = system_budget(server.timeout)
+                        && !retry_timeout.is_zero()
+                        && let Ok(answer) = stream(retry_timeout)
+                    {
+                        chosen = Some((answer, true));
+                    }
+                    let Some((answer, tcp)) = chosen else {
+                        continue;
+                    };
+                    server.auto_tcp.store(tcp, Ordering::Relaxed);
+                    answer
                 }
                 Transport::Tls => {
                     match crate::dnsnet::tls(
@@ -2417,6 +2473,7 @@ fn parse_server(
         v4: own_v4 && global_v4,
         v6: own_v6 && global_v6,
         req_id: AtomicU16::new(0),
+        auto_tcp: AtomicBool::new(false),
     })
 }
 
@@ -2575,6 +2632,7 @@ fn parse_address(address: &str, port: Option<u16>) -> Result<AddressParts, Strin
         "tls" | "tls+local" => (authority, 853, Transport::Tls, String::new()),
         "tcp" | "tcp+local" => (authority, 53, Transport::Tcp, String::new()),
         "udp" | "udp+local" => (authority, 53, Transport::Udp, String::new()),
+        "auto" | "auto+local" => (authority, 53, Transport::Auto, String::new()),
         other => {
             return Err(format!(
                 "dns: no available name server could be created from `{other}://{rest}`"
@@ -4535,6 +4593,192 @@ mod resolver_tests {
             let (_, _, _, _, local) = parse_address(address, None).expect("address");
             assert!(local, "{address} is the reference's direct DoQ dial");
         }
+    }
+
+    /// Every carrier a resolver can name, so an `auto` server stays one spelling among the explicit ones rather than a second resolver.
+    #[test]
+    fn auto_and_the_explicit_carriers_parse_per_resolver() {
+        for (address, transport, port) in [
+            ("auto://192.0.2.1", Transport::Auto, 53),
+            ("auto+local://192.0.2.1", Transport::Auto, 53),
+            ("udp://192.0.2.1", Transport::Udp, 53),
+            ("tcp://192.0.2.1", Transport::Tcp, 53),
+            ("tls://192.0.2.1", Transport::Tls, 853),
+            (
+                "https://192.0.2.1/dns-query",
+                Transport::Doh { cleartext: false },
+                443,
+            ),
+            (
+                "h2c://192.0.2.1/dns-query",
+                Transport::Doh { cleartext: true },
+                80,
+            ),
+            ("quic://192.0.2.1", Transport::Doq, 853),
+        ] {
+            let (parsed, endpoint, _, _, local) = parse_address(address, None).expect("address");
+            assert_eq!(parsed, transport, "{address}");
+            assert_eq!(endpoint.expect("endpoint").port, port, "{address}");
+            assert_eq!(
+                local,
+                address.contains("+local") || transport == Transport::Doq,
+                "{address}"
+            );
+        }
+    }
+
+    fn auto_resolver(port: u16, timeout: Option<u32>) -> std::sync::Arc<Resolver> {
+        let extra = timeout.map_or_else(String::new, |ms| format!(r#","timeoutMs":{ms}"#));
+        std::sync::Arc::new(
+            Resolver::from_root(&root(&format!(
+                r#"{{"dns":{{"queryStrategy":"UseIPv4","disableCache":true,"servers":[{{"address":"auto://127.0.0.1:{port}"{extra}}}]}}}}"#
+            )))
+            .expect("config")
+            .expect("resolver"),
+        )
+    }
+
+    fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
+        for _ in 0..16 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+            let port = udp.local_addr().expect("addr").port();
+            if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return (udp, tcp, port);
+            }
+        }
+        panic!("tcp on the same port as udp");
+    }
+
+    fn answer_with(query: &[u8], octets: [u8; 4]) -> Vec<u8> {
+        let question = parse_query(query).expect("question");
+        ip_answer(&question, 0, 60, &[octets.to_vec()]).expect("answer")
+    }
+
+    fn truncated(query: &[u8]) -> Vec<u8> {
+        let end = question_end(query).expect("question end");
+        let mut reply = query[..end].to_vec();
+        reply[2] |= 0x82;
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        reply
+    }
+
+    fn serve_udp<F>(socket: std::net::UdpSocket, hits: std::sync::Arc<AtomicUsize>, answer: F)
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.send_to(&answer(&buf[..len]), peer);
+            }
+        });
+    }
+
+    fn serve_tcp<F>(listener: std::net::TcpListener, hits: std::sync::Arc<AtomicUsize>, answer: F)
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    {
+        use std::io::{Read as _, Write as _};
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut head = [0u8; 2];
+                if stream.read_exact(&mut head).is_err() {
+                    continue;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(head))];
+                if stream.read_exact(&mut query).is_err() {
+                    continue;
+                }
+                let reply = answer(&query);
+                let _ = stream.write_all(&(reply.len() as u16).to_be_bytes());
+                let _ = stream.write_all(&reply);
+            }
+        });
+    }
+
+    #[test]
+    fn auto_dials_udp_first_and_leaves_tcp_alone() {
+        let (udp, tcp, port) = same_port();
+        udp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        serve_udp(udp, std::sync::Arc::clone(&hits), |query| {
+            answer_with(query, [192, 0, 2, 1])
+        });
+        tcp.set_nonblocking(true).expect("nonblocking");
+        let resolver = auto_resolver(port, None);
+        let (ips, _) = resolver.lookup("example.com").expect("udp answers");
+        assert_eq!(ips, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert!(hits.load(Ordering::SeqCst) >= 1, "the first carrier is UDP");
+        assert!(
+            tcp.accept().is_err(),
+            "a whole UDP answer never escalates to TCP"
+        );
+    }
+
+    #[test]
+    fn auto_escalates_a_truncated_udp_answer_to_tcp() {
+        let (udp, tcp, port) = same_port();
+        udp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let datagrams = std::sync::Arc::new(AtomicUsize::new(0));
+        let streams = std::sync::Arc::new(AtomicUsize::new(0));
+        serve_udp(udp, std::sync::Arc::clone(&datagrams), truncated);
+        serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
+            answer_with(query, [192, 0, 2, 9])
+        });
+        let resolver = auto_resolver(port, None);
+        let (ips, _) = resolver.lookup("example.com").expect("tcp answers");
+        assert_eq!(ips, vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(datagrams.load(Ordering::SeqCst), 1);
+        assert_eq!(streams.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_escalates_a_silent_udp_server_to_tcp() {
+        let (udp, tcp, port) = same_port();
+        let streams = std::sync::Arc::new(AtomicUsize::new(0));
+        serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
+            answer_with(query, [192, 0, 2, 7])
+        });
+        let _silent = udp;
+        let resolver = auto_resolver(port, Some(100));
+        let (ips, _) = resolver
+            .lookup("example.com")
+            .expect("tcp answers after the silent UDP");
+        assert_eq!(ips, vec!["192.0.2.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(streams.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_remembers_the_tcp_carrier_after_a_truncated_answer() {
+        let (udp, tcp, port) = same_port();
+        udp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let datagrams = std::sync::Arc::new(AtomicUsize::new(0));
+        let streams = std::sync::Arc::new(AtomicUsize::new(0));
+        serve_udp(udp, std::sync::Arc::clone(&datagrams), truncated);
+        serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
+            answer_with(query, [192, 0, 2, 9])
+        });
+        let resolver = auto_resolver(port, None);
+        assert!(
+            resolver.lookup("one.test").is_some(),
+            "the first lookup falls to TCP"
+        );
+        assert!(
+            resolver.lookup("two.test").is_some(),
+            "the second lookup rides the remembered carrier"
+        );
+        assert_eq!(datagrams.load(Ordering::SeqCst), 1, "UDP was tried once");
+        assert_eq!(
+            streams.load(Ordering::SeqCst),
+            2,
+            "TCP carried both answers"
+        );
     }
 }
 

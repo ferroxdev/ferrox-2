@@ -229,7 +229,7 @@ Rows 1–26 are the proxy-protocol world; rows 27–52 are the xray-core config 
 
 | # | method | state | notes | supported today by |
 | --- | --- | --- | --- | --- |
-| 100 | DNS carriers UDP/TCP/DoT/DoH, per-resolver `auto` | planned | — | CottenDNS |
+| 100 | DNS carriers UDP/TCP/DoT/DoH, per-resolver `auto` | implemented — the carriers are row 126's UDP/TCP/DoT/DoH/DoQ; `auto://` starts on UDP and climbs to TCP on a truncated or silent answer, remembering the carrier per server, and never escalates to DoT/DoH | `auto` is CottenDNS's spelling; DoT/DoH stay explicit schemes | CottenDNS; [engine-dns](docs/function/engine-dns.md) |
 | 101 | Soar DNS tunnel (Lantern) | planned | TCP/53 through recursive resolvers to an authoritative zone; RFC 7766 pipelining, ChaCha20-Poly1305, QUIC-style packet numbers. | `getlantern/soar`, `getlantern/soar-rs`, `SPEC.md`; not pinned. |
 | 102 | DNSCrypt resolver encryption | planned | Resolver-side encrypted DNS with a separate certificate and ephemeral key; not carried by xray-core's `app/dns`. | DNSCrypt v2; resolver implementations. Not pinned. |
 | 103 | Oblivious DNS-over-HTTPS (RFC 9230) | planned | Splits the resolver path into an oblivious proxy and a target resolver, so no single hop sees both client and query. | RFC 9230. Not pinned. |
