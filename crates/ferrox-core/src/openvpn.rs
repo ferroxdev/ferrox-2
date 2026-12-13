@@ -1227,7 +1227,11 @@ pub fn push_reply_options(payload: &str) -> Option<Vec<&str>> {
     if rest.is_empty() {
         return Some(Vec::new());
     }
-    Some(rest.split(',').filter(|option| !option.is_empty()).collect())
+    Some(
+        rest.split(',')
+            .filter(|option| !option.is_empty())
+            .collect(),
+    )
 }
 
 /// The value of one option in a `PUSH_REPLY`, splitting it at the first space.
@@ -1523,10 +1527,10 @@ mod tests {
 
     #[test]
     fn a_push_reply_splits_into_its_options() {
-        let reply = "PUSH_REPLY,route 10.8.0.0 255.255.255.0,topology net30,ping 10,ping-restart 60,ifconfig 10.8.0.6 10.8.0.5,peer-id 0,cipher AES-256-GCM";
+        let reply = "PUSH_REPLY,route 10.8.0.0 10.8.0.255,topology net30,ping 10,ping-restart 60,ifconfig 10.8.0.6 10.8.0.5,peer-id 0,cipher AES-256-GCM";
         let options = push_reply_options(reply).expect("a push reply");
         assert_eq!(options.len(), 7);
-        assert_eq!(options[0], "route 10.8.0.0 255.255.255.0");
+        assert_eq!(options[0], "route 10.8.0.0 10.8.0.255");
         assert_eq!(push_reply_value(reply, "cipher"), Some("AES-256-GCM"));
         assert_eq!(push_reply_value(reply, "peer-id"), Some("0"));
         assert_eq!(push_reply_value(reply, "missing"), None);
