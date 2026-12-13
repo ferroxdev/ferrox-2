@@ -59,6 +59,7 @@ pub fn default_port(protocol: Protocol) -> u16 {
     match protocol {
         Protocol::Shadowsocks | Protocol::Shadowsocks2022 | Protocol::Snell => 8388,
         Protocol::Wireguard => 51_820,
+        Protocol::Ssh => 22,
         Protocol::Socks => 1080,
         Protocol::Http => 8080,
         Protocol::Unknown
@@ -89,6 +90,7 @@ fn scheme(protocol: Protocol) -> Result<&'static str, String> {
         Protocol::Snell => Ok("snell"),
         Protocol::Naive => Ok("naive"),
         Protocol::Wireguard => Ok("wireguard"),
+        Protocol::Ssh => Ok("ssh"),
         Protocol::Socks => Ok("socks"),
         Protocol::Http => Ok("http"),
         Protocol::Unknown => Err("an unknown protocol cannot be built from fields".to_owned()),
@@ -110,6 +112,7 @@ fn protocol_from_scheme(text: &str) -> Option<Protocol> {
         "snell" => Protocol::Snell,
         "naive" | "naive+https" | "naive+http" => Protocol::Naive,
         "wireguard" | "wg" => Protocol::Wireguard,
+        "ssh" => Protocol::Ssh,
         "socks" | "socks5" | "socks5h" => Protocol::Socks,
         "http" | "https" => Protocol::Http,
         _ => return None,
@@ -464,6 +467,36 @@ mod tests {
         fields.host = "edge.example".to_owned();
         fields.port = 8388;
         assert!(compose(&fields).is_err());
+    }
+
+    #[test]
+    fn an_ssh_link_builds_a_password_outbound() {
+        let mut fields = fields(Protocol::Ssh, "bob:secret");
+        fields.host = "edge.example".to_owned();
+        fields.port = 2222;
+        let link = compose(&fields).expect("composes");
+        assert_eq!(link, "ssh://bob:secret@edge.example:2222#manual");
+        let outbound = outbound_from_link(&link, Protocol::Ssh).expect("usable");
+        assert_eq!(outbound["protocol"], "ssh");
+        let server = &outbound["settings"]["servers"][0];
+        assert_eq!(server["address"], "edge.example");
+        assert_eq!(server["port"], 2222);
+        assert_eq!(server["user"], "bob");
+        assert_eq!(server["password"], "secret");
+    }
+
+    #[test]
+    fn an_ssh_link_carries_key_material_and_pins() {
+        let mut fields = fields(Protocol::Ssh, "root");
+        fields.host = "edge.example".to_owned();
+        fields.set_param("private_key", "-----BEGIN OPENSSH PRIVATE KEY-----");
+        fields.set_param("host_key", "ssh-ed25519 AAAA");
+        let link = compose(&fields).expect("composes");
+        let outbound = outbound_from_link(&link, Protocol::Ssh).expect("usable");
+        let server = &outbound["settings"]["servers"][0];
+        assert_eq!(server["private_key"], "-----BEGIN OPENSSH PRIVATE KEY-----");
+        assert_eq!(server["host_key"], "ssh-ed25519 AAAA");
+        assert_eq!(server["user"], "root");
     }
 
     /// A numeric `VMess` alterId survives decompose→compose instead of resetting to 0.

@@ -39,6 +39,7 @@ pub enum Protocol {
     Snell,
     Naive,
     Wireguard,
+    Ssh,
     Socks,
     Http,
     #[default]
@@ -61,6 +62,7 @@ impl Protocol {
             Self::Snell => "Snell",
             Self::Naive => "Naive",
             Self::Wireguard => "WireGuard",
+            Self::Ssh => "SSH",
             Self::Socks => "SOCKS",
             Self::Http => "HTTP",
             Self::Unknown => "Custom",
@@ -85,6 +87,7 @@ impl Protocol {
                 | Self::Snell
                 | Self::Naive
                 | Self::Wireguard
+                | Self::Ssh
                 | Self::Socks
                 | Self::Http
         )

@@ -1575,6 +1575,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Trojan => Ok(trojan_outbound(&share)),
         Protocol::Shadowsocks | Protocol::Shadowsocks2022 => Ok(shadowsocks_outbound(&share)),
         Protocol::Socks => Ok(server_outbound("socks", &share)),
+        Protocol::Ssh => Ok(ssh_outbound(&share)),
         Protocol::Http => Ok(server_outbound("http", &share)),
         Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
         Protocol::Tuic => Ok(tuic_outbound(&share)),
@@ -1917,6 +1918,33 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
     json!({"protocol": protocol, "settings": {"servers": [server]}})
+}
+
+fn ssh_outbound(share: &Share) -> Value {
+    let (user, pass) = userinfo(share);
+    let mut server = json!({
+        "address": &share.host,
+        "port": if share.port == 0 { 22 } else { share.port }
+    });
+    if !user.is_empty() {
+        server["user"] = Value::String(user.to_owned());
+    }
+    if let Some(pass) = pass.filter(|value| !value.is_empty()) {
+        server["password"] = Value::String(pass.to_owned());
+    }
+    for key in [
+        "private_key",
+        "private_key_path",
+        "private_key_passphrase",
+        "host_key",
+        "host_key_algorithms",
+        "client_version",
+    ] {
+        if let Some(value) = get(share, key) {
+            server[key] = Value::String(value.to_owned());
+        }
+    }
+    json!({"protocol": "ssh", "settings": {"servers": [server]}})
 }
 
 fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {

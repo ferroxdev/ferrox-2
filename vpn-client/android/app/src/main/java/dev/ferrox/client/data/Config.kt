@@ -777,6 +777,7 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.TROJAN -> trojanOutbound(share)
     Protocol.SHADOWSOCKS, Protocol.SHADOWSOCKS2022 -> shadowsocksOutbound(share)
     Protocol.SOCKS -> serverOutbound("socks", share)
+    Protocol.SSH -> sshOutbound(share)
     Protocol.HTTP -> serverOutbound("http", share)
     Protocol.HYSTERIA, Protocol.HYSTERIA2 -> hysteriaOutbound(share, protocol)
     Protocol.TUIC -> tuicOutbound(share)
@@ -953,6 +954,32 @@ private fun serverOutbound(protocol: String, share: Share): JsonObject {
     }
     return buildJsonObject {
         put("protocol", protocol)
+        put("settings", buildJsonObject {
+            put("servers", buildJsonArray { add(server) })
+        })
+    }
+}
+
+private fun sshOutbound(share: Share): JsonObject {
+    val (user, pass) = userinfo(share)
+    val server = buildJsonObject {
+        put("address", share.host)
+        put("port", if (share.port == 0) 22 else share.port)
+        if (user.isNotEmpty()) put("user", user)
+        if (!pass.isNullOrEmpty()) put("password", pass)
+        for (key in listOf(
+            "private_key",
+            "private_key_path",
+            "private_key_passphrase",
+            "host_key",
+            "host_key_algorithms",
+            "client_version",
+        )) {
+            get(share, key)?.let { put(key, it) }
+        }
+    }
+    return buildJsonObject {
+        put("protocol", "ssh")
         put("settings", buildJsonObject {
             put("servers", buildJsonArray { add(server) })
         })

@@ -29,6 +29,7 @@ enum class Protocol {
     @SerialName("naive") NAIVE,
     @SerialName("snell") SNELL,
     @SerialName("wireguard") WIREGUARD,
+    @SerialName("ssh") SSH,
     @SerialName("socks") SOCKS,
     @SerialName("http") HTTP,
     @SerialName("unknown") UNKNOWN;
@@ -48,6 +49,7 @@ enum class Protocol {
             NAIVE -> "Naive"
             SNELL -> "Snell"
             WIREGUARD -> "WireGuard"
+            SSH -> "SSH"
             SOCKS -> "SOCKS"
             HTTP -> "HTTP"
             UNKNOWN -> "Custom"

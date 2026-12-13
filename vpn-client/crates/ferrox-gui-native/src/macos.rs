@@ -4531,7 +4531,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 15] = [
+const PROTOCOLS: [Protocol; 16] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -4545,6 +4545,7 @@ const PROTOCOLS: [Protocol; 15] = [
     Protocol::Snell,
     Protocol::Naive,
     Protocol::Wireguard,
+    Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
 ];

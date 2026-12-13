@@ -1691,7 +1691,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 15] = [
+const PROTOCOLS: [Protocol; 16] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -1705,6 +1705,7 @@ const PROTOCOLS: [Protocol; 15] = [
     Protocol::Snell,
     Protocol::Naive,
     Protocol::Wireguard,
+    Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
 ];

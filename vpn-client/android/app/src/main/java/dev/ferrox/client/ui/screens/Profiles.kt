@@ -477,6 +477,7 @@ private fun credentialLabel(protocol: Protocol): String = when (protocol) {
     Protocol.TUIC -> "Credential (uuid:password)"
     Protocol.ANYTLS, Protocol.NAIVE -> "Credential (user:password)"
     Protocol.SOCKS, Protocol.HTTP -> "Credential (user:password, optional)"
+    Protocol.SSH -> "Credential (user:password, optional)"
     Protocol.SNELL -> "Credential (PSK)"
     Protocol.HYSTERIA, Protocol.HYSTERIA2 -> "Credential (auth)"
     else -> "Credential"
@@ -606,34 +607,36 @@ private fun ProfileEditorDialog(
                         visualTransformation = passwordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = sni,
-                        onValueChange = { sni = it },
-                        label = { Text("SNI") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = transport,
-                        onValueChange = { transport = it },
-                        label = { Text("Transport (ws, grpc, h2, kcp, quic)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text("Path") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = security,
-                        onValueChange = { security = it },
-                        label = { Text("Security (tls, reality, none)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (protocol != Protocol.SSH) {
+                        OutlinedTextField(
+                            value = sni,
+                            onValueChange = { sni = it },
+                            label = { Text("SNI") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = transport,
+                            onValueChange = { transport = it },
+                            label = { Text("Transport (ws, grpc, h2, kcp, quic)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = path,
+                            onValueChange = { path = it },
+                            label = { Text("Path") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = security,
+                            onValueChange = { security = it },
+                            label = { Text("Security (tls, reality, none)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = link,
