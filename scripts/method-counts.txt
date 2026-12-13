@@ -1468,7 +1468,7 @@ shadowtls payload-copies-per-record UNBLESSED scripts/count-ops.sh
 shadowtls relay-buffer-allocations-per-pump 0 ferrox-app-shadowtls::math_order11_frame_cost::the_relay_pump_reuses_its_thread_buffer
 shadowtls relay-window-allocations-per-raw-relay 0 ferrox-app-shadowtls::math_order11_frame_cost::the_raw_relay_takes_the_pooled_window
 shadowtls nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
-ssh ops-retired-instructions UNBLESSED scripts/count-ops.sh
+ssh ops-retired-instructions 3802 .github/workflows/ops.yml (method-ops)
 ssh syscalls-per-connect UNBLESSED scripts/count-ops.sh
 ssh payload-copies-per-channel-record 0 ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation
 ssh nanoseconds-per-channel-record UNBLESSED .github/workflows/bench.yml
