@@ -5892,6 +5892,11 @@ impl Read for QuicStream {
     }
 }
 
+pub(crate) static PROBE_UPLOAD_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PROBE_SEND_WAIT_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl Write for QuicStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
@@ -6082,6 +6087,7 @@ impl QuicStream {
 
     /// One send flight without holding the lock across the wait behind it.
     fn send_once(&mut self, buf: &[u8], wait: bool) -> std::io::Result<usize> {
+        let wait_at = Instant::now();
         let mut conn = if wait {
             match self.conn.lock() {
                 Ok(conn) => conn,
@@ -6098,6 +6104,12 @@ impl QuicStream {
                 }
             }
         };
+        if wait {
+            PROBE_SEND_WAIT_NS.fetch_add(
+                wait_at.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         // A closed or draining connection cannot progress: fail the write instead of parking it for SEND_WAIT.
         if conn.is_closed() || conn.is_draining() {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
@@ -6105,6 +6117,7 @@ impl QuicStream {
         match conn.stream_send(self.id, buf, false) {
             Ok(n) => {
                 flush_egress(&mut conn, &self.sock);
+                PROBE_UPLOAD_BYTES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 Ok(n)
             }
             Err(quiche::Error::Done) if conn.is_closed() || conn.is_draining() => {

@@ -1138,6 +1138,10 @@ fn reply_worker(weak: &std::sync::Weak<Lane>) -> SyncSender<Reply> {
 
 #[allow(clippy::too_many_lines)]
 fn drive_client(weak: &std::sync::Weak<Lane>) {
+    static NEXT_LANE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static LANES_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LANES_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MAX_LANES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(lane) = weak.upgrade() else {
         return;
     };
@@ -1147,19 +1151,41 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         return;
     }
     drop(lane);
+    let lane_id = NEXT_LANE_ID.fetch_add(1, Ordering::Relaxed);
+    LANES_STARTED.fetch_add(1, Ordering::Relaxed);
+    MAX_LANES.fetch_max(
+        LANES_LIVE.fetch_add(1, Ordering::Relaxed) + 1,
+        Ordering::Relaxed,
+    );
     let replies = reply_worker(weak);
     let mut buf = vec![0u8; 65535];
     let mut ids = Vec::new();
     let mut uni: HashMap<u64, Vec<u8>> = HashMap::new();
     let mut out: Vec<Reply> = Vec::new();
     let mut batch = quic::Batch::new();
+    let born = Instant::now();
+    let mut last_stats = born;
+    let mut iters: u64 = 0;
+    let mut reads: u64 = 0;
+    let mut got: u64 = 0;
+    let mut read_ns: u64 = 0;
+    let mut empty_ns: u64 = 0;
+    let mut turn_ns: u64 = 0;
+    let mut hold_ns: u64 = 0;
     while let Some(lane) = weak.upgrade() {
         if lane.stop.load(Ordering::Relaxed) {
             break;
         }
-        let alive = match quic::recv_batch(&lane.sock, &mut batch) {
+        iters += 1;
+        let recv_at = Instant::now();
+        let drain = quic::recv_batch(&lane.sock, &mut batch);
+        let recv_dt = recv_at.elapsed();
+        let alive = match drain {
             quic::Drain::Read => {
+                reads += 1;
+                read_ns += recv_dt.as_nanos() as u64;
                 let taken = batch.len();
+                let hold_at = Instant::now();
                 {
                     let Ok(mut conn) = lane.conn.lock() else {
                         break;
@@ -1168,6 +1194,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                         let Some((bytes, from)) = batch.at(at) else {
                             continue;
                         };
+                        got += bytes.len() as u64;
                         let _ = conn.recv(
                             bytes,
                             quiche::RecvInfo {
@@ -1177,18 +1204,22 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                         );
                     }
                 }
+                hold_ns += hold_at.elapsed().as_nanos() as u64;
                 quic::drained_lanes(&lane.sock);
                 lane.finish_handshake() && {
+                    let turn_at = Instant::now();
                     let turned = match lane.conn.lock() {
                         Ok(mut conn) => {
                             client_turn(&mut conn, &lane, &replies, &mut out, &mut uni, &mut ids)
                         }
                         Err(_) => false,
                     };
+                    turn_ns += turn_at.elapsed().as_nanos() as u64;
                     turned && hand_off(&mut out, &replies)
                 }
             }
             quic::Drain::Empty => {
+                empty_ns += recv_dt.as_nanos() as u64;
                 if !lane.finish_handshake() {
                     break;
                 }
@@ -1237,7 +1268,27 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         if !alive {
             break;
         }
+        if recv_at.duration_since(last_stats).as_millis() >= 200 {
+            last_stats = recv_at;
+            eprintln!(
+                "DRIVE_STATS lane={} t_ms={} iters={} reads={} dlmib={:.2} hold_ms={} empty_ms={} turn_ms={} upmib={:.2} sendwait_ms={} live={} maxl={} started={}",
+                lane_id,
+                born.elapsed().as_millis(),
+                iters,
+                reads,
+                got as f64 / 1_048_576.0,
+                hold_ns / 1_000_000,
+                empty_ns / 1_000_000,
+                turn_ns / 1_000_000,
+                quic::PROBE_UPLOAD_BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0,
+                quic::PROBE_SEND_WAIT_NS.load(Ordering::Relaxed) / 1_000_000,
+                LANES_LIVE.load(Ordering::Relaxed),
+                MAX_LANES.load(Ordering::Relaxed),
+                LANES_STARTED.load(Ordering::Relaxed),
+            );
+        }
     }
+    LANES_LIVE.fetch_sub(1, Ordering::Relaxed);
     if let Some(lane) = weak.upgrade() {
         lane.stop.store(true, Ordering::Relaxed);
         lane.heartbeat.unpark();
