@@ -729,6 +729,10 @@ impl Inner {
     }
 
     fn attach(&self, id: u32) -> Option<Stream> {
+        // Stream id 0 is the connection id in every mux variant: peer SYNs/HEADERS naming it never attach.
+        if id == 0 {
+            return None;
+        }
         let queue = Queue::new(match self.protocol {
             Protocol::Smux => 64 * 1024,
             Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
@@ -1356,6 +1360,22 @@ impl Inner {
         true
     }
 
+    /// Read one frame payload in bounded chunks, appending only bytes actually received: a peer-declared length never pre-sizes (or zero-fills) the buffer.
+    fn read_payload(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
+        data.clear();
+        let mut scratch = [0u8; 16 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+                return false;
+            }
+            data.extend_from_slice(&scratch[..want]);
+            remaining -= want;
+        }
+        true
+    }
+
     fn smux_loop(&self, mut read: Box<dyn Read + Send>) {
         let mut head = [0u8; SMUX_FRAME];
         let mut data = Vec::new();
@@ -1368,10 +1388,7 @@ impl Inner {
             }
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
             let id = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-            if data.len() < len {
-                data.resize(len, 0);
-            }
-            if len > 0 && crate::proxy::read_exact(&mut *read, &mut data[..len]).is_err() {
+            if !Self::read_payload(&mut *read, len, &mut data) {
                 return;
             }
             if self.dead() {
@@ -1416,10 +1433,7 @@ impl Inner {
                 if len > H2_FRAME_CAP {
                     return;
                 }
-                if data.len() < len {
-                    data.resize(len, 0);
-                }
-                if len > 0 && crate::proxy::read_exact(&mut *read, &mut data[..len]).is_err() {
+                if !Self::read_payload(&mut *read, len, &mut data) {
                     return;
                 }
             }
@@ -1511,10 +1525,7 @@ impl Inner {
             if len > H2_FRAME_CAP {
                 return;
             }
-            if body.len() < len {
-                body.resize(len, 0);
-            }
-            if len > 0 && crate::proxy::read_exact(&mut *read, &mut body[..len]).is_err() {
+            if !Self::read_payload(&mut *read, len, &mut body) {
                 return;
             }
             if self.dead() {
@@ -1530,6 +1541,10 @@ impl Inner {
             }
             match kind {
                 h2::T_SETTINGS => {
+                    if id != 0 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if flags & h2::F_ACK == 0 {
                         self.h2_settings(&body[..len]);
                         let _ =
@@ -1537,6 +1552,10 @@ impl Inner {
                     }
                 }
                 h2::T_WINDOW => {
+                    if len != 4 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if len == 4 {
                         let delta = i64::from(
                             u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff,
@@ -1579,6 +1598,10 @@ impl Inner {
                 }
                 h2::T_RST => self.release(id),
                 h2::T_PING => {
+                    if len != 8 || id != 0 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if flags & h2::F_ACK == 0 {
                         let _ = self.write_frame(
                             &h2::frame_head(len, h2::T_PING, h2::F_ACK, 0),
@@ -2307,7 +2330,7 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     let mut flags = [0u8; 2];
     stream.read_exact(&mut flags).ok()?;
     let flags = u16::from_be_bytes(flags);
-    let target = read_destination(stream)?;
+    // Validate flags before consuming the destination: a refused request must not swallow bytes the caller may still read.
     if flags & !(FLAG_UDP | FLAG_ADDR) != 0 {
         return None;
     }
@@ -2316,6 +2339,7 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     if !udp && packet_addr {
         return None;
     }
+    let target = read_destination(stream)?;
     Some(Request {
         target,
         udp,
@@ -2346,6 +2370,9 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
         3 => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).ok()?;
+            if len[0] == 0 {
+                return None;
+            }
             let mut name = vec![0u8; usize::from(len[0])];
             stream.read_exact(&mut name).ok()?;
             let mut port = [0u8; 2];
@@ -2588,6 +2615,76 @@ mod tests {
         let mut script = prefix.to_vec();
         script.extend_from_slice(&h2_frame(h2::T_DATA, 0, 2, b"x"));
         script
+    }
+
+    /// A peer-declared maximum frame length allocates only what actually arrives: header-only scripts measure near zero.
+    #[test]
+    fn a_peer_declared_frame_length_does_not_preallocate() {
+        for protocol in [Protocol::Yamux, Protocol::H2Mux] {
+            let session = idle_session(protocol, None);
+            let script = match protocol {
+                Protocol::Yamux => yamux_head(YAMUX_DATA, 0, 1, 0x003f_ffff).to_vec(),
+                _ => h2::frame_head(0x3f_ffff, h2::T_DATA, 0, 1).to_vec(),
+            };
+            let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(script));
+            let ((), counts) = ferrox_core::alloc_count::measure(|| session.read_loop(reader));
+            assert!(
+                counts.bytes < 64 * 1024,
+                "{protocol:?}: header-only frame allocated {} bytes",
+                counts.bytes
+            );
+        }
+    }
+
+    /// Malformed h2 control frames (short/long PING, PING or SETTINGS on a stream) close the session before later DATA is delivered.
+    #[test]
+    fn malformed_h2_control_frames_are_protocol_errors() {
+        for prefix in [
+            h2_frame(h2::T_PING, 0, 0, b"abc"),
+            h2_frame(h2::T_PING, 0, 7, &[0u8; 8]),
+            h2_frame(h2::T_SETTINGS, 0, 2, &[0u8; 6]),
+            h2_frame(h2::T_WINDOW, 0, 2, &[0u8; 5]),
+        ] {
+            assert!(
+                !h2_script_delivers(h2_data_script(&prefix)),
+                "malformed control frame prefix {prefix:02x?} must close the session"
+            );
+        }
+    }
+
+    /// Stream id 0 is the connection id: a SYN naming it never attaches.
+    #[test]
+    fn a_syn_on_stream_zero_never_attaches() {
+        let session = idle_session(Protocol::Yamux, None);
+        let mut script = yamux_head(YAMUX_DATA, YAMUX_SYN, 0, 0).to_vec();
+        script.extend_from_slice(&yamux_head(YAMUX_DATA, 0, 0, 0));
+        session.read_loop(Box::new(std::io::Cursor::new(script)));
+        assert!(
+            session.sinks.lock().expect("sinks").is_empty(),
+            "stream 0 attached a sink"
+        );
+    }
+
+    /// Flag validation precedes destination consumption in `accept_request`, and an empty domain name refuses.
+    #[test]
+    fn accept_request_validates_flags_before_the_destination() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        session.deliver(1, &[0xff, 0xff, 3, 3, b'a', b'b', b'c', 0, 80], true);
+        assert!(accept_request(&mut stream).is_none());
+        let mut rest = [0u8; 6];
+        stream
+            .read_exact(&mut rest)
+            .expect("destination bytes remain");
+        assert_eq!(rest, [3, 3, b'a', b'b', b'c', 0]);
+
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        session.deliver(1, &[0, 0, 3, 0, 0, 80], true);
+        assert!(
+            accept_request(&mut stream).is_none(),
+            "empty domain refuses"
+        );
     }
 
     #[test]
