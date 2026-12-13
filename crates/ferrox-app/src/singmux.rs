@@ -451,8 +451,8 @@ impl Queue {
             return Push::Full;
         }
         state.queued += msg.data.len();
-        state.messages.push_back(msg);
         let charged = msg.data.len();
+        state.messages.push_back(msg);
         drop(state);
         self.charge(charged);
         self.space.notify_all();
@@ -2762,9 +2762,10 @@ mod tests {
         let session = idle_session(Protocol::Yamux, None);
         let mut script = yamux_head(YAMUX_DATA, YAMUX_SYN, 0, 0).to_vec();
         script.extend_from_slice(&yamux_head(YAMUX_DATA, 0, 0, 0));
+        let probe = Arc::clone(&session);
         session.read_loop(Box::new(std::io::Cursor::new(script)));
         assert!(
-            session.sinks.lock().expect("sinks").is_empty(),
+            probe.sinks.lock().expect("sinks").is_empty(),
             "stream 0 attached a sink"
         );
     }

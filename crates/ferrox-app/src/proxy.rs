@@ -54386,7 +54386,8 @@ mod tests {
         );
     }
 
-    /// The routed management gate reads the socket peer: a PROXY-reported loopback source over a non-loopback (or unix) socket never passes.
+    /// The routed management gate reads the socket peer: a PROXY-reported loopback source over a non-loopback (or unix) socket never passes. (Unix only: the pair is the probe socket.)
+    #[cfg(unix)]
     #[test]
     fn a_proxy_reported_loopback_does_not_pass_the_api_gate() {
         let (client_side, _server_side) = std::os::unix::net::UnixStream::pair().expect("pair");
