@@ -1177,7 +1177,7 @@ impl WireGuardOut {
             let port = DNS_PORT_FIRST + offset as u16;
             if let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(port) {
                 let (sender, receiver) = mpsc::channel();
-                entry.insert(sender);
+                entry.insert(std::sync::Arc::new(sender));
                 return Some((port, receiver));
             }
         }

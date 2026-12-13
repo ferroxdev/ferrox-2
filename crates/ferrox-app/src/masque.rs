@@ -3003,7 +3003,7 @@ fn io(
 }
 
 enum Delivery {
-    Udp(Sender<wg_stack::LanePacket>),
+    Udp(std::sync::Arc<Sender<wg_stack::LanePacket>>),
     Stack,
 }
 
