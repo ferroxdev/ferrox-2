@@ -231,6 +231,30 @@ impl Bridge {
             }
         }
         if target.split('?').next() == Some("/websocket") {
+            // A browser always sends Origin on a WebSocket handshake: when present it must name this bridge itself, so same-host loopback web content cannot ride the ambient session cookie into a page slot.
+            let origin_ok = std::str::from_utf8(&head[..at])
+                .ok()
+                .and_then(|text| {
+                    text.split("\r\n").skip(1).find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("origin")
+                            .then_some(value.trim())
+                    })
+                })
+                .map_or(true, |origin| {
+                    origin
+                        .split_once("://")
+                        .map_or(origin, |(_, authority)| authority)
+                        == self.addr.to_string()
+                });
+            if !origin_ok {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
             if !self.has_session(&head[..at]) {
                 let _ = stream.write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -507,7 +531,55 @@ fn early_fits(url: &str, first: &[u8]) -> bool {
         <= HEAD_LIMIT
 }
 
+/// Whether a config host may be concatenated into a browser URL: authority delimiters, whitespace or controls would let the browser's URL parser reinterpret the authority the dial was meant for.
+fn url_safe_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return true;
+    }
+    if host.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        return false;
+    }
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((ip, _)) => ip,
+            None => rest.strip_suffix(']').unwrap_or(rest),
+        }
+    } else if host.matches(':').count() == 1 {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    } else {
+        host
+    };
+    if bare.contains(':') {
+        return bare.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !bare.contains(['@', '/', '?', '#', '[', ']', '\\'])
+}
+
+fn url_safe_path(path: &str) -> bool {
+    !path
+        .bytes()
+        .any(|byte| byte < b' ' || byte == 0x7f || byte == b'\\')
+}
+
+/// Whether a fully-built dial URL may be handed to the browser: no controls/backslashes anywhere, and no userinfo in the authority segment.
+fn url_dialable(url: &str) -> bool {
+    if url
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == 0x7f || byte == b'\\')
+    {
+        return false;
+    }
+    match url.split_once("://") {
+        Some((_, rest)) => !rest.split('/').next().unwrap_or("").contains('@'),
+        None => false,
+    }
+}
+
 fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connection>, WsWriter)> {
+    if !url_safe_host(target.host) || !url_safe_path(target.path) {
+        return None;
+    }
     let scheme = if target.tls { "wss" } else { "ws" };
     let path = if target.path.is_empty() {
         "/".to_owned()
@@ -550,6 +622,9 @@ fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connec
 }
 
 pub(crate) fn dial_get(url: String, parts: &HeadParts) -> Option<KeepRead<WsReader<Connection>>> {
+    if !url_dialable(&url) {
+        return None;
+    }
     let bridge = bridge()?;
     let slot = bridge.task(&task("GET", url, http_extra(parts), true))?;
     Some(KeepRead {
@@ -564,6 +639,9 @@ pub(crate) fn dial_packet(
     parts: &HeadParts,
     payload: &[u8],
 ) -> PacketOutcome {
+    if !url_dialable(url) {
+        return PacketOutcome::NotSent;
+    }
     let Some(bridge) = bridge() else {
         return PacketOutcome::NotSent;
     };
@@ -845,6 +923,84 @@ mod tests {
         assert_eq!(authority("example.com", 8443, true), "example.com:8443");
         assert_eq!(authority("2001:db8::1", 443, true), "[2001:db8::1]:443");
         assert_eq!(authority("[::1]", 80, false), "[::1]");
+    }
+
+    /// Hosts carrying authority delimiters, whitespace or controls refuse before any URL is built for the browser; plain names, host:port and IPv6 literals pass.
+    #[test]
+    fn a_host_with_authority_delimiters_never_reaches_the_browser_url() {
+        for host in [
+            "127.0.0.1@evil.example",
+            "evil.example/path",
+            "evil.example#frag",
+            "evil example",
+            "exam\x01ple.com",
+        ] {
+            assert!(!url_safe_host(host), "{host:?}");
+        }
+        for host in [
+            "example.com",
+            "example.com:8443",
+            "[2001:db8::1]",
+            "2001:db8::1",
+        ] {
+            assert!(url_safe_host(host), "{host:?}");
+        }
+        assert!(!url_safe_path("/ok\\evil"));
+        assert!(!url_safe_path("/ok\r\nInjected: 1"));
+        assert!(url_safe_path("/ok?ed=3"));
+        let bridge = Bridge::start("127.0.0.1:0").expect("starts");
+        assert!(
+            dial_ws_on(
+                &bridge,
+                &WsTarget {
+                    host: "127.0.0.1@evil.example",
+                    port: 443,
+                    tls: true,
+                    path: "/",
+                    ed: 0,
+                    first: &[][..],
+                },
+            )
+            .is_none(),
+            "no task reaches the page for a diverted authority"
+        );
+    }
+
+    /// A WebSocket upgrade carrying a foreign Origin is refused even with the session cookie: same-host loopback web content cannot ride the ambient cookie into a page slot.
+    #[test]
+    fn a_foreign_origin_upgrade_is_refused_despite_the_cookie() {
+        let bridge = Bridge::start("127.0.0.1:0").expect("starts");
+        let redeemed = raw_get(&bridge, &format!("/?open={}", bridge.opener()), "");
+        assert!(redeemed.starts_with("HTTP/1.1 200 OK"), "{redeemed}");
+        let cookie = redeemed
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("set-cookie:")
+                    .then(|| line.split(';').next().expect("cookie pair"))
+                    .map(|pair| {
+                        pair.split(':')
+                            .nth(1)
+                            .expect("cookie value")
+                            .trim()
+                            .to_owned()
+                    })
+            })
+            .expect("session cookie");
+        let mut stream =
+            Connection::Tcp(std::net::TcpStream::connect(bridge.addr()).expect("connects"));
+        stream
+            .write_all(
+                format!(
+                    "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:9\r\n\r\n",
+                    bridge.addr().port()
+                )
+                .as_bytes(),
+            )
+            .expect("writes");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("reads");
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
     }
 
     #[test]
