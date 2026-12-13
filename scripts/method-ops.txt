@@ -899,3 +899,7 @@ carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_sam
 carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_same_bytes_in_fewer_allocation_steps  ferrox_app::psiphon_dns::math_order12_decode_cost::decode_old
 front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_fast_probe
 front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_old_probe
+
+# The download lane drains queued records and waits for the next: the per-record move from
+# the reader queue with no relay copy.
+ssh  ssh::session::tests::the_queue_adoption_costs_the_queue_move  ferrox_app::ssh::session::tests::adopt_probe
