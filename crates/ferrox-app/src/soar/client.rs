@@ -13,13 +13,16 @@ use super::dns::{self, Zone};
 use super::session::Session;
 
 const TIMEOUT: Duration = Duration::from_millis(800);
+const LOSS: Duration = Duration::from_secs(1);
+const LATE: Duration = Duration::from_secs(3);
+const POLL_LATE: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(50);
 const IDLE: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_millis(100);
+const IDLE_POLLS: usize = 4;
 const SEND_CAP: usize = 256 << 10;
 const MAX_INFLIGHT: usize = 32;
 const FLOW_QUOTA: usize = 64;
-const POLL_TIMEOUT: Duration = Duration::from_millis(2500);
 const HEAD: u8 = (5 << 4) | 15;
 
 pub(crate) struct SoarClient {
@@ -200,10 +203,10 @@ impl SoarClient {
         loop {
             let now = Instant::now();
             self.inflight.retain(|_, (_, at, poll)| {
-                let timeout = if *poll { POLL_TIMEOUT } else { TIMEOUT };
+                let timeout = if *poll { POLL_LATE } else { LATE };
                 now.duration_since(*at) < timeout
             });
-            self.session.expire(now, TIMEOUT);
+            self.session.expire(now, LOSS);
             let flowing = self.session.pending_data()
                 || !self.recv.is_empty()
                 || self.session.read_len() > 0
@@ -216,7 +219,7 @@ impl SoarClient {
                 if self.inflight.is_empty() && built >= FLOW_QUOTA {
                     return Ok(progress);
                 }
-            } else if self.inflight.is_empty() && built == 0 {
+            } else if self.inflight.len() < IDLE_POLLS {
                 if now < self.last_poll + IDLE_POLL {
                     let wait = (self.last_poll + IDLE_POLL).saturating_duration_since(now);
                     let wait = wait.min(deadline.saturating_duration_since(now));
@@ -226,7 +229,6 @@ impl SoarClient {
                 }
                 if Instant::now() < deadline {
                     self.send(budget)?;
-                    built = 1;
                     self.last_poll = Instant::now();
                 }
             }
@@ -238,17 +240,21 @@ impl SoarClient {
             }
             let mut buf = [0u8; 4096];
             match self.socket.recv_from(&mut buf) {
-                Ok((n, _)) => {
+                Ok((n, from)) => {
+                    if from != self.resolver {
+                        continue;
+                    }
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };
-                    let Some((pn, _, _)) = self.inflight.remove(&answer.txn) else {
+                    let Some(&(pn, _, _)) = self.inflight.get(&answer.txn) else {
                         continue;
                     };
                     if answer.truncated || !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
                         continue;
                     }
                     if self.session.receive(&answer.txt, pn, 2).is_some() {
+                        self.inflight.remove(&answer.txn);
                         self.session.ack_upstream(pn);
                         if self.session.read_len() > 0 {
                             self.last_data = Instant::now();
@@ -287,7 +293,10 @@ fn exchange(
                 break;
             }
             match socket.recv_from(&mut buf) {
-                Ok((n, _)) => {
+                Ok((n, from)) => {
+                    if from != resolver {
+                        continue;
+                    }
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };

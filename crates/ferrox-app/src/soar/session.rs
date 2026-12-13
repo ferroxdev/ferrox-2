@@ -9,10 +9,13 @@ use super::frames::{self, Frame, Ranges};
 use super::{INITIAL_WINDOW, MIN_PLAIN, Res, packet, varint};
 
 const REPLAY: u64 = 1 << 14;
-const WINDOW: u64 = 1 << 20;
+const CLIENT_WINDOW: u64 = 1 << 20;
+const SERVER_WINDOW: u64 = 64 << 10;
+const EXPIRE_EVERY: Duration = Duration::from_millis(100);
 const MAX_ACK: usize = 16;
 const MAX_GAPS: usize = 1024;
 const MAX_PIECES: usize = 4096;
+const MAX_ABANDONED: usize = 256;
 
 struct Sent {
     at: Instant,
@@ -37,8 +40,10 @@ pub(super) struct Session {
     to_ack: Ranges,
     lost_q: Vec<u64>,
     reply_of: HashMap<u64, u64>,
+    abandoned: Ranges,
     ctrl_q: Vec<Vec<u8>>,
-    sent: HashMap<u64, Sent>,
+    sent: BTreeMap<u64, Sent>,
+    last_expire: Option<Instant>,
 
     sbuf: Vec<u8>,
     sbase: u64,
@@ -58,6 +63,7 @@ pub(super) struct Session {
     rfin_off: u64,
     rhigh: u64,
     rmax: u64,
+    window: u64,
     rclosed: bool,
 
     dest_parsed: bool,
@@ -68,6 +74,7 @@ pub(super) struct Session {
 
 impl Session {
     fn base(client: bool, sid: u16, send: Cipher, recv: Cipher) -> Self {
+        let window = if client { CLIENT_WINDOW } else { SERVER_WINDOW };
         let mut session = Session {
             client,
             sid,
@@ -79,8 +86,10 @@ impl Session {
             to_ack: Ranges::new(),
             lost_q: Vec::new(),
             reply_of: HashMap::new(),
+            abandoned: Ranges::new(),
             ctrl_q: Vec::new(),
-            sent: HashMap::new(),
+            sent: BTreeMap::new(),
+            last_expire: None,
             sbuf: Vec::new(),
             sbase: 0,
             spending: Ranges::new(),
@@ -97,14 +106,15 @@ impl Session {
             rfin: false,
             rfin_off: 0,
             rhigh: 0,
-            rmax: WINDOW,
+            rmax: window,
+            window,
             rclosed: false,
             dest_parsed: false,
             opened: None,
             reset: None,
             close_code: None,
         };
-        session.ctrl(frames::MAX_STREAM, 0, 0, WINDOW);
+        session.ctrl(frames::MAX_STREAM, 0, 0, window);
         session
     }
 
@@ -189,8 +199,8 @@ impl Session {
     pub(super) fn take_read(&mut self) -> Vec<u8> {
         let data = std::mem::take(&mut self.rbuf);
         self.rread += data.len() as u64;
-        let window = self.rread + WINDOW;
-        if window > self.rmax {
+        let window = self.rread + self.window;
+        if window > self.rmax + self.window / 2 {
             self.rmax = window;
             self.ctrl(frames::MAX_STREAM, 0, 0, window);
         }
@@ -236,10 +246,6 @@ impl Session {
         self.sbuf.len()
     }
 
-    pub(super) fn peer_fin(&self) -> bool {
-        self.rfin
-    }
-
     pub(super) fn wants_send(&self) -> bool {
         !self.sabort
             && ((!self.spending.is_empty() && self.spending[0].0 < self.smax)
@@ -247,12 +253,20 @@ impl Session {
     }
 
     pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
-        let stale: Vec<u64> = self
-            .sent
-            .iter()
-            .filter(|(_, packet)| now.duration_since(packet.at) > timeout)
-            .map(|(&pn, _)| pn)
-            .collect();
+        if self
+            .last_expire
+            .is_some_and(|last| now.saturating_duration_since(last) < EXPIRE_EVERY)
+        {
+            return;
+        }
+        self.last_expire = Some(now);
+        let mut stale = Vec::new();
+        for (&pn, packet) in &self.sent {
+            if now.saturating_duration_since(packet.at) <= timeout {
+                break;
+            }
+            stale.push(pn);
+        }
         for pn in stale {
             self.declare_lost(pn);
         }
@@ -522,7 +536,13 @@ impl Session {
                 .peer_largest
                 .is_some_and(|largest| pn + REPLAY < largest)
         {
-            return Some((pn, true, plain[0]));
+            let data = match frames::parse(&plain[head..]) {
+                Ok(parsed) => parsed
+                    .iter()
+                    .any(|frame| !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping)),
+                Err(_) => true,
+            };
+            return Some((pn, data, plain[0]));
         }
         frames::add(&mut self.peer_seen, pn, pn + 1);
         if self.peer_largest.is_none_or(|largest| pn > largest) {
@@ -535,18 +555,15 @@ impl Session {
         }
         let parsed = frames::parse(&plain[head..]).ok()?;
         let mut eliciting = false;
+        let mut data = false;
         for frame in parsed {
-            eliciting |= !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping);
+            eliciting |= !matches!(frame, Frame::Ack(_) | Frame::Lost(_));
+            data |= !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping);
             match frame {
                 Frame::Ping => {}
                 Frame::Ack(ranges) => {
                     for (lo, hi) in ranges {
-                        let pns: Vec<u64> = self
-                            .sent
-                            .iter()
-                            .filter(|(pn, _)| lo <= **pn && **pn < hi)
-                            .map(|(&pn, _)| pn)
-                            .collect();
+                        let pns: Vec<u64> = self.sent.range(lo..hi).map(|(&pn, _)| pn).collect();
                         for pn in pns {
                             if let Some(packet) = self.sent.remove(&pn) {
                                 if self.reply_of.get(&packet.reply_to) == Some(&pn) {
@@ -564,6 +581,11 @@ impl Session {
                         if let Some(&down) = self.reply_of.get(&up) {
                             self.reply_of.remove(&up);
                             self.declare_lost(down);
+                        } else {
+                            frames::add(&mut self.abandoned, up, up + 1);
+                            if self.abandoned.len() > MAX_ABANDONED {
+                                self.abandoned.drain(..self.abandoned.len() - MAX_ABANDONED);
+                            }
                         }
                     }
                 }
@@ -600,21 +622,30 @@ impl Session {
                 self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
             }
         }
-        Some((pn, eliciting, plain[0]))
+        Some((pn, data, plain[0]))
     }
 
-    pub(super) fn blocked(&self) -> bool {
-        !self.spending.is_empty() && self.spending[0].0 >= self.smax
+    pub(super) fn aborted(&self) -> bool {
+        self.sabort
+    }
+
+    pub(super) fn abandoned(&self, pn: u64) -> bool {
+        frames::contains(&self.abandoned, pn)
+    }
+
+    pub(super) fn empty(&mut self, up_pn: u64) -> (u64, Vec<u8>) {
+        debug_assert!(!self.client);
+        let pn = self.next_pn;
+        self.next_pn += 1;
+        let plain = vec![0u8; 2 + MIN_PLAIN];
+        (pn, packet::seal_down(&self.send, pn, up_pn, &plain))
     }
 
     pub(super) fn eliciting_out(&self) -> bool {
         !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
     }
 
-    pub(super) fn has_outgoing(&self) -> bool {
-        !self.ctrl_q.is_empty()
-            || !self.lost_q.is_empty()
-            || !self.to_ack.is_empty()
-            || self.wants_send()
+    pub(super) fn has_data(&self) -> bool {
+        !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
     }
 }

@@ -3,6 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,10 +15,22 @@ use super::session::Session;
 use super::{Res, SoarDial};
 use crate::conn::Connection;
 
+enum WriteCmd {
+    Data(Vec<u8>),
+    Fin,
+    Close,
+}
+
+struct Out {
+    tx: Sender<WriteCmd>,
+    queued: Arc<AtomicUsize>,
+    control: Option<Connection>,
+}
+
 enum Dest {
     Idle,
-    Pending(std::sync::mpsc::Receiver<Option<Connection>>),
-    Ready(Connection),
+    Pending(Receiver<Option<Connection>>),
+    Ready(Out),
     Failed,
 }
 
@@ -43,13 +57,17 @@ struct Held {
 enum Reply {
     Sent,
     Hold(Held),
+    NoData(Query),
 }
 
 const MAX_SESSIONS: usize = 8192;
-const MAX_INFLIGHT: usize = 32;
+const MAX_HELD: usize = 128;
 const MAX_HOLD: Duration = Duration::from_millis(1500);
-const TICK: Duration = Duration::from_millis(10);
+const TICK: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const LOSS_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_BUFFER: usize = 1 << 20;
+const WRITE_CAP: usize = 256 << 10;
 const MAX_PREFIXES: usize = 1 << 16;
 const ANSWER_RATE: f64 = 8.0 * (1 << 20) as f64;
 const ANSWER_BURST: f64 = ANSWER_RATE / 2.0;
@@ -266,24 +284,29 @@ impl SoarServer {
             &payload,
             entry,
         );
-        let Reply::Hold(mut held) = answer else {
-            return;
-        };
-        held.q.payload = None;
-        let overflow = {
-            let Some(entry) = self.sessions.get_mut(&held.sid) else {
-                return;
-            };
-            let overflow = if entry.held.len() >= MAX_INFLIGHT {
-                entry.held.pop_front()
-            } else {
-                None
-            };
-            entry.held.push_back(held);
-            overflow
-        };
-        if let Some(old) = overflow {
-            self.answer(old);
+        match answer {
+            Reply::Hold(mut held) => {
+                held.q.payload = None;
+                let sid = held.sid;
+                let overflow = {
+                    let Some(entry) = self.sessions.get_mut(&sid) else {
+                        return;
+                    };
+                    let overflow = if entry.held.len() >= MAX_HELD {
+                        entry.held.pop_front()
+                    } else {
+                        None
+                    };
+                    entry.held.push_back(held);
+                    overflow
+                };
+                if let Some(old) = overflow {
+                    self.answer(old);
+                }
+                self.flush_session(sid);
+            }
+            Reply::NoData(q) => no_data(&self.socket, &mut self.limit, &q, &self.zone, addr),
+            Reply::Sent => {}
         }
     }
 
@@ -374,13 +397,14 @@ impl SoarServer {
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((up, eliciting, head)) = session.receive(payload, 0, 1) else {
-            return Reply::Sent;
+        let Some((up, data, head)) = session.receive(payload, 0, 1) else {
+            drop(session);
+            return Reply::NoData(q);
         };
         if !session.has_dest()
             && let Some(dest) = session.take_dest()
         {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = mpsc::channel();
             let dial = Arc::clone(dial);
             thread::spawn(move || {
                 let _ = tx.send(dial(&dest));
@@ -390,8 +414,8 @@ impl SoarServer {
         let dialed = if let Dest::Pending(rx) = &entry.dest {
             match rx.try_recv() {
                 Ok(Some(stream)) => Some(Ok(stream)),
-                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                Err(mpsc::TryRecvError::Empty) => None,
             }
         } else {
             None
@@ -403,7 +427,17 @@ impl SoarServer {
                     let shared = Arc::clone(&shared);
                     thread::spawn(move || pump_read(shared, reader));
                 }
-                entry.dest = Dest::Ready(stream);
+                let control = stream.try_clone().ok();
+                let (tx, rx) = mpsc::channel();
+                let queued = Arc::new(AtomicUsize::new(0));
+                let writer = Arc::clone(&shared);
+                let count = Arc::clone(&queued);
+                thread::spawn(move || relay(writer, stream, rx, count));
+                entry.dest = Dest::Ready(Out {
+                    tx,
+                    queued,
+                    control,
+                });
             }
             Some(Err(())) => {
                 session.reset_stream(1);
@@ -411,25 +445,30 @@ impl SoarServer {
             }
             None => {}
         }
+        entry.held.retain(|held| !session.abandoned(held.up));
+        if session.abandoned(up) {
+            let (_, wire) = session.empty(up);
+            drop(session);
+            reply(socket, limit, &q, addr, 0, Some(&wire));
+            return Reply::Sent;
+        }
         let ready = matches!(&entry.dest, Dest::Ready(_));
-        let inbound = if ready {
+        let room = matches!(&entry.dest, Dest::Ready(out) if out.queued.load(Ordering::Relaxed) < WRITE_CAP);
+        let inbound = if ready && room && !session.aborted() {
             session.take_read()
         } else {
             Vec::new()
         };
-        let fin = ready && session.peer_fin() && !entry.write_closed;
-        if fin {
-            entry.write_closed = true;
-        }
-        session.expire(Instant::now(), Duration::from_millis(800));
+        let fin = ready && !entry.write_closed && session.eof();
+        session.expire(Instant::now(), LOSS_TIMEOUT);
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
-        if !eliciting
+        if !data
+            && inbound.is_empty()
+            && !fin
             && !hold.is_zero()
             && !matches!(&entry.dest, Dest::Pending(_))
-            && !session.has_outgoing()
-            && !session.blocked()
-            && session.reset.is_none()
+            && !session.aborted()
         {
             let now = Instant::now();
             return Reply::Hold(Held {
@@ -451,12 +490,14 @@ impl SoarServer {
         };
         let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
-        if let Dest::Ready(dest) = &mut entry.dest {
+        if let Dest::Ready(out) = &mut entry.dest {
             if !inbound.is_empty() {
-                let _ = dest.write_all(&inbound);
+                out.queued.fetch_add(inbound.len(), Ordering::Relaxed);
+                let _ = out.tx.send(WriteCmd::Data(inbound));
             }
             if fin {
-                let _ = dest.shutdown(Shutdown::Write);
+                entry.write_closed = true;
+                let _ = out.tx.send(WriteCmd::Fin);
             }
         }
         reply(socket, limit, &q, addr, 0, Some(&wire));
@@ -503,8 +544,8 @@ impl SoarServer {
                 let mut session = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                session.expire(Instant::now(), Duration::from_millis(800));
-                session.has_outgoing()
+                session.expire(Instant::now(), LOSS_TIMEOUT);
+                session.has_data()
             };
             if !due && !outgoing {
                 return;
@@ -528,7 +569,7 @@ impl SoarServer {
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        session.expire(Instant::now(), Duration::from_millis(800));
+        session.expire(Instant::now(), LOSS_TIMEOUT);
         let capacity = dns::capacity(&held.q, held.limit);
         let frames = capacity.saturating_sub(2 + super::TAG + 2);
         let backlog = if capacity > 2 + super::TAG {
@@ -565,8 +606,11 @@ impl SoarServer {
 }
 
 fn retire(entry: Entry) {
-    if let Dest::Ready(dest) = &entry.dest {
-        let _ = dest.shutdown(Shutdown::Both);
+    if let Dest::Ready(out) = &entry.dest {
+        if let Some(control) = &out.control {
+            let _ = control.shutdown(Shutdown::Both);
+        }
+        let _ = out.tx.send(WriteCmd::Close);
     }
 }
 
@@ -574,7 +618,12 @@ fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
     let mut buf = [0u8; 16384];
     loop {
         let full = match shared.lock() {
-            Ok(session) => session.buffered() > 1 << 20,
+            Ok(session) => {
+                if session.aborted() {
+                    return;
+                }
+                session.buffered() > SEND_BUFFER
+            }
             Err(_) => return,
         };
         if full {
@@ -593,6 +642,32 @@ fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
     if let Ok(mut session) = shared.lock() {
         session.finish();
     }
+}
+
+fn relay(
+    shared: Arc<Mutex<Session>>,
+    mut dest: Connection,
+    cmds: Receiver<WriteCmd>,
+    queued: Arc<AtomicUsize>,
+) {
+    while let Ok(cmd) = cmds.recv() {
+        match cmd {
+            WriteCmd::Data(data) => {
+                if dest.write_all(&data).is_err() {
+                    if let Ok(mut session) = shared.lock() {
+                        session.reset_stream(2);
+                    }
+                    break;
+                }
+                queued.fetch_sub(data.len(), Ordering::Relaxed);
+            }
+            WriteCmd::Fin => {
+                let _ = dest.shutdown(Shutdown::Write);
+            }
+            WriteCmd::Close => break,
+        }
+    }
+    let _ = dest.shutdown(Shutdown::Both);
 }
 
 fn reply(
