@@ -15439,15 +15439,22 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
         }
         return;
     }
-    serve_session_xhttp(
-        chained,
-        write,
-        settings,
-        users,
-        freedom,
-        decryption.cloned().as_deref(),
-        None,
-    );
+    // A packet-up GET waits in decode_request_gated for the POST that carries its VLESS header, read on another socket that needs a setup lane itself; serving it inline pins the lane across the wait and self-starves the pool. Only stream-up carries its upload on this socket, so only it keeps the wait key, and a TLS reader has no fd to hand over.
+    chained.arm_relay_poll();
+    let settings = settings.clone();
+    let users: Arc<[VlessUser]> = Arc::from(users);
+    let decryption = decryption.cloned();
+    spawn_carried(move || {
+        serve_session_xhttp(
+            chained,
+            write,
+            &settings,
+            &users,
+            freedom,
+            decryption.as_deref(),
+            None,
+        );
+    });
 }
 
 /// A plaintext xHTTP connection: once the preface names HTTP/2 the demux becomes a lane parked on
@@ -61699,6 +61706,34 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("a packet-up GET must not hold its serving thread for the post");
+        drop(peer);
+        serving.join().expect("joins");
+    }
+
+    /// The TLS/REALITY xHTTP path carried the same inline wait the cleartext path shed in #450: its
+    /// h1 session ran on the serving thread, so a burst of packet-up GETs pinned every setup lane
+    /// before the POSTs that carry their headers could arrive. It must hand the session off too.
+    #[cfg(unix)]
+    #[test]
+    fn a_tls_packet_up_get_hands_its_session_off_the_serving_thread() {
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = front.local_addr().expect("addr");
+        let users = one_vless_user(&[0xabu8; 16]);
+        let settings = xhttp_settings_mode("/share", crate::xhttp::XhttpMode::PacketUp);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = front.accept().expect("accepts");
+            let read = stream.try_clone().expect("clones");
+            serve_xhttp_stream(read, stream, &settings, &users, true, None, |_, _| true);
+            done_tx.send(()).expect("done");
+        });
+        let mut peer = Connection::connect(addr).expect("connects");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        xhttp_get(&mut peer, "/share/00000000-0000-0000-0000-000000000000");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a TLS packet-up GET must not hold its serving thread for the post");
         drop(peer);
         serving.join().expect("joins");
     }
