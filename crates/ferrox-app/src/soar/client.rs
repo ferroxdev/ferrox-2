@@ -410,7 +410,7 @@ mod tests {
         (sid, client_keys, server_keys)
     }
 
-    fn client(sid: u16, keys: Keys, resolver: SocketAddr) -> SoarClient {
+    fn dial(sid: u16, keys: Keys, resolver: SocketAddr) -> SoarClient {
         SoarClient {
             zone: Zone::parse("h.example.com").unwrap(),
             resolver,
@@ -435,7 +435,7 @@ mod tests {
         resolver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
+        let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
         client.socket.set_nonblocking(true).unwrap();
         client
             .inflight
@@ -459,7 +459,7 @@ mod tests {
     fn rto_follows_rfc6298_and_clamps() {
         let (sid, client_keys, _) = keys();
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
+        let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
         assert_eq!(client.rto(), INITIAL_RTO);
         client.sample_rtt(Duration::ZERO);
         assert_eq!(client.rto(), INITIAL_RTO);
@@ -472,13 +472,13 @@ mod tests {
 
         let (sid, client_keys, _) = keys();
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut low = client(sid, client_keys, resolver.local_addr().unwrap());
+        let mut low = dial(sid, client_keys, resolver.local_addr().unwrap());
         low.sample_rtt(Duration::from_millis(10));
         assert_eq!(low.rto(), MIN_RTO);
 
         let (sid, client_keys, _) = keys();
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut high = client(sid, client_keys, resolver.local_addr().unwrap());
+        let mut high = dial(sid, client_keys, resolver.local_addr().unwrap());
         high.sample_rtt(Duration::from_secs(10));
         assert_eq!(high.rto(), MAX_RTO);
     }
@@ -491,7 +491,7 @@ mod tests {
         resolver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
+        let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
         client.socket.set_nonblocking(true).unwrap();
         let mut observer = Session::server(sid, server_keys);
         let mut buf = [0u8; 4096];
