@@ -28557,6 +28557,12 @@ pub(crate) fn dial_tls_session_until(
         let uplink = uplink.with_mask(mask);
         let uplink = arm_sni(current, uplink, fast);
         let probe_bound = PROBE_DEADLINE.with(std::cell::Cell::get);
+        // An absolute bound (probe or explicit deadline) must land on a handle whose reads enforce it against a trickling peer, not a bare Tcp whose per-read timeout resets on every byte.
+        let uplink = if probe_bound.is_some() || deadline.is_some() {
+            uplink.with_read_deadline_arm()
+        } else {
+            uplink
+        };
         if let Some(deadline) = probe_bound {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -46221,6 +46227,10 @@ impl FrameWrite for Connection {
 
     #[cfg(windows)]
     fn write_ready(&mut self, parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
+        // Same masked-length guard as the unix arm: a masked frame has no plaintext count to report.
+        if self.has_mask() {
+            return None;
+        }
         Some(Connection::write_ready(self, parts))
     }
 
@@ -63658,6 +63668,40 @@ mod tests {
         let _ = release.send(());
         serving.join().expect("joins");
         assert!(refused, "a silent peer must fail the probe handshake");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// A peer trickling one byte at a time below the per-read timeout still loses the probe handshake at its absolute deadline.
+    #[test]
+    fn a_trickling_probe_handshake_does_not_outlive_its_deadline() {
+        use std::time::Instant;
+
+        let (_server_config, client_config) = carried_tls_configs();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let (release, hold) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let stop = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < stop {
+                if stream.write_all(&[7]).is_err() {
+                    break;
+                }
+                if hold.try_recv().is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            drop(stream);
+        });
+        let started = Instant::now();
+        let deadline = ProbeDeadlineGuard::enter(Some(started + Duration::from_millis(250)));
+        let refused = dial_tls_session(&server, &client_config, None).is_none();
+        drop(deadline);
+        let elapsed = started.elapsed();
+        let _ = release.send(());
+        serving.join().expect("joins");
+        assert!(refused, "a trickling peer must fail the probe handshake");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
@@ -98948,6 +98992,27 @@ mod relay_tests {
     /// A half-closed direct flow whose peer stays open and silent hands its threads back on the
     /// response grace: the reply leg reads with a bound and checks the sibling's end, so a peer
     /// that never closes cannot park a thread for the life of the process.
+    /// The windows `FrameWrite::write_ready` honors the masked-length guard like the unix arm: a masked connection reports `None` (blocking path) instead of a plaintext count its encoded frame cannot support.
+    #[cfg(windows)]
+    #[test]
+    fn a_masked_connection_reports_no_ready_count_on_windows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let _ = sender.send(stream);
+        });
+        let client = std::net::TcpStream::connect(addr).expect("connects");
+        let _peer = receiver.recv().expect("accepted");
+        let mut masked = Connection::Tcp(client).with_sni(ferrox_core::evasion::SniShape::Record);
+        assert!(masked.has_mask(), "the sni-armed shape is masked");
+        assert!(
+            <Connection as FrameWrite>::write_ready(&mut masked, &[b"hello"]).is_none(),
+            "no plaintext count for a masked frame"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_half_closed_direct_flow_hands_its_threads_back() {

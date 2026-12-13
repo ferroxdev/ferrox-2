@@ -695,7 +695,16 @@ impl Masked {
         }
         self.ensure_header()?;
         let Some(chain) = &self.read_chain else {
-            let read = (&self.stream).read(buf)?;
+            // The plain shape honors the same absolute deadline as the chain shape: a peer trickling below the per-read timeout must still stop at `read_until`.
+            let until = *self
+                .read_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut source = BoundedRead {
+                stream: &self.stream,
+                until,
+            };
+            let read = source.read(buf)?;
             return Ok(read + self.drain_past_mark(buf, read));
         };
         let Ok(mut chain) = chain.lock() else {
@@ -1074,6 +1083,45 @@ impl Connection {
             },
             this @ Connection::Codec { .. } => this,
             #[cfg(any(unix, windows))]
+            Connection::Unix(stream) => Connection::Unix(stream),
+        }
+    }
+
+    /// Wrap a plain TCP stream in the deadline-enforcing masked shape (empty chain, no sni/mark) so an armed absolute read deadline bounds multi-read handshakes; metered/proxied/policied recurse, Unix/Codec pass through (no arm-once caller reaches them).
+    pub(crate) fn with_read_deadline_arm(self) -> Self {
+        match self {
+            Connection::Tcp(stream) => Connection::Masked(Masked {
+                stream,
+                chain: std::sync::Arc::new(std::sync::Mutex::new(
+                    ferrox_core::finalmask::Chain::default(),
+                )),
+                read_chain: None,
+                header: None,
+                xmc: None,
+                sni: None,
+                mark: None,
+                read_until: std::sync::Mutex::new(None),
+                ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                #[cfg(windows)]
+                ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
+            }),
+            Connection::Metered(metered) => Connection::Metered(Metered {
+                inner: Box::new(metered.inner.with_read_deadline_arm()),
+                meter: metered.meter,
+            }),
+            Connection::Proxied { inner, peer } => Connection::Proxied {
+                inner: Box::new(inner.with_read_deadline_arm()),
+                peer,
+            },
+            Connection::Policied { inner, flow } => Connection::Policied {
+                inner: Box::new(inner.with_read_deadline_arm()),
+                flow,
+            },
+            this @ Connection::Codec { .. } => this,
+            Connection::Masked(masked) => Connection::Masked(masked),
+            #[cfg(any(unix, windows))]
+            Connection::Unix(stream) => Connection::Unix(stream),
+            #[cfg(not(any(unix, windows)))]
             Connection::Unix(stream) => Connection::Unix(stream),
         }
     }
@@ -7057,6 +7105,47 @@ mod tests {
 
     /// The record shape rewrites the first hello's record version and leaves every other write
     /// alone, because a second rewrite would corrupt a later record.
+    /// The plain masked shape (sni-only, no read chain) enforces the same absolute deadline: a peer trickling one byte at a time stops at the deadline instead of resetting the per-read timeout forever.
+    #[test]
+    fn a_plain_masked_read_stops_at_its_absolute_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let peer_addr = listener.local_addr().expect("addr");
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if stream.write_all(&[7]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let client = std::net::TcpStream::connect(peer_addr).expect("connects");
+        let masked = masked_with(client, ferrox_core::evasion::SniShape::Record);
+        let mut connection = Connection::Masked(masked);
+        connection.set_read_until(Some(std::time::Instant::now() + Duration::from_millis(150)));
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let result = loop {
+            match connection.read_exact(&mut buf) {
+                Ok(()) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        assert_eq!(
+            result
+                .expect_err("the deadline must stop the trickle")
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopped at the deadline, not at the peer: {:?}",
+            started.elapsed()
+        );
+        drop(peer);
+    }
+
     #[test]
     fn a_record_shape_rewrites_one_header() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
