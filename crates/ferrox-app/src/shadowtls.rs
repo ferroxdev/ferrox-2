@@ -652,8 +652,7 @@ impl Read for Reader {
                 // Resumable fill: a timeout mid-record parks with head/body progress kept, and no alert is sent for a mere poll timeout (alerts are for integrity failures in `verify_record`).
                 self.fill_record()?;
                 match self.verify_record() {
-                    Verified::Payload => {}
-                    Verified::Skip => {}
+                    Verified::Payload | Verified::Skip => {}
                     Verified::End => return Ok(0),
                 }
             },
