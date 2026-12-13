@@ -33,6 +33,11 @@ on:
         options:
           - ubuntu-latest
           - ubuntu-24.04-arm
+      repeats:
+        description: "Repeats per cell (run only one cell; more repeats make the transfer dominate the window)"
+        required: true
+        default: "5"
+        type: string
 
 concurrency:
   group: profile-${{ github.ref }}-${{ inputs.cell }}
@@ -103,7 +108,7 @@ jobs:
         run: |
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
             --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether,sing-box \
-            --repeats 3 --no-build --out profile/out || true
+            --repeats "${{ inputs.repeats }}" --no-build --out profile/out || true
           ls -la profile profile/out/cells 2>/dev/null || true
           sampled=0
           for data in profile/*.perf.data; do
@@ -144,6 +149,8 @@ jobs:
             base="${data%.sched.data}"
             perf report --stdio --no-children -g none -i "$data" \
               --sort comm,symbol --percent-limit 0 > "$base.sched-comm.txt" 2>&1 || true
+            perf report --stdio --no-children -g caller -i "$data" \
+              --sort comm,symbol --percent-limit 0 > "$base.sched-callers.txt" 2>&1 || true
           done
           du -sh profile || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -160,6 +167,10 @@ jobs:
             for report in profile/*.sched-comm.txt; do
               echo "## $(basename "$report" .sched-comm.txt) sched events per comm"
               grep -E 'ferrox-app|ferrox-relay|ferrox-dialer|ferrox-bench|sing-box|xray|aether|context-switches' "$report" | head -80 || true
+            done
+            for report in profile/*.sched-callers.txt; do
+              echo "## $(basename "$report" .sched-callers.txt) blocking stacks (ferrox seen leaving CPU)"
+              awk '/^ +[0-9]+\.[0-9]+%  ferrox-/{p=1} /^ +[0-9]+\.[0-9]+%  /&&!/ferrox-/{p=0} p' "$report" | head -160 || true
             done
             for report in profile/*.report.txt; do
               echo "## $(basename "$report" .report.txt)"
