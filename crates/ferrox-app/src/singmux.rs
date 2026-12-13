@@ -89,6 +89,8 @@ static STATUS_HEADERS: LazyLock<Vec<u8>> =
 const FLAG_UDP: u16 = 1;
 const FLAG_ADDR: u16 = 2;
 const MAX_STREAMS: usize = 1024;
+/// Aggregate queued payload bytes one session may hold across all streams (per-stream queues multiply past this without it).
+const SESSION_QUEUE_CAP: usize = 4 * 1024 * 1024;
 const RESET_QUEUE: usize = MAX_STREAMS;
 const REFUSAL_QUEUE: usize = 64;
 
@@ -378,6 +380,8 @@ struct Queue {
     state: Mutex<QueueState>,
     space: Condvar,
     limit: usize,
+    /// Session-wide queued-byte charge shared by every queue of one session; `None` for standalone queues.
+    session_bytes: Option<Arc<AtomicUsize>>,
 }
 
 struct QueueState {
@@ -393,8 +397,23 @@ enum Push {
     Closed,
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Bytes still queued die with the queue: hand their charge back so the session budget does not leak upward.
+        if let Ok(state) = self.state.lock() {
+            let remaining = state.queued;
+            drop(state);
+            self.release(remaining);
+        }
+    }
+}
+
 impl Queue {
     fn new(limit: usize) -> Arc<Self> {
+        Self::with_session(limit, None)
+    }
+
+    fn with_session(limit: usize, session_bytes: Option<Arc<AtomicUsize>>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(QueueState {
                 messages: VecDeque::new(),
@@ -403,7 +422,20 @@ impl Queue {
             }),
             space: Condvar::new(),
             limit,
+            session_bytes,
         })
+    }
+
+    fn charge(&self, len: usize) {
+        if let Some(counter) = &self.session_bytes {
+            counter.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&self, len: usize) {
+        if let Some(counter) = &self.session_bytes {
+            counter.fetch_sub(len, Ordering::Relaxed);
+        }
     }
 
     fn push(&self, msg: Msg) -> Push {
@@ -420,7 +452,9 @@ impl Queue {
         }
         state.queued += msg.data.len();
         state.messages.push_back(msg);
+        let charged = msg.data.len();
         drop(state);
+        self.charge(charged);
         self.space.notify_all();
         Push::Queued
     }
@@ -432,6 +466,8 @@ impl Queue {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // A stalled consumer must not wedge the shared demux forever: after one handshake budget the burst is shed (reset path), never queued past the session budget.
+        let deadline = std::time::Instant::now() + crate::budgets::handshake();
         loop {
             if state.closed {
                 return Push::Closed;
@@ -439,14 +475,20 @@ impl Queue {
             if state.queued.saturating_add(msg.data.len()) <= self.limit {
                 state.queued += msg.data.len();
                 state.messages.push_back(msg);
+                let charged = msg.data.len();
                 drop(state);
+                self.charge(charged);
                 self.space.notify_all();
                 return Push::Queued;
             }
-            state = self
-                .space
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Push::Full;
+            }
+            state = match self.space.wait_timeout(state, remaining) {
+                Ok((state, _)) => state,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
         }
     }
 
@@ -463,7 +505,9 @@ impl Queue {
         }
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
+        let released = msg.data.len();
         drop(state);
+        self.release(released);
         self.space.notify_all();
         Some(msg)
     }
@@ -475,7 +519,9 @@ impl Queue {
         };
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
+        let released = msg.data.len();
         drop(state);
+        self.release(released);
         self.space.notify_all();
         Some(msg)
     }
@@ -584,6 +630,8 @@ struct Inner {
     pending_credit: AtomicUsize,
     /// Resets queued or draining: admission counts them against the stream cap so churn cannot fill the bounded reset channel and close unrelated streams.
     pending_resets: AtomicUsize,
+    /// Queued payload bytes across every stream queue of this session, charged on push and released on pop/drop.
+    queued_bytes: Arc<AtomicUsize>,
     accept_tx: Mutex<Option<SyncSender<Stream>>>,
     accept_rx: Mutex<Receiver<Stream>>,
     next_id: AtomicU32,
@@ -622,6 +670,7 @@ impl Inner {
             credits: Mutex::new(None),
             pending_credit: AtomicUsize::new(0),
             pending_resets: AtomicUsize::new(0),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             accept_tx: Mutex::new(Some(accept_tx)),
             accept_rx: Mutex::new(accept_rx),
             next_id: AtomicU32::new(if role == Role::Client { 1 } else { 2 }),
@@ -733,11 +782,14 @@ impl Inner {
         if id == 0 {
             return None;
         }
-        let queue = Queue::new(match self.protocol {
-            Protocol::Smux => 64 * 1024,
-            Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
-            Protocol::H2Mux => H2_WINDOW as usize,
-        });
+        let queue = Queue::with_session(
+            match self.protocol {
+                Protocol::Smux => 64 * 1024,
+                Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
+                Protocol::H2Mux => H2_WINDOW as usize,
+            },
+            Some(Arc::clone(&self.queued_bytes)),
+        );
         let mut sinks = match self.sinks.lock() {
             Ok(sinks) => sinks,
             Err(poisoned) => poisoned.into_inner(),
@@ -1222,6 +1274,12 @@ impl Inner {
                 return;
             }
             self.credit(id, credit);
+            return;
+        }
+        if self.queued_bytes.load(Ordering::Relaxed) + data.len() > SESSION_QUEUE_CAP {
+            self.defer_credit(credit);
+            self.defer_reset(id, &reset_stream);
+            self.release(id);
             return;
         }
         let msg = Msg {
@@ -2569,6 +2627,52 @@ mod tests {
         );
     }
 
+    /// Queued payload across a session is budget-capped: deliveries past the aggregate cap release their sinks instead of multiplying per-stream queues without bound.
+    #[test]
+    fn a_session_queue_budget_bounds_aggregate_queued_bytes() {
+        let session = idle_session(Protocol::Yamux, None);
+        let chunk = vec![7u8; 256 * 1024];
+        for id in 2..34 {
+            let _stream = session.attach(id).expect("stream");
+            session.deliver(id, &chunk, false);
+        }
+        assert!(
+            session.queued_bytes.load(Ordering::Relaxed) <= SESSION_QUEUE_CAP,
+            "session queued {} bytes past the cap",
+            session.queued_bytes.load(Ordering::Relaxed)
+        );
+        assert!(
+            session.sinks.lock().expect("sinks").len() <= SESSION_QUEUE_CAP / chunk.len(),
+            "sinks past the budget were not released"
+        );
+    }
+
+    /// A smux burst against a never-draining consumer sheds after one handshake budget instead of wedging the shared demux thread forever.
+    #[test]
+    fn a_smux_burst_against_a_stalled_consumer_sheds_after_the_budget() {
+        crate::budgets::apply(&crate::config::Budgets {
+            handshake: Some(Duration::from_millis(200)),
+            ..Default::default()
+        });
+        let session = idle_session(Protocol::Smux, None);
+        let _stream = session.attach(2).expect("stream");
+        let chunk = vec![7u8; 32 * 1024];
+        session.deliver(2, &chunk, false);
+        session.deliver(2, &chunk, false);
+        let started = std::time::Instant::now();
+        session.deliver(2, &chunk, false);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the third burst delivery wedged past its budget: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !session.sinks.lock().expect("sinks").contains_key(&2),
+            "the shed stream was released"
+        );
+        crate::budgets::clear();
+    }
+
     #[test]
     fn a_smux_burst_waits_for_the_stream_instead_of_resetting_it() {
         let session = idle_session(Protocol::Smux, None);
@@ -3644,6 +3748,7 @@ mod tests {
             credits: Mutex::new(credits),
             pending_credit: AtomicUsize::new(0),
             pending_resets: AtomicUsize::new(0),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             accept_tx: Mutex::new(Some(accept_tx)),
             accept_rx: Mutex::new(accept_rx),
             next_id: AtomicU32::new(1),
