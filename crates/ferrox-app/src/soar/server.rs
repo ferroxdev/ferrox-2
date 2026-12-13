@@ -62,7 +62,7 @@ impl Bucket {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Prefix {
     six: bool,
     net: [u8; 16],
@@ -225,7 +225,15 @@ impl SoarServer {
             no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
-        Self::data(&self.socket, &mut self.limit, q, addr, &payload, entry);
+        Self::data(
+            &self.socket,
+            &mut self.limit,
+            &self.dial,
+            q,
+            addr,
+            &payload,
+            entry,
+        );
     }
 
     fn hello(&mut self, q: &Query, addr: SocketAddr, eph: &[u8]) {
