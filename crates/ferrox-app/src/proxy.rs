@@ -15336,13 +15336,11 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
     fd: Option<WaitFd>,
 ) {
     // A pooled h1 client sends its GET on the connection its packet-up POST just used; the accept answers that GET through this hook, so the session is served instead of dropped with the idle connection.
-    let on_session = {
-        let users = Arc::clone(&users);
-        let decryption = decryption.clone();
-        move |reader: Box<dyn crate::proxy::WindowRead + Send>,
-              writer: crate::xhttp::XhttpWriter| {
-            serve_xhttp_accepted_h1(reader, writer, users, freedom, decryption);
-        }
+    let first_users = Arc::clone(&users);
+    let first_decryption = decryption.clone();
+    let on_session = move |reader: Box<dyn crate::proxy::WindowRead + Send>,
+                           writer: crate::xhttp::XhttpWriter| {
+        serve_xhttp_accepted_h1(reader, writer, &users, freedom, decryption.as_deref());
     };
     let Some((creader, cwriter)) =
         crate::xhttp::accept_split_with_settings(read, write, settings, fd, on_session)
@@ -15350,25 +15348,31 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
         echo_trace("session xhttp accept refused");
         return;
     };
-    serve_xhttp_accepted_h1(creader, cwriter, users, freedom, decryption);
+    serve_xhttp_accepted_h1(
+        creader,
+        cwriter,
+        &first_users,
+        freedom,
+        first_decryption.as_deref(),
+    );
 }
 
 /// The session an h1 request names, served the same whether it held the connection's first request or a keep-alive tail.
 fn serve_xhttp_accepted_h1(
     creader: Box<dyn crate::proxy::WindowRead + Send>,
     cwriter: crate::xhttp::XhttpWriter,
-    users: Arc<[VlessUser]>,
+    users: &[VlessUser],
     freedom: bool,
-    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
+    decryption: Option<&ferrox_core::vless_encryption::Server>,
 ) {
-    if let Some(decryption) = &decryption {
+    if let Some(decryption) = decryption {
         let close = cwriter.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.finish());
         let reader = HandshakeRead::new(creader, budgets::handshake());
         serve_sealed_carried_with(
             reader,
             cwriter,
-            &users,
+            users,
             freedom,
             decryption,
             close,
@@ -15378,7 +15382,7 @@ fn serve_xhttp_accepted_h1(
         );
         return;
     }
-    serve_session_xhttp_with(creader, &cwriter, &users, freedom);
+    serve_session_xhttp_with(creader, &cwriter, users, freedom);
 }
 
 #[cfg(test)]
@@ -62398,6 +62402,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn xhttp_refusals_carry_their_statuses() {
         fn status_of(settings: &crate::xhttp::XhttpSettings, request: &[u8]) -> u16 {
             let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
