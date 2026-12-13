@@ -191,6 +191,15 @@ static API_SLOTS: crate::limit::Slots = crate::limit::Slots::new(API_WORKERS);
 static API_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// Read `buf` whole before `deadline`, re-arming the socket timeout to what is left on every read so a peer dripping one byte per idle window cannot hold the worker past the deadline.
+/// Arm the socket write timeout to what remains of an absolute deadline; false when already expired (caller closes).
+fn arm_write_deadline(stream: &mut Connection, deadline: std::time::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    stream.set_write_timeout(Some(remaining)).is_ok()
+}
+
 fn read_exact_deadline(
     stream: &mut Connection,
     buf: &mut [u8],
@@ -400,26 +409,32 @@ impl Api {
             return Err(format!("cannot listen on {address}: {error}"));
         };
         let api = Arc::clone(self);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let Some(slot) = API_SLOTS.acquire() else {
-                    refuse_api();
-                    continue;
-                };
-                let api = Arc::clone(&api);
-                let worker = thread::Builder::new()
-                    .name("ferrox-api".to_owned())
-                    .stack_size(API_STACK)
-                    .spawn(move || {
-                        let _slot = slot;
-                        api.serve_stream(stream);
-                    });
-                if let Err(error) = worker {
-                    eprintln!("commander: cannot start a management worker: {error}");
+        thread::Builder::new()
+            .name("ferrox-api-listen".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let Some(slot) = API_SLOTS.acquire() else {
+                        refuse_api();
+                        continue;
+                    };
+                    let api = Arc::clone(&api);
+                    let worker = thread::Builder::new()
+                        .name("ferrox-api".to_owned())
+                        .stack_size(API_STACK)
+                        .spawn(move || {
+                            let _slot = slot;
+                            api.serve_stream(stream);
+                        });
+                    if let Err(error) = worker {
+                        eprintln!("commander: cannot start a management worker: {error}");
+                    }
                 }
-            }
-        });
+            })
+            .map_err(|error| format!("cannot start the commander listener thread: {error}"))?;
         Ok(())
     }
 
@@ -653,6 +668,7 @@ impl Api {
                                     &mut stream,
                                     &mut flow,
                                     &mut responses,
+                                    idle,
                                 ) {
                                     return;
                                 }
@@ -710,6 +726,7 @@ impl Api {
                             &mut stream,
                             &mut flow,
                             &mut responses,
+                            idle,
                         ) {
                             return;
                         }
@@ -751,6 +768,7 @@ impl Api {
                                         &mut stream,
                                         &mut flow,
                                         &mut responses,
+                                        idle,
                                     ) {
                                         return;
                                     }
@@ -782,6 +800,7 @@ impl Api {
                                     &mut stream,
                                     &mut flow,
                                     &mut responses,
+                                    idle,
                                 ) {
                                     return;
                                 }
@@ -839,6 +858,7 @@ impl Api {
                             &mut stream,
                             &mut flow,
                             &mut responses,
+                            idle,
                         ) {
                             return;
                         }
@@ -873,12 +893,18 @@ impl Api {
         stream: &mut Connection,
         flow: &mut Flow,
         responses: &mut HashMap<u32, Response>,
+        idle: Duration,
     ) -> bool {
+        let write_by = std::time::Instant::now()
+            .checked_add(idle)
+            .unwrap_or_else(std::time::Instant::now);
         flow.end_request(id);
         let Some(request) = grpc_message(&call.body) else {
             let head = [(":status", "200"), ("content-type", "application/grpc")];
             let block = h2::block_encode(&head);
-            if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+            if !arm_write_deadline(stream, write_by)
+                || !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block)
+            {
                 return false;
             }
             let trailers = h2::block_encode(&[
@@ -907,7 +933,9 @@ impl Api {
                 if buffered.saturating_add(answer.len() + 5) > API_HELD {
                     let head = [(":status", "200"), ("content-type", "application/grpc")];
                     let block = h2::block_encode(&head);
-                    if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+                    if !arm_write_deadline(stream, write_by)
+                        || !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block)
+                    {
                         return false;
                     }
                     let trailers = h2::block_encode(&[
@@ -928,7 +956,9 @@ impl Api {
                 }
                 let head = [(":status", "200"), ("content-type", "application/grpc")];
                 let block = h2::block_encode(&head);
-                if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+                if !arm_write_deadline(stream, write_by)
+                    || !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block)
+                {
                     return false;
                 }
                 let mut framed = Vec::with_capacity(answer.len() + 5);
@@ -942,6 +972,7 @@ impl Api {
                         framed,
                         at: 0,
                         trailers,
+                        write_by,
                     },
                 );
                 flush_response(stream, id, flow, responses)
@@ -951,7 +982,9 @@ impl Api {
                 let message = percent(&message);
                 let head = [(":status", "200"), ("content-type", "application/grpc")];
                 let block = h2::block_encode(&head);
-                if !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block) {
+                if !arm_write_deadline(stream, write_by)
+                    || !h2::write_frame(stream, h2::T_HEADERS, h2::F_END_HEADERS, id, &block)
+                {
                     return false;
                 }
                 let trailers = h2::block_encode(&[
@@ -1618,6 +1651,8 @@ struct Response {
     framed: Vec<u8>,
     at: usize,
     trailers: Vec<u8>,
+    /// Absolute instant this response's write must finish by: a peer draining slower than the idle bound loses the worker at the deadline instead of pinning it write by write.
+    write_by: std::time::Instant,
 }
 
 /// The peer's send windows, from its `SETTINGS` and `WINDOW_UPDATE` frames: a response waits for room rather than overrunning the default 65,535.
@@ -1781,6 +1816,7 @@ fn flush_response(
     let Some(response) = responses.get_mut(&id) else {
         return true;
     };
+    let write_by = response.write_by;
     while response.at < response.framed.len() {
         let room = flow.available(id);
         if room <= 0 {
@@ -1795,13 +1831,15 @@ fn flush_response(
         if take == 0 {
             return true;
         }
-        if !h2::write_frame(
-            stream,
-            h2::T_DATA,
-            0,
-            id,
-            &response.framed[response.at..response.at + take],
-        ) {
+        if !arm_write_deadline(stream, write_by)
+            || !h2::write_frame(
+                stream,
+                h2::T_DATA,
+                0,
+                id,
+                &response.framed[response.at..response.at + take],
+            )
+        {
             return false;
         }
         response.at += take;
@@ -1811,13 +1849,15 @@ fn flush_response(
             *window -= taken;
         }
     }
-    if !h2::write_frame(
-        stream,
-        h2::T_HEADERS,
-        h2::F_END_HEADERS | h2::F_END,
-        id,
-        &response.trailers,
-    ) {
+    if !arm_write_deadline(stream, write_by)
+        || !h2::write_frame(
+            stream,
+            h2::T_HEADERS,
+            h2::F_END_HEADERS | h2::F_END,
+            id,
+            &response.trailers,
+        )
+    {
         return false;
     }
     flow.close(id);
@@ -2510,6 +2550,42 @@ mod tests {
         assert!(
             zero_sized_api_connection(true),
             "a preface-only connection outlived its bound"
+        );
+    }
+
+    /// A response whose write deadline has already passed is refused before a single frame is written: trickle-reading cannot pin the worker write-by-write.
+    #[test]
+    fn an_expired_response_write_deadline_refuses_the_flush() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let mut client = Connection::connect(address).expect("connects");
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut stream = Connection::from(stream);
+        let mut flow = Flow::new();
+        assert!(flow.open(1));
+        let mut responses: HashMap<u32, Response> = HashMap::new();
+        responses.insert(
+            1,
+            Response {
+                framed: vec![0u8; 4096],
+                at: 0,
+                trailers: Vec::new(),
+                write_by: std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("a past instant"),
+            },
+        );
+        assert!(
+            !flush_response(&mut stream, 1, &mut flow, &mut responses),
+            "an expired write deadline closes instead of writing"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let mut buf = [0u8; 8];
+        assert!(
+            matches!(client.read(&mut buf), Err(_) | Ok(0)),
+            "nothing was written before the refusal"
         );
     }
 
