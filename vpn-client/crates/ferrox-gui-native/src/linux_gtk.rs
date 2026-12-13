@@ -2166,17 +2166,18 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         apply_theme(&state, state.settings.theme);
     }
     if state.home_dirty {
-        let (status_text, color) = match &state.state {
-            ConnectionState::Connected => ("● Connected", "#16a34a"),
-            ConnectionState::Connecting => ("● Connecting…", "#3b82f6"),
-            ConnectionState::Disconnecting => ("● Disconnecting…", "#3b82f6"),
-            ConnectionState::Failed(_) => ("● Failed", "#dc2626"),
-            ConnectionState::Disconnected => ("● Disconnected", "#6b7280"),
+        let (status_text, status_class) = match &state.state {
+            ConnectionState::Connected => ("● Connected", "success"),
+            ConnectionState::Connecting => ("● Connecting…", "accent"),
+            ConnectionState::Disconnecting => ("● Disconnecting…", "accent"),
+            ConnectionState::Failed(_) => ("● Failed", "error"),
+            ConnectionState::Disconnected => ("● Disconnected", "dim-label"),
         };
-        widgets.header_status.set_markup(&format!(
-            "<span foreground=\"{color}\">{}</span>",
-            escape_markup(status_text)
-        ));
+        for class in ["success", "accent", "error", "dim-label"] {
+            widgets.header_status.remove_css_class(class);
+        }
+        widgets.header_status.add_css_class(status_class);
+        widgets.header_status.set_text(status_text);
         widgets.header_engine.set_text(&state.engine_line);
         let heading = if state.settings.lane.kind.is_off() {
             state
@@ -2275,12 +2276,6 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
     if routing_dirty {
         rebuild_routing(shared, widgets);
     }
-}
-
-fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn clear_list(list: &ListBox) {
@@ -3281,13 +3276,10 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
 fn apply_theme(_state: &GuiState, theme: Theme) {
     if let Some(settings) = gtk4::Settings::default() {
         let prefer_dark = match theme {
-            Theme::Dark => Some(true),
-            Theme::Light => Some(false),
-            Theme::System => None,
+            Theme::Dark => true,
+            Theme::Light | Theme::System => false,
         };
-        if let Some(dark) = prefer_dark {
-            settings.set_property("gtk-application-prefer-dark-theme", dark);
-        }
+        settings.set_property("gtk-application-prefer-dark-theme", prefer_dark);
     }
 }
 

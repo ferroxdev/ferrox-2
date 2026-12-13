@@ -87,6 +87,25 @@ class Engine(
 
     private val tunnelStartLock = Any()
 
+    // The last engine lines, so a failed start names the reason the engine printed instead of only a timeout.
+    private val recentEngineLines = java.util.ArrayDeque<String>(64)
+
+    private fun remember(line: String) {
+        synchronized(recentEngineLines) {
+            if (recentEngineLines.size >= 48) recentEngineLines.removeFirst()
+            recentEngineLines.addLast(line)
+        }
+    }
+
+    private fun engineFailureDetail(): String? = synchronized(recentEngineLines) {
+        recentEngineLines.lastOrNull { line ->
+            (line.startsWith("tun inbound:") && !line.contains(" up (stack ")) ||
+                line.contains("refused", true) ||
+                line.contains("failed", true) ||
+                line.contains("error", true)
+        }
+    }
+
     private var spawnLoaded: Boolean = false
 
     init {
@@ -280,7 +299,11 @@ class Engine(
         if (started == null) {
             configFile.delete()
             stopFile.delete()
-            throw EngineException(lastError?.message ?: "cannot start ferrox-app")
+            val base = lastError?.message ?: "cannot start ferrox-app"
+            val detail = engineFailureDetail()
+            throw EngineException(
+                if (detail != null && !base.contains(detail)) "$base: $detail" else base,
+            )
         }
         val launch = EngineLaunch(started, processPid(started), socksPort, configFile, stopFile, metricsPort)
         onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
@@ -334,6 +357,7 @@ class Engine(
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
+                        remember(line)
                         onLog(line)
                     }
                 }
@@ -575,13 +599,16 @@ class Engine(
 
     private fun startLogPump(process: Process, ready: AtomicBoolean, failed: AtomicBoolean) {
         val thread = Thread {
-            bestEffort {
+            runCatching {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
+                        remember(line)
                         onLog(line)
                     }
                 }
+            }.onFailure {
+                failed.set(true)
             }
         }
         thread.name = "ferrox-engine-log"

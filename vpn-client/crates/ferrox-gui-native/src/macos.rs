@@ -3349,11 +3349,7 @@ impl Controller {
             } else {
                 NSControlStateValueOff
             });
-            let tint = if active {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::labelColor()
-            };
+            let tint = NSColor::labelColor();
             button.setContentTintColor(Some(&tint));
             let font = if active {
                 NSFont::boldSystemFontOfSize(13.0)
@@ -3680,9 +3676,8 @@ impl Controller {
                     ),
                 };
                 let tint = match &state {
-                    ConnectionState::Connected => NSColor::systemGreenColor(),
-                    ConnectionState::Failed(_) => NSColor::systemRedColor(),
-                    _ => NSColor::secondaryLabelColor(),
+                    ConnectionState::Disconnected => NSColor::secondaryLabelColor(),
+                    _ => NSColor::labelColor(),
                 };
                 self.ivars()
                     .connection

@@ -364,21 +364,25 @@ class FerroxClient(context: Context) {
                 }
                 return
             }
-            val front = try {
-                Front.start(
-                    settings.localSocksPort,
-                    settings.localHttpPort,
-                    settings.allowLan,
-                    launch.socksPort,
-                    settings.proxyUsername,
-                    settings.proxyPassword,
-                    socksEnabled = settings.localSocksEnabled,
-                    httpEnabled = settings.localHttpEnabled,
-                    onError = { message -> log(LogLevel.WARN, "front", message) },
-                )
-            } catch (error: Exception) {
-                engine.stop()
-                throw error
+            val front = if (wantsTun(settings)) {
+                null
+            } else {
+                try {
+                    Front.start(
+                        settings.localSocksPort,
+                        settings.localHttpPort,
+                        settings.allowLan,
+                        launch.socksPort,
+                        settings.proxyUsername,
+                        settings.proxyPassword,
+                        socksEnabled = settings.localSocksEnabled,
+                        httpEnabled = settings.localHttpEnabled,
+                        onError = { message -> log(LogLevel.WARN, "front", message) },
+                    )
+                } catch (error: Exception) {
+                    engine.stop()
+                    throw error
+                }
             }
             currentFront = front
             lastTun = tun
@@ -389,8 +393,8 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
-                    socksPort = front.socksPort,
-                    httpPort = front.httpPort,
+                    socksPort = front?.socksPort ?: launch.socksPort,
+                    httpPort = front?.httpPort ?: 0,
                     stats = Stats(startedMs = connectedAt),
                 )
             }
@@ -623,8 +627,10 @@ class FerroxClient(context: Context) {
                 continue
             }
             if (engine.isRunning()) {
-                restartAttempts = 0
-                restartDelayMs = 2000L
+                if (connectedAt > 0L && nowMs() - connectedAt >= 45_000L) {
+                    restartAttempts = 0
+                    restartDelayMs = 2000L
+                }
                 val total = snapshot.stats.upBytes + snapshot.stats.downBytes
                 val now = nowMs()
                 if (total != stallTotal) {

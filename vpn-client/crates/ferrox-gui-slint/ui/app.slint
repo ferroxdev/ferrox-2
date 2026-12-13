@@ -136,7 +136,7 @@ export global Theme {
     out property <color> success: dark ? #63e3c3 : #0a7a63;
     out property <color> warning: dark ? #ffc66e : #9a6400;
     out property <color> danger: dark ? #ff7e85 : #b3261e;
-    out property <color> border: dark ? #1e2230 : #e3e6ef;
+    out property <color> border: dark ? #4a5268 : #e3e6ef;
     out property <color> hover: dark ? #151824 : #eceff7;
     out property <color> selected: dark ? #1a2040 : #e2e3ff;
     out property <color> shadow: dark ? #00000066 : #1d2b4412;
@@ -571,6 +571,7 @@ export component AppWindow inherits Window {
     width: 1160px;
     height: 800px;
     background: Theme.bg;
+    Palette.color-scheme: Theme.force-dark ? ColorScheme.dark : Theme.force-light ? ColorScheme.light : ColorScheme.unknown;
 
     property <bool> compact: root.width < 980px;
     property <length> sidebar-width: root.compact ? 72px : 228px;
@@ -609,8 +610,9 @@ export component AppWindow inherits Window {
     pure function default_port(protocol: int) -> int {
         if (protocol == 3 || protocol == 4 || protocol == 10) { return 8388; }
         if (protocol == 12) { return 51820; }
-        if (protocol == 13) { return 1080; }
-        if (protocol == 14) { return 8080; }
+        if (protocol == 13) { return 22; }
+        if (protocol == 14) { return 1080; }
+        if (protocol == 15) { return 8080; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -2201,7 +2203,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SOCKS", "HTTP"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {

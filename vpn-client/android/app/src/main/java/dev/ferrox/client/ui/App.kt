@@ -1,5 +1,6 @@
 package dev.ferrox.client.ui
 
+import android.app.Activity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -38,8 +39,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -84,6 +87,14 @@ fun FerroxApp(client: FerroxClient) {
         Theme.SYSTEM -> isSystemInDarkTheme()
     }
     FerroxTheme(dark) {
+        val view = LocalView.current
+        LaunchedEffect(dark) {
+            val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
         CompositionLocalProvider(
             LocalLayoutDirection provides if (state.settings.language.rightToLeft) {
                 LayoutDirection.Rtl
