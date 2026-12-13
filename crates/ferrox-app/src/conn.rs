@@ -5739,7 +5739,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("address");
         let client = TcpStream::connect(address).expect("connects");
-        let (server, _) = listener.accept().expect("accepts");
+        let (mut server, _) = listener.accept().expect("accepts");
         let header = Item {
             packet: Some(vec![7]),
             save: "tx".to_owned(),
