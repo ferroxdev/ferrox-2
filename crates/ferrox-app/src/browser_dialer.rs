@@ -827,9 +827,15 @@ fn request_host(head: &[u8]) -> Option<&str> {
 /// Whether an `Origin` header names this bridge: a loopback authority (either IP or `localhost` spelling) on the bridge's own port.
 fn origin_matches_bridge(origin: &str, addr: std::net::SocketAddr) -> bool {
     // Serialized origins are canonical: scheme://authority with nothing after the host[:port] authority.
-    let Some((_, authority)) = origin.split_once("://") else {
+    let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return false;
+    }
     if authority.contains('/') {
         return false;
     }

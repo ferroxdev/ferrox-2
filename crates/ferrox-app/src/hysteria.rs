@@ -6546,6 +6546,8 @@ mod tests {
             false,
         );
         flow.pacer = Some(Arc::clone(&pacer));
+        // Freeze refill so the token arithmetic below is exact.
+        pacer.lock().expect("bucket").rate = 1.0;
         let deadline = Instant::now() + Duration::from_secs(1);
         let (ok, _message) = read_tcp_response(&mut flow, deadline).expect("response parses");
         assert!(ok);
@@ -6557,10 +6559,10 @@ mod tests {
             .expect("payload lands");
         assert_eq!(&buf[..n], b"hello-payload");
         let tokens = pacer.lock().expect("bucket").tokens;
-        assert_eq!(
-            tokens,
-            1000.0 - header_len as f64 - 13.0,
-            "header and payload are each charged exactly once (tokens {tokens})"
+        let expected = 1000.0 - header_len as f64 - 13.0;
+        assert!(
+            (tokens - expected).abs() < 0.5,
+            "header and payload are each charged exactly once (tokens {tokens}, expected {expected})"
         );
         assert_eq!(flow.backlog_paid, 0, "the prepaid credit is spent");
     }
