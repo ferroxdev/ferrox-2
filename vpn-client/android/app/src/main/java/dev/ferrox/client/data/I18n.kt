@@ -18,6 +18,8 @@ object I18n {
         "ready" to listOf("Ready", "آماده", "就绪", "Готово", "Listo", "جاهز"),
         "stopped" to listOf("Stopped", "متوقف", "已停止", "Остановлено", "Detenido", "متوقف"),
         "profiles" to listOf("Profiles", "پروفایل‌ها", "配置", "Профили", "Perfiles", "الملفات"),
+        "servers" to listOf("Servers", "سرورها", "服务器", "Серверы", "Servidores", "الخوادم"),
+        "ssh" to listOf("SSH", "اس‌اس‌اچ", "SSH", "SSH", "SSH", "SSH"),
         "lanes" to listOf("Lanes", "مسیرها", "线路", "Маршруты", "Rutas", "المسارات"),
         "subscriptions" to listOf("Subscriptions", "اشتراک‌ها", "订阅", "Подписки", "Suscripciones", "الاشتراكات"),
         "routing" to listOf("Routing", "مسیریابی", "路由", "Маршрутизация", "Enrutamiento", "التوجيه"),

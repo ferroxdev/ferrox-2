@@ -1821,11 +1821,6 @@ export component AppWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
-                                    FieldLabel { text: "MIXED PORT"; }
-                                    SpinBox { width: 100%; value <=> root.mixed-port; minimum: 0; maximum: 65535; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
                                     FieldLabel { text: "ENGINE PORT (0 = AUTO)"; }
                                     SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
                                 }
@@ -1836,9 +1831,6 @@ export component AppWindow inherits Window {
                             Toggle { text: "Allow LAN"; checked <=> root.allow-lan; }
                             Toggle { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
                             Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
-                            Toggle { text: "SOCKS listener"; checked <=> root.socks-enabled; }
-                            Toggle { text: "HTTP listener"; checked <=> root.http-enabled; }
-                            Toggle { text: "Mixed listener"; checked <=> root.mixed-enabled; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                         HorizontalLayout {

@@ -7,10 +7,32 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+@Immutable
+data class FerroxColors(
+    val connected: Color,
+    val onConnected: Color,
+    val warning: Color,
+    val onWarning: Color,
+    val neutral: Color,
+)
+
+val LocalFerroxColors = staticCompositionLocalOf {
+    FerroxColors(
+        connected = Color(0xFF1FA463),
+        onConnected = Color.White,
+        warning = Color(0xFFF0A020),
+        onWarning = Color(0xFF2A1A00),
+        neutral = Color(0xFF8B90A0),
+    )
+}
 
 private val DarkColors = darkColorScheme(
     primary = Color(0xFFA9B0FF),
@@ -78,36 +100,60 @@ private val LightColors = lightColorScheme(
     onError = Color.White,
 )
 
+private val DarkFerroxColors = FerroxColors(
+    connected = Color(0xFF3DDC84),
+    onConnected = Color(0xFF06210F),
+    warning = Color(0xFFFFC66E),
+    onWarning = Color(0xFF3D2A00),
+    neutral = Color(0xFF8B90A0),
+)
+
+private val LightFerroxColors = FerroxColors(
+    connected = Color(0xFF1FA463),
+    onConnected = Color.White,
+    warning = Color(0xFF9A6400),
+    onWarning = Color.White,
+    neutral = Color(0xFF6B7183),
+)
+
 private val AppShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(32.dp),
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(28.dp),
+    extraLarge = RoundedCornerShape(34.dp),
 )
 
 private val AppTypography = Typography().let { base ->
     base.copy(
+        displaySmall = base.displaySmall.copy(
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-1.0).sp,
+        ),
         headlineMedium = base.headlineMedium.copy(
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.4).sp,
+            letterSpacing = (-0.6).sp,
         ),
         headlineSmall = base.headlineSmall.copy(
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.3).sp,
+            letterSpacing = (-0.4).sp,
         ),
-        titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp),
-        titleMedium = base.titleMedium.copy(fontWeight = FontWeight.Medium),
-        labelLarge = base.labelLarge.copy(fontWeight = FontWeight.Medium),
+        titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp),
+        titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+        labelLarge = base.labelLarge.copy(fontWeight = FontWeight.SemiBold),
     )
 }
 
 @Composable
 fun FerroxTheme(dark: Boolean, content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = if (dark) DarkColors else LightColors,
-        typography = AppTypography,
-        shapes = AppShapes,
-        content = content,
-    )
+    CompositionLocalProvider(
+        LocalFerroxColors provides if (dark) DarkFerroxColors else LightFerroxColors,
+    ) {
+        MaterialTheme(
+            colorScheme = if (dark) DarkColors else LightColors,
+            typography = AppTypography,
+            shapes = AppShapes,
+            content = content,
+        )
+    }
 }

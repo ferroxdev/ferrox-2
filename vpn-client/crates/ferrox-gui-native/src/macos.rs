@@ -547,15 +547,6 @@ define_class!(
             settings.system_proxy =
                 self.ivars().proxy.state() == NSControlStateValueOn;
             settings.tun = self.ivars().tun.state() == NSControlStateValueOn;
-            if let Ok(port) = self
-                .ivars()
-                .engine_port
-                .stringValue()
-                .to_string()
-                .parse()
-            {
-                settings.engine_socks_port = port;
-            }
             let engine_path = self.ivars().engine_path.stringValue().to_string();
             settings.engine_path = (!engine_path.trim().is_empty()).then_some(engine_path);
             let singbox_path = self.ivars().singbox_path.stringValue().to_string();

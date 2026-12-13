@@ -14,7 +14,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,14 +35,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -80,14 +86,14 @@ import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.nowMs
-import dev.ferrox.client.ui.components.LabeledValue
-import dev.ferrox.client.ui.components.SectionCard
-import dev.ferrox.client.ui.components.StatTile
-import dev.ferrox.client.ui.components.StatusPill
+import dev.ferrox.client.ui.components.SettingsGroup
 import dev.ferrox.client.ui.components.TrafficChart
+import dev.ferrox.client.ui.components.VSpacer
+import dev.ferrox.client.ui.formatBytes
 import dev.ferrox.client.ui.formatClock
 import dev.ferrox.client.ui.formatDuration
 import dev.ferrox.client.ui.formatSpeed
+import dev.ferrox.client.ui.theme.LocalFerroxColors
 import dev.ferrox.client.vpn.FerroxVpnService
 import kotlinx.coroutines.delay
 
@@ -141,6 +147,7 @@ fun HomeScreen(
     }
     var foxyEmailInput by remember { mutableStateOf("") }
     var foxyPasswordInput by remember { mutableStateOf("") }
+    var profileMenu by remember { mutableStateOf(false) }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }
     var shakeX by remember { mutableStateOf(0f) }
@@ -161,271 +168,92 @@ fun HomeScreen(
     }
     val connected = state.connection.isConnected
     val busy = state.connection.isBusy
-    val statusKey = when (state.connection) {
-        is ConnectionState.Connected -> "connected"
-        is ConnectionState.Connecting -> "connecting"
-        is ConnectionState.Disconnecting -> "disconnecting"
-        is ConnectionState.Failed -> "failed"
-        is ConnectionState.Disconnected -> "disconnected"
+    val statusText = when (state.connection) {
+        is ConnectionState.Connected -> t("connected")
+        is ConnectionState.Connecting -> t("connecting")
+        is ConnectionState.Disconnecting -> t("disconnecting")
+        is ConnectionState.Failed -> t("failed")
+        is ConnectionState.Disconnected -> t("disconnected")
     }
+    val ferrox = LocalFerroxColors.current
     val statusColor = when (state.connection) {
-        is ConnectionState.Connected -> MaterialTheme.colorScheme.secondary
-        is ConnectionState.Connecting -> MaterialTheme.colorScheme.tertiary
-        is ConnectionState.Disconnecting -> MaterialTheme.colorScheme.tertiary
+        is ConnectionState.Connected -> ferrox.connected
+        is ConnectionState.Connecting, is ConnectionState.Disconnecting -> ferrox.warning
         is ConnectionState.Failed -> MaterialTheme.colorScheme.error
-        is ConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
+        is ConnectionState.Disconnected -> ferrox.neutral
     }
-    val heroColor = if (connected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-    val ringColor = MaterialTheme.colorScheme.tertiary
+    val heroColor = if (connected) ferrox.connected else MaterialTheme.colorScheme.primary
     val serverName = if (usingLane) lane.kind.label else selected?.name ?: t("no_profiles")
     val subtitle = when {
         usingLane -> listOf(lane.region, lane.city).filter { it.isNotBlank() }
-            .joinToString(" · ").ifBlank { "Automatic region" }
+            .joinToString(" · ").ifBlank { t("automatic_region") }
         selected != null -> "${selected.protocol.label} · ${selected.endpoint()}"
         else -> t("add_profile")
     }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item(key = "hero") {
-            Box(
-                modifier = Modifier
-                    .offset(x = shakeX.dp)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                MaterialTheme.colorScheme.surfaceContainer,
-                            ),
-                        ),
-                    ),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    StatusPill(t(statusKey), statusColor)
-                    Text(
-                        serverName,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Box(contentAlignment = Alignment.Center) {
-                        Box(
-                            Modifier
-                                .size(136.dp)
-                                .background(
-                                    Brush.radialGradient(
-                                        listOf(heroColor.copy(alpha = 0.24f), Color.Transparent),
-                                    ),
-                                    CircleShape,
-                                ),
-                        )
-                        if (busy) {
-                            val transition = rememberInfiniteTransition(label = "connect-ring")
-                            val angle = transition.animateFloat(
-                                initialValue = 0f,
-                                targetValue = 360f,
-                                animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing)),
-                                label = "connect-ring-angle",
-                            )
-                            Canvas(Modifier.size(124.dp)) {
-                                drawArc(
-                                    color = ringColor,
-                                    startAngle = angle.value,
-                                    sweepAngle = 96f,
-                                    useCenter = false,
-                                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
-                                )
-                            }
-                        }
-                        Button(
-                            onClick = {
-                                when {
-                                    connected || busy -> client.disconnect()
-                                    wantsTun -> startTunnel()
-                                    else -> client.connect()
-                                }
-                            },
-                            modifier = Modifier.size(104.dp),
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(0.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = heroColor),
-                        ) {
-                            Icon(
-                                if (connected) Icons.Filled.PowerSettingsNew else Icons.Filled.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(46.dp),
-                            )
-                        }
+        item(key = "route") {
+            RouteCard(
+                language = state.settings.language,
+                laneKind = lane.kind,
+                usingLane = usingLane,
+                selectedName = selected?.name ?: t("select"),
+                wantsTun = wantsTun,
+                busy = busy,
+                profileMenu = profileMenu,
+                onProfileMenu = { profileMenu = it },
+                profiles = state.profiles.filter { it.enabled },
+                onSelectProfile = { client.selectProfile(it) },
+                onSelectLane = { kind ->
+                    val next = lane.copy(kind = kind)
+                    when {
+                        kind.isOff || wantsTun -> client.updateLane(next)
+                        kind == LaneKind.FOXY && state.foxyEmail.isBlank() -> client.updateLane(next)
+                        else -> client.quickConnectLane(next)
                     }
-                    Text(
-                        when {
-                            connected -> t("disconnect")
-                            busy -> t("connecting")
-                            else -> t("connect")
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    (state.connection as? ConnectionState.Failed)?.let {
-                        Text(
-                            it.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            textAlign = TextAlign.Center,
-                        )
+                },
+                onMode = { tun ->
+                    if (tun != wantsTun) {
+                        client.updateSettings(settings.copy(tun = tun, mode = if (tun) ProxyMode.TUN else ProxyMode.SYSTEM))
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        ModePill(
-                            text = t("tun_mode"),
-                            selected = wantsTun,
-                            enabled = !connected && !busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (!wantsTun) {
-                                client.updateSettings(settings.copy(tun = true, mode = ProxyMode.TUN))
-                            }
-                        }
-                        ModePill(
-                            text = "Local proxy",
-                            selected = !wantsTun,
-                            enabled = !connected && !busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (wantsTun) {
-                                client.updateSettings(settings.copy(tun = false, mode = ProxyMode.SYSTEM))
-                            }
-                        }
-                    }
-                    Text(
-                        when {
-                            connected || busy -> "Disconnect before changing the mode"
-                            wantsTun -> "Routes every app through the engine"
-                            else -> "Local proxy · no global system proxy on Android"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-                    if (connected && !wantsTun) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(20.dp),
-                        ) {
-                            LabeledValue("SOCKS", "127.0.0.1:${state.socksPort}")
-                            LabeledValue("HTTP", "127.0.0.1:${state.httpPort}")
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        StatTile(
-                            t("up"),
-                            formatSpeed(state.stats.upSpeed),
-                            Modifier.weight(1f),
-                            accent = MaterialTheme.colorScheme.primary,
-                        )
-                        StatTile(
-                            t("down"),
-                            formatSpeed(state.stats.downSpeed),
-                            Modifier.weight(1f),
-                            accent = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                    TrafficChart(
-                        up = upHistory,
-                        down = downHistory,
-                        modifier = Modifier.fillMaxWidth().height(72.dp),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        LabeledValue(
-                            t("latency"),
-                            selected?.latencyMs?.let { "$it ms" } ?: "—",
-                        )
-                        UptimeLabel(state.stats.startedMs, t("uptime"))
-                        LabeledValue(
-                            t("server"),
-                            if (usingLane) lane.region.ifBlank { "auto" } else selected?.address?.ifBlank { "—" } ?: "—",
-                        )
-                    }
-                    state.exitInfo?.let { exit ->
-                        Surface(
-                            onClick = { client.checkExit() },
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                        ) {
-                            Text(
-                                t("exit") + " ${exit.ip}" +
-                                    (if (exit.countryCode.isNotBlank()) " · ${exit.countryCode}" else "") +
-                                    (if (exit.warp) " · WARP" else "") +
-                                    (if (exit.latencyMs > 0) " · ${exit.latencyMs} ms" else ""),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
+                },
+            )
         }
-        item(key = "server") {
-            SectionCard(title = t("server")) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    LaneKind.ALL.filterNot { it.isOff }.forEach { kind ->
-                        AssistChip(
-                            onClick = {
-                                val next = lane.copy(kind = kind)
-                                if (wantsTun) client.updateLane(next) else client.quickConnectLane(next)
-                            },
-                            label = { Text(kind.label) },
-                            leadingIcon = if (lane.kind == kind) {
-                                {
-                                    Icon(
-                                        Icons.Filled.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                        )
+        item(key = "hero") {
+            StatusHero(
+                modifier = Modifier.offset(x = shakeX.dp),
+                statusText = statusText,
+                statusColor = statusColor,
+                serverName = serverName,
+                subtitle = subtitle,
+                connected = connected,
+                busy = busy,
+                heroColor = heroColor,
+                error = (state.connection as? ConnectionState.Failed)?.message,
+                onPower = {
+                    when {
+                        connected || busy -> client.disconnect()
+                        wantsTun -> startTunnel()
+                        else -> client.connect()
                     }
-                }
-                OutlinedButton(onClick = { onNavigate("lanes") }, modifier = Modifier.fillMaxWidth()) {
-                    Text(t("change_lane"))
-                }
-                if (lane.kind == LaneKind.FOXY) {
-                    if (state.foxyEmail.isBlank()) {
+                },
+                latency = selected?.latencyMs,
+                uptimeStart = state.stats.startedMs,
+                exitIp = state.exitInfo?.ip,
+                exitCountry = state.exitInfo?.countryCode,
+                onCheckExit = { client.checkExit() },
+            )
+        }
+        if (usingLane && (lane.kind == LaneKind.FOXY) && state.foxyEmail.isBlank()) {
+            item(key = "foxy") {
+                SettingsGroup(title = t("foxy_account")) {
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         OutlinedTextField(
                             value = foxyEmailInput,
                             onValueChange = { foxyEmailInput = it },
@@ -446,117 +274,454 @@ fun HomeScreen(
                             enabled = foxyEmailInput.isNotBlank() && foxyPasswordInput.isNotEmpty(),
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text(t("sign_in")) }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(state.foxyEmail, style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = { client.foxyLogout() }) { Text(t("sign_out")) }
-                        }
                     }
                 }
-                if (state.profiles.isEmpty()) {
-                    Text(t("no_profiles"), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { onNavigate("profiles") }) { Text(t("add_profile")) }
-                } else {
-                    var expanded by remember { mutableStateOf(false) }
-                    Box {
-                        OutlinedButton(
-                            onClick = { expanded = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.medium,
-                        ) {
-                            Text(
-                                selected?.name ?: t("select"),
-                                modifier = Modifier.weight(1f),
-                                textAlign = TextAlign.Start,
-                            )
-                            Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
-                        }
-                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            state.profiles.filter { it.enabled }.forEach { profile ->
-                                DropdownMenuItem(
-                                    text = { Text(profile.name) },
-                                    onClick = {
-                                        expanded = false
-                                        client.selectProfile(profile.id)
-                                    },
-                                )
-                            }
-                        }
+            }
+        }
+        item(key = "traffic") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TrafficStatCard(
+                    label = t("down"),
+                    value = formatSpeed(state.stats.downSpeed),
+                    total = state.stats.downBytes,
+                    color = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TrafficStatCard(
+                    label = t("up"),
+                    value = formatSpeed(state.stats.upSpeed),
+                    total = state.stats.upBytes,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        item(key = "chart") {
+            SettingsGroup {
+                Column(Modifier.padding(16.dp)) {
+                    TrafficChart(
+                        up = upHistory,
+                        down = downHistory,
+                        modifier = Modifier.fillMaxWidth().height(72.dp),
+                    )
+                    VSpacer(10)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        CompactMetric(t("server"), if (usingLane) lane.region.ifBlank { "auto" } else selected?.address?.ifBlank { "—" } ?: "—")
+                        CompactMetric(t("uptime"), if (state.stats.startedMs > 0) formatDuration(nowMs() - state.stats.startedMs) else "—")
+                        CompactMetric("Connections", state.stats.activeConnections.toString())
                     }
-                    if (selected != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(selected.protocol.label, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    selected.endpoint(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            OutlinedButton(onClick = { client.testLatency(selected.id) }) {
-                                Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text(t("test"))
-                            }
-                        }
-                        TextButton(onClick = { client.testAllLatency() }) { Text(t("test_all")) }
+                }
+            }
+        }
+        item(key = "actions") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { client.testAllLatency() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text(t("test"))
+                }
+                OutlinedButton(
+                    onClick = { client.checkExit() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text(t("exit"))
+                }
+                OutlinedButton(
+                    onClick = { onNavigate("logs") },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text(t("logs"))
+                }
+            }
+        }
+        if (state.profiles.isEmpty() && !usingLane) {
+            item(key = "empty") {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(t("no_profiles"), style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Add a share link, import a subscription, or pick a built-in lane.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(onClick = { onNavigate("servers") }) { Text(t("add_profile")) }
                     }
                 }
             }
         }
         item(key = "activity") {
-            SectionCard(title = t("recent_activity")) {
-                val recent = state.logs.takeLast(3)
+            SettingsGroup(title = t("recent_activity")) {
+                val recent = state.logs.takeLast(4).reversed()
                 if (recent.isEmpty()) {
                     Text(
                         t("no_activity_yet"),
+                        modifier = Modifier.padding(16.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
-                    recent.forEach { entry ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    recent.forEachIndexed { index, entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
                                 formatClock(entry.atMs),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                entry.level.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when (entry.level) {
-                                    dev.ferrox.client.model.LogLevel.ERROR -> MaterialTheme.colorScheme.error
-                                    dev.ferrox.client.model.LogLevel.WARN -> MaterialTheme.colorScheme.tertiary
-                                    else -> MaterialTheme.colorScheme.primary
-                                },
-                            )
-                            Text(
                                 entry.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                entry.level.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when (entry.level) {
+                                    dev.ferrox.client.model.LogLevel.ERROR -> MaterialTheme.colorScheme.error
+                                    dev.ferrox.client.model.LogLevel.WARN -> ferrox.warning
+                                    else -> MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                        if (index != recent.lastIndex) {
+                            androidx.compose.material3.HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
                             )
                         }
                     }
+                    TextButton(
+                        onClick = { onNavigate("logs") },
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) { Text(t("open_logs")) }
                 }
-                TextButton(onClick = { onNavigate("logs") }) { Text(t("open_logs")) }
             }
         }
     }
 }
 
 @Composable
-private fun UptimeLabel(startedMs: Long, label: String) {
+private fun RouteCard(
+    language: dev.ferrox.client.model.Language,
+    laneKind: LaneKind,
+    usingLane: Boolean,
+    selectedName: String,
+    wantsTun: Boolean,
+    busy: Boolean,
+    profileMenu: Boolean,
+    onProfileMenu: (Boolean) -> Unit,
+    profiles: List<dev.ferrox.client.model.Profile>,
+    onSelectProfile: (Long) -> Unit,
+    onSelectLane: (LaneKind) -> Unit,
+    onMode: (Boolean) -> Unit,
+) {
+    val t: (String) -> String = { I18n.t(language, it) }
+    SettingsGroup {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text(
+                t("server"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            VSpacer(8)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LaneKind.ALL.forEach { kind ->
+                    val chosen = laneKind == kind
+                    AssistChip(
+                        onClick = { onSelectLane(kind) },
+                        enabled = !busy,
+                        label = { Text(kind.label) },
+                        leadingIcon = if (chosen) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = if (chosen) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            labelColor = if (chosen) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        ),
+                    )
+                }
+            }
+            VSpacer(12)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { onProfileMenu(true) },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Text(
+                            if (usingLane) t("automatic") else selectedName,
+                            modifier = Modifier.weight(1f),
+                            textAlign = TextAlign.Start,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    DropdownMenu(expanded = profileMenu, onDismissRequest = { onProfileMenu(false) }) {
+                        if (profiles.isEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text(t("no_profiles")) },
+                                onClick = { onProfileMenu(false) },
+                            )
+                        }
+                        profiles.forEach { profile ->
+                            DropdownMenuItem(
+                                text = { Text(profile.name) },
+                                onClick = {
+                                    onProfileMenu(false)
+                                    onSelectProfile(profile.id)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            VSpacer(12)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ModeChip(t("tun_mode"), wantsTun, !busy, Modifier.weight(1f)) { onMode(true) }
+                ModeChip(t("local_proxy"), !wantsTun, !busy, Modifier.weight(1f)) { onMode(false) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeChip(text: String, selected: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = MaterialTheme.shapes.small,
+        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        Text(
+            text,
+            modifier = Modifier.padding(vertical = 10.dp),
+            style = MaterialTheme.typography.labelLarge,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun StatusHero(
+    modifier: Modifier,
+    statusText: String,
+    statusColor: Color,
+    serverName: String,
+    subtitle: String,
+    connected: Boolean,
+    busy: Boolean,
+    heroColor: Color,
+    error: String?,
+    onPower: () -> Unit,
+    latency: Int?,
+    uptimeStart: Long,
+    exitIp: String?,
+    exitCountry: String?,
+    onCheckExit: () -> Unit,
+) {
+    val ferrox = LocalFerroxColors.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = statusColor.copy(alpha = 0.14f),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                    Text(statusText, style = MaterialTheme.typography.labelMedium, color = statusColor)
+                }
+            }
+            VSpacer(8)
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(150.dp).background(
+                        Brush.radialGradient(listOf(heroColor.copy(alpha = 0.22f), Color.Transparent)),
+                        CircleShape,
+                    ),
+                )
+                if (busy) {
+                    val transition = rememberInfiniteTransition(label = "ring")
+                    val angle by transition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 360f,
+                        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing)),
+                        label = "angle",
+                    )
+                    Canvas(Modifier.size(136.dp)) {
+                        drawArc(
+                            color = ferrox.warning,
+                            startAngle = angle,
+                            sweepAngle = 90f,
+                            useCenter = false,
+                            style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+                        )
+                    }
+                }
+                Button(
+                    onClick = onPower,
+                    modifier = Modifier.size(118.dp),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(0.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = heroColor),
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(42.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            strokeWidth = 3.dp,
+                        )
+                    } else {
+                        Icon(
+                            Icons.Filled.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(50.dp),
+                            tint = if (connected) ferrox.onConnected else MaterialTheme.colorScheme.onPrimary,
+                        )
+                    }
+                }
+            }
+            VSpacer(8)
+            Text(
+                serverName,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (error != null) {
+                VSpacer(4)
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            VSpacer(10)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                HeroMetric(Icons.Filled.Speed, "Ping", latency?.let { "$it ms" } ?: "—")
+                HeroMetric(Icons.Filled.CloudDone, "Uptime", UptimeText(uptimeStart))
+                HeroMetric(
+                    Icons.Filled.Public,
+                    if (exitCountry.isNullOrBlank()) "Exit" else "Exit · $exitCountry",
+                    exitIp ?: "—",
+                    onClick = onCheckExit,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroMetric(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    value: String,
+    onClick: (() -> Unit)? = null,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier
+            .padding(4.dp)
+            .then(if (onClick != null) Modifier.clip(MaterialTheme.shapes.small).clickable { onClick() } else Modifier),
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun UptimeText(startedMs: Long): String {
     var now by remember { mutableLongStateOf(nowMs()) }
     LaunchedEffect(startedMs) {
         if (startedMs <= 0) return@LaunchedEffect
@@ -565,39 +730,47 @@ private fun UptimeLabel(startedMs: Long, label: String) {
             delay(1000)
         }
     }
-    LabeledValue(label, if (startedMs > 0) formatDuration(now - startedMs) else "—")
+    return if (startedMs > 0) formatDuration(now - startedMs) else "—"
 }
 
 @Composable
-private fun ModePill(
-    text: String,
-    selected: Boolean,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
+private fun TrafficStatCard(
+    label: String,
+    value: String,
+    total: Long,
+    color: Color,
+    modifier: Modifier,
 ) {
     Surface(
-        onClick = onClick,
-        enabled = enabled,
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
-        color = if (selected) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-        },
-        contentColor = if (selected) {
-            MaterialTheme.colorScheme.onPrimary
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
     ) {
-        Text(
-            text,
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
-            style = MaterialTheme.typography.labelLarge,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-        )
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                value,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "Total ${formatBytes(total)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
+
+@Composable
+private fun CompactMetric(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
