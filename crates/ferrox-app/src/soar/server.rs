@@ -206,7 +206,7 @@ impl SoarServer {
             let message = buf[..n].to_vec();
             self.handle(&message, addr);
             ticks += 1;
-            if ticks % 1024 == 0 {
+            if ticks.is_multiple_of(1024) {
                 self.sweep();
             }
         }
@@ -472,7 +472,7 @@ impl SoarServer {
 
     fn tick(&mut self) {
         self.ticks += 1;
-        if self.ticks % 100 == 0 {
+        if self.ticks.is_multiple_of(100) {
             self.sweep();
         }
         let sids: Vec<u16> = self

@@ -273,15 +273,12 @@ fn dokodemo_destination(host: &str, port: u16) -> Destination {
 
 /// A destination the tunnel's client named, as the routed dialer takes it.
 fn soar_destination(authority: &str) -> Option<Destination> {
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(rest) => {
-            let (host, tail) = rest.split_once(']')?;
-            (host, tail.strip_prefix(':')?.parse::<u16>().ok()?)
-        }
-        None => {
-            let (host, port) = authority.rsplit_once(':')?;
-            (host, port.parse::<u16>().ok()?)
-        }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?.parse::<u16>().ok()?)
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (host, port.parse::<u16>().ok()?)
     };
     if host.is_empty() || port == 0 {
         return None;
