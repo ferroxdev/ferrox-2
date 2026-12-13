@@ -242,12 +242,7 @@ impl Bridge {
                             .then_some(value.trim())
                     })
                 })
-                .is_none_or(|origin| {
-                    origin
-                        .split_once("://")
-                        .map_or(origin, |(_, authority)| authority)
-                        == self.addr.to_string()
-                });
+                .is_none_or(|origin| origin_matches_bridge(origin, self.addr));
             if !origin_ok {
                 let _ = stream.write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -811,6 +806,21 @@ fn request_host(head: &[u8]) -> Option<&str> {
     })
 }
 
+/// Whether an `Origin` header names this bridge: a loopback authority (either IP or `localhost` spelling) on the bridge's own port.
+fn origin_matches_bridge(origin: &str, addr: std::net::SocketAddr) -> bool {
+    let authority = origin
+        .split_once("://")
+        .map_or(origin, |(_, authority)| authority);
+    let Some(port) = authority
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    port == addr.port() && host_is_loopback(authority)
+}
+
 pub(crate) fn host_is_loopback(host: &str) -> bool {
     let name = host
         .rsplit_once(':')
@@ -915,6 +925,30 @@ mod tests {
             0,
         )
         .expect("upgrades")
+    }
+
+    /// The bridge origin matches by loopback host + own port under either spelling; foreign ports and non-loopback hosts refuse.
+    #[test]
+    fn bridge_origin_matches_by_loopback_host_and_port() {
+        let addr: std::net::SocketAddr = "127.0.0.1:48152".parse().expect("addr");
+        for origin in [
+            "http://127.0.0.1:48152",
+            "http://localhost:48152",
+            "ws://127.0.0.1:48152",
+        ] {
+            assert!(origin_matches_bridge(origin, addr), "{origin}");
+        }
+        for origin in [
+            "http://127.0.0.1:9",
+            "http://localhost:9",
+            "http://evil.example:48152",
+            "http://127.0.0.1",
+        ] {
+            assert!(!origin_matches_bridge(origin, addr), "{origin}");
+        }
+        let v6: std::net::SocketAddr = "[::1]:48152".parse().expect("addr");
+        assert!(origin_matches_bridge("http://[::1]:48152", v6));
+        assert!(!origin_matches_bridge("http://[::1]:48152", addr));
     }
 
     #[test]
