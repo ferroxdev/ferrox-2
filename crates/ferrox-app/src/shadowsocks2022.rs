@@ -1802,7 +1802,7 @@ impl Datagrams {
         }
         if method.is_chacha() {
             let mut nonce = [0u8; 24];
-            getrandom::fill(&mut nonce).ok()?;
+            crate::entropy::fill(&mut nonce)?;
             let out = &mut self.sealed;
             out.clear();
             out.reserve(24 + 16 + 11 + payload.len() + TAG_LEN);
@@ -2183,7 +2183,7 @@ impl Datagrams {
                 (entry.server_session, id)
             };
             let mut nonce = [0u8; 24];
-            getrandom::fill(&mut nonce).ok()?;
+            crate::entropy::fill(&mut nonce)?;
             let out = &mut self.sealed;
             out.clear();
             out.reserve(24 + 16 + 19 + payload.len() + TAG_LEN);
@@ -3964,6 +3964,84 @@ mod tests {
                 "{method}: damage is refused"
             );
         }
+    }
+
+    /// 85 `ChaCha` replies draw 2040 pooled nonce bytes: one fill, and the 86th reply refills.
+    /// Each reply still opens, so a pooled nonce is a fresh nonce. The pool is aligned to a
+    /// boundary first; the server session id on the first seal is a direct fill, not a draw.
+    #[test]
+    fn eighty_five_chacha_datagrams_cost_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let psk = vec![0x33u8; 32];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let client_session = 0x7172_7374_7576_7778;
+        let mut server = Datagrams::new();
+        let mut client = Datagrams::new();
+        client.session = client_session;
+        for _ in 0..85 {
+            let mut packet = server
+                .seal_server(
+                    Method::Chacha20Poly1305,
+                    &psk,
+                    client_session,
+                    &target,
+                    b"reply-payload",
+                )
+                .expect("seals")
+                .to_vec();
+            let (_, payload) = client
+                .open_server(&psk, Method::Chacha20Poly1305, &mut packet)
+                .expect("opens");
+            assert_eq!(payload, b"reply-payload");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "85 datagrams ride one fill"
+        );
+        server
+            .seal_server(
+                Method::Chacha20Poly1305,
+                &psk,
+                client_session,
+                &target,
+                b"reply-payload",
+            )
+            .expect("seals");
+        assert_eq!(
+            crate::entropy::fills() - start,
+            2,
+            "the 86th datagram refills"
+        );
+    }
+
+    /// The client arm floods the same way: 85 sealed requests draw 2040 pooled nonce bytes,
+    /// one fill, and every request still opens at the server.
+    #[test]
+    fn eighty_five_client_chacha_datagrams_cost_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let psk = vec![0x33u8; 32];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut client = Datagrams::new();
+        let mut server = Datagrams::new();
+        for _ in 0..85 {
+            let mut packet = client
+                .seal(&psk, Method::Chacha20Poly1305, &target, b"request-payload")
+                .expect("seals")
+                .to_vec();
+            let (got, payload, _) = server
+                .open(&psk, Method::Chacha20Poly1305, &mut packet)
+                .expect("opens");
+            assert_eq!(got, target);
+            assert_eq!(payload, b"request-payload");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "85 datagrams ride one fill"
+        );
     }
 
     /// The same reply sealed 512 times on one live session, so one ops job reports the associated
