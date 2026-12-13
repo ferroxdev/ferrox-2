@@ -436,6 +436,7 @@ fn charge(inner: &mut ChannelInner, bytes: u32) -> Option<(u32, u32)> {
 
 /// Pops the front queued record under the channel lock and charges the window, leaving the caller
 /// to send the adjustment after the lock is released.
+#[allow(clippy::type_complexity)]
 fn pop_locked(inner: &mut ChannelInner) -> Option<(Chunk, Option<(u32, u32)>, bool)> {
     let front = inner.data.front()?;
     let length = u32::try_from(front.end - front.start).ok()?;
@@ -502,17 +503,15 @@ impl ChannelState {
         let transport = self.transport.upgrade();
         loop {
             let (chunk, adjustment, opened) = {
-                let mut inner = match self.inner.lock() {
-                    Ok(inner) => inner,
-                    Err(_) => return FrameWait::Lost,
+                let Ok(mut inner) = self.inner.lock() else {
+                    return FrameWait::Lost;
                 };
                 match pop_locked(&mut inner) {
                     Some(popped) => popped,
                     None if inner.eof || inner.closed => return FrameWait::Eof,
                     None => {
-                        let (next, wait) = match self.ready.wait_timeout(inner, turn) {
-                            Ok((next, wait)) => (next, wait),
-                            Err(_) => return FrameWait::Lost,
+                        let Ok((next, wait)) = self.ready.wait_timeout(inner, turn) else {
+                            return FrameWait::Lost;
                         };
                         drop(next);
                         if wait.timed_out() {
@@ -1354,6 +1353,7 @@ fn random_version() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     fn parse(text: &str) -> Result<Option<SshOut>, String> {
         let root = crate::json::parse(text).expect("json");
