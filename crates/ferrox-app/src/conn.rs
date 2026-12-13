@@ -2322,20 +2322,18 @@ impl Connection {
             }
             // Belt for the shapes with no per-read deadline state: arm the socket timeout to the remaining time so a silent peer still stops at the deadline (a trickling peer needs the masked wrap above).
             Connection::Tcp(stream) => {
-                if let Some(until) = until {
-                    let _ = stream
-                        .set_read_timeout(Some(until.saturating_duration_since(Instant::now())));
-                }
+                // Clearing the deadline clears the belt timeout too, so a reused handle never inherits a stale short clock.
+                let _ = stream.set_read_timeout(
+                    until.map(|until| until.saturating_duration_since(Instant::now())),
+                );
             }
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
-                if let Some(until) = until {
-                    let _ = set_socket_timeout(
-                        stream,
-                        SO_RCVTIMEO,
-                        Some(until.saturating_duration_since(Instant::now())),
-                    );
-                }
+                let _ = set_socket_timeout(
+                    stream,
+                    SO_RCVTIMEO,
+                    until.map(|until| until.saturating_duration_since(Instant::now())),
+                );
             }
         }
     }
@@ -7130,6 +7128,17 @@ mod tests {
         });
         let mut connection =
             Connection::Tcp(std::net::TcpStream::connect(peer_addr).expect("connects"));
+        connection.set_read_until(Some(Instant::now() + Duration::from_millis(150)));
+        assert!(
+            connection.read_timeout().expect("arm readable").is_some(),
+            "the belt arms a socket timeout"
+        );
+        connection.set_read_until(None);
+        assert_eq!(
+            connection.read_timeout().expect("arm readable"),
+            None,
+            "clearing the deadline clears the belt timeout"
+        );
         connection.set_read_until(Some(Instant::now() + Duration::from_millis(150)));
         let started = Instant::now();
         let mut buf = [0u8; 16];
