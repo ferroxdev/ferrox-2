@@ -563,6 +563,24 @@ private fun ProfileEditorDialog(
     var security by remember(profile) {
         mutableStateOf(existing?.params?.get("security").orEmpty())
     }
+    var privateKey by remember(profile) {
+        mutableStateOf(existing?.params?.get("private_key").orEmpty())
+    }
+    var privateKeyPath by remember(profile) {
+        mutableStateOf(existing?.params?.get("private_key_path").orEmpty())
+    }
+    var privateKeyPassphrase by remember(profile) {
+        mutableStateOf(existing?.params?.get("private_key_passphrase").orEmpty())
+    }
+    var hostKey by remember(profile) {
+        mutableStateOf(existing?.params?.get("host_key").orEmpty())
+    }
+    var hostKeyAlgorithms by remember(profile) {
+        mutableStateOf(existing?.params?.get("host_key_algorithms").orEmpty())
+    }
+    var clientVersion by remember(profile) {
+        mutableStateOf(existing?.params?.get("client_version").orEmpty())
+    }
     var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
     var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
     var favorite by remember(profile) { mutableStateOf(profile?.favorite ?: false) }
@@ -650,7 +668,51 @@ private fun ProfileEditorDialog(
                         visualTransformation = passwordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (protocol != Protocol.SSH) {
+                    if (protocol == Protocol.SSH) {
+                        OutlinedTextField(
+                            value = privateKey,
+                            onValueChange = { privateKey = it },
+                            label = { Text("Private key (OpenSSH, optional)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 5,
+                        )
+                        OutlinedTextField(
+                            value = privateKeyPath,
+                            onValueChange = { privateKeyPath = it },
+                            label = { Text("Private key path") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = privateKeyPassphrase,
+                            onValueChange = { privateKeyPassphrase = it },
+                            label = { Text("Key passphrase") },
+                            singleLine = true,
+                            visualTransformation = passwordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = hostKey,
+                            onValueChange = { hostKey = it },
+                            label = { Text("Pinned host key") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = hostKeyAlgorithms,
+                            onValueChange = { hostKeyAlgorithms = it },
+                            label = { Text("Host key algorithms") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = clientVersion,
+                            onValueChange = { clientVersion = it },
+                            label = { Text("Client version") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
                         OutlinedTextField(
                             value = sni,
                             onValueChange = { sni = it },
@@ -725,6 +787,14 @@ private fun ProfileEditorDialog(
                 put("type", transport)
                 put("path", path)
                 put("security", security)
+                if (protocol == Protocol.SSH) {
+                    put("private_key", privateKey)
+                    put("private_key_path", privateKeyPath)
+                    put("private_key_passphrase", privateKeyPassphrase)
+                    put("host_key", hostKey)
+                    put("host_key_algorithms", hostKeyAlgorithms)
+                    put("client_version", clientVersion)
+                }
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
                 val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()

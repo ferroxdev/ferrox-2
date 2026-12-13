@@ -571,7 +571,6 @@ export component AppWindow inherits Window {
     width: 1160px;
     height: 800px;
     background: Theme.bg;
-    Palette.color-scheme: Theme.force-dark ? ColorScheme.dark : Theme.force-light ? ColorScheme.light : ColorScheme.unknown;
 
     property <bool> compact: root.width < 980px;
     property <length> sidebar-width: root.compact ? 72px : 228px;
