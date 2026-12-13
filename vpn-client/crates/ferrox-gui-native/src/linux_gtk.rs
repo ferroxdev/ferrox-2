@@ -3017,6 +3017,61 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             .map_or_else(String::new, |fields| fields.param("security").to_owned()),
     );
     security_entry.set_placeholder_text(Some("tls, reality, none"));
+    let ssh_box = GtkBox::new(Orientation::Vertical, 8);
+    let private_key_view = TextView::new();
+    private_key_view.buffer().set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("private_key").to_owned()),
+    );
+    private_key_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let private_key_scroll = ScrolledWindow::new();
+    private_key_scroll.set_child(Some(&private_key_view));
+    private_key_scroll.set_min_content_height(96);
+    ssh_box.append(&labeled_row("Private key", &private_key_scroll));
+    let private_key_path_entry = Entry::new();
+    private_key_path_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("private_key_path").to_owned()
+    }));
+    private_key_path_entry.set_placeholder_text(Some("/path/to/id_ed25519"));
+    ssh_box.append(&labeled_row("Key path", &private_key_path_entry));
+    let private_key_passphrase_entry = Entry::new();
+    private_key_passphrase_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("private_key_passphrase").to_owned()
+    }));
+    private_key_passphrase_entry.set_visibility(false);
+    ssh_box.append(&labeled_row(
+        "Key passphrase",
+        &private_key_passphrase_entry,
+    ));
+    let host_key_entry = Entry::new();
+    host_key_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("host_key").to_owned()),
+    );
+    host_key_entry.set_placeholder_text(Some("SHA256:..."));
+    ssh_box.append(&labeled_row("Pinned host key", &host_key_entry));
+    let host_key_algorithms_entry = Entry::new();
+    host_key_algorithms_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("host_key_algorithms").to_owned()
+    }));
+    ssh_box.append(&labeled_row(
+        "Host key algorithms",
+        &host_key_algorithms_entry,
+    ));
+    let client_version_entry = Entry::new();
+    client_version_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("client_version").to_owned()
+    }));
+    ssh_box.append(&labeled_row("Client version", &client_version_entry));
+    ssh_box.set_visible(protocol == Protocol::Ssh);
+    {
+        let ssh_box = ssh_box.clone();
+        protocol_combo.connect_changed(move |combo| {
+            ssh_box.set_visible(protocol_at(combo.active().unwrap_or(0)) == Protocol::Ssh);
+        });
+    }
     let enabled_sw = Switch::new();
     enabled_sw.set_active(existing.as_ref().is_none_or(|profile| profile.enabled));
     content.append(&labeled_row("Name", &name_entry));
@@ -3031,6 +3086,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     content.append(&labeled_row("Transport", &transport_entry));
     content.append(&labeled_row("Path", &path_entry));
     content.append(&labeled_row("Security", &security_entry));
+    content.append(&ssh_box);
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
@@ -3062,6 +3118,12 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let transport_entry = transport_entry.clone();
         let path_entry = path_entry.clone();
         let security_entry = security_entry.clone();
+        let private_key_view = private_key_view.clone();
+        let private_key_path_entry = private_key_path_entry.clone();
+        let private_key_passphrase_entry = private_key_passphrase_entry.clone();
+        let host_key_entry = host_key_entry.clone();
+        let host_key_algorithms_entry = host_key_algorithms_entry.clone();
+        let client_version_entry = client_version_entry.clone();
         let enabled_sw = enabled_sw.clone();
         let existing = existing.clone();
         save.connect_clicked(move |_| {
@@ -3102,6 +3164,19 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             fields.set_param("type", &transport_entry.text());
             fields.set_param("path", &path_entry.text());
             fields.set_param("security", &security_entry.text());
+            if protocol == Protocol::Ssh {
+                let buffer = private_key_view.buffer();
+                let key = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                fields.set_param("private_key", key.trim());
+                fields.set_param("private_key_path", &private_key_path_entry.text());
+                fields.set_param(
+                    "private_key_passphrase",
+                    &private_key_passphrase_entry.text(),
+                );
+                fields.set_param("host_key", &host_key_entry.text());
+                fields.set_param("host_key_algorithms", &host_key_algorithms_entry.text());
+                fields.set_param("client_version", &client_version_entry.text());
+            }
             let link = match compose(&fields) {
                 Ok(link) => link,
                 Err(error) => {

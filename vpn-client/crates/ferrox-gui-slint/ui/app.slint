@@ -29,6 +29,12 @@ export struct ProfileForm {
     transport: string,
     path: string,
     security: string,
+    private-key: string,
+    private-key-path: string,
+    private-key-passphrase: string,
+    host-key: string,
+    host-key-algorithms: string,
+    client-version: string,
     enabled: bool,
 }
 
@@ -604,6 +610,12 @@ export component AppWindow inherits Window {
     in-out property <string> edit-transport: "";
     in-out property <string> edit-path: "";
     in-out property <string> edit-security: "";
+    in-out property <string> edit-private-key: "";
+    in-out property <string> edit-private-key-path: "";
+    in-out property <string> edit-private-key-passphrase: "";
+    in-out property <string> edit-host-key: "";
+    in-out property <string> edit-host-key-algorithms: "";
+    in-out property <string> edit-client-version: "";
     in-out property <bool> edit-enabled: true;
 
     pure function default_port(protocol: int) -> int {
@@ -1272,6 +1284,12 @@ export component AppWindow inherits Window {
                         root.edit-transport = "";
                         root.edit-path = "";
                         root.edit-security = "";
+                        root.edit-private-key = "";
+                        root.edit-private-key-path = "";
+                        root.edit-private-key-passphrase = "";
+                        root.edit-host-key = "";
+                        root.edit-host-key-algorithms = "";
+                        root.edit-client-version = "";
                         root.edit-enabled = true;
                         root.show-profile = true;
                     }
@@ -2257,6 +2275,41 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-security; placeholder-text: "tls, reality, none"; }
                         }
                     }
+                    if (root.edit-protocol == 13) : VerticalLayout {
+                        spacing: 8px;
+                        FieldLabel { text: "PRIVATE KEY (OPENSSH, OPTIONAL)"; }
+                        TextEdit { height: 84px; vertical-stretch: 0; text <=> root.edit-private-key; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "KEY PATH"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-private-key-path; placeholder-text: "/path/to/id_ed25519"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "KEY PASSPHRASE"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-private-key-passphrase; input-type: password; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "PINNED HOST KEY"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-host-key; placeholder-text: "SHA256:..."; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "HOST KEY ALGORITHMS"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-host-key-algorithms; }
+                            }
+                        }
+                        VerticalLayout {
+                            FieldLabel { text: "CLIENT VERSION"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-client-version; }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -2277,6 +2330,12 @@ export component AppWindow inherits Window {
                                     transport: root.edit-transport,
                                     path: root.edit-path,
                                     security: root.edit-security,
+                                    private-key: root.edit-private-key,
+                                    private-key-path: root.edit-private-key-path,
+                                    private-key-passphrase: root.edit-private-key-passphrase,
+                                    host-key: root.edit-host-key,
+                                    host-key-algorithms: root.edit-host-key-algorithms,
+                                    client-version: root.edit-client-version,
                                     enabled: root.edit-enabled,
                                 })) {
                                     root.show-profile = false;

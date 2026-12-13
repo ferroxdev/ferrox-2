@@ -447,6 +447,50 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 .map_or_else(String::new, |fields| fields.param("security").to_owned())
                 .into(),
         );
+        ui.set_edit_private_key(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("private_key").to_owned())
+                .into(),
+        );
+        ui.set_edit_private_key_path(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("private_key_path").to_owned()
+                })
+                .into(),
+        );
+        ui.set_edit_private_key_passphrase(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("private_key_passphrase").to_owned()
+                })
+                .into(),
+        );
+        ui.set_edit_host_key(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("host_key").to_owned())
+                .into(),
+        );
+        ui.set_edit_host_key_algorithms(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("host_key_algorithms").to_owned()
+                })
+                .into(),
+        );
+        ui.set_edit_client_version(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("client_version").to_owned()
+                })
+                .into(),
+        );
         ui.set_edit_enabled(profile.enabled);
         ui.set_show_profile(true);
     });
@@ -502,6 +546,14 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         fields.set_param("type", &form.transport);
         fields.set_param("path", &form.path);
         fields.set_param("security", &form.security);
+        if protocol == Protocol::Ssh {
+            fields.set_param("private_key", &form.private_key);
+            fields.set_param("private_key_path", &form.private_key_path);
+            fields.set_param("private_key_passphrase", &form.private_key_passphrase);
+            fields.set_param("host_key", &form.host_key);
+            fields.set_param("host_key_algorithms", &form.host_key_algorithms);
+            fields.set_param("client_version", &form.client_version);
+        }
         let link = match compose(&fields) {
             Ok(link) => link,
             Err(error) => {
