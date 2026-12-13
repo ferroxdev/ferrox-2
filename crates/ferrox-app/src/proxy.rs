@@ -8507,9 +8507,13 @@ fn serve_ss_xhttp_carrier<
                 return lane_pool::Next::Done;
             };
             if !h2 {
-                let Some((reader, writer)) =
-                    crate::xhttp::accept_split_with_settings(chained, write, &settings, None)
-                else {
+                let Some((reader, writer)) = crate::xhttp::accept_split_with_settings(
+                    chained,
+                    write,
+                    &settings,
+                    None,
+                    |_, _| {},
+                ) else {
                     return lane_pool::Next::Done;
                 };
                 let closer = writer.clone();
@@ -15326,25 +15330,45 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
     read: R,
     write: W,
     settings: &crate::xhttp::XhttpSettings,
-    users: &[VlessUser],
+    users: Arc<[VlessUser]>,
     freedom: bool,
-    decryption: Option<&ferrox_core::vless_encryption::Server>,
+    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
     fd: Option<WaitFd>,
 ) {
+    // A pooled h1 client sends its GET on the connection its packet-up POST just used; the accept answers that GET through this hook, so the session is served instead of dropped with the idle connection.
+    let on_session = {
+        let users = Arc::clone(&users);
+        let decryption = decryption.clone();
+        move |reader: Box<dyn crate::proxy::WindowRead + Send>,
+              writer: crate::xhttp::XhttpWriter| {
+            serve_xhttp_accepted_h1(reader, writer, users, freedom, decryption);
+        }
+    };
     let Some((creader, cwriter)) =
-        crate::xhttp::accept_split_with_settings(read, write, settings, fd)
+        crate::xhttp::accept_split_with_settings(read, write, settings, fd, on_session)
     else {
         echo_trace("session xhttp accept refused");
         return;
     };
-    if let Some(decryption) = decryption {
+    serve_xhttp_accepted_h1(creader, cwriter, users, freedom, decryption);
+}
+
+/// The session an h1 request names, served the same whether it held the connection's first request or a keep-alive tail.
+fn serve_xhttp_accepted_h1(
+    creader: Box<dyn crate::proxy::WindowRead + Send>,
+    cwriter: crate::xhttp::XhttpWriter,
+    users: Arc<[VlessUser]>,
+    freedom: bool,
+    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
+) {
+    if let Some(decryption) = &decryption {
         let close = cwriter.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.finish());
         let reader = HandshakeRead::new(creader, budgets::handshake());
-        return serve_sealed_carried_with(
+        serve_sealed_carried_with(
             reader,
             cwriter,
-            users,
+            &users,
             freedom,
             decryption,
             close,
@@ -15352,8 +15376,9 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
             |reader| reader.rearm(budgets::handshake()),
             HandshakeRead::disarm,
         );
+        return;
     }
-    serve_session_xhttp_with(creader, &cwriter, users, freedom);
+    serve_session_xhttp_with(creader, &cwriter, &users, freedom);
 }
 
 #[cfg(test)]
@@ -15507,31 +15532,15 @@ fn serve_xhttp_classified<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 
     }
     // A packet-up GET waits in decode_request_gated for the POST that carries its VLESS header, read on another socket that needs a setup lane itself; serving it inline pins the lane across the wait and self-starves the pool. Only stream-up carries its upload on this socket, so only it keeps the wait key, and a TLS reader has no fd to hand over.
     chained.arm_relay_poll();
+    let users: Arc<[VlessUser]> = Arc::from(users);
+    let decryption: Option<Arc<ferrox_core::vless_encryption::Server>> = decryption.cloned();
     if carried {
-        serve_session_xhttp(
-            chained,
-            write,
-            settings,
-            users,
-            freedom,
-            decryption.map(|server| &**server),
-            None,
-        );
+        serve_session_xhttp(chained, write, settings, users, freedom, decryption, None);
         return;
     }
     let settings = settings.clone();
-    let users: Arc<[VlessUser]> = Arc::from(users);
-    let decryption = decryption.cloned();
     spawn_carried(move || {
-        serve_session_xhttp(
-            chained,
-            write,
-            &settings,
-            &users,
-            freedom,
-            decryption.as_deref(),
-            None,
-        );
+        serve_session_xhttp(chained, write, &settings, users, freedom, decryption, None);
     });
 }
 
@@ -15569,7 +15578,7 @@ fn serve_vless_xhttp(
         let settings = settings.clone();
         let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
         spawn_carried(move || {
-            serve_session_xhttp(chained, stream, &settings, &users, freedom, None, keep);
+            serve_session_xhttp(chained, stream, &settings, users, freedom, None, keep);
         });
         return;
     }
@@ -33494,7 +33503,7 @@ fn serve_session_trojan_xhttp<
     freedom: bool,
 ) {
     let Some((creader, cwriter)) =
-        crate::xhttp::accept_split_with_settings(read, write, settings, None)
+        crate::xhttp::accept_split_with_settings(read, write, settings, None, |_, _| {})
     else {
         echo_trace("session xhttp trojan accept refused");
         return;
@@ -62401,7 +62410,13 @@ mod tests {
                 let Ok(read) = stream.try_clone() else {
                     return;
                 };
-                let _ = crate::xhttp::accept_split_with_settings(read, stream, &settings, None);
+                let _ = crate::xhttp::accept_split_with_settings(
+                    read,
+                    stream,
+                    &settings,
+                    None,
+                    |_, _| {},
+                );
             });
             let mut stream = Connection::connect(("127.0.0.1", port)).expect("connects");
             stream
@@ -71619,8 +71634,13 @@ mod tests {
         read: ServerHalf,
         write: ServerHalf,
     ) -> Option<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
-        let (reader, writer) =
-            crate::xhttp::accept_split_with_settings(read, write, &xhttp_settings("/share"), None)?;
+        let (reader, writer) = crate::xhttp::accept_split_with_settings(
+            read,
+            write,
+            &xhttp_settings("/share"),
+            None,
+            |_, _| {},
+        )?;
         Some((Box::new(reader), Box::new(writer)))
     }
 
