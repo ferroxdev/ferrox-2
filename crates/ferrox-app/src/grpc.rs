@@ -6036,11 +6036,23 @@ mod tests {
             pumped > 0 && pumped < 64,
             "pumped {pumped} of 64 pings before yielding"
         );
-        assert_eq!(reader.read(&mut got).expect("resumes"), 4);
+        // Remaining pings may still exceed one burst: keep reading (each yield is resumable) until the DATA lands.
+        let mut delivered = 0;
+        for _ in 0..16 {
+            match reader.read(&mut got) {
+                Ok(4) => {
+                    delivered = 4;
+                    break;
+                }
+                Err(error) if crate::proxy::is_timeout(&error) => {}
+                other => panic!("resumed read: {other:?}"),
+            }
+        }
+        assert_eq!(delivered, 4, "the DATA message eventually lands");
         assert_eq!(&got[..4], b"ping");
     }
 
-    /// Malformed connection frames (bad lengths, zero window increment, wrong-stream control frames) end the read instead of being ACKed or ignored into a following valid message.
+    /// Malformed connection frames (bad lengths, zero window increment, wrong-stream control frames) end the read instead of being acknowledged or ignored into a following valid message.
     #[test]
     fn malformed_connection_frames_end_the_read() {
         let head = frame(
@@ -6083,7 +6095,7 @@ mod tests {
         }
     }
 
-    /// An out-of-range INITIAL_WINDOW_SIZE is a connection error applied atomically: nothing is stored, so later deltas cannot drift the send window negative.
+    /// An out-of-range `INITIAL_WINDOW_SIZE` is a connection error applied atomically: nothing is stored, so later deltas cannot drift the send window negative.
     #[test]
     fn an_out_of_range_initial_window_setting_is_rejected_atomically() {
         let mut wire = frame(

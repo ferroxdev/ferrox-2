@@ -5631,7 +5631,7 @@ mod tests {
         ));
     }
 
-    /// Float durations/bandwidths saturate at u64::MAX under `as`: values past the range refuse instead of becoming near-forever waits or windows.
+    /// Float durations/bandwidths saturate at `u64::MAX` under `as`: values past the range refuse instead of becoming near-forever waits or windows.
     #[test]
     fn a_saturating_float_duration_is_refused() {
         assert_eq!(duration_ms(&Json::Num(1e30)), None);
