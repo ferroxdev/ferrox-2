@@ -1189,6 +1189,28 @@ fn flush_one(conn: &mut QuicheConnection, frame: &mut Pending, next_uni: &Atomic
     }
 }
 
+fn drain_frame(conn: &mut QuicheConnection, frame: &mut Pending) -> Sent {
+    let Some(id) = frame.id else {
+        return Sent::Failed;
+    };
+    while frame.at < frame.data.len() {
+        match conn.stream_send(id, &frame.data[frame.at..], false) {
+            Ok(n) if n > 0 => frame.at += n,
+            Ok(_) | Err(quiche::Error::Done | quiche::Error::StreamLimit) => return Sent::Blocked,
+            Err(_) => return Sent::Failed,
+        }
+    }
+    if frame.finish {
+        match conn.stream_send(id, &[], true) {
+            Ok(_) => Sent::Done,
+            Err(quiche::Error::Done | quiche::Error::StreamLimit) => Sent::Blocked,
+            Err(_) => Sent::Failed,
+        }
+    } else {
+        Sent::Done
+    }
+}
+
 fn flush_pending(
     conn: &mut QuicheConnection,
     sock: &Datagram,
@@ -1247,7 +1269,7 @@ fn drain_upload(conn: &mut QuicheConnection, lane: &Lane) {
                 break;
             }
             let outcome = match stream.frames.front_mut() {
-                Some(frame) => flush_one(conn, frame, &lane.next_uni),
+                Some(frame) => drain_frame(conn, frame),
                 None => break,
             };
             match outcome {
