@@ -446,9 +446,23 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         "naive" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
         "wireguard" -> Protocol.WIREGUARD
+        "ssh" -> Protocol.SSH
         "socks" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
         else -> return null
+    }
+
+    if (protocol == Protocol.SSH) {
+        for (field in listOf(
+            "private_key",
+            "private_key_path",
+            "private_key_passphrase",
+            "host_key",
+            "host_key_algorithms",
+            "client_version",
+        )) {
+            value.str(field)?.let { params[field] = it }
+        }
     }
 
     val userinfo = when (protocol) {
@@ -463,6 +477,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
         Protocol.WIREGUARD -> value.str("private_key") ?: return null
+        Protocol.SSH -> "${value.str("user") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
     }
@@ -565,11 +580,23 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         "naive" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
         "wireguard" -> Protocol.WIREGUARD
+        "ssh" -> Protocol.SSH
         "socks", "socks5" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
         else -> return null
     }
 
+    if (protocol == Protocol.SSH) {
+        for ((field, param) in listOf(
+            "private-key" to "private_key",
+            "private-key-passphrase" to "private_key_passphrase",
+            "host-key" to "host_key",
+            "host-key-algorithms" to "host_key_algorithms",
+            "client-version" to "client_version",
+        )) {
+            value.str(field)?.let { params[param] = it }
+        }
+    }
 
     val userinfo = when (protocol) {
         Protocol.VLESS, Protocol.VMESS -> value.str("uuid") ?: return null
@@ -583,6 +610,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
+        Protocol.SSH -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
     }
