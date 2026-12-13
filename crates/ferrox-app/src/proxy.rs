@@ -6170,6 +6170,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Ssh(_) => true,
         Outbound::WireGuard(_)
         | Outbound::Warp(_)
+        | Outbound::Soar(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::Naive(_)
