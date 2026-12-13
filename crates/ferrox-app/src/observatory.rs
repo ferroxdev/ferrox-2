@@ -1186,19 +1186,6 @@ fn discard_chunked(io: &mut (impl Read + Write), primed: &[u8]) -> Result<(), St
     }
 }
 
-fn content_length(head: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(head).ok()?;
-    for line in text.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("content-length") {
-            return value.trim().parse().ok();
-        }
-    }
-    None
-}
-
 fn drain(io: &mut impl Read) -> Result<(), String> {
     let mut buf = [0u8; 4096];
     loop {
