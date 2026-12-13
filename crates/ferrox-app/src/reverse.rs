@@ -1102,6 +1102,43 @@ mod tests {
         );
     }
 
+    /// Concurrent attaches cannot overshoot the session bound: the cap is re-checked under the list lock at registration time.
+    #[test]
+    fn concurrent_portal_attaches_never_exceed_the_session_bound() {
+        let portal = Arc::new(Portal::new("tag"));
+        let barrier = Arc::new(std::sync::Barrier::new(PORTAL_SESSION_CAP + 16));
+        let mut handles = Vec::new();
+        for _ in 0..PORTAL_SESSION_CAP + 16 {
+            let portal = Arc::clone(&portal);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let (a, b) = loopback_pair().expect("a loopback pair");
+                let tunnel = Tunnel::from_connection(&b).expect("a tunnel");
+                barrier.wait();
+                let attached = portal.attach(tunnel).is_some();
+                (attached, a)
+            }));
+        }
+        let mut accepted = 0usize;
+        let mut held: Vec<crate::conn::Connection> = Vec::new();
+        for handle in handles {
+            let (attached, a) = handle.join().expect("attach thread");
+            if attached {
+                accepted += 1;
+            }
+            held.push(a);
+        }
+        assert!(
+            accepted <= PORTAL_SESSION_CAP,
+            "accepted {accepted} sessions past the bound of {PORTAL_SESSION_CAP}"
+        );
+        assert_eq!(
+            portal.sessions.lock().expect("sessions").len(),
+            accepted,
+            "the registered list matches the accepted count"
+        );
+    }
+
     #[test]
     fn a_loopback_tunnel_carries_bytes_both_ways() {
         let (a, b) = loopback_pair().expect("a loopback pair");

@@ -102172,6 +102172,57 @@ mod reverse_tests {
         portal_echo(b"hello");
     }
 
+    /// A client that half-closes after its request still receives the reply: the portal's upload EOF half-closes the flow instead of ending it.
+    #[test]
+    fn a_portal_flow_survives_a_client_half_close() {
+        let echo = crate::conn::Listener::bind(&crate::conn::Target::Ip(
+            "127.0.0.1:0".parse().expect("address"),
+        ))
+        .expect("echo listener");
+        let echo_addr = echo.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buf = Vec::new();
+                if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    let _ = stream.write_all(&buf);
+                }
+            }
+        });
+        let (mut bridge_side, mut portal_side) = crate::reverse::loopback_pair().expect("pair");
+        portal_side.write_all(&[0, 0]).expect("portal reply");
+        let mut reply = [0u8; 2];
+        bridge_side.read_exact(&mut reply).expect("portal reply");
+        let portal_tunnel = crate::reverse::Tunnel::from_connection(&portal_side).expect("tunnel");
+        let state = crate::reverse::WorkerState::new();
+        let worker = Arc::clone(&state);
+        let wire =
+            MuxWire::Tunnel(crate::reverse::Tunnel::from_connection(&bridge_side).expect("tunnel"));
+        let dial: MuxDial = Arc::new(|target| {
+            target
+                .destination()
+                .socket()
+                .and_then(|address| Connection::connect(address).ok())
+        });
+        let udp: MuxUdpOk = Arc::new(|_| true);
+        thread::spawn(move || serve_mux_wire(&wire, &dial, &udp, Some(&worker), &[], None, false));
+        let portal = crate::reverse::Portal::new("portal");
+        portal.attach(portal_tunnel).expect("session");
+        let (mut user, server) = crate::reverse::loopback_pair().expect("pair");
+        let portal_for_flow = Arc::clone(&portal);
+        thread::spawn(move || {
+            serve_reverse_tcp(&server, &portal_for_flow, &Destination::Address(echo_addr));
+        });
+        user.write_all(b"hello").expect("writes");
+        user.shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
+        user.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let mut echoed = [0u8; 5];
+        user.read_exact(&mut echoed)
+            .expect("the reply survives the half-close");
+        assert_eq!(&echoed, b"hello");
+    }
+
     #[test]
     fn a_sixteen_kib_downlink_is_echoed_whole() {
         let payload = vec![0x5a; 16 * 1024];
