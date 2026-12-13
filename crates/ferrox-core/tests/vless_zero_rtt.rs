@@ -51,6 +51,45 @@ fn random_zero_rtt_resumes_with_a_masked_reply() {
 }
 
 #[test]
+fn a_rejected_zero_rtt_ticket_is_not_reused() {
+    let (encryption, decryption) = generate_pair(false, "native", "0rtt", "600s");
+    let clock: Clock = Arc::new(|| 0);
+    let resuming = Server::with_clock(
+        ServerConfig::parse(&decryption).unwrap(),
+        Arc::clone(&clock),
+    );
+    let refusing = Server::with_clock(
+        ServerConfig::parse(&decryption.replacen(".600s.", ".0-0.", 1)).unwrap(),
+        Arc::clone(&clock),
+    );
+    let client = Client::with_clock(ClientConfig::parse(&encryption).unwrap(), clock);
+    assert!(
+        !round_trip(&resuming, &client),
+        "the first connection runs a full handshake"
+    );
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let refused = std::thread::spawn(move || refusing.handshake(b).err());
+    let mut stream = client.handshake(a).unwrap();
+    assert!(stream.is_zero_rtt(), "the cached ticket is offered");
+    let _ = stream.write_all(b"hello");
+    let mut buf = [0u8; 5];
+    let error = stream
+        .read(&mut buf)
+        .expect_err("the refusal reaches the first read");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    assert!(
+        refused.join().unwrap().is_some(),
+        "the server refused 0-RTT"
+    );
+
+    assert!(
+        !round_trip(&resuming, &client),
+        "the rejected ticket is not offered again"
+    );
+}
+
+#[test]
 fn an_expired_zero_rtt_ticket_is_not_resumed() {
     let (encryption, decryption) = generate_pair(false, "native", "0rtt", "300-300s");
     let server_now = Arc::new(AtomicI64::new(0));

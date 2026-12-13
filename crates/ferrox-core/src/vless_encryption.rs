@@ -1412,10 +1412,35 @@ impl ReadSide {
         Ok(self.wire_pos)
     }
 
+    /// Drop the 0-RTT ticket the peer just refused, so the next handshake runs a full one.
+    fn expire_zero_rtt(&mut self) -> Option<io::Error> {
+        let (owner, pfs_key) = self.zero_rtt.take()?;
+        owner.expire_ticket(&pfs_key);
+        Some(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "VLESS encryption ticket expired; a new handshake is needed",
+        ))
+    }
+
     fn fill_input<S: Read>(&mut self, inner: &mut S) -> io::Result<()> {
         match self.read_stage {
             ReadStage::ServerRandom => {
-                let at = self.take_wire(inner, 16)?;
+                let at = match self.take_wire(inner, 16) {
+                    Ok(at) => at,
+                    Err(error) => {
+                        // A peer that stopped before answering refused a ticket; a retryable read did not.
+                        let retryable = matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        );
+                        if !retryable && let Some(refusal) = self.expire_zero_rtt() {
+                            return Err(refusal);
+                        }
+                        return Err(error);
+                    }
+                };
                 let random: [u8; 16] = self.wire[at..at + 16]
                     .try_into()
                     .map_err(|_| invalid("VLESS encryption server random is short"))?;
@@ -1457,12 +1482,8 @@ impl ReadSide {
                     self.wire_pos = at + HEADER_LEN;
                     self.in_mask.unmask_header(&mut header);
                     let Some(len) = decode_header(&header) else {
-                        if let Some((owner, pfs_key)) = self.zero_rtt.take() {
-                            owner.expire_ticket(&pfs_key);
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                "VLESS encryption ticket expired; a new handshake is needed",
-                            ));
+                        if let Some(refusal) = self.expire_zero_rtt() {
+                            return Err(refusal);
                         }
                         return Err(invalid("invalid VLESS encryption record header"));
                     };
@@ -1668,20 +1689,25 @@ impl WriteSide {
         }
         let total = parts.iter().map(|part| part.len()).sum::<usize>();
         let mut at = 0;
+        let mut queued = false;
         if self.out_pos < self.out.len() {
             self.flush_out(inner)?;
         }
         while at < total {
             let take = (total - at).min(MAX_BATCH_PLAINTEXT);
-            self.out.clear();
-            self.out_pos = 0;
+            if !queued {
+                self.out.clear();
+                self.out_pos = 0;
+            }
+            let from = self.out.len();
             if self.direct {
                 self.out.append(&mut self.pre_write);
                 let pre = self.out.len();
                 copy_from_parts(parts, at, take, &mut self.out);
                 debug_assert_eq!(self.out.len() - pre, take);
-                self.out_mask.apply(&mut self.out, true);
-                self.flush_out(inner)?;
+                self.out_mask.apply(&mut self.out[from..], true);
+                let _ = self.flush_out(inner);
+                queued = self.out_pos < self.out.len();
                 at += take;
                 continue;
             }
@@ -1716,8 +1742,9 @@ impl WriteSide {
                 }
                 done += n;
             }
-            self.out_mask.apply(&mut self.out, true);
-            self.flush_out(inner)?;
+            self.out_mask.apply(&mut self.out[from..], true);
+            let _ = self.flush_out(inner);
+            queued = self.out_pos < self.out.len();
             at += take;
         }
         Ok(())
@@ -1825,6 +1852,7 @@ impl<S> EncryptedStream<S> {
 }
 
 impl<S: Write> EncryptedStream<S> {
+    /// Every part is sealed when this returns `Ok`; a sink that blocks defers its flush, as `write` does.
     pub fn write_all_slices(&mut self, parts: &[&[u8]]) -> io::Result<()> {
         self.write.write_all_slices(&mut self.inner, parts)
     }
@@ -1936,6 +1964,7 @@ impl<W> EncryptedWriter<W> {
 }
 
 impl<W: Write> EncryptedWriter<W> {
+    /// Every part is sealed when this returns `Ok`; a sink that blocks defers its flush, as `write` does.
     pub fn write_all_slices(&mut self, parts: &[&[u8]]) -> io::Result<()> {
         self.side.write_all_slices(&mut self.inner, parts)
     }
@@ -3222,6 +3251,76 @@ mod tests {
         assert_eq!(
             stream.inner.bytes, expected,
             "a retried write continues the sealed record instead of sealing it twice"
+        );
+    }
+
+    /// A sliced write whose sink blocks after the seal has consumed the parts must not report an
+    /// error a caller answers by resending them: the sealed batch is queued for the next flush.
+    #[test]
+    fn a_blocked_sliced_write_defers_the_flush_instead_of_duplicating() {
+        use std::io::Write as _;
+
+        struct Stalling {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+
+        impl Write for Stalling {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => {
+                        let take = buf.len().min(7);
+                        self.bytes.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    2 => Err(io::ErrorKind::WouldBlock.into()),
+                    _ => {
+                        self.bytes.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let key = vec![0x6bu8; 32];
+        let context = b"blocked sliced write";
+        let head = [0x11u8; 5000];
+        let body = [0x22u8; 5000];
+        let parts: [&[u8]; 2] = [&head, &body];
+        let joined: Vec<u8> = parts.concat();
+        let mut expected = Vec::new();
+        EncryptedStream::new(
+            &mut expected,
+            key.clone(),
+            Aead::new(context, &key),
+            None,
+            ReadStage::Records,
+        )
+        .write_all(&joined)
+        .unwrap();
+
+        let mut stream = EncryptedStream::new(
+            Stalling {
+                bytes: Vec::new(),
+                calls: 0,
+            },
+            key.clone(),
+            Aead::new(context, &key),
+            None,
+            ReadStage::Records,
+        );
+        if stream.write_all_slices(&parts).is_err() {
+            stream.write_all_slices(&parts).unwrap();
+        }
+        stream.flush().unwrap();
+        assert_eq!(
+            stream.inner.bytes, expected,
+            "a caller that retried after the error must not have its parts sealed twice"
         );
     }
 
