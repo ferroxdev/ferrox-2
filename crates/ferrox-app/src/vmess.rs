@@ -2681,7 +2681,7 @@ pub(crate) fn serve_xhttp_split<R, W>(
     W: crate::proxy::FrameWrite + Send + 'static,
 {
     let Some((reader, writer)) =
-        crate::xhttp::accept_split_with_settings(reader, writer, settings, None, |_, _| {})
+        crate::xhttp::accept_split_with_settings(reader, writer, settings, None, None, |_, _| {})
     else {
         return;
     };
