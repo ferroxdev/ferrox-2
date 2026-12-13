@@ -36,7 +36,9 @@ tolerates a message that ends after the option string. The PRF is the OpenVPN
 TLS-1 shape — MD5 over the first secret half XOR SHA-1 over the second — with
 the master-secret and key-expansion labels, and the 256-byte result splits into
 the two static-key slots the data channel reads. A `PUSH_REPLY` is split into
-its comma-separated options and can be read by name.
+its comma-separated options and can be read by name. A control frame's trailing
+`tls-crypt-v2` client key is measured by its two-byte length and unwrapped
+against the 128-byte server key.
 
 ## Data path
 
@@ -76,11 +78,11 @@ ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library.
 
 What was not removed, and is not carried: the TLS control channel itself
-(`control_channel.go`), both endpoints (`protocol/openvpn/`), `tls-crypt-v2`
-and its wrapped client key, the CBC and stream data ciphers, AES-192-GCM, the
-compression settings, and the userspace IP stack wiring. `PUSH_REPLY` is split
-into its comma-separated options and read by name; applying those options
-(routes, `ifconfig`, DNS) is the endpoint's. The OpenConnect half has no wire
+(`control_channel.go`), both endpoints (`protocol/openvpn/`), generating a
+`tls-crypt-v2` wrapped client key, the CBC and stream data ciphers,
+AES-192-GCM, the compression settings, and the userspace IP stack wiring.
+`PUSH_REPLY` is split into its comma-separated options and read by name;
+applying those options (routes, `ifconfig`, DNS) is the endpoint's. The OpenConnect half has no wire
 code at all: `protocol: openconnect` is recognised and refused by name, and no
 AnyConnect, GlobalProtect, Fortinet, F5 or Pulse exchange is parsed. No
 operation, syscall, copy or duration has been blessed; the four rows above stay

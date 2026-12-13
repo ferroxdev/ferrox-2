@@ -22,6 +22,10 @@ pub const TLS_CONTROL_PACKET_ID_LENGTH: usize = 8;
 pub const TLS_CRYPT_TAG_LENGTH: usize = 32;
 /// The tag an AEAD data packet carries.
 pub const TLS_DATA_TAG_LENGTH: usize = 16;
+/// The `tls-crypt-v2` client key material the wrapped key carries.
+pub const TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH: usize = 256;
+/// The `tls-crypt-v2` server key the wrapped client key is bound to.
+pub const TLS_CRYPT_V2_SERVER_KEY_LENGTH: usize = 128;
 /// The key-method-2 discriminator.
 pub const KEY_METHOD_2: u8 = 2;
 
@@ -769,6 +773,53 @@ impl ControlCrypt {
     }
 }
 
+/// The trailing two-byte length of a wrapped `tls-crypt-v2` client key in a
+/// control frame, if it is present and fits the frame.
+#[must_use]
+pub fn tls_crypt_v2_wrapped_key_length(frame: &[u8]) -> Option<usize> {
+    if frame.len() < TLS_CONTROL_HEADER_LENGTH + 2 {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes(
+        frame[frame.len() - 2..].try_into().ok()?,
+    ));
+    (length >= TLS_CRYPT_TAG_LENGTH + 2 && length <= frame.len() - TLS_CONTROL_HEADER_LENGTH)
+        .then_some(length)
+}
+
+/// Unwrap the client key a `P_CONTROL_HARD_RESET_CLIENT_V3` or
+/// `P_CONTROL_WKC_V1` frame appends: the tag is HMAC-SHA256 over the length and
+/// the plaintext, and the tag's first block is the AES-256-CTR IV.
+#[must_use]
+pub fn unwrap_tls_crypt_v2_client_key(
+    wrapped: &[u8],
+    server_key: &[u8; TLS_CRYPT_V2_SERVER_KEY_LENGTH],
+) -> Option<[u8; TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH]> {
+    if wrapped.len() < TLS_CRYPT_TAG_LENGTH + 2 {
+        return None;
+    }
+    let length_bytes = &wrapped[wrapped.len() - 2..];
+    if usize::from(u16::from_be_bytes(length_bytes.try_into().ok()?)) != wrapped.len() {
+        return None;
+    }
+    let mut encrypt = [0u8; 32];
+    encrypt.copy_from_slice(&server_key[..32]);
+    let mut tag_iv = [0u8; 16];
+    tag_iv.copy_from_slice(&wrapped[..16]);
+    let ciphertext = &wrapped[TLS_CRYPT_TAG_LENGTH..wrapped.len() - 2];
+    let plaintext = ctr_aes256(&encrypt, &tag_iv, ciphertext);
+    let expected = hmac_sha256(&server_key[64..96], &[length_bytes, plaintext.as_slice()]);
+    if !constant_time_equal(&wrapped[..TLS_CRYPT_TAG_LENGTH], &expected) {
+        return None;
+    }
+    if plaintext.len() < TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH {
+        return None;
+    }
+    let mut material = [0u8; TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH];
+    material.copy_from_slice(&plaintext[..TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH]);
+    Some(material)
+}
+
 /// A data-channel cipher this tree carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataCipher {
@@ -1218,17 +1269,18 @@ pub fn peer_info_mtu(peer_info: &str) -> Option<u32> {
     (mtu != 0).then_some(mtu)
 }
 
-/// The comma-separated options of a `PUSH_REPLY` control payload. A leading
-/// `PUSH_REPLY` with no comma is an empty list; any other payload is not one.
+/// The comma-separated options of a `PUSH_REPLY` control payload. The command
+/// is compared case-insensitively and a bare reply is an empty list; any other
+/// payload is not one.
 #[must_use]
 pub fn push_reply_options(payload: &str) -> Option<Vec<&str>> {
-    let rest = payload.strip_prefix("PUSH_REPLY")?;
-    let rest = rest.strip_prefix(',').unwrap_or(rest);
-    if rest.is_empty() {
-        return Some(Vec::new());
+    let mut parts = payload.split(',');
+    if !parts.next()?.trim().eq_ignore_ascii_case("PUSH_REPLY") {
+        return None;
     }
     Some(
-        rest.split(',')
+        parts
+            .map(str::trim)
             .filter(|option| !option.is_empty())
             .collect(),
     )
@@ -1540,5 +1592,42 @@ mod tests {
         );
         assert_eq!(push_reply_options("PUSH_REPLY"), Some(Vec::new()));
         assert_eq!(push_reply_options("AUTH_FAILED"), None);
+        assert_eq!(push_reply_options("PUSH_REPLYx"), None);
+        assert_eq!(
+            push_reply_options("push_reply,ping 10"),
+            Some(vec!["ping 10"])
+        );
+    }
+
+    #[test]
+    fn a_wrapped_tls_crypt_v2_client_key_unwraps() {
+        let server_key = [0x11u8; TLS_CRYPT_V2_SERVER_KEY_LENGTH];
+        let material = [0x42u8; TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH];
+        let mut plaintext = material.to_vec();
+        plaintext.extend_from_slice(&7u32.to_be_bytes());
+        let length = (TLS_CRYPT_TAG_LENGTH + plaintext.len() + 2) as u16;
+        let length_bytes = length.to_be_bytes();
+        let tag = hmac_sha256(
+            &server_key[64..96],
+            &[&length_bytes[..], plaintext.as_slice()],
+        );
+        let mut tag_iv = [0u8; 16];
+        tag_iv.copy_from_slice(&tag[..16]);
+        let mut encrypt = [0u8; 32];
+        encrypt.copy_from_slice(&server_key[..32]);
+        let ciphertext = ctr_aes256(&encrypt, &tag_iv, &plaintext);
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(&tag);
+        wrapped.extend_from_slice(&ciphertext);
+        wrapped.extend_from_slice(&length_bytes);
+        assert_eq!(
+            unwrap_tls_crypt_v2_client_key(&wrapped, &server_key),
+            Some(material)
+        );
+        let mut frame = vec![0u8; TLS_CONTROL_HEADER_LENGTH];
+        frame.extend_from_slice(&wrapped);
+        assert_eq!(tls_crypt_v2_wrapped_key_length(&frame), Some(wrapped.len()));
+        wrapped[0] ^= 1;
+        assert_eq!(unwrap_tls_crypt_v2_client_key(&wrapped, &server_key), None);
     }
 }
