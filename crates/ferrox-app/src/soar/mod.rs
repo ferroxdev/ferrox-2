@@ -23,7 +23,20 @@ mod varint;
 #[cfg(test)]
 mod vectors;
 
+pub(crate) use client::SoarClient;
+pub(crate) use server::SoarServer;
+
 pub(crate) type Res<T> = std::result::Result<T, String>;
+
+/// The Soar outbound: the zone the queries ride under, the server's Ed25519 key, and the
+/// resolver the queries go to.
+#[derive(Debug, Clone)]
+pub(crate) struct SoarOut {
+    pub(crate) zone: String,
+    pub(crate) key: [u8; 32],
+    pub(crate) address: String,
+    pub(crate) port: u16,
+}
 
 pub(crate) const TAG: usize = 8;
 pub(crate) const SAMPLE: usize = 12;

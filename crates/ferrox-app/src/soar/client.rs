@@ -102,6 +102,33 @@ impl SoarClient {
         }
     }
 
+    pub(crate) fn read_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Res<usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.recv.is_empty() {
+                let n = out.len().min(self.recv.len());
+                out[..n].copy_from_slice(&self.recv[..n]);
+                self.recv.drain(..n);
+                return Ok(n);
+            }
+            if self.session.eof() {
+                return Ok(0);
+            }
+            if let Some(error) = &self.session.reset {
+                return Err(error.clone());
+            }
+            if Instant::now() >= deadline {
+                return Ok(0);
+            }
+            self.drive_once()?;
+            self.recv.extend(self.session.take_read());
+        }
+    }
+
+    pub(crate) fn eof(&self) -> bool {
+        self.session.eof()
+    }
+
     pub(crate) fn close_write(&mut self) -> Res<()> {
         self.session.finish();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -115,7 +142,7 @@ impl SoarClient {
     }
 
     pub(crate) fn close(&mut self) {
-        self.session.finish();
+        let _ = self.close_write();
     }
 
     fn drive_once(&mut self) -> Res<bool> {

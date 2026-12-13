@@ -1259,6 +1259,42 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("masque inbound {address}: {reason}"),
                         }
                     }
+                    "soar" => {
+                        let settings = inbound.get("settings");
+                        let zone = settings
+                            .and_then(|s| s.get("zone"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("");
+                        let seed = settings
+                            .and_then(|s| s.get("seed"))
+                            .and_then(Json::as_str)
+                            .and_then(decode_hex32);
+                        let (Some(zone), Some(seed)) =
+                            (Some(zone).filter(|z| !z.trim().is_empty()), seed)
+                        else {
+                            eprintln!(
+                                "soar inbound {address}: settings need a zone and a 64-hex seed"
+                            );
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        match crate::soar::SoarServer::bind(zone, seed, address.as_str()) {
+                            Ok(mut server) => {
+                                eprintln!(
+                                    "soar inbound {address}: destinations dial directly; routing is not applied"
+                                );
+                                thread::spawn(move || {
+                                    let _ = server.run();
+                                });
+                                inbounds += 1;
+                            }
+                            Err(reason) => eprintln!("soar inbound {address}: {reason}"),
+                        }
+                    }
                     _ => eprintln!("unsupported inbound protocol `{protocol}` in {label}"),
                 }
                 if inbounds > was && wake_stream {
@@ -1405,7 +1441,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "wireguard" => (false, true),
+        "hysteria" | "tuic" | "wireguard" | "soar" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -1626,7 +1662,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 21] = [
+const SERVED_INBOUNDS: [&str; 22] = [
     "vless",
     "trojan",
     "vmess",
@@ -1643,6 +1679,7 @@ const SERVED_INBOUNDS: [&str; 21] = [
     "tun",
     "wireguard",
     "masque",
+    "soar",
     "dokodemo-door",
     "redirect",
     "tproxy",
@@ -2916,6 +2953,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Veepn(_)
         | Outbound::Route(_)
         | Outbound::Block(_)
+        | Outbound::Soar(_)
         | Outbound::Metrics { .. }
         | Outbound::Api(_) => false,
     }
@@ -4069,6 +4107,8 @@ pub(crate) enum Outbound {
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
+    /// The flow rides a Soar DNS tunnel: the queries carry one stream through the zone.
+    Soar(Arc<crate::soar::SoarOut>),
     /// WARP's two halves: `WireGuard` and MASQUE, with the first data-plane answer
     /// in auto mode deciding which one carries the flows.
     Warp(Arc<crate::warp::WarpOut>),
@@ -4112,6 +4152,7 @@ impl Outbound {
                 edge
             }
             Self::Masque(masque) => masque.edge(),
+            Self::Soar(soar) => resolve_outbound(&soar.address, soar.port),
             Self::Warp(warp) => warp.edge(),
             Self::Psiphon(lane) => Some(lane.endpoint()),
             Self::Metrics { address } => Some(*address),
@@ -6123,6 +6164,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Psiphon(_)
         | Outbound::Freedom(_)
         | Outbound::Masque(_)
+        | Outbound::Soar(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
         | Outbound::Snell(_)
@@ -35583,6 +35625,81 @@ fn serve_connect_at(
     dial_socks_outbound(&client, out, &server, asked);
 }
 
+fn dial_soar(
+    client: &Connection,
+    out: &crate::soar::SoarOut,
+    target: &Destination,
+    server: &SocketAddr,
+) -> bool {
+    let dest = match target {
+        Destination::Address(address) => address.to_string(),
+        Destination::Name(host, port) => format!("{host}:{port}"),
+    };
+    let mut tunnel = match crate::soar::SoarClient::connect(&out.zone, out.key, *server, &dest) {
+        Ok(tunnel) => tunnel,
+        Err(reason) => {
+            eprintln!("soar: {reason}");
+            return false;
+        }
+    };
+    let Ok(mut reader) = client.try_clone() else {
+        return false;
+    };
+    let Ok(mut writer) = client.try_clone() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut half_closed = false;
+    let mut buf = [0u8; 16384];
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if !half_closed {
+                    let _ = tunnel.close_write();
+                    half_closed = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !pending.is_empty() {
+            if tunnel.flush(&pending).is_err() {
+                return true;
+            }
+            pending.clear();
+        }
+        match tunnel.read_timeout(&mut buf, Duration::from_millis(100)) {
+            Ok(0) => {}
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        if tunnel.eof() {
+            return true;
+        }
+    }
+}
+
 fn dial_socks_outbound(
     client: &Connection,
     out: &Outbound,
@@ -35654,6 +35771,11 @@ fn dial_socks_outbound(
                 &destination,
                 budgets::PSIPHON_DIAL,
             );
+        }
+        Outbound::Soar(_) => {
+            if let Some(server) = resolve_outbound(&out.address, out.port) {
+                dial_soar(client, out, target, &server);
+            }
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -50335,6 +50457,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     if let Some(masque) = find_masque_outbound(root)? {
         return Ok(Some(Outbound::Masque(Arc::new(masque))));
     }
+    if let Some(soar) = find_soar_outbound(root)? {
+        return Ok(Some(Outbound::Soar(Arc::new(soar))));
+    }
     if let Some(warp) = find_warp_outbound(root, test)? {
         return Ok(Some(Outbound::Warp(Arc::new(warp))));
     }
@@ -50435,6 +50560,88 @@ fn find_masque_outbound(root: &Json) -> Result<Option<crate::masque::MasqueOut>,
             .map_err(|reason| format!("masque outbound: {reason}"));
     }
     Ok(None)
+}
+
+/// The Soar outbound's zone, key and resolver, read once so a bad key refuses the config.
+fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "soar"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("soar outbound has no settings")?;
+    let zone = settings
+        .get("zone")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no zone")?
+        .trim();
+    if zone.is_empty() {
+        return Err("soar outbound names no zone".to_owned());
+    }
+    let key = settings
+        .get("publicKey")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no publicKey")
+        .and_then(|key| {
+            decode_hex32(key).ok_or("soar outbound publicKey is not 64 hex characters")
+        })?;
+    let address = settings
+        .get("address")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no address")?
+        .to_owned();
+    let port = match settings.get("port") {
+        None | Some(Json::Null) => 53,
+        Some(value) => {
+            let port = value
+                .as_u32()
+                .ok_or("soar outbound port must be an integer in 0..=65535")?;
+            u16::try_from(port)
+                .map_err(|_| format!("soar outbound port {port} is outside 0..=65535"))?
+        }
+    };
+    Ok(Some(crate::soar::SoarOut {
+        zone: zone.to_owned(),
+        key,
+        address,
+        port,
+    }))
+}
+
+fn decode_hex32(input: &str) -> Option<[u8; 32]> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        *slot = hi << 4 | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// A redirect outbound names its target on the outbound itself; the xray-shaped `settings`
