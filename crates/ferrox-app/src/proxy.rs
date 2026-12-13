@@ -35680,10 +35680,11 @@ fn dial_soar(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if !pending.is_empty() {
-            if tunnel.flush(&pending).is_err() {
+            let failed = tunnel.flush(&pending).is_err();
+            pending.clear();
+            if failed {
                 return true;
             }
-            pending.clear();
         }
         match tunnel.read_timeout(&mut buf, Duration::from_millis(100)) {
             Ok(0) => {}
@@ -50627,7 +50628,7 @@ fn decode_hex32(input: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         *slot = hi << 4 | lo;
