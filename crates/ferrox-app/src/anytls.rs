@@ -423,6 +423,8 @@ struct Shared {
     alive: AtomicBool,
     next_id: AtomicU32,
     settings_received: AtomicBool,
+    /// The last (peer padding-md5, peer version) pair this session already answered: repeated identical SETTINGS frames do not re-elicit the replies.
+    settings_answered: Mutex<Option<(String, u32)>>,
     peer_version: AtomicU32,
     padding: Mutex<Arc<Padding>>,
     padding_updated: AtomicBool,
@@ -451,6 +453,7 @@ impl Shared {
             alive: AtomicBool::new(true),
             next_id: AtomicU32::new(1),
             settings_received: AtomicBool::new(false),
+            settings_answered: Mutex::new(None),
             peer_version: AtomicU32::new(0),
             padding: Mutex::new(Arc::new(padding)),
             padding_updated: AtomicBool::new(false),
@@ -469,6 +472,20 @@ impl Shared {
 
     fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Whether this SETTINGS pair still owes its replies: the first sighting (and any change) answers, an identical repeat does not.
+    fn settings_due(&self, peer_md5: &str, version: u32) -> bool {
+        let mut held = self
+            .settings_answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (peer_md5.to_owned(), version);
+        if held.as_ref() == Some(&key) {
+            return false;
+        }
+        *held = Some(key);
+        true
     }
 
     fn write_frame(&self, command: u8, stream: u32, payload: &[u8]) -> std::io::Result<()> {
@@ -1737,6 +1754,14 @@ fn read_server(
                 }
                 let settings = parse_settings(&frame.payload);
                 shared.settings_received.store(true, Ordering::Relaxed);
+                let peer_md5 = settings.get("padding-md5").map_or("", String::as_str);
+                let peer_version = settings
+                    .get("v")
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .unwrap_or(0);
+                if !shared.settings_due(peer_md5, peer_version) {
+                    continue;
+                }
                 let padding = Arc::clone(
                     &shared
                         .padding
@@ -3200,6 +3225,27 @@ mod tests {
         assert!(
             encoded.ends_with(b"abc"),
             "the rejected padding record dropped the payload: {encoded:?}"
+        );
+    }
+
+    /// Identical SETTINGS frames answer once: the reply amplification a repeated frame bought is gone, and any change answers again.
+    #[test]
+    fn identical_settings_frames_are_answered_once() {
+        let shared = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=8\n1=100-100").expect("parses"),
+            true,
+        );
+        assert!(shared.settings_due("md5-a", 2));
+        assert!(!shared.settings_due("md5-a", 2));
+        assert!(!shared.settings_due("md5-a", 2));
+        assert!(
+            shared.settings_due("md5-b", 2),
+            "a changed md5 answers again"
+        );
+        assert!(
+            shared.settings_due("md5-b", 3),
+            "a changed version answers again"
         );
     }
 
