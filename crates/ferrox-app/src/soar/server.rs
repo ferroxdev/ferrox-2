@@ -368,7 +368,7 @@ impl SoarServer {
         addr: SocketAddr,
         payload: &[u8],
         entry: &mut Entry,
-    ) {
+    ) -> Reply {
         entry.last_seen = Instant::now();
         let shared = Arc::clone(&entry.session);
         let mut session = shared
