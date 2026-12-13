@@ -287,6 +287,13 @@ const UPLOAD_CAP: usize = 512 * 1024;
 /// How long a flow's FIN waits for the driver to send its queued bytes before the stream is reset.
 const UPLOAD_FIN_WAIT: Duration = Duration::from_secs(5);
 
+static FUNNEL_TOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FUNNEL_PARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FUNNEL_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Hands a client flow's uploads to the lane driver instead of taking the connection lock here.
 struct LaneUpload {
     lane: std::sync::Weak<Lane>,
@@ -295,19 +302,23 @@ struct LaneUpload {
 impl crate::quic::UploadSink for LaneUpload {
     fn push(&self, id: u64, data: &[u8]) -> crate::proxy::Push {
         let Some(lane) = self.lane.upgrade() else {
+            FUNNEL_LOST.fetch_add(1, Ordering::Relaxed);
             return crate::proxy::Push::Lost;
         };
         if data.is_empty() {
             return crate::proxy::Push::Took(0);
         }
         let Ok(mut uploads) = lane.upload.lock() else {
+            FUNNEL_LOST.fetch_add(1, Ordering::Relaxed);
             return crate::proxy::Push::Lost;
         };
         if uploads.bytes >= UPLOAD_CAP {
+            FUNNEL_PARKED.fetch_add(1, Ordering::Relaxed);
             return crate::proxy::Push::Parked;
         }
         let stream = uploads.streams.entry(id).or_default();
         if stream.failed {
+            FUNNEL_LOST.fetch_add(1, Ordering::Relaxed);
             return crate::proxy::Push::Lost;
         }
         stream.frames.push_back(Pending {
@@ -317,6 +328,7 @@ impl crate::quic::UploadSink for LaneUpload {
             finish: false,
         });
         uploads.bytes += data.len();
+        FUNNEL_TOOK.fetch_add(data.len() as u64, Ordering::Relaxed);
         crate::proxy::Push::Took(data.len())
     }
 
@@ -1242,6 +1254,7 @@ fn drain_upload(conn: &mut QuicheConnection, lane: &Lane) {
                 Sent::Done => {
                     if let Some(frame) = stream.frames.pop_front() {
                         freed += frame.data.len();
+                        DRAIN_SENT.fetch_add(frame.at as u64, Ordering::Relaxed);
                     }
                 }
                 Sent::Failed => {
@@ -1251,9 +1264,13 @@ fn drain_upload(conn: &mut QuicheConnection, lane: &Lane) {
                         .map(|frame| frame.data.len())
                         .sum::<usize>();
                     stream.failed = true;
+                    DRAIN_FAILED.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
-                Sent::Blocked => break,
+                Sent::Blocked => {
+                    DRAIN_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
             }
         }
         if stream.frames.is_empty() {
@@ -1418,8 +1435,13 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         }
         if recv_at.duration_since(last_stats).as_millis() >= 200 {
             last_stats = recv_at;
+            let queued = lane
+                .upload
+                .lock()
+                .map(|u| u.bytes as u64)
+                .unwrap_or(u64::MAX);
             eprintln!(
-                "DRIVE_STATS lane={} t_ms={} iters={} reads={} dlmib={:.2} hold_ms={} empty_ms={} turn_ms={} upmib={:.2} sendwait_ms={} live={} maxl={} started={}",
+                "DRIVE_STATS lane={} t_ms={} iters={} reads={} dlmib={:.2} hold_ms={} empty_ms={} turn_ms={} upmib={:.2} sendwait_ms={} live={} maxl={} started={} q={} took={} parked={} lost={} drained={} blocked={} dfail={}",
                 lane_id,
                 born.elapsed().as_millis(),
                 iters,
@@ -1433,6 +1455,13 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                 LANES_LIVE.load(Ordering::Relaxed),
                 MAX_LANES.load(Ordering::Relaxed),
                 LANES_STARTED.load(Ordering::Relaxed),
+                queued,
+                FUNNEL_TOOK.load(Ordering::Relaxed),
+                FUNNEL_PARKED.load(Ordering::Relaxed),
+                FUNNEL_LOST.load(Ordering::Relaxed),
+                DRAIN_SENT.load(Ordering::Relaxed),
+                DRAIN_BLOCKED.load(Ordering::Relaxed),
+                DRAIN_FAILED.load(Ordering::Relaxed),
             );
         }
     }
