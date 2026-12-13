@@ -92,6 +92,8 @@ vless-xhttp-duplex-8|server-threads|1.29|
 vless-xhttp-down-8|server-threads|1.27|
 # A stream-up GET runs on its own thread so it never parks a setup lane; eight flows peak 18 against xray's 14.
 vless-xhttp-streamup-down-8|server-threads|1.29|
+# Eight idle packet-up POST connections now park on their sockets instead of a thread each (22 to 15 threads); the residual 15 against xray's 13 is the fixed server pool the carrier adds, flat whatever the client.
+vless-tls-xhttp-h1-down-8|server-threads|1.15|
 # The h2 demux parks on its own pool so a full relay cannot starve it (stream-one downlink went 273 to 1211 MiB/s); that pool's two parked lanes raise the server peak, a cost its siblings that share the relay pool avoid by losing the dual-stream leg.
 vless-tls-xhttp-h2-down-8|server-threads|2.07|
 vless-tls-xhttp-h2-streamone-mux-down-8|server-threads|2.14|
