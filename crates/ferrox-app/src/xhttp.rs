@@ -2770,10 +2770,8 @@ impl Read for SessionReader {
                 };
             }
             let mut st = self.session.state.lock().expect("session lock");
-            if let Some(pkt) = {
-                let seq = st.next_seq;
-                st.packets.remove(&seq)
-            } {
+            let seq = st.next_seq;
+            if let Some(pkt) = st.packets.remove(&seq) {
                 st.next_seq += 1;
                 st.last_seen = std::time::Instant::now();
                 crate::proxy::echo_trace(&format!(
@@ -3641,6 +3639,7 @@ pub(crate) fn accept_core<
                 emit_413(&mut write);
                 return Served::Closed;
             }
+            let plen = payload.len();
             if !session.push_packet(seq_num, payload, settings.sc_max_buffered) {
                 crate::proxy::echo_trace(&format!("xhttp POST {sid} seq {seq_num} refused"));
                 // A refused packet is a lost one — the reader waits on strict sequence — so the session is over; keeping it alive would park its reader on a sequence that can never arrive.
@@ -3649,8 +3648,7 @@ pub(crate) fn accept_core<
                 return Served::Closed;
             }
             crate::proxy::echo_trace(&format!(
-                "xhttp POST {sid} seq {seq_num} pushed len {} clen {:?} ptr {}",
-                payload.len(),
+                "xhttp POST {sid} seq {seq_num} pushed len {plen} clen {:?} ptr {}",
                 content_length(text),
                 Arc::as_ptr(&session) as usize
             ));
