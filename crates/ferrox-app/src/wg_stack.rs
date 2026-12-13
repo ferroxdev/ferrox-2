@@ -6648,11 +6648,11 @@ mod tests {
             },
             &mut bytes,
         ));
-        let want = bytes[16..].to_vec();
+        let want = bytes.clone();
         let returned = stack
             .deliver_udp(Buf::from(bytes), 16)
             .expect("the packet comes back");
-        assert_eq!(returned.packet(), &want[..], "untouched packet bytes");
+        assert_eq!(returned.as_ref() as &[u8], &want[..], "untouched packet bytes");
         assert!(
             !stack.routes.lock().expect("routes").contains_key(&4321),
             "the dead lane's route was removed"

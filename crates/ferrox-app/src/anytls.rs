@@ -1549,6 +1549,7 @@ pub(crate) fn serve_inbound(
         }
     };
     let halted = stop.as_ref().map(|stop| stop.shared());
+    let path = path.to_owned();
     let sessions = Arc::new(AtomicUsize::new(0));
     let stream_live = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
@@ -1570,6 +1571,7 @@ pub(crate) fn serve_inbound(
             let passwords = passwords.clone();
             let padding = padding.clone();
             let stream_live = Arc::clone(&stream_live);
+            let path = path.clone();
             if std::thread::Builder::new()
                 .name("ferrox-anytls-session".to_owned())
                 .spawn(move || {
