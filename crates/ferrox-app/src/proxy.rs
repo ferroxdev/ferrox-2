@@ -15411,7 +15411,14 @@ fn sniff_xhttp_outcome<R: Read>(
     arm: &mut impl FnMut(&R, Option<Duration>) -> bool,
     wait: bool,
 ) -> Sniffed<R> {
-    if !arm(&read, Some(budgets::handshake())) {
+    if !arm(
+        &read,
+        Some(if wait {
+            budgets::handshake()
+        } else {
+            budgets::RELAY_POLL
+        }),
+    ) {
         return Sniffed::Closed;
     }
     let until = Instant::now() + budgets::handshake();
@@ -15462,33 +15469,59 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     users: &[VlessUser],
     freedom: bool,
     decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
+    wake_fd: Option<WaitFd>,
     mut arm: impl FnMut(&R, Option<Duration>) -> bool + Send + 'static,
 ) {
     let (chained, h2) = match sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, false) {
         Sniffed::Ready(chained, h2) => (chained, h2),
         Sniffed::Closed => return,
-        // A silent preface means the packet-up GET is waiting on a POST that needs a setup lane itself.
+        // A silent preface means the packet-up GET waits on a POST that needs a setup lane itself; park the wait on the socket so no worker is held until the peer speaks, then serve once it does.
         Sniffed::Deferred(read) => {
             let settings = settings.clone();
             let users: Arc<[VlessUser]> = Arc::from(users);
             let decryption = decryption.cloned();
-            spawn_carried(move || {
-                let mut arm = arm;
-                if let Sniffed::Ready(chained, h2) =
-                    sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, true)
-                {
-                    serve_xhttp_classified(
-                        chained,
-                        h2,
-                        write,
-                        &settings,
-                        &users,
-                        freedom,
-                        decryption.as_ref(),
-                        true,
-                    );
-                }
-            });
+            let sealed = decryption.is_some();
+            let deadline = Instant::now() + budgets::handshake();
+            let mut read = Some(read);
+            let mut write = Some(write);
+            let mut arm = arm;
+            lane_pool::submit(
+                Box::new(move || {
+                    let Some(pending) = read.take() else {
+                        return Next::Done;
+                    };
+                    if Instant::now() >= deadline {
+                        return Next::Done;
+                    }
+                    match sniff_xhttp_outcome(pending, sealed, &mut arm, false) {
+                        Sniffed::Deferred(pending) => {
+                            read = Some(pending);
+                            if let Some(fd) = wake_fd {
+                                note_wait_fd(fd);
+                            }
+                            Next::Idle
+                        }
+                        Sniffed::Closed => Next::Done,
+                        Sniffed::Ready(chained, h2) => {
+                            let Some(write) = write.take() else {
+                                return Next::Done;
+                            };
+                            serve_xhttp_classified(
+                                chained,
+                                h2,
+                                write,
+                                &settings,
+                                &users,
+                                freedom,
+                                decryption.as_ref(),
+                                false,
+                            );
+                            Next::Done
+                        }
+                    }
+                }),
+                Box::new(|| {}),
+            );
             return;
         }
     };
@@ -15572,7 +15605,7 @@ fn serve_vless_xhttp(
     let arm = |read: &Connection, timeout| read.set_read_timeout(timeout).is_ok();
     // A sealed session's demux reads through a decryption the pool cannot poll, so it keeps the worker.
     if decryption.is_some() {
-        return serve_xhttp_stream(read, stream, settings, users, freedom, decryption, arm);
+        return serve_xhttp_stream(read, stream, settings, users, freedom, decryption, fd, arm);
     }
     let Some((mut chained, h2)) = sniff_xhttp(read, false, arm) else {
         return;
@@ -16083,6 +16116,7 @@ fn serve_vless_tls(
             let Some(session) = accept_tls_session(stream, server) else {
                 return;
             };
+            let wake = Some(wait_key(&out));
             let (reader, writer) = session_halves(session, out);
             serve_xhttp_stream(
                 reader,
@@ -16091,6 +16125,7 @@ fn serve_vless_tls(
                 users,
                 freedom,
                 decryption,
+                wake,
                 |_, _| true,
             );
         }
@@ -16424,6 +16459,7 @@ fn serve_vless_reality(
                 if !shake_tls(&mut session) {
                     return;
                 }
+                let wake = Some(wait_key(&out));
                 let (reader, writer) = session_halves(session, out);
                 serve_xhttp_stream(
                     reader,
@@ -16432,6 +16468,7 @@ fn serve_vless_reality(
                     users,
                     freedom,
                     decryption,
+                    wake,
                     |_, _| true,
                 );
             });
@@ -61953,7 +61990,10 @@ mod tests {
         let serving = thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
             let read = stream.try_clone().expect("clones");
-            serve_xhttp_stream(read, stream, &settings, &users, true, None, |_, _| true);
+            let wake = Some(wait_key(&read));
+            serve_xhttp_stream(read, stream, &settings, &users, true, None, wake, |_, _| {
+                true
+            });
             done_tx.send(()).expect("done");
         });
         let mut peer = Connection::connect(addr).expect("connects");
@@ -61985,7 +62025,10 @@ mod tests {
                 .set_read_timeout(Some(budgets::RELAY_POLL))
                 .expect("poll");
             let read = stream.try_clone().expect("clones");
-            serve_xhttp_stream(read, stream, &settings, &users, true, None, |_, _| true);
+            let wake = Some(wait_key(&read));
+            serve_xhttp_stream(read, stream, &settings, &users, true, None, wake, |_, _| {
+                true
+            });
             done_tx.send(()).expect("done");
         });
         let _peer = Connection::connect(addr).expect("connects");
