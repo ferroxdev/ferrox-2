@@ -216,7 +216,7 @@ class Engine(
     ): EngineLaunch {
         // Own the tunnel fd from entry: dup once and fail fast on a closed descriptor, so neither path can alias a reused number if the service closes its end mid-start. The dup closes after the spawn/exec verdict on both paths (the child holds its own copy by then).
         val tunOwned = try {
-            tunOwned?.dup()
+            tun?.dup()
         } catch (error: Exception) {
             throw EngineException("tunnel descriptor is closed: ${error.message}")
         }

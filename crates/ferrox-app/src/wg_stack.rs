@@ -6633,7 +6633,7 @@ mod tests {
     #[test]
     fn a_datagram_for_a_dead_lane_removes_its_route() {
         let (to_tunnel, _packets) = std::sync::mpsc::channel();
-        let mut stack = ClientStack::new(&device(&["10.0.0.1"], true), to_tunnel, 0);
+        let stack = ClientStack::new(&device(&["10.0.0.1"], true), to_tunnel, 0);
         let (lane, replies) = std::sync::mpsc::channel();
         stack.routes.lock().expect("routes").insert(4321, lane);
         drop(replies);
@@ -6652,16 +6652,17 @@ mod tests {
         let returned = stack
             .deliver_udp(Buf::from(bytes), 16)
             .expect("the packet comes back");
-        assert_eq!(returned.as_ref() as &[u8], &want[..], "untouched packet bytes");
+        assert_eq!(
+            returned.as_ref() as &[u8],
+            &want[..],
+            "untouched packet bytes"
+        );
         assert!(
             !stack.routes.lock().expect("routes").contains_key(&4321),
             "the dead lane's route was removed"
         );
     }
 
-    /// A reply datagram reaches its lane in the buffer the tunnel read, and the lane's return puts
-    /// that same allocation back in the pool; a packet no lane claims comes back untouched.
-    #[test]
     /// An expired lane pin re-races on the reply path too; an unexpired loser is still rejected and the same remote refreshes.
     #[test]
     fn an_expired_lane_pin_re_races_on_reply() {
@@ -6716,6 +6717,9 @@ mod tests {
         );
     }
 
+    /// A reply datagram reaches its lane in the buffer the tunnel read, and the lane's return puts
+    /// that same allocation back in the pool; a packet no lane claims comes back untouched.
+    #[test]
     fn a_reply_datagram_reaches_its_lane_in_the_readers_buffer() {
         let (to_tunnel, _packets) = std::sync::mpsc::channel();
         let mut stack = ClientStack::new(&device(&["10.0.0.1"], true), to_tunnel, 0);
