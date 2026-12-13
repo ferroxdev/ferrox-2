@@ -4978,7 +4978,7 @@ mod tests {
         let (to_stack, _stack) = mpsc::sync_channel(256);
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
-        routes.lock().expect("routes").insert(9, lane);
+        routes.lock().expect("routes").insert(9, Arc::new(lane));
         let (pool, recycled) = mpsc::channel();
         let mut inner = vec![0u8; WG_HEADER_SIZE];
         assert!(udp_datagram(

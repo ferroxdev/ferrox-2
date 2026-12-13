@@ -850,24 +850,43 @@ impl Masked {
             ));
         }
         if let Some(header) = &self.header {
-            let Ok(run) = header.lock() else {
-                return Err(io::Error::other("the header handshake is gone"));
-            };
-            if !run.is_done() {
-                return Err(io::ErrorKind::WouldBlock.into());
+            // Try-lock: a sibling clone mid-handshake must not park a peek past its own deadline.
+            match header.try_lock() {
+                Ok(run) => {
+                    if !run.is_done() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(io::Error::other("the header handshake is gone"));
+                }
             }
         }
-        let Some(chain) = &self.read_chain else {
-            return self.stream.peek(buf);
-        };
-        let Ok(mut chain) = chain.lock() else {
-            return Err(io::Error::other("the mask chain is gone"));
-        };
-        // The read deadline bounds the fill loop too: each fill re-arms only the time remaining.
         let until = *self
             .read_until
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(chain) = &self.read_chain else {
+            // Same deadline discipline as the plain recv path.
+            let mut source = BoundedRead {
+                stream: &self.stream,
+                until,
+            };
+            return ferrox_core::finalmask::PeekRead::peek(&mut source, buf);
+        };
+        let mut chain = match chain.try_lock() {
+            Ok(chain) => chain,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("the mask chain is gone"));
+            }
+        };
+        // The read deadline bounds the fill loop too: each fill re-arms only the time remaining.
         let mut source = BoundedRead {
             stream: &self.stream,
             until,
@@ -1533,11 +1552,13 @@ impl Connection {
         match self {
             Connection::Masked(masked) if masked.xmc.is_none() => masked.flush_chain(),
             Connection::Codec { inner, codec } => {
-                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
-                if codec.writer_pending() {
-                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
-                } else {
-                    inner.flush_ready_outcome()
+                // Drain what the writer can put out now (framed head), then report honestly: a body remainder still owes a re-offer, so it stays parked rather than clearing over owed bytes.
+                match codec.flush() {
+                    Err(error) => (0, Err(error)),
+                    Ok(()) if codec.writer_pending() => {
+                        (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                    }
+                    Ok(()) => inner.flush_ready_outcome(),
                 }
             }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
@@ -1697,11 +1718,13 @@ impl Connection {
         }
         match self {
             Connection::Codec { inner, codec } => {
-                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
-                if codec.writer_pending() {
-                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
-                } else {
-                    inner.flush_ready_outcome()
+                // Drain what the writer can put out now (framed head), then report honestly: a body remainder still owes a re-offer, so it stays parked rather than clearing over owed bytes.
+                match codec.flush() {
+                    Err(error) => (0, Err(error)),
+                    Ok(()) if codec.writer_pending() => {
+                        (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                    }
+                    Ok(()) => inner.flush_ready_outcome(),
                 }
             }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
@@ -7219,6 +7242,37 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         trickle.join().expect("joins");
+    }
+
+    /// The plain masked shape's peek honors the same absolute deadline as its reads: a silent peer stops the peek at the deadline instead of holding it in the socket.
+    #[test]
+    fn a_plain_masked_peek_stops_at_its_absolute_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let peer_addr = listener.local_addr().expect("addr");
+        let peer = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accepts");
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let client = std::net::TcpStream::connect(peer_addr).expect("connects");
+        let masked = masked_with(client, ferrox_core::evasion::SniShape::Record);
+        let connection = Connection::Masked(masked);
+        connection.set_read_until(Some(Instant::now() + Duration::from_millis(150)));
+        let started = Instant::now();
+        let mut buf = [0u8; 16];
+        let kind = connection
+            .peek(&mut buf)
+            .expect_err("the deadline must stop the silent peek")
+            .kind();
+        assert!(
+            matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            "stopped by timeout, got {kind:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopped at the deadline, not at the peer: {:?}",
+            started.elapsed()
+        );
+        drop(peer);
     }
 
     /// The record shape rewrites the first hello's record version and leaves every other write
