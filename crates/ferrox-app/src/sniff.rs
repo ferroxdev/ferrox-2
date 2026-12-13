@@ -1368,7 +1368,6 @@ mod tests {
         assert_eq!(sniff_tls(&records).unwrap(), "split.test");
     }
 
-    #[test]
     /// A byte landing just before the sniff deadline must not buy a full extra socket timeout: each peek is armed with only the time remaining.
     #[test]
     fn a_probe_ends_at_its_deadline_not_one_timeout_later() {
@@ -1407,6 +1406,7 @@ mod tests {
         writer.join().expect("joins");
     }
 
+    #[test]
     fn a_probe_restores_the_timeout_it_found() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("addr");

@@ -9,8 +9,9 @@ use crate::proxy::{Accepted, FrameWrite, Settle};
 
 use crate::h2::{
     Decoder, E_REFUSED, F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, FRAME_CAP, HEAD_CAP,
-    MAGIC, S_HEADER_TABLE, S_MAX_CONCURRENT, S_MAX_FRAME, S_WINDOW, T_CONT, T_DATA, T_HEADERS,
-    T_PING, T_RST, T_SETTINGS, T_WINDOW, WINDOW, WINDOW_MAX, block_encode, frame_head, write_frame,
+    MAGIC, S_HEADER_TABLE, S_MAX_CONCURRENT, S_MAX_FRAME, S_WINDOW, T_CONT, T_DATA, T_GOAWAY,
+    T_HEADERS, T_PING, T_RST, T_SETTINGS, T_WINDOW, WINDOW, WINDOW_MAX, block_encode, frame_head,
+    write_frame,
 };
 
 const MSG_CAP: usize = 16 * 1024 * 1024;
@@ -435,7 +436,7 @@ impl<R: Read> GrpcReader<R> {
         if flags & F_ACK != 0 {
             return body.is_empty();
         }
-        if body.len() % 6 != 0 {
+        if !body.len().is_multiple_of(6) {
             return false;
         }
         // Validate every entry before mutating any state: an out-of-range INITIAL_WINDOW_SIZE or MAX_FRAME_SIZE is a connection error, and partial application would drift the stored window negative on the next delta.
