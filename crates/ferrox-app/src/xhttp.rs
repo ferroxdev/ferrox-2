@@ -2776,6 +2776,13 @@ impl Read for SessionReader {
             } {
                 st.next_seq += 1;
                 st.last_seen = std::time::Instant::now();
+                crate::proxy::echo_trace(&format!(
+                    "reader {} seq {} len {} ptr {}",
+                    self.id,
+                    seq,
+                    pkt.len(),
+                    Arc::as_ptr(&self.session) as usize
+                ));
                 if pkt.is_empty() {
                     continue;
                 }
@@ -3474,7 +3481,10 @@ pub(crate) fn accept_core<
                     crate::proxy::echo_trace(&format!("xhttp GET {sid} refused"));
                     return Served::Refused;
                 };
-                crate::proxy::echo_trace(&format!("xhttp GET {sid} served"));
+                crate::proxy::echo_trace(&format!(
+                    "xhttp GET {sid} served ptr {}",
+                    Arc::as_ptr(&session) as usize
+                ));
                 sse_ok(&mut write, settings, &padded);
                 let writer = writer_for(write, h2);
                 return Served::Session(
@@ -3638,7 +3648,12 @@ pub(crate) fn accept_core<
                 emit_500(&mut write);
                 return Served::Closed;
             }
-            crate::proxy::echo_trace(&format!("xhttp POST {sid} seq {seq_num} pushed"));
+            crate::proxy::echo_trace(&format!(
+                "xhttp POST {sid} seq {seq_num} pushed len {} clen {:?} ptr {}",
+                payload.len(),
+                content_length(text),
+                Arc::as_ptr(&session) as usize
+            ));
             plain_ok(&mut write, settings, &padded);
             if resumable
                 && h2.is_none()
