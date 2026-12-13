@@ -35144,7 +35144,11 @@ fn serve_connect_at(
     // The rules dropped this flow: the front has granted it, so the sink answers and ends it.
     if let Outbound::Api(api) = out {
         // The management surface is for the local operator (the dokodemo door), never for a remote authenticated front user a rule happened to route here.
-        if client.peer_addr().is_ok_and(|addr| addr.ip().is_loopback()) {
+        // The socket peer, never the PROXY-reported one: a remote front user claiming loopback must not reach the management surface.
+        if client
+            .socket_peer()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
             api.serve_routed(client);
         }
         return;
@@ -54380,6 +54384,19 @@ mod tests {
                     .to_owned()
             ),
             "the rule that sends the dynamic inbound to a proxied outbound is refused"
+        );
+    }
+
+    /// The routed management gate reads the socket peer: a PROXY-reported loopback source over a non-loopback (or unix) socket never passes.
+    #[test]
+    fn a_proxy_reported_loopback_does_not_pass_the_api_gate() {
+        let (client_side, _server_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let reported: std::net::SocketAddr = "127.0.0.1:4444".parse().expect("address");
+        let proxied = Connection::from(client_side).with_peer(reported);
+        assert_eq!(proxied.peer_addr().expect("reported"), reported);
+        assert!(
+            proxied.socket_peer().is_err(),
+            "the socket peer is not the reported loopback address"
         );
     }
 
