@@ -13,9 +13,11 @@ use super::dns::{self, Zone};
 use super::session::Session;
 
 const TIMEOUT: Duration = Duration::from_millis(800);
-const LOSS: Duration = Duration::from_secs(1);
-const LATE: Duration = Duration::from_secs(3);
-const POLL_LATE: Duration = Duration::from_millis(1500);
+const INITIAL_RTO: Duration = Duration::from_secs(1);
+const MIN_RTO: Duration = Duration::from_millis(200);
+const MAX_RTO: Duration = Duration::from_secs(6);
+const MIN_VAR: Duration = Duration::from_millis(50);
+const HOLD: Duration = Duration::from_millis((HEAD as u64 >> 4) * 100);
 const POLL: Duration = Duration::from_millis(50);
 const IDLE: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_millis(100);
@@ -31,6 +33,8 @@ pub(crate) struct SoarClient {
     socket: UdpSocket,
     txn: u16,
     qtype: u16,
+    srtt: Option<Duration>,
+    rttvar: Duration,
     inflight: HashMap<u16, (u64, Instant, bool)>,
     session: Session,
     recv: Vec<u8>,
@@ -70,6 +74,8 @@ impl SoarClient {
             socket,
             txn: 1,
             qtype,
+            srtt: None,
+            rttvar: Duration::ZERO,
             inflight: HashMap::new(),
             session,
             recv: Vec::new(),
@@ -188,6 +194,30 @@ impl SoarClient {
         }
     }
 
+    fn rto(&self) -> Duration {
+        let Some(srtt) = self.srtt else {
+            return INITIAL_RTO;
+        };
+        (srtt + (4 * self.rttvar).max(MIN_VAR)).clamp(MIN_RTO, MAX_RTO)
+    }
+
+    fn sample_rtt(&mut self, rtt: Duration) {
+        if rtt.is_zero() {
+            return;
+        }
+        let Some(srtt) = self.srtt else {
+            self.srtt = Some(rtt);
+            self.rttvar = rtt / 2;
+            return;
+        };
+        self.rttvar = (3 * self.rttvar + srtt.abs_diff(rtt)) / 4;
+        self.srtt = Some((7 * srtt + rtt) / 8);
+    }
+
+    fn timeout(&self, poll: bool) -> Duration {
+        self.rto() + if poll { HOLD } else { Duration::ZERO }
+    }
+
     fn send(&mut self, budget: usize) -> Res<()> {
         let poll = !self.session.eliciting_out();
         let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
@@ -210,9 +240,11 @@ impl SoarClient {
         let mut built = 0usize;
         loop {
             let now = Instant::now();
+            let rto = self.timeout(false);
+            let polled = self.timeout(true);
             let mut stale = Vec::new();
             self.inflight.retain(|_, (pn, at, poll)| {
-                let timeout = if *poll { POLL_LATE } else { LATE };
+                let timeout = if *poll { polled } else { rto };
                 if now.duration_since(*at) < timeout {
                     true
                 } else {
@@ -223,7 +255,7 @@ impl SoarClient {
             for pn in stale {
                 self.session.declare_lost(pn);
             }
-            self.session.expire(now, LOSS);
+            self.session.expire(now, polled);
             let flowing = self.session.pending_data()
                 || !self.recv.is_empty()
                 || self.session.read_len() > 0
@@ -271,13 +303,17 @@ impl SoarClient {
                         }
                         continue;
                     }
-                    let Some(&(pn, _, _)) = self.inflight.get(&answer.txn) else {
+                    let Some(&(pn, sent, _)) = self.inflight.get(&answer.txn) else {
                         continue;
                     };
                     if answer.truncated || !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
                         continue;
                     }
-                    if self.session.receive(&answer.txt, pn, 2).is_some() {
+                    if let Some((_, _, age)) = self.session.receive(&answer.txt, pn, 2) {
+                        let rtt = Instant::now().saturating_duration_since(sent);
+                        self.sample_rtt(
+                            rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)),
+                        );
                         self.inflight.remove(&answer.txn);
                         self.session.ack_upstream(pn);
                         if self.session.read_len() > 0 {
@@ -374,6 +410,23 @@ mod tests {
         (sid, client_keys, server_keys)
     }
 
+    fn client(sid: u16, keys: Keys, resolver: SocketAddr) -> SoarClient {
+        SoarClient {
+            zone: Zone::parse("h.example.com").unwrap(),
+            resolver,
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            txn: 1,
+            qtype: dns::TYPE_TXT,
+            srtt: None,
+            rttvar: Duration::ZERO,
+            inflight: HashMap::new(),
+            session: Session::client(sid, keys),
+            recv: Vec::new(),
+            last_data: Instant::now() - IDLE,
+            last_poll: Instant::now() - IDLE_POLL,
+        }
+    }
+
     #[test]
     fn an_abandoned_poll_travels_as_lost() {
         let (sid, client_keys, server_keys) = keys();
@@ -382,22 +435,11 @@ mod tests {
         resolver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        let mut client = SoarClient {
-            zone: Zone::parse("h.example.com").unwrap(),
-            resolver: resolver.local_addr().unwrap(),
-            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
-            txn: 1,
-            qtype: dns::TYPE_TXT,
-            inflight: HashMap::new(),
-            session: Session::client(sid, client_keys),
-            recv: Vec::new(),
-            last_data: Instant::now() - IDLE,
-            last_poll: Instant::now() - IDLE_POLL,
-        };
+        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
         client.socket.set_nonblocking(true).unwrap();
         client
             .inflight
-            .insert(9, (41, Instant::now() - 2 * POLL_LATE, true));
+            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, true));
         client
             .pump(Instant::now() + Duration::from_millis(50))
             .unwrap();
@@ -411,5 +453,89 @@ mod tests {
                 .is_some()
         );
         assert!(observer.abandoned(41));
+    }
+
+    #[test]
+    fn rto_follows_rfc6298_and_clamps() {
+        let (sid, client_keys, _) = keys();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
+        assert_eq!(client.rto(), INITIAL_RTO);
+        client.sample_rtt(Duration::ZERO);
+        assert_eq!(client.rto(), INITIAL_RTO);
+        client.sample_rtt(Duration::from_millis(300));
+        assert_eq!(client.rto(), Duration::from_millis(900));
+        client.sample_rtt(Duration::from_millis(500));
+        assert_eq!(client.rto(), Duration::from_millis(975));
+        assert_eq!(client.timeout(false), Duration::from_millis(975));
+        assert_eq!(client.timeout(true), Duration::from_millis(975) + HOLD);
+
+        let (sid, client_keys, _) = keys();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut low = client(sid, client_keys, resolver.local_addr().unwrap());
+        low.sample_rtt(Duration::from_millis(10));
+        assert_eq!(low.rto(), MIN_RTO);
+
+        let (sid, client_keys, _) = keys();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut high = client(sid, client_keys, resolver.local_addr().unwrap());
+        high.sample_rtt(Duration::from_secs(10));
+        assert_eq!(high.rto(), MAX_RTO);
+    }
+
+    #[test]
+    fn a_held_answer_samples_the_round_trip_net_of_the_hold() {
+        let (sid, client_keys, server_keys) = keys();
+        let zone = Zone::parse("h.example.com").unwrap();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        resolver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut client = client(sid, client_keys, resolver.local_addr().unwrap());
+        client.socket.set_nonblocking(true).unwrap();
+        let mut observer = Session::server(sid, server_keys);
+        let mut buf = [0u8; 4096];
+
+        client.last_poll = Instant::now() - IDLE_POLL;
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        let (n, _) = resolver.recv_from(&mut buf).unwrap();
+        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let (up, _, _) = observer
+            .receive(query.payload.as_deref().unwrap(), 0, 1)
+            .unwrap();
+        let (_, down) = observer.build(&[255, 0], 1200, Instant::now(), up);
+        let mut out = Vec::new();
+        dns::append_answer(&mut out, &query, 0, Some(&down));
+        resolver
+            .send_to(&out, client.socket.local_addr().unwrap())
+            .unwrap();
+        client.last_poll = Instant::now() - IDLE_POLL;
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        assert!(client.srtt.is_none());
+
+        client.last_poll = Instant::now() - IDLE_POLL;
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        let (n, _) = resolver.recv_from(&mut buf).unwrap();
+        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let (up, _, _) = observer
+            .receive(query.payload.as_deref().unwrap(), 0, 1)
+            .unwrap();
+        let (_, down) = observer.build(&[0, 0], 1200, Instant::now(), up);
+        let mut out = Vec::new();
+        dns::append_answer(&mut out, &query, 0, Some(&down));
+        resolver
+            .send_to(&out, client.socket.local_addr().unwrap())
+            .unwrap();
+        client.last_poll = Instant::now() - IDLE_POLL;
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        assert!(client.srtt.is_some());
     }
 }
