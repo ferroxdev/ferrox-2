@@ -434,7 +434,7 @@ pub(crate) fn serve_xhttp(
         return;
     };
     let Some((reader, writer)) =
-        crate::xhttp::accept_split_with_settings(read, stream, settings, None)
+        crate::xhttp::accept_split_with_settings(read, stream, settings, None, |_, _| {})
     else {
         return;
     };

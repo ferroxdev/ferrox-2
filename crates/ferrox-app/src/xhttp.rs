@@ -3075,15 +3075,17 @@ fn check_request(head: &[u8], path: &str) -> Option<()> {
     Some(())
 }
 
-// The same accept over halves that cannot peek: pipelined bytes arrive as a prefix. One connection serves requests until a session takes it or a request ends it, so a packet-up uplink does not pay a new connection per POST.
+// The same accept over halves that cannot peek: pipelined bytes arrive as a prefix. One connection serves requests until a session takes it or a request ends it, so a packet-up uplink does not pay a new connection per POST. `on_session` serves a session the keep-alive tail names, the same way the caller serves the first one.
 pub(crate) fn accept_split_with_settings<
     R: Read + Send + 'static + crate::proxy::RelayPoll,
     W: crate::proxy::FrameWrite + Send + 'static,
+    S: FnOnce(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter) + Send + 'static,
 >(
     read: R,
     write: W,
     settings: &XhttpSettings,
     fd: Option<crate::proxy::WaitFd>,
+    on_session: S,
 ) -> Option<(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter)> {
     let mut read = ChainReader::new(Vec::new(), read);
     // The head's own clock, because nothing arms the socket before the first read: a partial head that stops must end at its budget.
@@ -3101,24 +3103,27 @@ pub(crate) fn accept_split_with_settings<
             // The request is served, so the rest of this connection is a keep-alive tail: a pooled connection left idle waits up to the head budget, and that wait belongs to a goroutine, not a setup lane.
             let settings = settings.clone();
             crate::proxy::spawn_carried(move || {
-                keep_alive_tail(next, next_write, &settings, carry);
+                keep_alive_tail(next, next_write, &settings, carry, on_session);
             });
             None
         }
     }
 }
 
-/// The requests after the first on one connection, read where nothing waits on a setup lane.
+/// The requests after the first on one connection, read where nothing waits on a setup lane. A GET a pooled client sends after its packet-up POST names the session on this very connection, so it is served here rather than dropped.
 fn keep_alive_tail<
     R: Read + Send + 'static + crate::proxy::RelayPoll,
     W: crate::proxy::FrameWrite + Send + 'static,
+    S: FnOnce(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter) + Send + 'static,
 >(
     mut read: ChainReader<R>,
     mut write: W,
     settings: &XhttpSettings,
     carry: Vec<u8>,
+    on_session: S,
 ) {
     read.set_carry(carry);
+    let mut on_session = Some(on_session);
     loop {
         crate::proxy::RelayPoll::arm_head_poll(&mut read);
         let Some((mut head, at)) =
@@ -3142,7 +3147,13 @@ fn keep_alive_tail<
                 write = next_write;
                 read.set_carry(carry);
             }
-            Served::Session(..) | Served::Closed | Served::Deferred | Served::Refused => return,
+            Served::Session(reader, writer) => {
+                if let Some(on_session) = on_session.take() {
+                    on_session(reader, writer);
+                }
+                return;
+            }
+            Served::Closed | Served::Deferred | Served::Refused => return,
         }
     }
 }
@@ -6549,8 +6560,9 @@ mod tests {
             let Ok(read) = stream.try_clone() else {
                 return;
             };
-            let (mut reader, writer) = accept_split_with_settings(read, stream, &settings, None)
-                .expect("the hub served the dial");
+            let (mut reader, writer) =
+                accept_split_with_settings(read, stream, &settings, None, |_, _| {})
+                    .expect("the hub served the dial");
             let mut buf = [0u8; 4];
             reader.read_exact(&mut buf).expect("reads the uplink");
             assert!(writer.send(b"pong"));
@@ -6628,7 +6640,7 @@ mod tests {
                 return;
             };
             let Some((mut reader, _writer)) =
-                accept_split_with_settings(read, stream, &settings, None)
+                accept_split_with_settings(read, stream, &settings, None, |_, _| {})
             else {
                 return;
             };
@@ -6738,7 +6750,7 @@ mod tests {
                 return;
             };
             let began = std::time::Instant::now();
-            let served = accept_split_with_settings(read, stream, &settings, None);
+            let served = accept_split_with_settings(read, stream, &settings, None, |_, _| {});
             let _ = tx.send((served.is_none(), began.elapsed()));
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -7712,6 +7724,7 @@ mod tests {
             Sink(Arc::clone(&seen)),
             &settings,
             None,
+            |_, _| {},
         );
         // The requests after the first run on a carried thread, so the second answer is waited for rather than assumed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -7917,6 +7930,7 @@ mod tests {
             Sink(Arc::clone(&seen)),
             &settings,
             None,
+            |_, _| {},
         );
         let text = String::from_utf8(seen.lock().expect("sink").clone()).unwrap_or_default();
         assert_eq!(
