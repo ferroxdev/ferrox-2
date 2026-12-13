@@ -35772,9 +35772,9 @@ fn dial_socks_outbound(
                 budgets::PSIPHON_DIAL,
             );
         }
-        Outbound::Soar(_) => {
-            if let Some(server) = resolve_outbound(&out.address, out.port) {
-                dial_soar(client, out, target, &server);
+        Outbound::Soar(soar) => {
+            if let Some(server) = resolve_outbound(&soar.address, soar.port) {
+                dial_soar(client, soar, target, &server);
             }
         }
         Outbound::Foxy(_)
