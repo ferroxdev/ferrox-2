@@ -1498,3 +1498,7 @@ wireguard shared-secret-zero-check-instructions 2256 ferrox-core-wireguard-hands
 finalmask password-compare-instructions 3614 ferrox-core-finalmask-xmc::math_order14_ct_cost::ct_fast
 shadowsocks-2022 udp-relay-forward-block-builds-per-85-datagrams 2 ferrox-app-shadowsocks2022::tests::eighty_five_forwarded_datagrams_build_two_block_keys
 shadowsocks-2022 udp-relay-return-body-builds-per-session 1 ferrox-app-shadowsocks2022::tests::eighty_five_relayed_replies_build_one_body_key
+openvpn ops-retired-instructions UNBLESSED scripts/count-ops.sh
+openvpn syscalls-per-connect UNBLESSED scripts/count-ops.sh
+openvpn payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+openvpn nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml

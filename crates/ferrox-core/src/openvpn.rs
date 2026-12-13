@@ -1,0 +1,1599 @@
+//! OpenVPN wire primitives.
+//!
+//! The bytes on an OpenVPN packet, the long-form replay window behind its
+//! packet ids, the two ways a static key protects the control channel
+//! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2 and the
+//! OpenVPN PRF. The TLS control channel and the two endpoints are not here:
+//! these are the pieces a client or server lane shares, kept apart so each can
+//! be checked without a socket.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes::Aes256;
+use ctr::cipher::{KeyIvInit as _, StreamCipher as _};
+
+/// The eight-byte session id a control packet carries.
+pub const SESSION_ID_LENGTH: usize = 8;
+/// The four-byte packet id a control or data packet carries.
+pub const PACKET_ID_LENGTH: usize = 4;
+/// The opcode byte (three bits of key id follow it) plus the session id.
+pub const TLS_CONTROL_HEADER_LENGTH: usize = 1 + SESSION_ID_LENGTH;
+/// The long-form packet id: a four-byte sequence and a four-byte timestamp.
+pub const TLS_CONTROL_PACKET_ID_LENGTH: usize = 8;
+/// The `tls-crypt` HMAC-SHA256 tag.
+pub const TLS_CRYPT_TAG_LENGTH: usize = 32;
+/// The tag an AEAD data packet carries.
+pub const TLS_DATA_TAG_LENGTH: usize = 16;
+/// The key-method-2 discriminator.
+pub const KEY_METHOD_2: u8 = 2;
+
+/// The upstream `--replay-window` default and its ceiling.
+pub const DEFAULT_REPLAY_WINDOW: u32 = 64;
+/// The largest window the reference accepts.
+pub const MAX_REPLAY_WINDOW: u32 = 65_536;
+/// The default time the window remembers a packet id.
+pub const DEFAULT_REPLAY_TIME: Duration = Duration::from_secs(15);
+
+/// A five-bit OpenVPN opcode.
+///
+/// Unknown values are kept rather than refused: the reference parses an
+/// unrecognised opcode as a plain payload and lets a later stage reject it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Opcode(pub u8);
+
+impl Opcode {
+    pub const CONTROL_HARD_RESET_CLIENT_V1: Self = Self(1);
+    pub const CONTROL_HARD_RESET_SERVER_V1: Self = Self(2);
+    pub const CONTROL_SOFT_RESET_V1: Self = Self(3);
+    pub const CONTROL_V1: Self = Self(4);
+    pub const ACK_V1: Self = Self(5);
+    pub const DATA_V1: Self = Self(6);
+    pub const CONTROL_HARD_RESET_CLIENT_V2: Self = Self(7);
+    pub const CONTROL_HARD_RESET_SERVER_V2: Self = Self(8);
+    pub const DATA_V2: Self = Self(9);
+    pub const CONTROL_HARD_RESET_CLIENT_V3: Self = Self(10);
+    pub const CONTROL_WKC_V1: Self = Self(11);
+
+    /// The opcode a raw control byte names (`byte >> 3`).
+    #[must_use]
+    pub const fn from_byte(byte: u8) -> Self {
+        Self(byte >> 3)
+    }
+
+    #[must_use]
+    pub const fn is_control(self) -> bool {
+        matches!(self.0, 1..=4 | 7..=8 | 10..=11)
+    }
+
+    #[must_use]
+    pub const fn is_data(self) -> bool {
+        matches!(self.0, 6 | 9)
+    }
+
+    #[must_use]
+    pub const fn is_acknowledgment(self) -> bool {
+        self.0 == Self::ACK_V1.0
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self.0 {
+            1 => "P_CONTROL_HARD_RESET_CLIENT_V1",
+            2 => "P_CONTROL_HARD_RESET_SERVER_V1",
+            3 => "P_CONTROL_SOFT_RESET_V1",
+            4 => "P_CONTROL_V1",
+            5 => "P_ACK_V1",
+            6 => "P_DATA_V1",
+            7 => "P_CONTROL_HARD_RESET_CLIENT_V2",
+            8 => "P_CONTROL_HARD_RESET_SERVER_V2",
+            9 => "P_DATA_V2",
+            10 => "P_CONTROL_HARD_RESET_CLIENT_V3",
+            11 => "P_CONTROL_WKC_V1",
+            _ => "P_UNKNOWN",
+        }
+    }
+}
+
+/// An eight-byte OpenVPN session id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SessionId(pub [u8; SESSION_ID_LENGTH]);
+
+/// A three-byte `P_DATA_V2` peer id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PeerId(pub [u8; 3]);
+
+/// One OpenVPN packet, control or data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Packet {
+    pub opcode: Opcode,
+    pub key_id: u8,
+    pub peer_id: PeerId,
+    pub local_session_id: SessionId,
+    pub acknowledgment_ids: Vec<u32>,
+    pub remote_session_id: SessionId,
+    pub id: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Why a packet could not be parsed or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketError {
+    TooShort,
+    TooManyAcknowledments,
+}
+
+impl Packet {
+    #[must_use]
+    pub fn new(opcode: Opcode, key_id: u8, payload: Vec<u8>) -> Self {
+        Self {
+            opcode,
+            key_id,
+            payload,
+            ..Self::default()
+        }
+    }
+
+    /// Parse a packet exactly as the reference framing does.
+    pub fn parse(raw: &[u8]) -> Result<Self, PacketError> {
+        let first = *raw.first().ok_or(PacketError::TooShort)?;
+        let opcode = Opcode::from_byte(first);
+        let key_id = first & 0x07;
+        let mut body = &raw[1..];
+        let mut packet = Self {
+            opcode,
+            key_id,
+            ..Self::default()
+        };
+        if opcode == Opcode::DATA_V2 {
+            if body.len() < 3 {
+                return Err(PacketError::TooShort);
+            }
+            packet.peer_id.0.copy_from_slice(&body[..3]);
+            body = &body[3..];
+        }
+        if opcode.is_control() || opcode.is_acknowledgment() {
+            return Self::parse_control(packet, body);
+        }
+        packet.payload = body.to_vec();
+        Ok(packet)
+    }
+
+    fn parse_control(mut packet: Self, body: &[u8]) -> Result<Self, PacketError> {
+        if body.len() < SESSION_ID_LENGTH + 1 {
+            return Err(PacketError::TooShort);
+        }
+        packet
+            .local_session_id
+            .0
+            .copy_from_slice(&body[..SESSION_ID_LENGTH]);
+        let acknowledgment_count = usize::from(body[SESSION_ID_LENGTH]);
+        let mut position = SESSION_ID_LENGTH + 1;
+        let needed = acknowledgment_count * PACKET_ID_LENGTH;
+        if body.len() < position + needed {
+            return Err(PacketError::TooShort);
+        }
+        for _ in 0..acknowledgment_count {
+            packet.acknowledgment_ids.push(u32::from_be_bytes(
+                body[position..position + 4].try_into().unwrap(),
+            ));
+            position += PACKET_ID_LENGTH;
+        }
+        if acknowledgment_count > 0 {
+            if body.len() < position + SESSION_ID_LENGTH {
+                return Err(PacketError::TooShort);
+            }
+            packet
+                .remote_session_id
+                .0
+                .copy_from_slice(&body[position..position + SESSION_ID_LENGTH]);
+            position += SESSION_ID_LENGTH;
+        }
+        if packet.opcode != Opcode::ACK_V1 {
+            if body.len() < position + PACKET_ID_LENGTH {
+                return Err(PacketError::TooShort);
+            }
+            packet.id = u32::from_be_bytes(body[position..position + 4].try_into().unwrap());
+            position += PACKET_ID_LENGTH;
+        }
+        packet.payload = body[position..].to_vec();
+        Ok(packet)
+    }
+
+    /// Write the packet in the reference framing.
+    pub fn serialize(&self) -> Result<Vec<u8>, PacketError> {
+        let mut out = Vec::with_capacity(1 + self.payload.len() + 16);
+        out.push((self.opcode.0 << 3) | (self.key_id & 0x07));
+        if self.opcode == Opcode::DATA_V2 {
+            out.extend_from_slice(&self.peer_id.0);
+            out.extend_from_slice(&self.payload);
+            return Ok(out);
+        }
+        if self.opcode.is_control() || self.opcode.is_acknowledgment() {
+            let count = u8::try_from(self.acknowledgment_ids.len())
+                .map_err(|_| PacketError::TooManyAcknowledments)?;
+            out.extend_from_slice(&self.local_session_id.0);
+            out.push(count);
+            for acknowledgment in &self.acknowledgment_ids {
+                out.extend_from_slice(&acknowledgment.to_be_bytes());
+            }
+            if !self.acknowledgment_ids.is_empty() {
+                out.extend_from_slice(&self.remote_session_id.0);
+            }
+            if self.opcode != Opcode::ACK_V1 {
+                out.extend_from_slice(&self.id.to_be_bytes());
+            }
+            out.extend_from_slice(&self.payload);
+            return Ok(out);
+        }
+        out.extend_from_slice(&self.payload);
+        Ok(out)
+    }
+}
+
+/// The upstream `--replay-window` state: a sliding bitmap over the newest ids
+/// plus a time bound, and the long-form timestamp rules on top of it.
+#[derive(Clone, Debug)]
+pub struct ReplayWindow {
+    window_size: u32,
+    time_window: Option<Duration>,
+    initialized: bool,
+    highest_id: u32,
+    highest_timestamp: u32,
+    bitmap: Vec<u64>,
+    arrival: Vec<Option<Instant>>,
+    minimum_id: u32,
+}
+
+impl ReplayWindow {
+    #[must_use]
+    pub fn new(window_size: u32, time_window: Duration) -> Self {
+        let words = usize::try_from(u64::from(window_size).div_ceil(64)).unwrap_or(0);
+        Self {
+            window_size,
+            time_window: (!time_window.is_zero()).then_some(time_window),
+            initialized: false,
+            highest_id: 0,
+            highest_timestamp: 0,
+            bitmap: vec![0; words],
+            arrival: vec![None; usize::try_from(window_size).unwrap_or(0)],
+            minimum_id: 0,
+        }
+    }
+
+    /// The default window the data channel runs.
+    #[must_use]
+    pub fn defaults() -> Self {
+        Self::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME)
+    }
+
+    /// Accept a short packet id.
+    pub fn accept(&mut self, packet_id: u32) -> bool {
+        if packet_id == 0 {
+            return false;
+        }
+        self.accept_locked(packet_id)
+    }
+
+    /// Accept a long-form packet id, refusing a timestamp that goes backwards.
+    pub fn accept_long_form(&mut self, packet_id: u32, timestamp: u32) -> bool {
+        if packet_id == 0 {
+            return false;
+        }
+        if !self.initialized {
+            if self.window_size == 0 && timestamp > 0 && packet_id != 1 {
+                return false;
+            }
+            self.initialize(packet_id, timestamp);
+            return true;
+        }
+        if timestamp < self.highest_timestamp {
+            return false;
+        }
+        if timestamp > self.highest_timestamp {
+            if self.window_size == 0 && packet_id != 1 {
+                return false;
+            }
+            self.initialize(packet_id, timestamp);
+            return true;
+        }
+        self.accept_locked(packet_id)
+    }
+
+    fn accept_locked(&mut self, packet_id: u32) -> bool {
+        if !self.initialized {
+            self.initialize(packet_id, 0);
+            return true;
+        }
+        if self.window_size == 0 {
+            if packet_id != self.highest_id.wrapping_add(1) {
+                return false;
+            }
+            self.highest_id = packet_id;
+            return true;
+        }
+        self.reap();
+        if packet_id > self.highest_id {
+            let shift = packet_id - self.highest_id;
+            if shift >= self.window_size {
+                for word in &mut self.bitmap {
+                    *word = 0;
+                }
+                for slot in &mut self.arrival {
+                    *slot = None;
+                }
+            } else {
+                shift_bitmap(&mut self.bitmap, shift);
+                shift_arrival(&mut self.arrival, shift);
+            }
+            if let Some(word) = self.bitmap.first_mut() {
+                *word |= 1;
+            }
+            if let Some(slot) = self.arrival.first_mut() {
+                *slot = Some(Instant::now());
+            }
+            self.highest_id = packet_id;
+            return true;
+        }
+        if packet_id < self.minimum_id {
+            return false;
+        }
+        let offset = self.highest_id - packet_id;
+        if offset >= self.window_size {
+            return false;
+        }
+        let word_index = usize::try_from(offset / 64).unwrap_or(0);
+        let bit = offset % 64;
+        let mask = 1u64 << bit;
+        let Some(word) = self.bitmap.get_mut(word_index) else {
+            return false;
+        };
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        if let Some(slot) = self.arrival.get_mut(usize::try_from(offset).unwrap_or(0)) {
+            *slot = Some(Instant::now());
+        }
+        true
+    }
+
+    fn initialize(&mut self, packet_id: u32, timestamp: u32) {
+        self.initialized = true;
+        self.highest_timestamp = timestamp;
+        self.highest_id = packet_id;
+        self.minimum_id = 0;
+        for word in &mut self.bitmap {
+            *word = 0;
+        }
+        for slot in &mut self.arrival {
+            *slot = None;
+        }
+        if self.window_size > 0 {
+            if let Some(word) = self.bitmap.first_mut() {
+                *word = 1;
+            }
+            if let Some(slot) = self.arrival.first_mut() {
+                *slot = Some(Instant::now());
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        let Some(time_window) = self.time_window else {
+            return;
+        };
+        let cutoff = Instant::now().checked_sub(time_window);
+        for (offset, slot) in self.arrival.iter().enumerate() {
+            let Some(arrival) = slot else {
+                continue;
+            };
+            let expired = cutoff.is_some_and(|cutoff| *arrival < cutoff);
+            if !expired {
+                continue;
+            }
+            let minimum = self.highest_id.wrapping_sub(offset as u32).wrapping_add(1);
+            if minimum > self.minimum_id {
+                self.minimum_id = minimum;
+            }
+            return;
+        }
+    }
+}
+
+fn shift_bitmap(bitmap: &mut [u64], shift: u32) {
+    let word_shift = usize::try_from(shift / 64).unwrap_or(0);
+    let bit_shift = shift % 64;
+    for target in (0..bitmap.len()).rev() {
+        let source = target.checked_sub(word_shift);
+        let mut result = 0u64;
+        if let Some(source) = source {
+            result = bitmap[source].wrapping_shl(bit_shift);
+            if bit_shift > 0 && source > 0 {
+                result |= bitmap[source - 1].wrapping_shr(64 - bit_shift);
+            }
+        }
+        bitmap[target] = result;
+    }
+}
+
+fn shift_arrival(arrival: &mut [Option<Instant>], shift: u32) {
+    let shift = usize::try_from(shift).unwrap_or(usize::MAX);
+    if shift >= arrival.len() {
+        for slot in arrival {
+            *slot = None;
+        }
+        return;
+    }
+    arrival.copy_within(..arrival.len() - shift, shift);
+    for slot in &mut arrival[..shift] {
+        *slot = None;
+    }
+}
+
+/// One half of a 256-byte OpenVPN static key: a 64-byte cipher key and a
+/// 64-byte HMAC key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticKeySlot {
+    pub cipher_key: [u8; 64],
+    pub hmac_key: [u8; 64],
+}
+
+/// A parsed static key, still in its two wire-order slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticKey {
+    pub slots: [StaticKeySlot; 2],
+}
+
+impl StaticKey {
+    #[must_use]
+    pub fn from_material(material: &[u8; 256]) -> Self {
+        let mut slots = [StaticKeySlot {
+            cipher_key: [0; 64],
+            hmac_key: [0; 64],
+        }; 2];
+        slots[0].cipher_key.copy_from_slice(&material[0..64]);
+        slots[0].hmac_key.copy_from_slice(&material[64..128]);
+        slots[1].cipher_key.copy_from_slice(&material[128..192]);
+        slots[1].hmac_key.copy_from_slice(&material[192..256]);
+        Self { slots }
+    }
+
+    /// Parse either the raw 256 bytes or the hex body of a
+    /// `-----BEGIN OpenVPN Static key V1-----` block.
+    pub fn parse(input: &[u8]) -> Result<Self, &'static str> {
+        if input.len() == 256 {
+            let mut material = [0u8; 256];
+            material.copy_from_slice(input);
+            return Ok(Self::from_material(&material));
+        }
+        let text = std::str::from_utf8(input).map_err(|_| "static key is neither bytes nor hex")?;
+        let body = if let Some(begin) = text.find("-----BEGIN OpenVPN Static key V1-----") {
+            let rest = &text[begin + "-----BEGIN OpenVPN Static key V1-----".len()..];
+            let end = rest
+                .find("-----END OpenVPN Static key V1-----")
+                .ok_or("static key has no end marker")?;
+            &rest[..end]
+        } else {
+            text
+        };
+        let mut hex = String::with_capacity(body.len());
+        for field in body.split_whitespace() {
+            hex.push_str(field);
+        }
+        if hex.len() != 512 {
+            return Err("static key must contain exactly 256 bytes");
+        }
+        let mut material = [0u8; 256];
+        let bytes = hex.as_bytes();
+        for (index, chunk) in bytes.chunks_exact(2).enumerate() {
+            material[index] = (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?;
+        }
+        Ok(Self::from_material(&material))
+    }
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, &'static str> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("static key has a non-hex digit"),
+    }
+}
+
+/// The send and receive slot for a `key-direction` setting, plus the slot an
+/// incoming packet may also use while the direction is still ambiguous.
+#[must_use]
+pub fn resolve_key_direction(direction: i8) -> (usize, usize, usize) {
+    match direction {
+        1 | 2 => (1, 0, 1),
+        d if d < 0 => (0, 0, 1),
+        _ => (0, 1, 0),
+    }
+}
+
+fn now_seconds() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as u32)
+}
+
+/// The long-form packet id a control channel sends: a sequence that advances
+/// and a timestamp held until the sequence wraps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LongPacketId {
+    next_id: u32,
+    timestamp: u32,
+}
+
+impl LongPacketId {
+    #[must_use]
+    pub fn with_timestamp(timestamp: u32) -> Self {
+        Self {
+            next_id: 0,
+            timestamp,
+        }
+    }
+
+    pub fn next(&mut self, now: u32) -> [u8; TLS_CONTROL_PACKET_ID_LENGTH] {
+        if self.timestamp == 0 {
+            self.timestamp = now;
+        }
+        if self.next_id == u32::MAX {
+            if now > self.timestamp {
+                self.timestamp = now;
+            }
+            self.next_id = 0;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let mut packet_id = [0u8; TLS_CONTROL_PACKET_ID_LENGTH];
+        packet_id[..4].copy_from_slice(&self.next_id.to_be_bytes());
+        packet_id[4..].copy_from_slice(&self.timestamp.to_be_bytes());
+        packet_id
+    }
+}
+
+// --- HMAC, against the standard the PRF is defined in ---------------------
+
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..16].copy_from_slice(&md5::compute(key).0);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + 64);
+    inner.extend(block.map(|byte| byte ^ 0x36));
+    for part in parts {
+        inner.extend_from_slice(part);
+    }
+    let digest = md5::compute(&inner).0;
+    let mut outer = Vec::with_capacity(64 + 16);
+    outer.extend(block.map(|byte| byte ^ 0x5c));
+    outer.extend_from_slice(&digest);
+    md5::compute(&outer).0
+}
+
+fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let mut context = ring::hmac::Context::with_key(&key);
+    for part in parts {
+        context.update(part);
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(context.sign().as_ref());
+    out
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut context = ring::hmac::Context::with_key(&key);
+    for part in parts {
+        context.update(part);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(context.sign().as_ref());
+    out
+}
+
+fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA512, key);
+    let mut context = ring::hmac::Context::with_key(&key);
+    for part in parts {
+        context.update(part);
+    }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(context.sign().as_ref());
+    out
+}
+
+/// The HMAC a `tls-auth` key uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthDigest {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl AuthDigest {
+    /// The name the reference's `auth` setting carries; an absent name is SHA1.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "" | "SHA1" => Some(Self::Sha1),
+            "MD5" => Some(Self::Md5),
+            "SHA256" => Some(Self::Sha256),
+            "SHA512" => Some(Self::Sha512),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn size(self) -> usize {
+        match self {
+            Self::Md5 => 16,
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn mac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        match self {
+            Self::Md5 => hmac_md5(key, parts).to_vec(),
+            Self::Sha1 => hmac_sha1(key, parts).to_vec(),
+            Self::Sha256 => hmac_sha256(key, parts).to_vec(),
+            Self::Sha512 => hmac_sha512(key, parts).to_vec(),
+        }
+    }
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// The `tls-auth` control-channel wrapper: an HMAC and a long-form packet id
+/// between the header and the body.
+#[derive(Clone, Debug)]
+pub struct ControlAuth {
+    send_key: Vec<u8>,
+    receive_keys: Vec<Vec<u8>>,
+    digest: AuthDigest,
+    send: LongPacketId,
+    receive: ReplayWindow,
+}
+
+impl ControlAuth {
+    #[must_use]
+    pub fn new(key: &StaticKey, direction: i8, digest: AuthDigest) -> Self {
+        let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
+        let size = digest.size();
+        let send_key = key.slots[send_slot].hmac_key[..size].to_vec();
+        let mut receive_keys = vec![key.slots[receive_slot].hmac_key[..size].to_vec()];
+        if fallback_slot != receive_slot {
+            receive_keys.push(key.slots[fallback_slot].hmac_key[..size].to_vec());
+        }
+        Self {
+            send_key,
+            receive_keys,
+            digest,
+            send: LongPacketId::default(),
+            receive: ReplayWindow::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME),
+        }
+    }
+
+    /// Wrap a control packet, leaving a packet too short to carry a header
+    /// untouched as the reference does.
+    pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+        if raw.len() < TLS_CONTROL_HEADER_LENGTH {
+            return raw.to_vec();
+        }
+        let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
+        let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
+        let packet_id = self.send.next(now_seconds());
+        let digest = self.digest.mac(&self.send_key, &[packet_id.as_slice(), header, body]);
+        let mut out = Vec::with_capacity(raw.len() + digest.len() + packet_id.len());
+        out.extend_from_slice(header);
+        out.extend_from_slice(&digest);
+        out.extend_from_slice(&packet_id);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Unwrap a control packet. The first key whose tag matches and whose
+    /// long-form id the replay window accepts is the sender.
+    pub fn decode(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
+        let digest_size = self.digest.size();
+        let minimum = TLS_CONTROL_HEADER_LENGTH + digest_size + TLS_CONTROL_PACKET_ID_LENGTH;
+        if raw.len() < minimum {
+            return None;
+        }
+        let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
+        let received = &raw[TLS_CONTROL_HEADER_LENGTH..TLS_CONTROL_HEADER_LENGTH + digest_size];
+        let id_start = TLS_CONTROL_HEADER_LENGTH + digest_size;
+        let packet_id = &raw[id_start..id_start + TLS_CONTROL_PACKET_ID_LENGTH];
+        let body = &raw[id_start + TLS_CONTROL_PACKET_ID_LENGTH..];
+        for key in &self.receive_keys {
+            let expected = self.digest.mac(key, &[packet_id, header, body]);
+            if !constant_time_equal(received, &expected) {
+                continue;
+            }
+            let sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
+            let timestamp = u32::from_be_bytes(packet_id[4..].try_into().unwrap());
+            if !self.receive.accept_long_form(sequence, timestamp) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(header.len() + body.len());
+            out.extend_from_slice(header);
+            out.extend_from_slice(body);
+            return Some(out);
+        }
+        None
+    }
+}
+
+fn ctr_aes256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(key, iv)
+        .expect("a 32-byte key and a 16-byte iv are valid");
+    cipher.apply_keystream(&mut out);
+    out
+}
+
+/// One direction of a `tls-crypt` key: the AES-256-CTR key and the
+/// HMAC-SHA256 key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptKeys {
+    pub encrypt: [u8; 32],
+    pub auth: [u8; 32],
+}
+
+/// The `tls-crypt` control-channel wrapper: the body encrypted under a tag
+/// derived from its own HMAC, packet id in the clear.
+#[derive(Clone, Debug)]
+pub struct ControlCrypt {
+    send: CryptKeys,
+    receive: Vec<CryptKeys>,
+    send_state: LongPacketId,
+    receive_state: ReplayWindow,
+}
+
+fn crypt_keys_from_slot(slot: &StaticKeySlot) -> CryptKeys {
+    let mut encrypt = [0u8; 32];
+    encrypt.copy_from_slice(&slot.cipher_key[..32]);
+    let mut auth = [0u8; 32];
+    auth.copy_from_slice(&slot.hmac_key[..32]);
+    CryptKeys { encrypt, auth }
+}
+
+impl ControlCrypt {
+    #[must_use]
+    pub fn new(key: &StaticKey, direction: i8) -> Self {
+        let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
+        let send = crypt_keys_from_slot(&key.slots[send_slot]);
+        let mut receive = vec![crypt_keys_from_slot(&key.slots[receive_slot])];
+        if fallback_slot != receive_slot {
+            receive.push(crypt_keys_from_slot(&key.slots[fallback_slot]));
+        }
+        Self {
+            send,
+            receive,
+            send_state: LongPacketId::default(),
+            receive_state: ReplayWindow::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME),
+        }
+    }
+
+    pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+        if raw.len() < TLS_CONTROL_HEADER_LENGTH {
+            return raw.to_vec();
+        }
+        let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
+        let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
+        let packet_id = self.send_state.next(now_seconds());
+        let tag = hmac_sha256(&self.send.auth, &[header, packet_id.as_slice(), body]);
+        let mut tag_iv = [0u8; 16];
+        tag_iv.copy_from_slice(&tag[..16]);
+        let ciphertext = ctr_aes256(&self.send.encrypt, &tag_iv, body);
+        let mut out = Vec::with_capacity(header.len() + packet_id.len() + tag.len() + body.len());
+        out.extend_from_slice(header);
+        out.extend_from_slice(&packet_id);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    pub fn decode(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
+        let minimum =
+            TLS_CONTROL_HEADER_LENGTH + TLS_CONTROL_PACKET_ID_LENGTH + TLS_CRYPT_TAG_LENGTH;
+        if raw.len() < minimum {
+            return None;
+        }
+        let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
+        let id_start = TLS_CONTROL_HEADER_LENGTH;
+        let tag_start = id_start + TLS_CONTROL_PACKET_ID_LENGTH;
+        let body_start = tag_start + TLS_CRYPT_TAG_LENGTH;
+        let packet_id = &raw[id_start..tag_start];
+        let tag = &raw[tag_start..body_start];
+        let ciphertext = &raw[body_start..];
+        let mut tag_iv = [0u8; 16];
+        tag_iv.copy_from_slice(&tag[..16]);
+        let mut sequence = 0u32;
+        let mut timestamp = 0u32;
+        for keys in &self.receive {
+            let plaintext = ctr_aes256(&keys.encrypt, &tag_iv, ciphertext);
+            let expected = hmac_sha256(&keys.auth, &[header, packet_id, &plaintext]);
+            if !constant_time_equal(tag, &expected) {
+                continue;
+            }
+            sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
+            timestamp = u32::from_be_bytes(packet_id[4..].try_into().unwrap());
+            if !self.receive_state.accept_long_form(sequence, timestamp) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(header.len() + plaintext.len());
+            out.extend_from_slice(header);
+            out.extend_from_slice(&plaintext);
+            return Some(out);
+        }
+        None
+    }
+}
+
+/// A data-channel cipher this tree carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataCipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl DataCipher {
+    /// The reference spelling; AES-192-GCM is not carried.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "AES-128-GCM" => Some(Self::Aes128Gcm),
+            "AES-256-GCM" => Some(Self::Aes256Gcm),
+            "CHACHA20-POLY1305" => Some(Self::ChaCha20Poly1305),
+            _ => None,
+        }
+    }
+
+    /// The key bytes a data slot uses.
+    #[must_use]
+    pub const fn key_length(self) -> usize {
+        match self {
+            Self::Aes128Gcm => 16,
+            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AeadDirection {
+    key: [u8; 32],
+    iv_suffix: [u8; 8],
+}
+
+impl AeadDirection {
+    fn from_slot(slot: &StaticKeySlot, key_length: usize) -> Self {
+        let mut key = [0u8; 32];
+        key[..key_length].copy_from_slice(&slot.cipher_key[..key_length]);
+        let mut iv_suffix = [0u8; 8];
+        iv_suffix.copy_from_slice(&slot.hmac_key[..8]);
+        Self { key, iv_suffix }
+    }
+
+    fn nonce(&self, packet_id: u32) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
+        nonce[4..].copy_from_slice(&self.iv_suffix);
+        nonce
+    }
+}
+
+/// The AEAD data channel: `packet id || tag || ciphertext`, with the packet id
+/// also in the nonce and the associated data.
+#[derive(Clone, Debug)]
+pub struct DataCodec {
+    cipher: DataCipher,
+    send: AeadDirection,
+    receive: AeadDirection,
+    replay: ReplayWindow,
+}
+
+impl DataCodec {
+    /// Build from the 256-byte key material the PRF derives; a server swaps
+    /// the two slots.
+    pub fn new(
+        key_material: &[u8],
+        server: bool,
+        cipher: DataCipher,
+        replay_window_size: u32,
+        replay_window_time: Duration,
+    ) -> Result<Self, &'static str> {
+        if key_material.len() < 256 {
+            return Err("data key material is shorter than 256 bytes");
+        }
+        let mut material = [0u8; 256];
+        material.copy_from_slice(&key_material[..256]);
+        let key = StaticKey::from_material(&material);
+        let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
+        let key_length = cipher.key_length();
+        let window_size = if replay_window_size == 0 {
+            DEFAULT_REPLAY_WINDOW
+        } else {
+            replay_window_size
+        };
+        let window_time = if replay_window_time.is_zero() {
+            DEFAULT_REPLAY_TIME
+        } else {
+            replay_window_time
+        };
+        Ok(Self {
+            cipher,
+            send: AeadDirection::from_slot(&key.slots[send_slot], key_length),
+            receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length),
+            replay: ReplayWindow::new(window_size, window_time),
+        })
+    }
+
+    /// Seal one payload, returning the on-wire bytes.
+    pub fn encode(&self, packet_id: u32, aad_prefix: &[u8], payload: &[u8]) -> Vec<u8> {
+        let nonce = self.send.nonce(packet_id);
+        let mut additional = Vec::with_capacity(aad_prefix.len() + 4);
+        additional.extend_from_slice(aad_prefix);
+        additional.extend_from_slice(&packet_id.to_be_bytes());
+        let mut ciphertext = payload.to_vec();
+        let tag = match self.cipher {
+            DataCipher::Aes128Gcm => {
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&self.send.key[..16]);
+                crate::aesgcm::Aes128Gcm::new(&key).seal_from(
+                    &nonce,
+                    &additional,
+                    payload,
+                    &mut ciphertext,
+                )
+            }
+            DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.send.key).seal_from(
+                &nonce,
+                &additional,
+                payload,
+                &mut ciphertext,
+            ),
+            DataCipher::ChaCha20Poly1305 => crate::aead::chacha20_poly1305_seal_from(
+                &self.send.key,
+                &nonce,
+                &additional,
+                payload,
+                &mut ciphertext,
+            ),
+        };
+        let mut out = Vec::with_capacity(4 + TLS_DATA_TAG_LENGTH + payload.len());
+        out.extend_from_slice(&packet_id.to_be_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    /// Open one payload; a replayed packet id is refused after the tag verifies.
+    pub fn decode(&mut self, aad_prefix: &[u8], payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        if payload.len() < PACKET_ID_LENGTH + TLS_DATA_TAG_LENGTH {
+            return None;
+        }
+        let packet_id = u32::from_be_bytes(payload[..4].try_into().unwrap());
+        let mut tag = [0u8; TLS_DATA_TAG_LENGTH];
+        tag.copy_from_slice(&payload[4..4 + TLS_DATA_TAG_LENGTH]);
+        let nonce = self.receive.nonce(packet_id);
+        let mut additional = Vec::with_capacity(aad_prefix.len() + 4);
+        additional.extend_from_slice(aad_prefix);
+        additional.extend_from_slice(&packet_id.to_be_bytes());
+        let mut plaintext = payload[4 + TLS_DATA_TAG_LENGTH..].to_vec();
+        let opened = match self.cipher {
+            DataCipher::Aes128Gcm => {
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&self.receive.key[..16]);
+                crate::aesgcm::Aes128Gcm::new(&key).open_in_place(
+                    &nonce,
+                    &additional,
+                    &mut plaintext,
+                    &tag,
+                )
+            }
+            DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.receive.key)
+                .open_in_place(&nonce, &additional, &mut plaintext, &tag),
+            DataCipher::ChaCha20Poly1305 => crate::aead::chacha20_poly1305_decrypt_in_place(
+                &self.receive.key,
+                &nonce,
+                &additional,
+                &mut plaintext,
+                &tag,
+            ),
+        }?;
+        plaintext.truncate(opened);
+        if !self.replay.accept(packet_id) {
+            return None;
+        }
+        Some((packet_id, plaintext))
+    }
+}
+
+// --- Key method 2 ---------------------------------------------------------
+
+/// The fresh randomness a key-method-2 exchange contributes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeySource {
+    /// The client's 48-byte pre-master; empty in a server message.
+    pub pre_master: Vec<u8>,
+    pub random1: [u8; 32],
+    pub random2: [u8; 32],
+}
+
+/// A key-method-2 message: the option string, the credentials and the
+/// peer-info.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyMethod2Message {
+    pub options_string: String,
+    pub username: String,
+    pub password: String,
+    pub peer_info: String,
+    pub key_source: KeySource,
+}
+
+fn write_length_prefixed(out: &mut Vec<u8>, value: &str) -> Result<(), &'static str> {
+    let bytes = value.as_bytes();
+    let length = bytes.len() + 1;
+    let length = u16::try_from(length).map_err(|_| "key-method string is longer than 65535")?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(bytes);
+    out.push(0);
+    Ok(())
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, position: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let end = self.position.checked_add(count)?;
+        let slice = self.buf.get(self.position..end)?;
+        self.position = end;
+        Some(slice)
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.position)
+    }
+
+    fn length_prefixed(&mut self) -> Option<String> {
+        let length = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as usize;
+        if length == 0 {
+            return Some(String::new());
+        }
+        let mut bytes = self.take(length)?.to_vec();
+        if bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        String::from_utf8(bytes).ok()
+    }
+}
+
+impl KeyMethod2Message {
+    /// Write the payload a key-method-2 exchange sends. `from_server` is true
+    /// when this is the server's reply, which carries no pre-master.
+    pub fn encode(&self, from_server: bool) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(KEY_METHOD_2);
+        if !from_server {
+            if self.key_source.pre_master.len() != 48 {
+                return Err("client key source pre-master must be 48 bytes");
+            }
+            out.extend_from_slice(&self.key_source.pre_master);
+        }
+        if self.key_source.random1.len() != 32 || self.key_source.random2.len() != 32 {
+            return Err("key source randoms must be 32 bytes");
+        }
+        out.extend_from_slice(&self.key_source.random1);
+        out.extend_from_slice(&self.key_source.random2);
+        write_length_prefixed(&mut out, &self.options_string)?;
+        write_length_prefixed(&mut out, &self.username)?;
+        write_length_prefixed(&mut out, &self.password)?;
+        write_length_prefixed(&mut out, &self.peer_info)?;
+        Ok(out)
+    }
+
+    /// Read a key-method-2 payload. A message that ends after the option
+    /// string, as an openvpn3 server's does, leaves the rest empty.
+    pub fn decode(payload: &[u8], from_server: bool) -> Result<Self, &'static str> {
+        let mut cursor = Cursor::new(payload);
+        let _reserved = cursor.take(4).ok_or("key-method payload is too short")?;
+        let method = *cursor
+            .take(1)
+            .ok_or("key-method payload is too short")?
+            .first()
+            .unwrap();
+        if method & 0x0f != KEY_METHOD_2 {
+            return Err("unsupported key-method");
+        }
+        let mut message = Self::default();
+        if !from_server {
+            message.key_source.pre_master = cursor
+                .take(48)
+                .ok_or("key-method payload has no pre-master")?
+                .to_vec();
+        }
+        message
+            .key_source
+            .random1
+            .copy_from_slice(cursor.take(32).ok_or("key-method payload has no random1")?);
+        message
+            .key_source
+            .random2
+            .copy_from_slice(cursor.take(32).ok_or("key-method payload has no random2")?);
+        message.options_string = cursor
+            .length_prefixed()
+            .ok_or("key-method payload has no option string")?;
+        if cursor.remaining() > 0 {
+            message.username = cursor
+                .length_prefixed()
+                .ok_or("key-method username is truncated")?;
+        }
+        if cursor.remaining() > 0 {
+            message.password = cursor
+                .length_prefixed()
+                .ok_or("key-method password is truncated")?;
+        }
+        if cursor.remaining() > 0 {
+            message.peer_info = cursor
+                .length_prefixed()
+                .ok_or("key-method peer-info is truncated")?;
+        }
+        Ok(message)
+    }
+}
+
+fn tls1_phash_md5(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output_length);
+    let mut iteration = hmac_md5(secret, &[seed]).to_vec();
+    while out.len() < output_length {
+        out.extend_from_slice(&hmac_md5(secret, &[&iteration, seed]));
+        if out.len() >= output_length {
+            break;
+        }
+        iteration = hmac_md5(secret, &[&iteration]).to_vec();
+    }
+    out.truncate(output_length);
+    out
+}
+
+fn tls1_phash_sha1(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output_length);
+    let mut iteration = hmac_sha1(secret, &[seed]).to_vec();
+    while out.len() < output_length {
+        out.extend_from_slice(&hmac_sha1(secret, &[&iteration, seed]));
+        if out.len() >= output_length {
+            break;
+        }
+        iteration = hmac_sha1(secret, &[&iteration]).to_vec();
+    }
+    out.truncate(output_length);
+    out
+}
+
+/// The OpenVPN TLS-1 PRF: MD5 over the first half of the secret XOR SHA-1 over
+/// the second.
+#[must_use]
+pub fn openvpn_tls1_prf(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+    if output_length == 0 {
+        return Vec::new();
+    }
+    let half = secret.len() / 2;
+    let split = half + (secret.len() & 1);
+    let first = &secret[..split];
+    let second = &secret[half..half + split];
+    let mut md5 = tls1_phash_md5(first, seed, output_length);
+    let sha1 = tls1_phash_sha1(second, seed, output_length);
+    for (left, right) in md5.iter_mut().zip(&sha1) {
+        *left ^= right;
+    }
+    md5
+}
+
+/// The labelled PRF over both session ids.
+#[must_use]
+pub fn openvpn_prf(
+    secret: &[u8],
+    label: &[u8],
+    client_seed: &[u8],
+    server_seed: &[u8],
+    client_session_id: &[u8],
+    server_session_id: &[u8],
+    output_length: usize,
+) -> Vec<u8> {
+    let mut seed = Vec::with_capacity(
+        label.len()
+            + client_seed.len()
+            + server_seed.len()
+            + client_session_id.len()
+            + server_session_id.len(),
+    );
+    seed.extend_from_slice(label);
+    seed.extend_from_slice(client_seed);
+    seed.extend_from_slice(server_seed);
+    seed.extend_from_slice(client_session_id);
+    seed.extend_from_slice(server_session_id);
+    openvpn_tls1_prf(secret, &seed, output_length)
+}
+
+/// Derive the 256-byte data-channel key material from the key-method-2 source.
+#[must_use]
+pub fn derive_key_material(
+    client_pre_master: &[u8],
+    client_random1: &[u8],
+    server_random1: &[u8],
+    client_random2: &[u8],
+    server_random2: &[u8],
+    client_session_id: &SessionId,
+    server_session_id: &SessionId,
+) -> [u8; 256] {
+    let master = openvpn_prf(
+        client_pre_master,
+        b"OpenVPN master secret",
+        client_random1,
+        server_random1,
+        &[],
+        &[],
+        48,
+    );
+    let key_material = openvpn_prf(
+        &master,
+        b"OpenVPN key expansion",
+        client_random2,
+        server_random2,
+        &client_session_id.0,
+        &server_session_id.0,
+        256,
+    );
+    let mut material = [0u8; 256];
+    material.copy_from_slice(&key_material);
+    material
+}
+
+/// A value from a `KEY=VALUE` peer-info line.
+#[must_use]
+pub fn peer_info_value<'a>(peer_info: &'a str, key: &str) -> Option<&'a str> {
+    for line in peer_info.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some((name, value)) = line.split_once('=') {
+            if name == key {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// The peer's `IV_PROTO` bitmask, if it sent one.
+#[must_use]
+pub fn peer_info_iv_proto(peer_info: &str) -> Option<u32> {
+    peer_info_value(peer_info, "IV_PROTO")?.parse().ok()
+}
+
+/// The peer's `IV_MTU`, if it sent a non-zero one.
+#[must_use]
+pub fn peer_info_mtu(peer_info: &str) -> Option<u32> {
+    let mtu: u32 = peer_info_value(peer_info, "IV_MTU")?.parse().ok()?;
+    (mtu != 0).then_some(mtu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material() -> [u8; 256] {
+        let mut material = [0u8; 256];
+        for (index, byte) in material.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        material
+    }
+
+    #[test]
+    fn the_standard_hmac_vectors_hold() {
+        let key = [0x0bu8; 20];
+        // RFC 2104 / RFC 4231 case 1.
+        assert_eq!(
+            hmac_md5(&[0x0bu8; 16], &[b"Hi There".as_slice()]),
+            [
+                0x92, 0x94, 0x72, 0x7a, 0x36, 0x38, 0xbb, 0x1c, 0x13, 0xf4, 0x8e, 0xf8, 0x15, 0x8b,
+                0xfc, 0x9d
+            ]
+        );
+        assert_eq!(
+            hmac_sha1(&key, &[b"Hi There".as_slice()]),
+            [
+                0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb, 0x37,
+                0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00
+            ]
+        );
+        assert_eq!(
+            hmac_sha256(&key, &[b"Hi There".as_slice()]),
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7
+            ]
+        );
+    }
+
+    #[test]
+    fn a_control_packet_round_trips_with_its_acks_and_payload() {
+        let mut packet = Packet::new(Opcode::CONTROL_V1, 3, b"tls record".to_vec());
+        packet.local_session_id = SessionId([1, 2, 3, 4, 5, 6, 7, 8]);
+        packet.acknowledgment_ids = vec![10, 11];
+        packet.remote_session_id = SessionId([9, 8, 7, 6, 5, 4, 3, 2]);
+        packet.id = 12;
+        let wire = packet.serialize().expect("serializes");
+        assert_eq!(Packet::parse(&wire).unwrap(), packet);
+    }
+
+    #[test]
+    fn a_data_v2_packet_carries_the_peer_id() {
+        let mut packet = Packet::new(Opcode::DATA_V2, 1, b"payload".to_vec());
+        packet.peer_id = PeerId([7, 8, 9]);
+        let wire = packet.serialize().expect("serializes");
+        assert_eq!(wire[0], (9 << 3) | 1);
+        assert_eq!(&wire[1..4], &[7, 8, 9]);
+        assert_eq!(Packet::parse(&wire).unwrap(), packet);
+    }
+
+    #[test]
+    fn a_short_packet_is_refused() {
+        assert_eq!(Packet::parse(&[]), Err(PacketError::TooShort));
+        assert_eq!(Packet::parse(&[9 << 3]), Err(PacketError::TooShort));
+        assert_eq!(Packet::parse(&[4 << 3, 0]), Err(PacketError::TooShort));
+    }
+
+    #[test]
+    fn the_replay_window_admits_reorders_within_its_size_and_refuses_replays() {
+        let mut window = ReplayWindow::new(64, Duration::ZERO);
+        assert!(window.accept(1));
+        assert!(window.accept(3));
+        assert!(window.accept(2));
+        assert!(!window.accept(2));
+        assert!(window.accept(64));
+        assert!(window.accept(1));
+        assert!(!window.accept(1));
+        assert!(!window.accept(0));
+    }
+
+    #[test]
+    fn the_long_form_window_refuses_a_timestamp_that_goes_backwards() {
+        let mut window = ReplayWindow::new(64, Duration::ZERO);
+        assert!(window.accept_long_form(1, 100));
+        assert!(window.accept_long_form(2, 100));
+        assert!(!window.accept_long_form(3, 99));
+        assert!(window.accept_long_form(1, 101));
+        assert!(window.accept_long_form(2, 101));
+    }
+
+    #[test]
+    fn a_zero_sized_window_only_takes_the_next_id() {
+        let mut window = ReplayWindow::new(0, Duration::ZERO);
+        assert!(window.accept(1));
+        assert!(!window.accept(3));
+        assert!(window.accept(2));
+        assert!(!window.accept(2));
+    }
+
+    #[test]
+    fn a_static_key_parses_from_raw_bytes_and_from_hex() {
+        let raw = material();
+        let parsed = StaticKey::parse(&raw).expect("raw");
+        assert_eq!(parsed.slots[0].cipher_key[..4], [0, 1, 2, 3]);
+        assert_eq!(parsed.slots[1].hmac_key[63], 255);
+
+        let mut hex = String::new();
+        for byte in raw {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        let text = format!(
+            "-----BEGIN OpenVPN Static key V1-----\n{hex}\n-----END OpenVPN Static key V1-----"
+        );
+        assert_eq!(StaticKey::parse(text.as_bytes()).expect("hex"), parsed);
+        assert!(StaticKey::parse(b"too short").is_err());
+    }
+
+    fn auth_key() -> StaticKey {
+        StaticKey::from_material(&material())
+    }
+
+    #[test]
+    fn tls_auth_round_trips_and_refuses_a_tampered_or_replayed_packet() {
+        let key = auth_key();
+        let mut client = ControlAuth::new(&key, 0, AuthDigest::Sha1);
+        let mut server = ControlAuth::new(&key, 1, AuthDigest::Sha1);
+        let mut packet = Packet::new(Opcode::CONTROL_V1, 0, b"hello".to_vec());
+        packet.local_session_id = SessionId([1; 8]);
+        packet.id = 1;
+        let raw = packet.serialize().unwrap();
+        let wrapped = client.encode(&raw);
+        assert_eq!(server.decode(&wrapped).as_deref(), Some(raw.as_slice()));
+        assert!(server.decode(&wrapped).is_none(), "a replay is refused");
+
+        let mut tampered = wrapped.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(server.decode(&tampered).is_none());
+    }
+
+    #[test]
+    fn tls_crypt_round_trips_and_refuses_a_tampered_packet() {
+        let key = auth_key();
+        let mut client = ControlCrypt::new(&key, 0);
+        let mut server = ControlCrypt::new(&key, 1);
+        let mut packet = Packet::new(Opcode::CONTROL_V1, 0, b"a tls record".to_vec());
+        packet.local_session_id = SessionId([2; 8]);
+        packet.id = 1;
+        let raw = packet.serialize().unwrap();
+        let wrapped = client.encode(&raw);
+        assert_eq!(server.decode(&wrapped).as_deref(), Some(raw.as_slice()));
+        assert!(server.decode(&wrapped).is_none());
+
+        let mut tampered = wrapped.clone();
+        tampered[12] ^= 0x01;
+        assert!(server.decode(&tampered).is_none());
+    }
+
+    fn key_material() -> [u8; 256] {
+        let mut material = [0u8; 256];
+        for (index, byte) in material.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        material
+    }
+
+    #[test]
+    fn the_aead_data_channel_round_trips_both_directions() {
+        for cipher in [
+            DataCipher::Aes128Gcm,
+            DataCipher::Aes256Gcm,
+            DataCipher::ChaCha20Poly1305,
+        ] {
+            let mut client = DataCodec::new(
+                &key_material(),
+                false,
+                cipher,
+                DEFAULT_REPLAY_WINDOW,
+                DEFAULT_REPLAY_TIME,
+            )
+            .unwrap();
+            let mut server = DataCodec::new(
+                &key_material(),
+                true,
+                cipher,
+                DEFAULT_REPLAY_WINDOW,
+                DEFAULT_REPLAY_TIME,
+            )
+            .unwrap();
+            let wire = client.encode(1, b"", b"a packet");
+            assert_eq!(u32::from_be_bytes(wire[..4].try_into().unwrap()), 1);
+            let (id, plaintext) = server.decode(b"", &wire).expect("server opens it");
+            assert_eq!(id, 1);
+            assert_eq!(plaintext, b"a packet");
+            assert!(server.decode(b"", &wire).is_none(), "a replay is refused");
+        }
+    }
+
+    #[test]
+    fn a_tampered_data_packet_is_refused() {
+        let mut server = DataCodec::new(
+            &key_material(),
+            true,
+            DataCipher::Aes256Gcm,
+            DEFAULT_REPLAY_WINDOW,
+            DEFAULT_REPLAY_TIME,
+        )
+        .unwrap();
+        let mut client = DataCodec::new(
+            &key_material(),
+            false,
+            DataCipher::Aes256Gcm,
+            DEFAULT_REPLAY_WINDOW,
+            DEFAULT_REPLAY_TIME,
+        )
+        .unwrap();
+        let mut wire = client.encode(7, b"aad", b"plaintext");
+        let last = wire.len() - 1;
+        wire[last] ^= 0xff;
+        assert!(server.decode(b"aad", &wire).is_none());
+    }
+
+    #[test]
+    fn key_method_2_round_trips_both_messages() {
+        let client = KeyMethod2Message {
+            options_string: "V4,dev-type tun".to_owned(),
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+            peer_info: "IV_PROTO=34\nIV_MTU=1400\n".to_owned(),
+            key_source: KeySource {
+                pre_master: vec![5u8; 48],
+                random1: [6u8; 32],
+                random2: [7u8; 32],
+            },
+        };
+        let encoded = client.encode(false).unwrap();
+        let parsed = KeyMethod2Message::decode(&encoded, false).unwrap();
+        assert_eq!(parsed, client);
+
+        let mut server = client.clone();
+        server.key_source.pre_master.clear();
+        let encoded = server.encode(true).unwrap();
+        let parsed = KeyMethod2Message::decode(&encoded, true).unwrap();
+        assert_eq!(parsed, server);
+    }
+
+    #[test]
+    fn a_key_method_message_may_end_after_its_option_string() {
+        let mut message = KeyMethod2Message {
+            options_string: "V4".to_owned(),
+            key_source: KeySource {
+                pre_master: vec![1u8; 48],
+                random1: [2u8; 32],
+                random2: [3u8; 32],
+            },
+            ..KeyMethod2Message::default()
+        };
+        let mut encoded = message.encode(false).unwrap();
+        // Drop the three trailing empty strings, as an openvpn3 server does.
+        encoded.truncate(encoded.len() - 6);
+        let parsed = KeyMethod2Message::decode(&encoded, false).unwrap();
+        assert_eq!(parsed.options_string, "V4");
+        assert_eq!(parsed.username, "");
+        message.options_string = "V4".to_owned();
+        assert_eq!(parsed.key_source, message.key_source);
+    }
+
+    #[test]
+    fn the_prf_is_deterministic_and_the_derivation_is_256_bytes() {
+        let first = openvpn_tls1_prf(b"secret", b"seed", 64);
+        assert_eq!(first, openvpn_tls1_prf(b"secret", b"seed", 64));
+        assert_eq!(first.len(), 64);
+        let material = derive_key_material(
+            &[1u8; 48],
+            &[2u8; 32],
+            &[3u8; 32],
+            &[4u8; 32],
+            &[5u8; 32],
+            &SessionId([6u8; 8]),
+            &SessionId([7u8; 8]),
+        );
+        assert_eq!(material.len(), 256);
+        assert_ne!(&material[..32], &material[32..64]);
+    }
+
+    #[test]
+    fn peer_info_reads_its_values() {
+        let peer_info = "IV_VER=2.6.14\nIV_PROTO=34\nIV_MTU=1400\n";
+        assert_eq!(peer_info_iv_proto(peer_info), Some(34));
+        assert_eq!(peer_info_mtu(peer_info), Some(1400));
+        assert_eq!(peer_info_value(peer_info, "IV_VER"), Some("2.6.14"));
+        assert_eq!(peer_info_mtu("IV_MTU=0\n"), None);
+    }
+}

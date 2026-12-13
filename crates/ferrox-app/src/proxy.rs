@@ -50100,6 +50100,15 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
+        // The wire primitives are in `ferrox-core`; the TLS control channel and the endpoint are the open half.
+        "openvpn" => Some(
+            "the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"
+                .to_owned(),
+        ),
+        "openconnect" => Some(
+            "the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"
+                .to_owned(),
+        ),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
 }
@@ -54901,6 +54910,14 @@ mod tests {
         assert_eq!(
             diagnose(r#"{"outbounds":[{"protocol":"quux"}]}"#),
             ["outbound `<untagged>` (quux) cannot be built: unknown outbound protocol: quux"]
+        );
+        assert_eq!(
+            diagnose(r#"{"outbounds":[{"protocol":"openvpn","settings":{}}]}"#),
+            ["outbound `<untagged>` (openvpn) cannot be built: the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"]
+        );
+        assert_eq!(
+            diagnose(r#"{"outbounds":[{"protocol":"openconnect","settings":{}}]}"#),
+            ["outbound `<untagged>` (openconnect) cannot be built: the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"]
         );
         assert_eq!(diagnose(r#"{"outbounds":[]}"#), [] as [String; 0]);
     }

@@ -21,6 +21,7 @@ pub mod hysteria_v1;
 pub mod kcp;
 pub(crate) mod keystream;
 pub mod mux;
+pub mod openvpn;
 pub mod policy;
 pub mod poly1305;
 pub mod portmap;
