@@ -985,12 +985,6 @@ mod tests {
     #[test]
     fn authority_keeps_the_reference_shape() {
         assert_eq!(authority("example.com", 443, true), "example.com");
-            "good:123@evil.example",
-            "good:443#x",
-            "good:443/x",
-            "[::1]:443@evil.example",
-            "[::1]garbage:443",
-            "good:notaport",
         assert_eq!(authority("example.com", 8443, true), "example.com:8443");
         assert_eq!(authority("2001:db8::1", 443, true), "[2001:db8::1]:443");
         assert_eq!(authority("[::1]", 80, false), "[::1]");
@@ -1005,6 +999,12 @@ mod tests {
             "evil.example#frag",
             "evil example",
             "exam\x01ple.com",
+            "good:123@evil.example",
+            "good:443#x",
+            "good:443/x",
+            "[::1]:443@evil.example",
+            "[::1]garbage:443",
+            "good:notaport",
         ] {
             assert!(!url_safe_host(host), "{host:?}");
         }
