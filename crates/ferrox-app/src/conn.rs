@@ -1100,7 +1100,7 @@ impl Connection {
                 xmc: None,
                 sni: None,
                 mark: None,
-                read_until: std::sync::Mutex::new(None),
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
