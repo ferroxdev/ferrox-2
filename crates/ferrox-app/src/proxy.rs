@@ -34429,12 +34429,9 @@ fn serve_reverse_tcp(client: &Connection, portal: &crate::reverse::Portal, asked
             // Upload EOF half-closes: late replies still reach the client (the bridge ends its side when done).
             sender.half_close(id);
         });
-    let reader = match reader {
-        Ok(handle) => handle,
-        Err(_) => {
-            session.end(id);
-            return;
-        }
+    let Ok(reader) = reader else {
+        session.end(id);
+        return;
     };
     while let Ok((data, _)) = flow.down.recv() {
         if down.write_all(&data).is_err() {
@@ -37677,7 +37674,7 @@ fn serve_socks_udp_portal(
                     let replies = session.clone();
                     let client_addr = src;
                     let activity = Arc::clone(&activity);
-                    let pump = match thread::Builder::new()
+                    let Ok(pump) = thread::Builder::new()
                         .name("ferrox-portal-udp-pump".to_owned())
                         .spawn(move || {
                             let mut frame = Vec::with_capacity(HEAD + UDP_BUF);
@@ -37691,12 +37688,10 @@ fn serve_socks_udp_portal(
                                 activity.fetch_add(1, Ordering::Relaxed);
                             }
                             replies.end(id);
-                        }) {
-                        Ok(handle) => handle,
-                        Err(_) => {
-                            session.end(id);
-                            continue;
-                        }
+                        })
+                    else {
+                        session.end(id);
+                        continue;
                     };
                     order.push(dest);
                     lane.insert(Lane { session, id, pump })

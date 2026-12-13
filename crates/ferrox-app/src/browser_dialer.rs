@@ -541,9 +541,8 @@ fn url_safe_host(host: &str) -> bool {
     }
     if let Some(rest) = host.strip_prefix('[') {
         // Bracketed: `[ip]` or `[ip]:port` and nothing else.
-        let (ip, tail) = match rest.split_once(']') {
-            Some(pair) => pair,
-            None => return false,
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
         };
         let port_ok = tail.is_empty()
             || tail

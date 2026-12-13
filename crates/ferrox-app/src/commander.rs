@@ -886,6 +886,7 @@ impl Api {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn answer(
         &self,
         id: u32,

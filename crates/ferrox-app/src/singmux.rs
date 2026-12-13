@@ -409,6 +409,10 @@ impl Drop for Queue {
 }
 
 impl Queue {
+    #[allow(
+        dead_code,
+        reason = "standalone queues in tests; session queues use with_session"
+    )]
     fn new(limit: usize) -> Arc<Self> {
         Self::with_session(limit, None)
     }
@@ -1564,6 +1568,7 @@ impl Inner {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     fn h2_loop(&self, mut read: Box<dyn Read + Send>) {
         if self.role == Role::Server {
             let mut magic = [0u8; 24];

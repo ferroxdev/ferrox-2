@@ -809,6 +809,7 @@ pub(crate) fn connect_inproxy_quic(
 }
 
 /// Send one request over a fresh fronted stream and return its response body.
+#[allow(dead_code, reason = "kept as the one-shot entry the bounded variant wraps; bounded callers use post_bounded")]
 pub(crate) fn post(
     meek: &Meek,
     path: &'static str,
@@ -824,6 +825,7 @@ pub(crate) fn post(
 }
 
 /// `post` with an explicit reply bound for callers whose payload has a tighter known ceiling than the one-shot wire cap.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn post_bounded(
     meek: &Meek,
     path: &'static str,
@@ -1568,6 +1570,7 @@ impl MeekHttp {
     }
 
     /// Send one request body and return the response body.
+    #[allow(dead_code, reason = "the unbounded one-shot shape; bounded callers use round_trip_bounded")]
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         // One-shot callers (tactics fetches) buffer the reply: bound it at the padded wire cap the streaming path already accepts, not the 1 MiB general cap a legitimate reply can exceed.
         self.round_trip_bounded(body, 8 * 1024 * 1024)

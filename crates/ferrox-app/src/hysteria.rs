@@ -6527,6 +6527,7 @@ mod tests {
 
     /// A response header and its payload arriving coalesced are charged once: the header reads that restored the payload prepaid it, so backlog delivery must not charge it again.
     #[test]
+    #[allow(clippy::cast_precision_loss)]
     fn a_coalesced_header_and_payload_are_charged_once() {
         let session = idle_session();
         let pacer = Arc::new(Mutex::new(Pacer::new(1_000_000)));

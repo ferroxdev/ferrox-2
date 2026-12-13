@@ -184,6 +184,21 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     }
 }
 
+fn json_bytes(value: &Json) -> usize {
+    match value {
+        Json::Null | Json::Bool(_) | Json::Num(_) => 16,
+        Json::Str(text) => text.len() + 16,
+        Json::Arr(items) => 16 + items.iter().map(json_bytes).sum::<usize>(),
+        Json::Obj(pairs) => {
+            16 + pairs
+                .iter()
+                .map(|(key, value)| key.len() + json_bytes(value))
+                .sum::<usize>()
+        }
+    }
+}
+const FANOUT_BUDGET: usize = 16 * 1024 * 1024;
+
 /// One inbound handler decodes to one JSON inbound per port it names, or one
 /// device inbound for a tun, which names no port.
 pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
@@ -266,20 +281,6 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         object(pairs)
     };
     // Fan-out budget: one handler cloned per port can amplify a small config into a large resident tree, so refuse before cloning past it.
-    fn json_bytes(value: &Json) -> usize {
-        match value {
-            Json::Null | Json::Bool(_) | Json::Num(_) => 16,
-            Json::Str(text) => text.len() + 16,
-            Json::Arr(items) => 16 + items.iter().map(json_bytes).sum::<usize>(),
-            Json::Obj(pairs) => {
-                16 + pairs
-                    .iter()
-                    .map(|(key, value)| key.len() + json_bytes(value))
-                    .sum::<usize>()
-            }
-        }
-    }
-    const FANOUT_BUDGET: usize = 16 * 1024 * 1024;
     if protocol != "tun" {
         let per_port = json_bytes(&inbound_settings)
             + sniffing.as_ref().map_or(0, json_bytes)
@@ -4954,12 +4955,11 @@ fn attribute_map(entries: Vec<(String, Json)>) -> Vec<(String, Json)> {
     let mut slots: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for entry in entries {
         let key = entry.0.to_ascii_lowercase();
-        match slots.get(&key) {
-            Some(&slot) => map[slot] = entry,
-            None => {
-                slots.insert(key, map.len());
-                map.push(entry);
-            }
+        if let Some(&slot) = slots.get(&key) {
+            map[slot] = entry;
+        } else {
+            slots.insert(key, map.len());
+            map.push(entry);
         }
     }
     map

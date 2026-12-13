@@ -1656,7 +1656,7 @@ mod tests {
             round_trip(&mut io, &url, "GET\r\nX-Injected: 1", true).is_err(),
             "a CRLF method refuses"
         );
-        assert!(io.written.is_empty(), "nothing was written");
+        assert_eq!(io.written.len(), 0, "nothing was written");
         let evil = crate::conn::HttpUrl::parse("http://probe.test/a b").expect("parses");
         let mut io = Recording {
             written: Vec::new(),
