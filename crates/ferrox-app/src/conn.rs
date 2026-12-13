@@ -7132,7 +7132,9 @@ mod tests {
                 Err(error) => break Err(error),
             }
         };
-        let kind = result.expect_err("the deadline must stop the trickle").kind();
+        let kind = result
+            .expect_err("the deadline must stop the trickle")
+            .kind();
         assert!(
             matches!(
                 kind,

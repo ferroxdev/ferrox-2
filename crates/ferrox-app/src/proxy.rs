@@ -63682,12 +63682,15 @@ mod tests {
         let (release, hold) = std::sync::mpsc::channel();
         let serving = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accepts");
+            // A valid TLS record header first, then the body dribbles in below the per-read timeout: only an absolute deadline stops this handshake.
+            let mut wire = vec![0x16, 0x03, 0x03, 0x10, 0x00];
+            wire.extend(std::iter::repeat_n(7u8, 4096));
             let stop = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < stop {
-                if stream.write_all(&[7]).is_err() {
+            for byte in wire {
+                if Instant::now() >= stop || hold.try_recv().is_ok() {
                     break;
                 }
-                if hold.try_recv().is_ok() {
+                if stream.write_all(&[byte]).is_err() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(40));
