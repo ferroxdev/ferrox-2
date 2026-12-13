@@ -14,6 +14,9 @@ use std::time::Duration;
 /// socket pair, so a reused value survives a reconnect the way the reference's state store does.
 const STATE_TTL: Duration = Duration::from_secs(5);
 
+/// Cap on remembered socket-pair variable sets: entries prune on TTL, but a high-connection-rate peer completes handshakes faster than the TTL drains them.
+const MAX_STATE_ENTRIES: usize = 4096;
+
 /// The largest byte count one configured item may name or produce: item lengths and expression targets past this refuse at load or run time instead of allocating on a peer's handshake.
 const MAX_ITEM: usize = 1 << 20;
 
@@ -185,6 +188,9 @@ impl StateStore {
         let key = (local, remote);
         if vars.is_empty() {
             self.entries.remove(&key);
+        } else if self.entries.len() >= MAX_STATE_ENTRIES && !self.entries.contains_key(&key) {
+            // Past the cap, new pairs simply do not remember: reuse still works for pairs already stored.
+            return;
         } else {
             self.entries.insert(key, (vars.clone(), now));
         }
@@ -1056,6 +1062,26 @@ mod tests {
             STATE_TTL + Duration::from_millis(1),
         );
         assert!(expired.vars.is_empty());
+    }
+
+    /// The state store caps remembered pairs: past the cap, new pairs are not stored (stored pairs still update).
+    #[test]
+    fn state_store_caps_remembered_pairs() {
+        let mut store = StateStore::default();
+        let vars: Vars = [("tx".to_owned(), vec![7])].into_iter().collect();
+        for port in 0..(MAX_STATE_ENTRIES as u16 + 100) {
+            let local: SocketAddr = format!("127.0.0.1:{port}").parse().expect("local");
+            let remote: SocketAddr = format!("127.0.0.2:{port}").parse().expect("remote");
+            store.set(Some(local), Some(remote), &vars, Duration::ZERO);
+        }
+        assert_eq!(store.entries.len(), MAX_STATE_ENTRIES);
+        let local: SocketAddr = "127.0.0.1:1".parse().expect("local");
+        let remote: SocketAddr = "127.0.0.2:1".parse().expect("remote");
+        assert!(
+            store
+                .get(Some(local), Some(remote), Duration::ZERO)
+                .is_some()
+        );
     }
 
     #[test]

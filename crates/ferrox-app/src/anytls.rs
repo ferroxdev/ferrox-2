@@ -1570,18 +1570,25 @@ pub(crate) fn serve_inbound(
             let passwords = passwords.clone();
             let padding = padding.clone();
             let stream_live = Arc::clone(&stream_live);
-            std::thread::spawn(move || {
-                let _slot = slot;
-                serve_connection(
-                    stream,
-                    tls,
-                    &passwords,
-                    padding,
-                    freedom,
-                    plan,
-                    &stream_live,
-                );
-            });
+            if std::thread::Builder::new()
+                .name("ferrox-anytls-session".to_owned())
+                .spawn(move || {
+                    let _slot = slot;
+                    serve_connection(
+                        stream,
+                        tls,
+                        &passwords,
+                        padding,
+                        freedom,
+                        plan,
+                        &stream_live,
+                    );
+                })
+                .is_err()
+            {
+                // OS thread exhaustion must not kill the accept loop: the closure (and its slot) already dropped with the failed spawn.
+                eprintln!("anytls inbound in {path}: cannot start a session worker");
+            }
         }
         drop(listener);
         if let Some(stop) = stop {
@@ -1843,10 +1850,21 @@ fn open_stream(
         pending_done: Arc::new(AtomicBool::new(false)),
     };
     let context = Arc::clone(context);
-    std::thread::spawn(move || {
-        let _slots = (session_slot, global_slot);
-        serve_stream(stream, &context);
-    });
+    if std::thread::Builder::new()
+        .name("ferrox-anytls-stream".to_owned())
+        .spawn(move || {
+            let _slots = (session_slot, global_slot);
+            serve_stream(stream, &context);
+        })
+        .is_err()
+    {
+        shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        refuse_stream(shared, id);
+    }
 }
 
 fn refuse_stream(shared: &Shared, id: u32) {
