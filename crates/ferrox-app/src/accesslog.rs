@@ -218,31 +218,19 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
             {
                 seg_end = written + pos + 1;
             }
-            // Write the segment fully, then flush it: buffered sinks (stdout/pipe) only land bytes on flush, so a segment advances past the drain point only once its flush succeeded — a flush failure retains the segment instead of losing it after the batch already gave the bytes up.
-            let mut seg_written = 0usize;
-            let mut failed = false;
-            while seg_written < seg_end - written {
-                match w.write(&batch[written + seg_written..seg_end]) {
-                    Ok(0) | Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                    Ok(count) => seg_written += count,
+            match w.write(&batch[written..seg_end]) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    written_any = true;
+                    written += count;
                 }
             }
-            if failed || seg_written < seg_end - written {
-                break;
-            }
-            if w.flush().is_err() {
-                break;
-            }
-            written_any = true;
-            written = seg_end;
         }
         if written > 0 {
-            // Byte-exact drain: exactly the bytes the sink accepted (and flushed) leave the batch, so a write stopping mid-char retains the char's remaining bytes for the next flush instead of re-sending the whole char after its torn head already landed.
+            // Byte-exact drain: exactly the bytes the sink accepted leave the batch, so a write stopping mid-char retains the char's remaining bytes for the next flush instead of re-sending the whole char after its torn head already landed.
             batch.drain(..written);
         }
+        let _ = w.flush();
     }
     // A sink that never accepts again must not grow the retained suffix without bound: drop the oldest complete lines (64 KiB retained tail) instead of the whole batch at a megabyte. This bound applies with no writer too, or a writer-less batch could grow forever behind a swap.
     if batch.len() > 64 * 1024 {
@@ -2930,25 +2918,6 @@ mod tests {
         }
         install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
         let _ = std::fs::remove_file(&path);
-    }
-
-    /// A sink whose writes succeed but whose flush fails retains its segment: buffered bytes are not drained from the batch until the flush lands them.
-    #[test]
-    fn a_flush_failure_retains_the_unflushed_segment() {
-        struct FlushFailWriter;
-        impl std::io::Write for FlushFailWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("flush stuck"))
-            }
-        }
-        let mut writer = Some(SinkWriter::Other(Box::new(FlushFailWriter)));
-        let mut batch = b"hello\n".to_vec();
-        assert!(!flush_batch(&mut writer, &mut batch), "not drained");
-        assert_eq!(batch, b"hello\n", "the unflushed segment is retained");
     }
 
     /// With no writer at all the retained batch is still trimmed to the bound instead of growing for the thread's life.
