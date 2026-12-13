@@ -5693,6 +5693,8 @@ mod tests {
     }
 
     /// A codec connection's readiness arms answer `WouldBlock` instead of offering raw framed bytes as plaintext or writing plaintext raw onto the tunnel socket.
+    /// (Unix only: the windows `read_ready` fallback is a blocking read by design, so there is no readiness refusal to witness there.)
+    #[cfg(unix)]
     #[test]
     fn a_codec_connection_reports_no_readiness() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
