@@ -246,21 +246,32 @@ impl SoarServer {
             reply(&self.socket, &mut self.limit, q, addr, 5, None);
             return;
         }
-        let sid = loop {
-            let sid = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
-            if sid != 0 && !self.sessions.contains_key(&sid) {
-                break sid;
-            }
-        };
         if self.sessions.len() >= MAX_SESSIONS {
-            let oldest = self
+            let idle = self
                 .sessions
                 .iter()
+                .filter(|(_, entry)| matches!(&entry.dest, Dest::Idle))
                 .min_by_key(|(_, entry)| entry.last_seen)
                 .map(|(&sid, _)| sid);
-            if let Some(sid) = oldest {
-                self.drop_session(sid);
+            match idle {
+                Some(sid) => self.drop_session(sid),
+                None => {
+                    reply(&self.socket, &mut self.limit, q, addr, 5, None);
+                    return;
+                }
             }
+        }
+        let mut sid = 0;
+        for _ in 0..8 {
+            let candidate = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
+            if candidate != 0 && !self.sessions.contains_key(&candidate) {
+                sid = candidate;
+                break;
+            }
+        }
+        if sid == 0 {
+            reply(&self.socket, &mut self.limit, q, addr, 5, None);
+            return;
         }
         match server_hello(&self.seed, &client_eph, sid) {
             Ok((reply_bytes, keys)) => {
