@@ -2168,12 +2168,12 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
     if state.home_dirty {
         let (status_text, status_class) = match &state.state {
             ConnectionState::Connected => ("● Connected", "success"),
-            ConnectionState::Connecting => ("● Connecting…", "accent"),
-            ConnectionState::Disconnecting => ("● Disconnecting…", "accent"),
+            ConnectionState::Connecting => ("● Connecting…", "warning"),
+            ConnectionState::Disconnecting => ("● Disconnecting…", "warning"),
             ConnectionState::Failed(_) => ("● Failed", "error"),
             ConnectionState::Disconnected => ("● Disconnected", "dim-label"),
         };
-        for class in ["success", "accent", "error", "dim-label"] {
+        for class in ["success", "warning", "error", "dim-label"] {
             widgets.header_status.remove_css_class(class);
         }
         widgets.header_status.add_css_class(status_class);

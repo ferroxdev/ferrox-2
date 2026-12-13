@@ -1279,8 +1279,23 @@ impl Controller {
         let security_value = fields
             .as_ref()
             .map_or_else(String::new, |fields| fields.param("security").to_owned());
+        let private_key_path_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("private_key_path").to_owned()
+        });
+        let private_key_passphrase_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("private_key_passphrase").to_owned()
+        });
+        let host_key_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("host_key").to_owned());
+        let host_key_algorithms_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("host_key_algorithms").to_owned()
+        });
+        let client_version_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("client_version").to_owned()
+        });
 
-        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 330.0));
+        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 560.0));
         let name_label = NSTextField::labelWithString(&NSString::from_str("Name"), mtm);
         name_label.setFrame(rect(0.0, 304.0, 80.0, 18.0));
         let name = NSTextField::textFieldWithString(&NSString::from_str(&name_value), mtm);
@@ -1330,6 +1345,49 @@ impl Controller {
         let security = NSTextField::textFieldWithString(&NSString::from_str(&security_value), mtm);
         security.setFrame(rect(400.0, 120.0, 200.0, 26.0));
         security.setPlaceholderString(Some(&NSString::from_str("tls, reality, none")));
+        let ssh_label = NSTextField::labelWithString(&NSString::from_str("SSH private key"), mtm);
+        ssh_label.setFrame(rect(0.0, 532.0, 160.0, 18.0));
+        let private_key_scroll =
+            NSScrollView::initWithFrame(mtm.alloc(), rect(90.0, 430.0, 510.0, 96.0));
+        private_key_scroll.setHasVerticalScroller(true);
+        let private_key_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 510.0, 96.0));
+        private_key_view.setEditable(true);
+        private_key_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        if let Some(fields) = &fields {
+            private_key_view.setString(&NSString::from_str(fields.param("private_key")));
+        }
+        private_key_scroll.setDocumentView(Some(&private_key_view));
+        let private_key_path_label =
+            NSTextField::labelWithString(&NSString::from_str("Key path"), mtm);
+        private_key_path_label.setFrame(rect(0.0, 400.0, 80.0, 18.0));
+        let private_key_path =
+            NSTextField::textFieldWithString(&NSString::from_str(&private_key_path_value), mtm);
+        private_key_path.setFrame(rect(90.0, 394.0, 240.0, 26.0));
+        private_key_path.setPlaceholderString(Some(&NSString::from_str("/path/to/id_ed25519")));
+        let private_key_passphrase_label =
+            NSTextField::labelWithString(&NSString::from_str("Passphrase"), mtm);
+        private_key_passphrase_label.setFrame(rect(340.0, 400.0, 90.0, 18.0));
+        let private_key_passphrase =
+            NSSecureTextField::initWithFrame(mtm.alloc(), rect(400.0, 394.0, 200.0, 26.0));
+        private_key_passphrase.setStringValue(&NSString::from_str(&private_key_passphrase_value));
+        let host_key_label =
+            NSTextField::labelWithString(&NSString::from_str("Pinned host key"), mtm);
+        host_key_label.setFrame(rect(0.0, 366.0, 90.0, 18.0));
+        let host_key = NSTextField::textFieldWithString(&NSString::from_str(&host_key_value), mtm);
+        host_key.setFrame(rect(90.0, 360.0, 240.0, 26.0));
+        host_key.setPlaceholderString(Some(&NSString::from_str("SHA256:...")));
+        let host_key_algorithms_label =
+            NSTextField::labelWithString(&NSString::from_str("Host key algorithms"), mtm);
+        host_key_algorithms_label.setFrame(rect(340.0, 366.0, 140.0, 18.0));
+        let host_key_algorithms =
+            NSTextField::textFieldWithString(&NSString::from_str(&host_key_algorithms_value), mtm);
+        host_key_algorithms.setFrame(rect(400.0, 360.0, 200.0, 26.0));
+        let client_version_label =
+            NSTextField::labelWithString(&NSString::from_str("Client version"), mtm);
+        client_version_label.setFrame(rect(0.0, 332.0, 90.0, 18.0));
+        let client_version =
+            NSTextField::textFieldWithString(&NSString::from_str(&client_version_value), mtm);
+        client_version.setFrame(rect(90.0, 326.0, 510.0, 26.0));
         let enabled = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Enabled"), None, None, mtm)
         };
@@ -1366,6 +1424,18 @@ impl Controller {
             &path,
             &security_label,
             &security,
+            &ssh_label,
+            &private_key_scroll,
+            &private_key_path_label,
+            &private_key_path,
+            &private_key_passphrase_label,
+            &private_key_passphrase,
+            &host_key_label,
+            &host_key,
+            &host_key_algorithms_label,
+            &host_key_algorithms,
+            &client_version_label,
+            &client_version,
             &enabled,
             &hint,
         ] {
@@ -1440,6 +1510,23 @@ impl Controller {
         fields.set_param("type", &transport.stringValue().to_string());
         fields.set_param("path", &path.stringValue().to_string());
         fields.set_param("security", &security.stringValue().to_string());
+        if protocol == Protocol::Ssh {
+            fields.set_param("private_key", &private_key_view.string().to_string());
+            fields.set_param(
+                "private_key_path",
+                &private_key_path.stringValue().to_string(),
+            );
+            fields.set_param(
+                "private_key_passphrase",
+                &private_key_passphrase.stringValue().to_string(),
+            );
+            fields.set_param("host_key", &host_key.stringValue().to_string());
+            fields.set_param(
+                "host_key_algorithms",
+                &host_key_algorithms.stringValue().to_string(),
+            );
+            fields.set_param("client_version", &client_version.stringValue().to_string());
+        }
         let link = match compose(&fields) {
             Ok(link) => link,
             Err(error) => {
