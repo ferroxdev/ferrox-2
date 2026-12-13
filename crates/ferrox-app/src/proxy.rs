@@ -35144,7 +35144,6 @@ fn serve_connect_at(
     // The rules dropped this flow: the front has granted it, so the sink answers and ends it.
     if let Outbound::Api(api) = out {
         // The management surface is for the local operator (the dokodemo door), never for a remote authenticated front user a rule happened to route here.
-        // The socket peer, never the PROXY-reported one: a remote front user claiming loopback must not reach the management surface.
         if client
             .socket_peer()
             .is_ok_and(|addr| addr.ip().is_loopback())
