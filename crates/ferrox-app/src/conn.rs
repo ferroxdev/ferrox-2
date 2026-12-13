@@ -7126,12 +7126,7 @@ mod tests {
         connection.set_read_until(Some(std::time::Instant::now() + Duration::from_millis(150)));
         let started = std::time::Instant::now();
         let mut buf = [0u8; 64];
-        let result = loop {
-            match connection.read_exact(&mut buf) {
-                Ok(()) => break Ok(()),
-                Err(error) => break Err(error),
-            }
-        };
+        let result = connection.read_exact(&mut buf);
         let kind = result
             .expect_err("the deadline must stop the trickle")
             .kind();

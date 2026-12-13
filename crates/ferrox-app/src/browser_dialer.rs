@@ -242,7 +242,7 @@ impl Bridge {
                             .then_some(value.trim())
                     })
                 })
-                .map_or(true, |origin| {
+                .is_none_or(|origin| {
                     origin
                         .split_once("://")
                         .map_or(origin, |(_, authority)| authority)

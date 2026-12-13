@@ -219,7 +219,7 @@ fn answer(mut stream: TcpStream) {
                 .eq_ignore_ascii_case("host")
                 .then_some(value.trim())
         })
-        .map_or(true, crate::browser_dialer::host_is_loopback);
+        .is_none_or(crate::browser_dialer::host_is_loopback);
     if !host_ok {
         let body = "forbidden\n";
         let response = format!(

@@ -37069,6 +37069,7 @@ fn dokodemo_udp_door(
 
 /// The transparent dokodemo UDP door: every datagram carries its own original destination,
 /// and the answer must leave from that destination or the client drops it.
+#[allow(clippy::too_many_lines)]
 fn dokodemo_transparent_udp_door(
     socket: &UdpSocket,
     out: &Outbound,

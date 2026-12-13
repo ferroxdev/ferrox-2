@@ -1400,7 +1400,7 @@ mod tests {
     #[test]
     fn an_oversized_rand_run_or_delay_refuses_the_config() {
         let mut huge_rand = item();
-        huge_rand.rand = (MAX_ITEM + 1) as i32;
+        huge_rand.rand = 1_048_577;
         assert!(
             HeaderCustom::new(
                 vec![Sequence {

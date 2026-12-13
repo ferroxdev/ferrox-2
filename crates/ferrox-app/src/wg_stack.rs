@@ -3240,7 +3240,7 @@ fn query_tunnel(
     let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
     let sent =
         udp_datagram(&datagram, &mut packet) && to_tunnel.send_timeout(packet, deadline).is_ok();
-    let answer = if sent {
+    if sent {
         loop {
             let Some(left) = deadline.checked_duration_since(StdInstant::now()) else {
                 break None;
@@ -3277,8 +3277,7 @@ fn query_tunnel(
         }
     } else {
         None
-    };
-    answer
+    }
 }
 
 /// Reserve the port the answer will be addressed to; a lane that already owns it
@@ -6674,7 +6673,9 @@ mod tests {
             key.clone(),
             (
                 winner,
-                StdInstant::now() - LANE_RACE_AGAIN - Duration::from_secs(1),
+                StdInstant::now()
+                    .checked_sub(LANE_RACE_AGAIN + Duration::from_secs(1))
+                    .expect("a past instant"),
             ),
         );
         assert!(lane_reply(&mut winners, &key, loser), "expired pin loses");

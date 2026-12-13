@@ -916,11 +916,7 @@ struct Stage {
 /// The staged bytes so far, summed over the temp files: the aggregate budget is charged on what is actually on disk, independent of how many assets the config names.
 fn staged_bytes(staged: &[Stage]) -> u64 {
     staged.iter().fold(0u64, |sum, stage| {
-        sum.saturating_add(
-            std::fs::metadata(&stage.temp)
-                .map(|meta| meta.len())
-                .unwrap_or(0),
-        )
+        sum.saturating_add(std::fs::metadata(&stage.temp).map_or(0, |meta| meta.len()))
     })
 }
 

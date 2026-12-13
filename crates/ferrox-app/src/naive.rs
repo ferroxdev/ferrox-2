@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PADDING_COUNT: usize = 8;
-/// Pre-authentication TCP workers the naive inbound admits at once, mirroring the AnyTLS listener cap: an unauthenticated peer cannot park unbounded threads in the handshake.
+/// Pre-authentication TCP workers the naive inbound admits at once, mirroring the `AnyTLS` listener cap: an unauthenticated peer cannot park unbounded threads in the handshake.
 const MAX_TCP_SESSIONS: usize = 256;
 const MAX_PADDING_CHUNK: usize = 65_535;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
@@ -3489,8 +3489,6 @@ impl StartGate {
 
 type Start = Box<dyn FnOnce(ListenerExit, Arc<StartGate>) + Send>;
 
-#[allow(clippy::too_many_arguments)]
-
 struct WorkerSlot(Arc<AtomicUsize>);
 
 impl Drop for WorkerSlot {
@@ -3508,6 +3506,7 @@ fn admit_slot(live: &Arc<AtomicUsize>, cap: usize) -> Option<WorkerSlot> {
     .map(|_| WorkerSlot(Arc::clone(live)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tcp_start(
     address: &str,
     path: &str,

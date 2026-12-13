@@ -5629,8 +5629,7 @@ pub(crate) struct AssetBytes {
 #[cfg(not(unix))]
 impl AssetBytes {
     fn read(path: &Path) -> Result<Self, String> {
-        use std::io::Read as _;
-        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
         let meta = file.metadata().map_err(|error| error.to_string())?;
         if !meta.is_file() {
             return Err("asset is not a regular file".to_owned());
@@ -6136,9 +6135,7 @@ fn domain_entry(bytes: &[u8], wanted: &[&str]) -> Result<Option<DomainEntry>, St
                     reader.skip(wire)?;
                 } else if let Some(attr) = domain_attribute(reader.bytes()?)? {
                     // Retain only attributes the rule names (once each): collecting every attr would let one entry retain unbounded count before the wanted check runs.
-                    if wanted.iter().any(|want| attr.as_ref() == *want)
-                        && !attrs.iter().any(|have| *have == attr)
-                    {
+                    if wanted.contains(&attr.as_ref()) && !attrs.iter().any(|have| *have == attr) {
                         attrs.push(attr);
                     }
                 }
@@ -6666,9 +6663,8 @@ mod tests {
         file.set_len(crate::geodata::MAX_DOWNLOAD + 1)
             .expect("sparses");
         drop(file);
-        let error = match AssetBytes::read(&path) {
-            Ok(_) => panic!("an oversized asset must refuse"),
-            Err(error) => error,
+        let Err(error) = AssetBytes::read(&path) else {
+            panic!("an oversized asset must refuse");
         };
         assert!(error.contains("too large"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
