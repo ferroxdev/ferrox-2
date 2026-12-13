@@ -240,6 +240,7 @@ impl GuiState {
             Event::Settings(settings) => {
                 self.settings = *settings;
                 self.settings_dirty = true;
+                self.routing_dirty = true;
             }
             Event::State(state) => {
                 match &state {
@@ -413,7 +414,7 @@ pub fn run() {
         logs_dirty: false,
         profiles_dirty: false,
         subs_dirty: false,
-        routing_dirty: false,
+        routing_dirty: true,
         traffic_dirty: false,
         home_dirty: false,
         last_rebuild: Instant::now(),
@@ -2161,6 +2162,7 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         populate_settings(widgets, &state.settings.clone());
         state.syncing = false;
         state.settings_dirty = false;
+        apply_theme(&state, state.settings.theme);
     }
     if state.home_dirty {
         let (status_text, color) = match &state.state {
@@ -2217,18 +2219,9 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         rebuild_recent(&state, widgets);
         state.home_dirty = false;
     }
-    if state.profiles_dirty {
-        rebuild_profiles(shared, widgets);
-        state.profiles_dirty = false;
-    }
-    if state.subs_dirty {
-        rebuild_subscriptions(shared, widgets);
-        state.subs_dirty = false;
-    }
-    if state.routing_dirty {
-        rebuild_routing(shared, widgets);
-        state.routing_dirty = false;
-    }
+    let profiles_dirty = std::mem::take(&mut state.profiles_dirty);
+    let subs_dirty = std::mem::take(&mut state.subs_dirty);
+    let routing_dirty = std::mem::take(&mut state.routing_dirty);
     if state.traffic_dirty {
         widgets.traffic_totals.set_text(&format!(
             "{} uploaded · {} downloaded · {} connections",
@@ -2270,6 +2263,16 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         state.last_rebuild = Instant::now();
         rebuild_logs(&state, widgets);
         state.logs_dirty = false;
+    }
+    drop(state);
+    if profiles_dirty {
+        rebuild_profiles(shared, widgets);
+    }
+    if subs_dirty {
+        rebuild_subscriptions(shared, widgets);
+    }
+    if routing_dirty {
+        rebuild_routing(shared, widgets);
     }
 }
 
@@ -3276,10 +3279,14 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
 
 fn apply_theme(_state: &GuiState, theme: Theme) {
     if let Some(settings) = gtk4::Settings::default() {
-        settings.set_property(
-            "gtk-application-prefer-dark-theme",
-            matches!(theme, Theme::Dark),
-        );
+        let prefer_dark = match theme {
+            Theme::Dark => Some(true),
+            Theme::Light => Some(false),
+            Theme::System => None,
+        };
+        if let Some(dark) = prefer_dark {
+            settings.set_property("gtk-application-prefer-dark-theme", dark);
+        }
     }
 }
 

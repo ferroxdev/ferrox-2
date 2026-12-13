@@ -1579,13 +1579,6 @@ export component AppWindow inherits Window {
                     FieldLabel { text: "ACTION"; }
                     ComboBox { vertical-stretch: 0; model: ["Proxy", "Direct", "Block"]; current-index <=> root.route-action; }
                     PrimaryButton { text: "Add rule"; icon: Icons.plus; clicked => { root.add-route({ kind: root.route-kind, value: root.route-value, action: root.route-action }); root.route-value = ""; } }
-                    FieldLabel { text: "PRESETS"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        GhostButton { text: "Block ads"; height: 28px; tooltip: "Block the geosite ads category"; clicked => { root.add-route({ kind: 5, value: "category-ads-all", action: 2 }); } }
-                        GhostButton { text: "Private"; height: 28px; tooltip: "Send private addresses direct"; clicked => { root.add-route({ kind: 4, value: "private", action: 1 }); } }
-                        GhostButton { text: "CN direct"; height: 28px; tooltip: "Send the CN geosite direct"; clicked => { root.add-route({ kind: 5, value: "cn", action: 1 }); } }
-                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                 }
             }

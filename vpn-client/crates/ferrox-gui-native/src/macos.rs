@@ -3705,19 +3705,6 @@ impl Controller {
                 self.ivars()
                     .stats
                     .setStringValue(&NSString::from_str(&header));
-                let spark = {
-                    let mut down = self.ivars().down_history.borrow_mut();
-                    if down.len() == 72 {
-                        down.pop_front();
-                    }
-                    down.push_back(snapshot.down_speed);
-                    let mut up = self.ivars().up_history.borrow_mut();
-                    if up.len() == 72 {
-                        up.pop_front();
-                    }
-                    up.push_back(snapshot.up_speed);
-                    format!("{}\n{}", sparkline("UP  ", &up), sparkline("DOWN", &down))
-                };
                 if self.ivars().active_panel.get() == 0 {
                     let home = format!(
                         "↑ {}   ↓ {}      {} active / {} total",
@@ -3741,21 +3728,34 @@ impl Controller {
                         .home_uptime
                         .setStringValue(&NSString::from_str(&uptime));
                 }
-                let totals = format!(
-                    "{} uploaded   ·   {} downloaded   ·   {} connections",
-                    format_bytes(snapshot.up_bytes),
-                    format_bytes(snapshot.down_bytes),
-                    snapshot.total_connections,
-                );
-                self.ivars()
-                    .traffic_totals
-                    .setStringValue(&NSString::from_str(&totals));
-                self.ivars()
-                    .traffic_spark
-                    .setStringValue(&NSString::from_str(&spark));
                 if self.ivars().active_panel.get() == 3 {
+                    let spark = {
+                        let mut down = self.ivars().down_history.borrow_mut();
+                        if down.len() == 72 {
+                            down.pop_front();
+                        }
+                        down.push_back(snapshot.down_speed);
+                        let mut up = self.ivars().up_history.borrow_mut();
+                        if up.len() == 72 {
+                            up.pop_front();
+                        }
+                        up.push_back(snapshot.up_speed);
+                        format!("{}\n{}", sparkline("UP  ", &up), sparkline("DOWN", &down))
+                    };
+                    let totals = format!(
+                        "{} uploaded   ·   {} downloaded   ·   {} connections",
+                        format_bytes(snapshot.up_bytes),
+                        format_bytes(snapshot.down_bytes),
+                        snapshot.total_connections,
+                    );
+                    self.ivars()
+                        .traffic_totals
+                        .setStringValue(&NSString::from_str(&totals));
+                    self.ivars()
+                        .traffic_spark
+                        .setStringValue(&NSString::from_str(&spark));
                     let mut text = String::new();
-                    for connection in &snapshot.connections {
+                    for connection in snapshot.connections.iter().take(200) {
                         let _ = writeln!(
                             text,
                             "{:<52} {:>8}  ↑ {:>10}  ↓ {:>10}",

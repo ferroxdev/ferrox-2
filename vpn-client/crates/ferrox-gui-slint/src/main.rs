@@ -1016,9 +1016,15 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let weak = ui.as_weak();
     ui.on_copy_logs(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let query = s.log_filter.lock().expect("log filter lock").to_lowercase();
+        let level = *s.log_level.lock().expect("log level lock");
         let text = {
             let logs = s.logs.lock().expect("logs lock");
             logs.iter()
+                .filter(|item| {
+                    level_matches(level, &item.row.level)
+                        && (query.is_empty() || item.search.contains(&query))
+                })
                 .map(|item| {
                     format!(
                         "{} {} {}: {}",
