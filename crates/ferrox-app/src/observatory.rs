@@ -603,7 +603,7 @@ fn burst_check(
         return;
     }
     // Bounded channels on both sides: in-flight jobs/results are capped regardless of the target x sample product, and the collector drains concurrently so a full result channel can never deadlock the workers.
-    let (send, receive) = std::sync::mpsc::sync_channel(64);
+    let (send, receive) = std::sync::mpsc::sync_channel::<(String, i64)>(64);
     let window_nanos = u64::try_from(window.as_nanos()).unwrap_or(0);
     let (jobs_tx, jobs_rx) = std::sync::mpsc::sync_channel::<BurstJob>(64);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
@@ -1118,7 +1118,7 @@ fn transfer_encoding_chunked(head: &[u8]) -> bool {
 fn discard_chunked(io: &mut (impl Read + Write), primed: &[u8]) -> Result<(), String> {
     struct Chain<'a> {
         primed: &'a [u8],
-        io: &'a mut (dyn Read + Send),
+        io: &'a mut dyn Read,
     }
     impl Read for Chain<'_> {
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
@@ -1152,7 +1152,7 @@ fn discard_chunked(io: &mut (impl Read + Write), primed: &[u8]) -> Result<(), St
     }
     let mut chain = Chain {
         primed,
-        io: io as &mut (dyn Read + Send),
+        io: io as &mut dyn Read,
     };
     let mut line = Vec::new();
     let mut scratch = [0u8; 4096];
