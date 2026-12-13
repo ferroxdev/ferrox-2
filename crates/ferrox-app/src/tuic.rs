@@ -1168,7 +1168,6 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
     let mut iters: u64 = 0;
     let mut reads: u64 = 0;
     let mut got: u64 = 0;
-    let mut read_ns: u64 = 0;
     let mut empty_ns: u64 = 0;
     let mut turn_ns: u64 = 0;
     let mut hold_ns: u64 = 0;
@@ -1183,7 +1182,6 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         let alive = match drain {
             quic::Drain::Read => {
                 reads += 1;
-                read_ns += recv_dt.as_nanos() as u64;
                 let taken = batch.len();
                 let hold_at = Instant::now();
                 {
