@@ -15609,6 +15609,7 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
         cwriter.finish();
         return;
     };
+    echo_trace(&format!("session xhttp decoded cmd={cmd}"));
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = cwriter.clone();
@@ -15677,6 +15678,7 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
         cwriter.finish();
         return;
     };
+    echo_trace("session xhttp dialed");
     if !cwriter.send(&[0, 0]) {
         echo_trace("session xhttp vless response refused");
         cwriter.finish();
