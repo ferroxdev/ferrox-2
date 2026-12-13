@@ -126,7 +126,9 @@ impl SoarServer {
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_seen)
         {
-            self.sessions.remove(&oldest);
+            if let Some(entry) = self.sessions.remove(&oldest) {
+                retire(entry);
+            }
         }
         match server_hello(&self.seed, &client_eph, sid) {
             Ok((reply_bytes, keys)) => {
@@ -217,6 +219,12 @@ impl SoarServer {
             }
         }
         reply(socket, &q, addr, 0, Some(&wire));
+    }
+}
+
+fn retire(entry: Entry) {
+    if let Dest::Ready(dest) = &entry.dest {
+        let _ = dest.shutdown(std::net::Shutdown::Both);
     }
 }
 

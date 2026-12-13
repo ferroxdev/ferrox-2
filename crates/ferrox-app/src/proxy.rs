@@ -35668,37 +35668,41 @@ fn dial_soar(
     let mut pending = Vec::new();
     let mut half_closed = false;
     let mut buf = [0u8; 16384];
-    loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                if !half_closed {
-                    let _ = tunnel.close_write();
-                    half_closed = true;
+    'bridge: {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if !half_closed {
+                        let _ = tunnel.close_write();
+                        half_closed = true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if !pending.is_empty() {
+                let failed = tunnel.flush(&pending).is_err();
+                pending.clear();
+                if failed {
+                    break 'bridge;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if !pending.is_empty() {
-            let failed = tunnel.flush(&pending).is_err();
-            pending.clear();
-            if failed {
-                return true;
-            }
-        }
-        match tunnel.read_timeout(&mut buf, Duration::from_millis(100)) {
-            Ok(0) => {}
-            Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
-                    return true;
+            match tunnel.read_timeout(&mut buf, Duration::from_millis(100)) {
+                Ok(0) => {}
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        break 'bridge;
+                    }
                 }
+                Err(_) => break 'bridge,
             }
-            Err(_) => return true,
-        }
-        if tunnel.eof() {
-            return true;
+            if tunnel.eof() {
+                break 'bridge;
+            }
         }
     }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+    true
 }
 
 fn dial_socks_outbound(
