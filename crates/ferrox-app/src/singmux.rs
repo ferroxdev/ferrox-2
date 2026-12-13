@@ -474,8 +474,8 @@ impl Queue {
             }
             if state.queued.saturating_add(msg.data.len()) <= self.limit {
                 state.queued += msg.data.len();
-                state.messages.push_back(msg);
                 let charged = msg.data.len();
+                state.messages.push_back(msg);
                 drop(state);
                 self.charge(charged);
                 self.space.notify_all();

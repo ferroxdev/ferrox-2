@@ -2941,10 +2941,10 @@ mod tests {
     /// A barrier behind a shutdown still acks (honestly, with the flush verdict) instead of being dropped on the floor.
     #[test]
     fn a_barrier_behind_shutdown_still_acks() {
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let worker = spawn_writer_sink(SinkWriter::Other(Box::new(SharedVec(Arc::clone(
-            &received,
-        )))))
+        let received = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let worker = spawn_writer_sink(SinkWriter::Other(Box::new(SharedVec(
+            std::sync::Arc::clone(&received),
+        ))))
         .expect("writer spawns");
         worker
             .tx
@@ -2957,7 +2957,7 @@ mod tests {
             .send(SinkMsg::Barrier(ack_tx))
             .expect("barrier queues");
         let acked = ack_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the barrier behind shutdown still acks");
         assert!(acked, "the drain flushed and synced");
         worker.shutdown();
@@ -2988,7 +2988,7 @@ mod tests {
             .send(SinkMsg::Barrier(ack_tx))
             .expect("barrier queues");
         let acked = ack_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the barrier acks");
         assert!(!acked, "a failing sink must not ack as reached");
         worker.shutdown();
