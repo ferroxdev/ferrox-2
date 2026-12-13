@@ -913,12 +913,32 @@ struct Stage {
     temp: PathBuf,
 }
 
+/// The staged bytes so far, summed over the temp files: the aggregate budget is charged on what is actually on disk, independent of how many assets the config names.
+fn staged_bytes(staged: &[Stage]) -> u64 {
+    staged.iter().fold(0u64, |sum, stage| {
+        sum.saturating_add(
+            std::fs::metadata(&stage.temp)
+                .map(|meta| meta.len())
+                .unwrap_or(0),
+        )
+    })
+}
+
 fn download_all(assets: &[Asset], outbound: &Outbound) -> Result<Vec<Stage>, String> {
     let dirs = crate::router::asset_dirs();
     let mut staged = Vec::with_capacity(assets.len());
     for asset in assets {
         match download_one(asset, outbound, &dirs) {
-            Ok(stage) => staged.push(stage),
+            Ok(stage) => {
+                staged.push(stage);
+                // Aggregate staging budget: the per-asset cap alone lets a hundred assets stage unbounded disk before any swap.
+                if staged_bytes(&staged) > MAX_DOWNLOAD {
+                    clean(&staged);
+                    return Err(
+                        "staged geodata assets exceed the aggregate size budget".to_owned(),
+                    );
+                }
+            }
             Err(reason) => {
                 clean(&staged);
                 return Err(reason);
@@ -1241,18 +1261,28 @@ impl Transaction {
 }
 
 fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), String> {
+    // One absolute budget across every redirect hop, as in `fetch_remote`: a server dripping below the idle timeout must not pin the refresh thread forever.
+    let deadline = Instant::now()
+        .checked_add(FETCH_BUDGET)
+        .ok_or_else(|| "fetch budget overflows".to_owned())?;
     let mut current = url.to_owned();
     let mut redirects = 0;
     loop {
         let mut redirect: Option<Option<String>> = None;
-        request_any(&current, Some(outbound), None, false, &mut |head, body| {
-            if (300..400).contains(&head.status) {
-                redirect = Some(head.header("location").map(str::to_owned));
-                return Ok(());
-            }
-            check_body_status(head)?;
-            write_stream_body(head, body, writer)
-        })?;
+        request_any(
+            &current,
+            Some(outbound),
+            Some(deadline),
+            false,
+            &mut |head, body| {
+                if (300..400).contains(&head.status) {
+                    redirect = Some(head.header("location").map(str::to_owned));
+                    return Ok(());
+                }
+                check_body_status(head)?;
+                write_stream_body(head, body, writer)
+            },
+        )?;
         if let Some(location) = redirect {
             if redirects >= 20 {
                 return Err("stopped after 20 redirects".to_owned());
@@ -3069,6 +3099,35 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// The aggregate staging charge sums the temp files on disk, so repeated just-under-cap assets cross the budget without any single asset refusing.
+    #[test]
+    fn staged_bytes_sums_the_temp_files_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-geodata-stage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dirs");
+        let mut staged = Vec::new();
+        for index in 0..3 {
+            let temp = dir.join(format!("stage-{index}.tmp"));
+            let file = std::fs::File::create(&temp).expect("creates");
+            file.set_len(MAX_DOWNLOAD / 2).expect("sparses");
+            drop(file);
+            staged.push(Stage {
+                target: dir.join(format!("asset-{index}.dat")),
+                temp,
+            });
+        }
+        assert_eq!(staged_bytes(&staged), MAX_DOWNLOAD / 2 * 3);
+        assert!(
+            staged_bytes(&staged) > MAX_DOWNLOAD,
+            "three half-cap assets exceed the aggregate budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

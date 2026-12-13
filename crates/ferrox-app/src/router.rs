@@ -4182,6 +4182,8 @@ const ANY_LABEL: u8 = b'*';
 const MAX_DOMAIN_KEY: usize = 4096;
 const MAX_EXPANDED_DOMAIN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ASSET_ENTRIES: usize = 1_000_000;
+/// Compiled regexes are the expensive entry kind (a compiled program held for the table's life), so their count caps far below the plain-entry ceiling.
+const MAX_REGEX_ENTRIES: usize = 4096;
 
 /// A `sing-box` succinct domain trie, kept only for `AdGuard` rule items; ordinary domain items are
 /// flattened into the hash tables above so a match never walks a trie.
@@ -4586,6 +4588,9 @@ impl DomainMatcher {
             DomainKind::SuffixOnly => self.domains.insert(DOMAIN_SUFFIX_ONLY, value),
             DomainKind::Full => self.domains.insert(DOMAIN_FULL, value),
             DomainKind::Regex => {
+                if self.regex.len() >= MAX_REGEX_ENTRIES {
+                    return Err("too many domain regexes".to_owned());
+                }
                 let regex = regex::Regex::new(value.as_ref())
                     .map_err(|error| format!("invalid domain regex `{value}`: {error}"))?;
                 self.regex.push(regex);
@@ -5544,7 +5549,15 @@ const MAP_ANON: libc::c_int = libc::MAP_ANON;
 impl AssetBytes {
     fn read(path: &Path) -> Result<Self, String> {
         let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let len = usize::try_from(file.metadata().map_err(|error| error.to_string())?.len())
+        let meta = file.metadata().map_err(|error| error.to_string())?;
+        // Bound the mapping before allocating it: a plain local asset has no download cap upstream, so a multi-gigabyte (or sparse) file must refuse here instead of faulting in at startup/reload.
+        if !meta.is_file() {
+            return Err("asset is not a regular file".to_owned());
+        }
+        if meta.len() > crate::geodata::MAX_DOWNLOAD {
+            return Err("asset is too large".to_owned());
+        }
+        let len = usize::try_from(meta.len())
             .map_err(|_| "asset is larger than this address space".to_owned())?;
         if len == 0 {
             return Ok(Self {
@@ -5616,9 +5629,23 @@ pub(crate) struct AssetBytes {
 #[cfg(not(unix))]
 impl AssetBytes {
     fn read(path: &Path) -> Result<Self, String> {
-        Ok(Self {
-            bytes: std::fs::read(path).map_err(|error| error.to_string())?,
-        })
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let meta = file.metadata().map_err(|error| error.to_string())?;
+        if !meta.is_file() {
+            return Err("asset is not a regular file".to_owned());
+        }
+        if meta.len() > crate::geodata::MAX_DOWNLOAD {
+            return Err("asset is too large".to_owned());
+        }
+        let mut bytes = Vec::new();
+        file.take(crate::geodata::MAX_DOWNLOAD + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > crate::geodata::MAX_DOWNLOAD {
+            return Err("asset is too large".to_owned());
+        }
+        Ok(Self { bytes })
     }
 }
 
@@ -6056,6 +6083,9 @@ fn geosite_entry(
             (2, 2) => {
                 let raw = reader.bytes()?;
                 if !known {
+                    if deferred.len() >= MAX_ASSET_ENTRIES {
+                        return Err("geosite asset is too large".to_owned());
+                    }
                     deferred.push(raw);
                 } else if matched && let Some(entry) = domain_entry(raw, wanted)? {
                     entries.push(entry);
@@ -6108,7 +6138,12 @@ fn domain_entry(bytes: &[u8], wanted: &[&str]) -> Result<Option<DomainEntry>, St
                 if wanted.is_empty() {
                     reader.skip(wire)?;
                 } else if let Some(attr) = domain_attribute(reader.bytes()?)? {
-                    attrs.push(attr);
+                    // Retain only attributes the rule names (once each): collecting every attr would let one entry retain unbounded count before the wanted check runs.
+                    if wanted.iter().any(|want| attr.as_ref() == *want)
+                        && !attrs.iter().any(|have| have.as_ref() == attr.as_ref())
+                    {
+                        attrs.push(attr);
+                    }
                 }
             }
             _ => reader.skip(wire)?,
@@ -6167,6 +6202,9 @@ fn geoip_entry(bytes: &[u8], code: &str, cidrs: &mut Vec<(IpAddr, u32)>) -> Resu
             (2, 2) => {
                 let raw = reader.bytes()?;
                 if !known {
+                    if deferred.len() >= MAX_ASSET_ENTRIES {
+                        return Err("geoip asset is too large".to_owned());
+                    }
                     deferred.push(raw);
                 } else if matched && let Some(cidr) = geoip_cidr(raw)? {
                     cidrs.push(cidr);
@@ -6521,6 +6559,48 @@ mod tests {
         assert!(geosite_entry(&entry, "TEST", &[], &mut entries).is_err());
     }
 
+    /// Domains arriving before the code field defer without bound unless the deferral itself is capped: the entry cap must fire during deferral, even when the code never matches.
+    #[test]
+    fn domains_before_the_code_are_capped_while_deferred() {
+        let mut entry = Vec::new();
+        for _ in 0..=MAX_ASSET_ENTRIES {
+            entry.extend(bytes_field(2, &domain(3, "a", &[])));
+        }
+        entry.extend(bytes_field(1, b"OTHER"));
+        let mut entries = Vec::new();
+        let error = geosite_entry(&entry, "TEST", &[], &mut entries).expect_err("refuses");
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    /// The geoip twin: CIDRs before the code field cap during deferral too.
+    #[test]
+    fn cidrs_before_the_code_are_capped_while_deferred() {
+        let cidr = [bytes_field(1, &[192, 0, 2, 0]), varint_field(2, 24)].concat();
+        let mut entry = Vec::new();
+        for _ in 0..=MAX_ASSET_ENTRIES {
+            entry.extend(bytes_field(2, &cidr));
+        }
+        entry.extend(bytes_field(1, b"OTHER"));
+        let mut cidrs = Vec::new();
+        let error = geoip_entry(&entry, "TEST", &mut cidrs).expect_err("refuses");
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    /// Compiled regexes cap far below the plain-entry ceiling: the matcher refuses rather than holding programs without bound.
+    #[test]
+    fn regex_entries_are_capped_in_the_matcher() {
+        let mut matcher = DomainMatcher::default();
+        for _ in 0..MAX_REGEX_ENTRIES {
+            matcher
+                .add(DomainKind::Regex, Arc::from("a"))
+                .expect("within cap");
+        }
+        assert!(
+            matcher.add(DomainKind::Regex, Arc::from("a")).is_err(),
+            "the next regex refuses"
+        );
+    }
+
     #[test]
     fn a_rejected_entry_does_not_leave_its_domains_behind() {
         let entry = [
@@ -6578,6 +6658,20 @@ mod tests {
         std::fs::write(&empty, []).expect("writes");
         let bytes = AssetBytes::read(&empty).expect("reads");
         assert!(bytes.is_empty());
+    }
+
+    /// An asset past the download ceiling refuses before any mapping/allocation: a sparse multi-gigabyte local file must not fault in at startup.
+    #[test]
+    fn an_oversized_local_asset_is_refused_before_reading() {
+        let dir = dir();
+        let path = dir.join("huge.dat");
+        let file = std::fs::File::create(&path).expect("creates");
+        file.set_len(crate::geodata::MAX_DOWNLOAD + 1)
+            .expect("sparses");
+        drop(file);
+        let error = AssetBytes::read(&path).expect_err("refuses");
+        assert!(error.contains("too large"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
