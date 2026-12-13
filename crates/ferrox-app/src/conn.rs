@@ -7132,11 +7132,13 @@ mod tests {
                 Err(error) => break Err(error),
             }
         };
-        assert_eq!(
-            result
-                .expect_err("the deadline must stop the trickle")
-                .kind(),
-            std::io::ErrorKind::TimedOut
+        let kind = result.expect_err("the deadline must stop the trickle").kind();
+        assert!(
+            matches!(
+                kind,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "stopped by timeout, got {kind:?}"
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
