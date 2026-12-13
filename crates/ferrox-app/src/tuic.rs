@@ -739,7 +739,7 @@ impl TuicOut {
         .with_blocking_send()
         .with_lone_lane(single)
         .with_upload(Arc::new(LaneUpload {
-            lane: Arc::downgrade(&lane),
+            lane: Arc::downgrade(&lane.0),
         }));
         if stream.write_all(&header).is_err() {
             stream.close();
