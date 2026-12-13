@@ -8,7 +8,7 @@ use bytes::BufMut as _;
 use ferrox_core::tls::Anchors;
 use ferrox_core::tuic as wire;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -270,7 +270,7 @@ struct Pending {
 /// blocks another; the lane's own driver drains these under the lock it already holds for the batch.
 #[derive(Default)]
 struct Uploads {
-    streams: HashMap<u64, UploadStream>,
+    streams: BTreeMap<u64, UploadStream>,
     bytes: usize,
 }
 
@@ -750,13 +750,13 @@ impl TuicOut {
         .with_stop(Arc::clone(&lane.stop))
         .with_blocking_send()
         .with_lone_lane(single);
+        stream.set_upload(Arc::new(LaneUpload {
+            lane: Arc::downgrade(&lane.0),
+        }));
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
         }
-        stream.set_upload(Arc::new(LaneUpload {
-            lane: Arc::downgrade(&lane.0),
-        }));
         proxy::relay_quic_stream(client, stream, None);
     }
 
