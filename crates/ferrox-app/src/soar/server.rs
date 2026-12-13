@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Res;
 use super::crypto::{server_hello, sign, unknown_session_msg};
@@ -131,10 +131,12 @@ impl SoarServer {
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(up) = session.receive(payload, 0) else {
+        let Some(up) = session.receive(payload, 0, 1) else {
             return;
         };
-        if let Some(dest) = session.take_dest() {
+        if !session.has_dest()
+            && let Some(dest) = session.take_dest()
+        {
             match TcpStream::connect(&dest) {
                 Ok(stream) => {
                     session.opened_frame(0);
@@ -147,11 +149,13 @@ impl SoarServer {
                 Err(_) => session.reset_stream(1),
             }
         }
-        let inbound = session.take_read();
-        if !inbound.is_empty()
-            && let Some(dest) = entry.dest.as_mut()
-        {
-            let _ = dest.write_all(&inbound);
+        if session.has_dest() {
+            let inbound = session.take_read();
+            if !inbound.is_empty()
+                && let Some(dest) = entry.dest.as_mut()
+            {
+                let _ = dest.write_all(&inbound);
+            }
         }
         if session.peer_fin() && !entry.write_closed {
             if let Some(dest) = entry.dest.as_mut() {
@@ -159,9 +163,16 @@ impl SoarServer {
             }
             entry.write_closed = true;
         }
+        session.expire(Instant::now(), Duration::from_millis(800));
         let limit = if q.has_opt { q.edns.max(512) } else { 512 };
-        let budget = dns::capacity(&q, limit).saturating_sub(10).max(4);
-        let (_, wire) = session.build(budget, Instant::now(), up);
+        let capacity = dns::capacity(&q, limit);
+        let frames = capacity.saturating_sub(2 + super::TAG + 2);
+        let backlog = if capacity > 2 + super::TAG {
+            (session.pending_bytes() / (capacity - 2 - super::TAG)).min(255) as u8
+        } else {
+            0
+        };
+        let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
         reply(socket, &q, addr, 0, Some(&wire));
     }

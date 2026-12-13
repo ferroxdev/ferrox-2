@@ -40,7 +40,7 @@ impl SoarClient {
             .ok_or_else(|| "soar: no hello reply".to_owned())?;
         let (sid, keys) = client_finish(&server_key, &secret, &reply)?;
         let mut session = Session::client(sid, keys);
-        session.begin(dest);
+        session.begin(dest)?;
         let mut client = SoarClient {
             zone,
             resolver,
@@ -119,8 +119,11 @@ impl SoarClient {
     }
 
     fn drive_once(&mut self) -> Res<bool> {
-        let budget = self.zone.max_payload(253);
-        let (pn, wire) = self.session.build(budget, Instant::now(), 0);
+        let budget = self
+            .zone
+            .max_payload(253)
+            .saturating_sub(4 + super::TAG + 1);
+        let (pn, wire) = self.session.build(&[0], budget, Instant::now(), 0);
         match exchange(
             &self.socket,
             &self.zone,
@@ -129,9 +132,13 @@ impl SoarClient {
             &wire,
             dns::TYPE_TXT,
         )? {
-            Some(payload) if payload.len() >= 16 => {
-                self.session.receive(&payload, pn);
-                Ok(true)
+            Some(payload) if payload.len() > 2 + super::TAG => {
+                if self.session.receive(&payload, pn, 2).is_some() {
+                    self.session.ack_upstream(pn);
+                    return Ok(true);
+                }
+                self.session.expire(Instant::now(), TIMEOUT);
+                Ok(false)
             }
             _ => {
                 self.session.expire(Instant::now(), TIMEOUT);
@@ -161,7 +168,9 @@ fn exchange(
             }
             match socket.recv_from(&mut buf) {
                 Ok((n, _)) => {
-                    let answer = dns::parse_answer(&buf[..n])?;
+                    let Ok(answer) = dns::parse_answer(&buf[..n]) else {
+                        continue;
+                    };
                     if answer.txn != *txn {
                         continue;
                     }
