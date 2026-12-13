@@ -15410,7 +15410,7 @@ fn sniff_xhttp_outcome<R: Read>(
 
 /// The preface a caller that already owns a worker reads to the deadline, without handing the wait back.
 fn sniff_xhttp<R: Read>(
-    mut read: R,
+    read: R,
     sealed: bool,
     mut arm: impl FnMut(&R, Option<Duration>) -> bool,
 ) -> Option<(crate::xhttp::ChainReader<R>, bool)> {
