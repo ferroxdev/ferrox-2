@@ -3,7 +3,10 @@ package dev.ferrox.client.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
@@ -21,6 +24,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -117,7 +121,11 @@ fun FerroxApp(client: FerroxClient) {
                             title = {
                                 Text(
                                     if (current == "home") I18n.t(state.settings.language, "app") else title,
-                                    style = MaterialTheme.typography.titleLarge,
+                                    style = if (current == "home") {
+                                        MaterialTheme.typography.headlineSmall
+                                    } else {
+                                        MaterialTheme.typography.titleLarge
+                                    },
                                 )
                             },
                             colors = TopAppBarDefaults.topAppBarColors(
@@ -127,19 +135,33 @@ fun FerroxApp(client: FerroxClient) {
                         )
                     },
                     bottomBar = {
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            tonalElevation = 0.dp,
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                            destinations.forEach { destination ->
-                                val selected = destination.route == current || current in destination.children
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { go(destination.route) },
-                                    icon = { Icon(destination.icon, contentDescription = null) },
-                                    label = { Text(I18n.t(state.settings.language, destination.key)) },
-                                    alwaysShowLabel = false,
-                                )
+                            Surface(
+                                shape = MaterialTheme.shapes.large,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shadowElevation = 10.dp,
+                            ) {
+                                NavigationBar(
+                                    containerColor = Color.Transparent,
+                                    tonalElevation = 0.dp,
+                                    windowInsets = WindowInsets(0, 0, 0, 0),
+                                ) {
+                                    destinations.forEach { destination ->
+                                        val selected = destination.route == current || current in destination.children
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { go(destination.route) },
+                                            icon = { Icon(destination.icon, contentDescription = null) },
+                                            label = { Text(I18n.t(state.settings.language, destination.key)) },
+                                            alwaysShowLabel = true,
+                                        )
+                                    }
+                                }
                             }
                         }
                     },
