@@ -512,6 +512,12 @@ impl CodecStream {
             .flush()
     }
 
+    /// Whether the writer still owes framed head bytes or an unaccepted body remainder.
+    pub(crate) fn writer_pending(&self) -> bool {
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.head_at < writer.head_len || writer.body_len > 0
+    }
+
     /// Relay a v3 record straight from the frame, so the dialerProxy read leg does not copy each
     /// payload through the relay window; this is the same `pump_to` the inbound already serves.
     /// v1 and v2 keep the relay's copy, so their every read stays byte-for-byte the old loop.
@@ -630,15 +636,7 @@ impl Read for Reader {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
                     if self.remaining == 0 {
-                        let mut header = [0u8; 5];
-                        self.io.read_exact(&mut header)?;
-                        if header[0] != 23 {
-                            return Err(io::Error::other(format!(
-                                "shadowtls v2: unexpected record type {}",
-                                header[0]
-                            )));
-                        }
-                        self.remaining = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                        self.v2_fill_header()?;
                     }
                     let take = buf.len().min(self.remaining);
                     let read = self.io.read(&mut buf[..take])?;
@@ -646,54 +644,19 @@ impl Read for Reader {
                     return Ok(read);
                 }
                 Version::V3 => {
-                    if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
-                        send_alert(&mut self.io);
-                        return Err(error);
-                    }
-                    self.at = 0;
-                    self.pending_end = 0;
-                    let frame = &self.frame;
-                    match frame[0] {
-                        21 => return Err(io::Error::other("shadowtls v3: remote alert")),
-                        23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
-                            if let Some(ignore) = self.ignore.as_mut() {
-                                ignore.update(&frame[9..]);
-                                if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9])
-                                {
-                                    continue;
-                                }
-                                self.ignore = None;
-                            }
-                            let Some(hash) = self.read.as_mut() else {
-                                send_alert(&mut self.io);
-                                return Err(io::Error::other("shadowtls v3: no record key"));
-                            };
-                            hash.update(&frame[9..]);
-                            let sum = tag(hash);
-                            if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
-                                send_alert(&mut self.io);
-                                return Err(io::Error::other(
-                                    "shadowtls v3: application HMAC mismatch",
-                                ));
-                            }
-                            hash.update(&sum[..TAG]);
-                            if frame.len() == 9 {
-                                continue;
-                            }
-                            let take = buf.len().min(frame.len() - 9);
-                            buf[..take].copy_from_slice(&frame[9..9 + take]);
-                            if take < frame.len() - 9 {
-                                self.at = 9 + take;
-                                self.pending_end = frame.len();
-                            }
+                    loop {
+                        if self.at < self.pending_end {
+                            let take = buf.len().min(self.pending_end - self.at);
+                            buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
+                            self.at += take;
                             return Ok(take);
                         }
-                        _ => {
-                            send_alert(&mut self.io);
-                            return Err(io::Error::other(format!(
-                                "shadowtls v3: unexpected record type {}",
-                                frame[0]
-                            )));
+                        // Resumable fill: a timeout mid-record parks with head/body progress kept, and no alert is sent for a mere poll timeout (alerts are for integrity failures in `verify_record`).
+                        self.fill_record()?;
+                        match self.verify_record() {
+                            Verified::Payload => {}
+                            Verified::Skip => continue,
+                            Verified::End => return Ok(0),
                         }
                     }
                 }
@@ -832,62 +795,65 @@ impl Reader {
         }
     }
 
-    /// Decode and verify a v3 record into the frame buffer without handing its bytes out, so the
-    /// caller may peek again or read them; v1 and v2 peek the raw stream, as before.
+    /// Fill the 5-byte v2 record header resumably into `head`, so a timed-out partial header survives for the next attempt instead of desyncing the stream.
+    fn v2_fill_header(&mut self) -> io::Result<()> {
+        while self.head_at < 5 {
+            match self.io.read(&mut self.head[self.head_at..5]) {
+                Ok(0) => {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(n) => self.head_at += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.head_at = 0;
+        if self.head[0] != 23 {
+            return Err(io::Error::other(format!(
+                "shadowtls v2: unexpected record type {}",
+                self.head[0]
+            )));
+        }
+        self.remaining = usize::from(u16::from_be_bytes([self.head[3], self.head[4]]));
+        Ok(())
+    }
+
+    /// Report the decoded bytes a following read would return: v3 fills and verifies a record (resumably, without consuming it), v2 resolves its record header then peeks the payload in place, v1 serves any pending tap prefix before the socket. Never consumes beyond the header/buffer state `read` itself manages.
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.version != Version::V3 {
-            return self.io.inner.peek(buf);
-        }
-        while self.at >= self.pending_end {
-            if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
-                send_alert(&mut self.io);
-                return Err(error);
+        match self.version {
+            Version::V1 => {
+                if self.io.at < self.io.prefix.len() {
+                    let take = buf.len().min(self.io.prefix.len() - self.io.at);
+                    buf[..take].copy_from_slice(&self.io.prefix[self.io.at..self.io.at + take]);
+                    return Ok(take);
+                }
+                self.io.inner.peek(buf)
             }
-            self.at = 0;
-            self.pending_end = 0;
-            let frame = &self.frame;
-            match frame[0] {
-                21 => return Err(io::Error::other("shadowtls v3: remote alert")),
-                23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
-                    if let Some(ignore) = self.ignore.as_mut() {
-                        ignore.update(&frame[9..]);
-                        if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9]) {
-                            continue;
-                        }
-                        self.ignore = None;
-                    }
-                    let Some(hash) = self.read.as_mut() else {
-                        send_alert(&mut self.io);
-                        return Err(io::Error::other("shadowtls v3: no record key"));
-                    };
-                    hash.update(&frame[9..]);
-                    let sum = tag(hash);
-                    if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
-                        send_alert(&mut self.io);
-                        return Err(io::Error::other("shadowtls v3: application HMAC mismatch"));
-                    }
-                    hash.update(&sum[..TAG]);
-                    if frame.len() == 9 {
-                        continue;
-                    }
-                    self.at = 9;
-                    self.pending_end = frame.len();
+            Version::V2 => loop {
+                if self.remaining == 0 {
+                    self.v2_fill_header()?;
                 }
-                _ => {
-                    send_alert(&mut self.io);
-                    return Err(io::Error::other(format!(
-                        "shadowtls v3: unexpected record type {}",
-                        frame[0]
-                    )));
+                if self.remaining > 0 {
+                    return self.io.inner.peek(buf);
                 }
+            },
+            Version::V3 => {
+                while self.at >= self.pending_end {
+                    self.fill_record()?;
+                    match self.verify_record() {
+                        Verified::Payload => break,
+                        Verified::Skip => continue,
+                        Verified::End => return Ok(0),
+                    }
+                }
+                let take = buf.len().min(self.pending_end - self.at);
+                buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
+                Ok(take)
             }
         }
-        let take = buf.len().min(self.pending_end - self.at);
-        buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
-        Ok(take)
     }
 
     /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
@@ -1131,6 +1097,15 @@ impl Write for Writer {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // Drain the retained framed head before flushing the socket: a timeout-partial write leaves head bytes owed, and `io.flush` alone would report success with them unsent (the body remainder stays the caller's to re-offer, per the write contract).
+        while self.head_at < self.head_len {
+            match self.io.write(&self.head[self.head_at..self.head_len]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.head_at += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.io.flush()
     }
 }

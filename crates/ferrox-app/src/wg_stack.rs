@@ -3262,9 +3262,10 @@ fn query_tunnel(
     } else {
         None
     };
-    if let Ok(mut table) = routes.lock() {
-        table.remove(&source_port);
-    }
+    routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&source_port);
     answer
 }
 
@@ -3344,7 +3345,16 @@ fn lane_source_port(
         return Some(*port);
     }
     if owned.len() >= LANE_PORTS {
-        return None;
+        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
+        let evict = owned[1];
+        if let Some(old_key) = replies.remove(&evict) {
+            sources.remove(&old_key);
+        }
+        routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&evict);
+        owned.remove(1);
     }
     let port = lane_port(routes, sender, lane)?;
     owned.push(port);
@@ -3506,7 +3516,10 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
             Err(_) => break,
         }
     }
-    if let Ok(mut table) = routes.lock() {
+    {
+        let mut table = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for port in owned {
             table.remove(&port);
         }
@@ -3594,9 +3607,10 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
             }
         }
     }
-    if let Ok(mut table) = routes.lock() {
-        table.remove(&port);
-    }
+    routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&port);
     true
 }
 

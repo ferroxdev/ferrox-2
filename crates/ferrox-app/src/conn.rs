@@ -94,7 +94,7 @@ pub(crate) struct Masked {
     /// untouched.
     mark: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The absolute instant a masked read must stop, carried under a chain that may loop inside one call.
-    read_until: std::sync::Mutex<Option<Instant>>,
+    read_until: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     /// The spacing a readiness write deferred, so the next offer parks on the lane's clock.
     ready_until: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     /// Serializes the descriptor's non-blocking window per socket, shared by its handles.
@@ -940,18 +940,25 @@ struct BoundedRead<'a> {
 
 impl Read for BoundedRead<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(until) = self.until {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the masked read deadline passed",
-                ));
-            }
-            self.stream
-                .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let Some(until) = self.until else {
+            return (&*self.stream).read(buf);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the masked read deadline passed",
+            ));
         }
-        (&*self.stream).read(buf)
+        // Arm only for this underlying read, then put the caller's timeout back: leaving the clamped deadline armed would park the next poll-style read for up to the full remaining window.
+        let prior = self.stream.read_timeout().ok();
+        self.stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let result = (&*self.stream).read(buf);
+        if let Some(prior) = prior {
+            let _ = self.stream.set_read_timeout(prior);
+        }
+        result
     }
 }
 
@@ -1001,7 +1008,7 @@ impl Connection {
                     xmc,
                     sni: None,
                     mark: None,
-                    read_until: std::sync::Mutex::new(None),
+                    read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     #[cfg(windows)]
                     ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1044,7 +1051,7 @@ impl Connection {
                 xmc: None,
                 sni: Some(state()),
                 mark: None,
-                read_until: std::sync::Mutex::new(None),
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1085,7 +1092,7 @@ impl Connection {
                 xmc: None,
                 sni: None,
                 mark: Some(mark),
-                read_until: std::sync::Mutex::new(None),
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1434,10 +1441,18 @@ impl Connection {
     pub(crate) fn flush_ready_outcome(&mut self) -> (usize, io::Result<()>) {
         match self {
             Connection::Masked(masked) if masked.xmc.is_none() => masked.flush_chain(),
+            Connection::Codec { inner, codec } => {
+                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
+                if codec.writer_pending() {
+                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                } else {
+                    inner.flush_ready_outcome()
+                }
+            }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.flush_ready_outcome()
+            }
             _ => (0, Ok(())),
         }
     }
@@ -1589,10 +1604,18 @@ impl Connection {
             return (written, result.and(restored));
         }
         match self {
+            Connection::Codec { inner, codec } => {
+                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
+                if codec.writer_pending() {
+                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                } else {
+                    inner.flush_ready_outcome()
+                }
+            }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.flush_ready_outcome()
+            }
             _ => (0, Ok(())),
         }
     }
@@ -2012,7 +2035,7 @@ impl Connection {
                     xmc: masked.xmc.as_ref().map(std::sync::Arc::clone),
                     sni: masked.sni.as_ref().map(std::sync::Arc::clone),
                     mark: masked.mark.as_ref().map(std::sync::Arc::clone),
-                    read_until: std::sync::Mutex::new(None),
+                    read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     ready_until: std::sync::Arc::clone(&masked.ready_until),
                     #[cfg(windows)]
                     ready_mode: std::sync::Arc::clone(&masked.ready_mode),
@@ -2057,12 +2080,22 @@ impl Connection {
                 {
                     session.stop();
                 }
+                // Drain retained mask output before the raw shutdown, or the peer sees EOF mid-burst.
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    let _ = masked.flush_chain();
+                }
                 masked.stream.shutdown(how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.shutdown(how),
+            Connection::Codec { inner, codec } => {
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    let _ = codec.flush();
+                }
+                inner.shutdown(how)
+            }
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.shutdown(how)
+            }
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.shutdown(how),
         }
@@ -6970,7 +7003,7 @@ mod tests {
                 written: std::sync::atomic::AtomicU8::new(0),
             })),
             mark: None,
-            read_until: std::sync::Mutex::new(None),
+            read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(windows)]
             ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
