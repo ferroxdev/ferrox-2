@@ -201,6 +201,8 @@ impl DokodemoRewrite {
             .get("address")
             .or_else(|| settings.get("rewriteAddress"))
             .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
             .map(str::to_owned);
         let port = settings
             .get("port")
@@ -23318,7 +23320,7 @@ fn dokodemo_port_map(inbound: &Json) -> Result<HashMap<String, DokodemoPortMapEn
         return Ok(HashMap::new());
     };
     let Json::Obj(pairs) = map else {
-        return Ok(HashMap::new());
+        return Err("`portMap` is not an object".to_owned());
     };
     let mut rewritten = HashMap::new();
     for (key, value) in pairs {
@@ -23329,7 +23331,12 @@ fn dokodemo_port_map(inbound: &Json) -> Result<HashMap<String, DokodemoPortMapEn
         let port = if port_text.is_empty() {
             None
         } else {
-            Some(port_text.parse::<i64>().unwrap_or(0) as u16)
+            // A wrapped/truncated port would silently rewrite flows to a different service: refuse like the other malformed shapes.
+            Some(
+                port_text
+                    .parse::<u16>()
+                    .map_err(|_| format!("the entry for `{key}` is not host:port"))?,
+            )
         };
         rewritten.insert(
             key.clone(),
@@ -37131,14 +37138,33 @@ fn dokodemo_transparent_udp_door(
                 };
                 let alive = Arc::new(AtomicBool::new(true));
                 let reader_alive = alive.clone();
+                let door_stop = stop.cloned();
                 thread::spawn(move || {
+                    // Mirror the non-transparent reader: poll timeouts, idle expiry and door stop, so legs actually die and become evictable instead of accumulating threads forever.
+                    let _ = reader.set_read_timeout(Some(UDP_POLL));
                     let mut back = udp_buffer();
-                    while let Ok(read) = reader.recv(&mut back) {
-                        let Some((_source, payload)) = parse_socks_udp(&back[..read]) else {
-                            continue;
-                        };
-                        if writer.send_to(payload, client).is_err() {
+                    let mut quiet = Instant::now();
+                    loop {
+                        if door_stop.as_ref().is_some_and(|stop| stop.stopped()) {
                             break;
+                        }
+                        match reader.recv(&mut back) {
+                            Ok(read) => {
+                                quiet = Instant::now();
+                                let Some((_source, payload)) = parse_socks_udp(&back[..read])
+                                else {
+                                    continue;
+                                };
+                                if writer.send_to(payload, client).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) if is_timeout(&error) => {
+                                if quiet.elapsed() >= budgets::udp_idle() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                     reader_alive.store(false, Ordering::Relaxed);
@@ -56465,6 +56491,22 @@ mod tests {
         assert_eq!(dokodemo_networks(&inbound), ["udp", "tcp"]);
         let absent = crate::json::parse(r#"{"settings": {}}"#).expect("parses");
         assert_eq!(dokodemo_networks(&absent), ["tcp"]);
+    }
+
+    /// An empty rewrite host is absent, not a configured empty-name target: the fallbacks keyed on `configured()` must still fire.
+    #[test]
+    fn an_empty_rewrite_host_is_absent_not_configured() {
+        for text in [
+            r#"{"settings": {"rewriteAddress": "", "rewritePort": 8443}}"#,
+            r#"{"settings": {"address": "  ", "port": 8443}}"#,
+        ] {
+            let inbound = crate::json::parse(text).expect("parses");
+            assert_eq!(
+                DokodemoRewrite::from_config(&inbound).configured(),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -89057,6 +89099,51 @@ mod tests {
             .0,
             0,
             "a bad entry is the Build's refusal"
+        );
+        // Out-of-range or non-numeric rewrite ports refuse instead of wrapping to a different service port; a non-object table refuses too.
+        for bad_value in ["127.0.0.1:70000", "127.0.0.1:-1", "127.0.0.1:abc"] {
+            let text = format!(
+                r#"{{"inbounds":[{{"protocol":"dokodemo-door","settings":{{"address":"127.0.0.1","port":80,"network":"tcp","portMap":{{"80":"{bad_value}"}}}}}}]}}"#
+            );
+            let root = crate::json::parse(&text).expect("parses");
+            let inbound = &root
+                .get("inbounds")
+                .and_then(Json::as_arr)
+                .expect("inbounds")[0];
+            assert_eq!(
+                serve_dokodemo(
+                    "127.0.0.1:0",
+                    inbound,
+                    "dokodemo-door",
+                    &freedom(),
+                    "test",
+                    None,
+                    false,
+                )
+                .0,
+                0,
+                "entry `{bad_value}` refuses"
+            );
+        }
+        let text = r#"{"inbounds":[{"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":80,"network":"tcp","portMap":["80"]}}]}"#;
+        let root = crate::json::parse(text).expect("parses");
+        let inbound = &root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        assert_eq!(
+            serve_dokodemo(
+                "127.0.0.1:0",
+                inbound,
+                "dokodemo-door",
+                &freedom(),
+                "test",
+                None,
+                false,
+            )
+            .0,
+            0,
+            "a non-object portMap refuses"
         );
         let echo = echo_loop();
         let probe = crate::conn::test_bind("127.0.0.1:0").expect("binds");
