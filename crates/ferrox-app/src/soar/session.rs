@@ -272,15 +272,18 @@ impl Session {
         }
     }
 
-    fn declare_lost(&mut self, pn: u64) {
+    pub(super) fn declare_lost(&mut self, pn: u64) {
+        if self.client {
+            self.lost_q.push(pn);
+            if self.lost_q.len() > 256 {
+                self.lost_q.drain(..self.lost_q.len() - 256);
+            }
+        }
         let Some(packet) = self.sent.remove(&pn) else {
             return;
         };
         if self.reply_of.get(&packet.reply_to) == Some(&pn) {
             self.reply_of.remove(&packet.reply_to);
-        }
-        if self.client {
-            self.lost_q.push(pn);
         }
         if packet.stream {
             self.on_lost(packet.lo, packet.hi, packet.fin);

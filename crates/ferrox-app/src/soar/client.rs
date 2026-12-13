@@ -30,6 +30,7 @@ pub(crate) struct SoarClient {
     resolver: SocketAddr,
     socket: UdpSocket,
     txn: u16,
+    qtype: u16,
     inflight: HashMap<u16, (u64, Instant, bool)>,
     session: Session,
     recv: Vec<u8>,
@@ -50,8 +51,16 @@ impl SoarClient {
         let secret = StaticSecret::from(crate::psiphon_ssh::random::<32>());
         let mut hello = vec![0u8, 0];
         hello.extend_from_slice(public(&secret).as_bytes());
-        let txn = 1u16;
-        let (sid, keys) = handshake(&socket, &zone, resolver, txn, &hello, &server_key, &secret)?;
+        let mut qtype = dns::TYPE_TXT;
+        let (sid, keys) = handshake(
+            &socket,
+            &zone,
+            resolver,
+            &hello,
+            &server_key,
+            &secret,
+            &mut qtype,
+        )?;
         let mut session = Session::client(sid, keys);
         session.begin(dest)?;
         socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
@@ -59,7 +68,8 @@ impl SoarClient {
             zone,
             resolver,
             socket,
-            txn,
+            txn: 1,
+            qtype,
             inflight: HashMap::new(),
             session,
             recv: Vec::new(),
@@ -182,7 +192,7 @@ impl SoarClient {
         let poll = !self.session.eliciting_out();
         let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
         let txn = self.next_txn();
-        let message = dns::append_query(txn, &wire, &self.zone, dns::TYPE_TXT, 1232);
+        let message = dns::append_query(txn, &wire, &self.zone, self.qtype, 1232);
         self.socket
             .send_to(&message, self.resolver)
             .map_err(io_string)?;
@@ -200,10 +210,19 @@ impl SoarClient {
         let mut built = 0usize;
         loop {
             let now = Instant::now();
-            self.inflight.retain(|_, (_, at, poll)| {
+            let mut stale = Vec::new();
+            self.inflight.retain(|_, (pn, at, poll)| {
                 let timeout = if *poll { POLL_LATE } else { LATE };
-                now.duration_since(*at) < timeout
+                if now.duration_since(*at) < timeout {
+                    true
+                } else {
+                    stale.push(*pn);
+                    false
+                }
             });
+            for pn in stale {
+                self.session.declare_lost(pn);
+            }
             self.session.expire(now, LOSS);
             let flowing = self.session.pending_data()
                 || !self.recv.is_empty()
@@ -245,6 +264,13 @@ impl SoarClient {
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };
+                    if answer.rcode == 5 && self.qtype == dns::TYPE_TXT {
+                        self.qtype = dns::TYPE_AAAA;
+                        if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
+                            self.session.declare_lost(pn);
+                        }
+                        continue;
+                    }
                     let Some(&(pn, _, _)) = self.inflight.get(&answer.txn) else {
                         continue;
                     };
@@ -276,14 +302,14 @@ fn handshake(
     socket: &UdpSocket,
     zone: &Zone,
     resolver: SocketAddr,
-    txn: u16,
     payload: &[u8],
     server_key: &[u8; 32],
     secret: &StaticSecret,
+    qtype: &mut u16,
 ) -> Res<(u16, Keys)> {
-    let message = dns::append_query(txn, payload, zone, dns::TYPE_TXT, 1232);
     let deadline = Instant::now() + 3 * TIMEOUT;
     loop {
+        let message = dns::append_query(1, payload, zone, *qtype, 1232);
         socket.send_to(&message, resolver).map_err(io_string)?;
         let attempt = Instant::now() + TIMEOUT;
         let mut buf = [0u8; 4096];
@@ -299,7 +325,11 @@ fn handshake(
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };
-                    if answer.txn != txn || answer.truncated || !answer.has_txt {
+                    if answer.rcode == 5 && *qtype == dns::TYPE_TXT {
+                        *qtype = dns::TYPE_AAAA;
+                        break;
+                    }
+                    if answer.txn != 1 || answer.truncated || !answer.has_txt {
                         continue;
                     }
                     if let Ok(finished) = client_finish(server_key, secret, &answer.txt) {
@@ -323,4 +353,63 @@ fn handshake(
 
 fn io_string(error: io::Error) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::signature::KeyPair as _;
+    use x25519_dalek::StaticSecret;
+
+    use super::*;
+    use crate::soar::crypto::{client_finish, public, server_hello};
+
+    fn keys() -> (u16, Keys, Keys) {
+        let seed = [7u8; 32];
+        let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut server_key = [0u8; 32];
+        server_key.copy_from_slice(signer.public_key().as_ref());
+        let secret = StaticSecret::from([3u8; 32]);
+        let (reply, server_keys) = server_hello(&seed, public(&secret).as_bytes(), 7).unwrap();
+        let (sid, client_keys) = client_finish(&server_key, &secret, &reply).unwrap();
+        (sid, client_keys, server_keys)
+    }
+
+    #[test]
+    fn an_abandoned_poll_travels_as_lost() {
+        let (sid, client_keys, server_keys) = keys();
+        let zone = Zone::parse("h.example.com").unwrap();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        resolver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut client = SoarClient {
+            zone: Zone::parse("h.example.com").unwrap(),
+            resolver: resolver.local_addr().unwrap(),
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            txn: 1,
+            qtype: dns::TYPE_TXT,
+            inflight: HashMap::new(),
+            session: Session::client(sid, client_keys),
+            recv: Vec::new(),
+            last_data: Instant::now() - IDLE,
+            last_poll: Instant::now() - IDLE_POLL,
+        };
+        client.socket.set_nonblocking(true).unwrap();
+        client
+            .inflight
+            .insert(9, (41, Instant::now() - 2 * POLL_LATE, true));
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) = resolver.recv_from(&mut buf).unwrap();
+        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let mut observer = Session::server(sid, server_keys);
+        assert!(
+            observer
+                .receive(query.payload.as_deref().unwrap(), 0, 1)
+                .is_some()
+        );
+        assert!(observer.abandoned(41));
+    }
 }
