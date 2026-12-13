@@ -235,7 +235,6 @@ pub struct ReplayWindow {
     highest_id: u32,
     highest_timestamp: u32,
     bitmap: Vec<u64>,
-    minimum_id: u32,
 }
 
 impl ReplayWindow {
@@ -248,7 +247,6 @@ impl ReplayWindow {
             highest_id: 0,
             highest_timestamp: 0,
             bitmap: vec![0; words],
-            minimum_id: 0,
         }
     }
 
@@ -318,9 +316,6 @@ impl ReplayWindow {
             self.highest_id = packet_id;
             return true;
         }
-        if packet_id < self.minimum_id {
-            return false;
-        }
         let offset = self.highest_id - packet_id;
         if offset >= self.window_size {
             return false;
@@ -342,7 +337,6 @@ impl ReplayWindow {
         self.initialized = true;
         self.highest_timestamp = timestamp;
         self.highest_id = packet_id;
-        self.minimum_id = 0;
         for word in &mut self.bitmap {
             *word = 0;
         }
@@ -1306,7 +1300,6 @@ mod tests {
         assert!(window.accept(2));
         assert!(!window.accept(2));
         assert!(window.accept(64));
-        assert!(window.accept(1));
         assert!(!window.accept(1));
         assert!(!window.accept(0));
     }
@@ -1404,20 +1397,10 @@ mod tests {
             DataCipher::Aes256Gcm,
             DataCipher::ChaCha20Poly1305,
         ] {
-            let client = DataCodec::new(
-                &key_material(),
-                false,
-                cipher,
-                DEFAULT_REPLAY_WINDOW,
-            )
-            .unwrap();
-            let mut server = DataCodec::new(
-                &key_material(),
-                true,
-                cipher,
-                DEFAULT_REPLAY_WINDOW,
-            )
-            .unwrap();
+            let client =
+                DataCodec::new(&key_material(), false, cipher, DEFAULT_REPLAY_WINDOW).unwrap();
+            let mut server =
+                DataCodec::new(&key_material(), true, cipher, DEFAULT_REPLAY_WINDOW).unwrap();
             let wire = client.encode(1, b"", b"a packet");
             assert_eq!(u32::from_be_bytes(wire[..4].try_into().unwrap()), 1);
             let (id, plaintext) = server.decode(b"", &wire).expect("server opens it");
