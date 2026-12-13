@@ -35,9 +35,7 @@ vless-raw-down-16|server-threads|1.44|696
 # xray-core's 12-14 (CI runs read 16/12, 16/14 and 16/13); the
 # UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
 vless-raw-down-8|server-threads|1.33|696
-vless-raw-down-8|best|0.89|704|raw|intel
 vless-raw-down-8|best|0.89|704|raw|amd
-vless-raw-down-8|best-splice|0.90|704|raw|intel
 vless-raw-down-8|best-splice|0.88|704|raw|amd
 vless-raw-routed-down-8|server-threads|1.33|696
 vless-raw-udp-8|server-threads|1.36|696
@@ -85,24 +83,15 @@ vless-httpupgrade-down-8|best|0.84|704|raw|amd
 vless-httpupgrade-down-8|best-splice|0.87|704|raw|amd
 vless-httpupgrade-ed-down-8|server-threads|1.62|696
 vless-tls-httpupgrade-down-8|server-threads|1.08|696|raw|intel
-vless-tls-raw-up-1|best|0.90|704|raw|intel
-vless-tls-raw-up-1|best-splice|0.90|704|raw|intel
 vless-tls-raw-up-1|best-splice|0.90|704|raw|amd
-vless-tls-raw-up-1|server|0.88|486|ceiling|intel
 vless-vision-reality-raw-down-8|server-threads|1.07|696|raw|intel
 vless-vision-reality-raw-down-8|server-threads|1.07|696|raw|amd
-vless-tls-httpupgrade-ed-down-8|server-threads|1.08|696
-vless-tls-ws-ed-down-8|server-threads|1.17|696
-vless-ws-down-8|server-threads|1.08|696
-vless-ws-ed-down-8|server-threads|1.08|696
 vless-ws-down-16|server|0.24|1210
 vless-ws-down-16|server-threads|1.23|1210
 vless-xhttp-duplex-8|server-threads|1.29|696
 vless-xhttp-down-8|server-threads|1.27|696
 # A stream-up GET runs on its own thread so it never parks a setup lane; eight flows peak 18 against xray's 14.
 vless-xhttp-streamup-down-8|server-threads|1.29|696
-# Stream-one relays now that the poll is armed, but an idle xray client still leaves the server leg at 0.59x of its ceiling.
-vless-xhttp-streamone-down-8|server|0.59|486|ceiling
 # The h2 demux parks on its own pool so a full relay cannot starve it (stream-one downlink went 273 to 1211 MiB/s); that pool's two parked lanes raise the server peak, the #696 cost its siblings that share the relay pool avoid by losing the dual-stream leg.
 vless-tls-xhttp-h2-down-8|server-threads|2.07|696
 vless-tls-xhttp-h2-streamone-mux-down-8|server-threads|2.14|696
@@ -128,10 +117,9 @@ vmess-reality-raw-down-8|server-threads|1.08|696
 # so the worse pairing is filed.
 trojan-reality-raw-down-8|server|0.56|486|ceiling
 # Worst observed pairing from a fork benchmark-matrix CI run (standard, ferrox+xray-core, three
-# repeats): the VMess and Trojan TLS servers pay the 500 ms setup wave the VLESS park removed, and the
-# HTTPUpgrade frame adds one more round trip, so these file 0.68, 0.47 and 0.70 of the ceiling.
+# repeats): the VMess TLS raw and Shadowsocks HTTPUpgrade servers file 0.68 and 0.70 of the ceiling;
+# the Trojan TLS HTTPUpgrade leg cleared on run 49073036109.
 vmess-tls-raw-down-8|server|0.68|486|ceiling
-trojan-tls-httpupgrade-down-8|server|0.47|486|ceiling
 shadowsocks-httpupgrade-down-8|server|0.70|486|ceiling
 # KCP keeps the relay lane armed per packet, so the server peaks two threads above the reference in the
 # same run; all four dialects file the identical 1.20.
