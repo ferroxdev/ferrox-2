@@ -195,7 +195,14 @@ impl Session {
     }
 
     pub(super) fn take_read(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.rbuf)
+        let data = std::mem::take(&mut self.rbuf);
+        self.rread += data.len() as u64;
+        let window = self.rread + WINDOW;
+        if window > self.rmax {
+            self.rmax = window;
+            self.ctrl(frames::MAX_STREAM, 0, 0, window);
+        }
+        data
     }
 
     pub(super) fn read_len(&self) -> usize {
