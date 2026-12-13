@@ -219,6 +219,12 @@ fn read_exact_deadline(
     true
 }
 
+/// Whether a unix-socket peer's credentials match this process (Linux/macOS); unknown credentials refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_peer_ok(uid: Option<u32>) -> bool {
+    uid.is_some_and(|uid| uid == unsafe { libc::geteuid() })
+}
+
 fn refuse_api() {
     if !API_REFUSED.swap(true, Ordering::Relaxed) {
         eprintln!("commander: {API_WORKERS} management connections are busy; refusing more");
@@ -417,6 +423,14 @@ impl Api {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     };
+                    // A unix-socket peer must be this uid: the socket's filesystem permissions (or their absence, for abstract sockets) are not the credential.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if matches!(stream, crate::conn::Connection::Unix(_))
+                        && !unix_peer_ok(stream.peer_uid())
+                    {
+                        eprintln!("commander: refusing a unix-socket peer whose credentials do not match this process");
+                        continue;
+                    }
                     let Some(slot) = API_SLOTS.acquire() else {
                         refuse_api();
                         continue;
