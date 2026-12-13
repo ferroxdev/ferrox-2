@@ -380,13 +380,15 @@ pub(crate) struct AdoptedFrame {
 }
 
 impl AdoptedFrame {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
     #[cfg(test)]
     fn capacity(&self) -> usize {
         self.bytes.capacity()
+    }
+}
+
+impl crate::proxy::Adopted for AdoptedFrame {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -2391,6 +2393,7 @@ fn parse_settings(payload: &[u8]) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::Adopted;
     use std::collections::VecDeque;
 
     /// An over-long payload is clamped to the u16 length field, so the header always states exactly the bytes that follow it.

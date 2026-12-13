@@ -17439,9 +17439,23 @@ impl<T: Read> Half<T> {
     }
 }
 
-impl Half<crate::anytls::AnyTlsStream> {
+impl FrameSource for Half<crate::anytls::AnyTlsStream> {
+    type Frame = crate::anytls::AdoptedFrame;
+
     /// A whole queued frame, adopted so the download lane never copies the payload into its relay buffer.
-    fn take_frame(&self) -> Option<crate::anytls::AdoptedFrame> {
+    fn take_frame(&self) -> Option<Self::Frame> {
+        match self {
+            Self::Split { read, .. } => read.lock().ok()?.take_frame(),
+            Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
+        }
+    }
+}
+
+impl FrameSource for Half<crate::ssh::SshChannel> {
+    type Frame = crate::ssh::SshFrame;
+
+    /// A whole queued record, adopted so the download lane never copies the payload into its relay buffer.
+    fn take_frame(&self) -> Option<Self::Frame> {
         match self {
             Self::Split { read, .. } => read.lock().ok()?.take_frame(),
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
@@ -17805,13 +17819,26 @@ where
     }
 }
 
+/// A queued payload kept in the session's own allocation, gathered into one `writev` for the client.
+pub(crate) trait Adopted {
+    fn bytes(&self) -> &[u8];
+}
+
+/// A stream that can hand over whole queued payloads; whatever it has not queued is read through
+/// `Half::read_once`.
+trait FrameSource {
+    type Frame: Adopted + Send + 'static;
+
+    fn take_frame(&self) -> Option<Self::Frame>;
+}
+
 /// The queued frames one download batch gathers into a single `writev`, kept to `sendmsg_ready`'s
 /// sixteen-segment ceiling so the readiness write never splits a batch across calls.
 const DOWNLOAD_FRAMES: usize = 16;
 
-/// A download lane that adopts whole queued frames: the anytls payload reaches the client from the allocation the session queued, gathered into one `writev`, so neither the queue-to-relay copy nor the per-frame syscall of a plain adopt remains.
-struct DownloadLane {
-    frames: Vec<crate::anytls::AdoptedFrame>,
+/// A download lane that adopts whole queued frames: the payload reaches the client from the allocation the session queued, gathered into one `writev`, so neither the queue-to-relay copy nor the per-frame syscall of a plain adopt remains.
+struct DownloadLane<F: Adopted> {
+    frames: Vec<F>,
     total: usize,
     sent: usize,
     buffer: RelayBuf,
@@ -17823,6 +17850,32 @@ fn relay_anytls_handoff(
     stream: Half<crate::anytls::AnyTlsStream>,
     close: &Arc<dyn Fn() + Send + Sync>,
 ) -> Arc<RelayFinish> {
+    relay_adopted_handoff(client, stream, close, lane_pool::submit)
+}
+
+/// A download lane for an SSH session: whole `CHANNEL_DATA` records reach the client from the
+/// reader's own buffers, gathered into one `writev`, so neither the queue-to-relay copy nor the
+/// per-record syscall of a plain adopt remains.
+fn relay_ssh_handoff(
+    client: Half<Connection>,
+    stream: Half<crate::ssh::SshChannel>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+) -> Arc<RelayFinish> {
+    relay_adopted_handoff(client, stream, close, lane_pool::submit_codec)
+}
+
+/// Both directions of a stream that queues whole payloads: the download leg adopts them, the
+/// upload leg spills through the shared relay buffer, and `submit` places the lanes on a pool.
+fn relay_adopted_handoff<S>(
+    client: Half<Connection>,
+    stream: Half<S>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+    submit: fn(lane_pool::Step, lane_pool::Complete),
+) -> Arc<RelayFinish>
+where
+    S: Read + LaneWrite + HalfShut + Send + Sync + 'static,
+    Half<S>: FrameSource + Send + Sync,
+{
     let client = Arc::new(client);
     let stream = Arc::new(stream);
     let flow = RelayFinish::new(false, Arc::clone(close), None);
@@ -17830,7 +17883,7 @@ fn relay_anytls_handoff(
         (Arc::clone(&client), Arc::clone(&stream), Arc::clone(&flow));
     let mut forward = RelayBuf::new();
     let mut forward_at = Forward::new();
-    lane_pool::submit(
+    submit(
         Box::new(move || {
             spill_lane_step(
                 &up_client,
@@ -17851,19 +17904,22 @@ fn relay_anytls_handoff(
         buffer: RelayBuf::new(),
         at: Forward::new(),
     };
-    lane_pool::submit(
-        Box::new(move || anytls_download_step(&down_stream, &down_client, &mut lane, &down_flow)),
+    submit(
+        Box::new(move || download_step(&down_stream, &down_client, &mut lane, &down_flow)),
         Box::new(stream_lane_done(&flow)),
     );
     flow
 }
 
-fn anytls_download_step(
-    from: &Arc<Half<crate::anytls::AnyTlsStream>>,
+fn download_step<F: Adopted, S: Read>(
+    from: &Arc<Half<S>>,
     to: &Arc<Half<Connection>>,
-    lane: &mut DownloadLane,
+    lane: &mut DownloadLane<F>,
     ended: &Arc<RelayFinish>,
-) -> Next {
+) -> Next
+where
+    Half<S>: FrameSource<Frame = F>,
+{
     let sink = HalfSink(Arc::clone(to));
     if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
         if lane.at.lost {
@@ -17925,8 +17981,8 @@ fn anytls_download_step(
 }
 
 /// Offers an adopted frame batch to the client as one vectored write, advancing over a short socket rather than restaging any byte.
-fn flush_batch(
-    lane: &mut DownloadLane,
+fn flush_batch<F: Adopted>(
+    lane: &mut DownloadLane<F>,
     to: &Arc<Half<Connection>>,
     ended: &Arc<RelayFinish>,
 ) -> Option<Next> {
@@ -28527,12 +28583,7 @@ pub(crate) fn relay_ssh_stream(
     let _ = client.set_write_timeout(stall);
     let _ = upstream.set_write_timeout(stall);
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_lanes_on(
-        Half::socket(upstream),
-        Half::socket(stream),
-        &close,
-        lane_pool::submit_codec,
-    );
+    let flow = relay_ssh_handoff(Half::socket(upstream), Half::socket(stream), &close);
     flow.then(move || {
         if let Some(finish) = finish {
             finish();
