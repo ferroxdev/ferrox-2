@@ -733,7 +733,7 @@ fn request_host(head: &[u8]) -> Option<&str> {
     })
 }
 
-fn host_is_loopback(host: &str) -> bool {
+pub(crate) fn host_is_loopback(host: &str) -> bool {
     let name = host
         .rsplit_once(':')
         .filter(|(_, port)| port.parse::<u16>().is_ok())

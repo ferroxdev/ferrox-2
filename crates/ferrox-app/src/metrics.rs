@@ -133,6 +133,16 @@ fn bind(listen: &str) -> Result<TcpListener, String> {
     } else {
         listen.to_owned()
     };
+    // This listener carries no credential: refuse non-loopback binds outright, mirroring the commander's refusal, instead of serving counters to any remote peer.
+    let targets: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&address.as_str())
+            .map_err(|error| format!("cannot resolve metrics listen `{listen}`: {error}"))?
+            .collect();
+    if targets.iter().any(|target| !target.ip().is_loopback()) {
+        return Err(format!(
+            "metrics listen address {listen} is not loopback; the metrics listener has no credential, so it serves loopback only"
+        ));
+    }
     crate::sockopt::bind_tcp_address(&address, false, false)
         .map_err(|error| format!("cannot listen for metrics on `{listen}`: {error}"))
 }
@@ -199,6 +209,26 @@ fn answer(mut stream: TcpStream) {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
+    // A present Host must be loopback (DNS-rebinding scrape guard, as on the browser bridge); an absent Host (HTTP/1.0-style scrapes) is not a browser and passes.
+    let host_ok = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then_some(value.trim())
+        })
+        .map_or(true, crate::browser_dialer::host_is_loopback);
+    if !host_ok {
+        let body = "forbidden\n";
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
     let (status, content_type, body) = match path {
         "/debug/vars" => ("200 OK", "application/json", expvar()),
         "/metrics" => ("200 OK", "text/plain; version=0.0.4", prometheus()),
@@ -550,7 +580,7 @@ fn escape(value: &str) -> String {
     if !value
         .as_bytes()
         .iter()
-        .any(|byte| matches!(byte, b'\\' | b'"' | b'\n'))
+        .any(|byte| matches!(byte, b'\\' | b'"' | b'\n' | b'\r'))
     {
         return value.to_owned();
     }
@@ -560,6 +590,7 @@ fn escape(value: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             character => out.push(character),
         }
     }
@@ -720,6 +751,45 @@ mod tests {
     #[test]
     fn prometheus_names_escape_a_quote() {
         assert_eq!(escape("a\"b"), "a\\\"b");
+    }
+
+    /// A carriage return in a label value is escaped like the newline beside it, never emitted raw into the exposition.
+    #[test]
+    fn prometheus_names_escape_a_carriage_return() {
+        assert_eq!(escape("a\rb"), "a\\rb");
+        assert!(
+            !escape("a\r\nb").contains(['\r', '\n']),
+            "no raw CR/LF reaches the exposition line"
+        );
+    }
+
+    /// The direct listener has no credential: a non-loopback listen address refuses instead of serving counters remotely.
+    #[test]
+    fn a_non_loopback_metrics_listen_is_refused() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(r#"{"metrics":{"listen":"0.0.0.0:0"}}"#).expect("parses");
+        let error = install(&root).expect_err("refuses");
+        assert!(error.contains("not loopback"), "{error}");
+    }
+
+    /// A scrape naming a non-loopback Host (DNS rebinding shape) is refused; loopback-Host scrapes keep working.
+    #[test]
+    fn a_scrape_with_a_foreign_host_is_refused() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(r#"{"metrics":{"tag":"metrics"}}"#).expect("parses");
+        install(&root).expect("metrics installs");
+        let address = tagged_address().expect("a tagged lane");
+        let mut stream = TcpStream::connect(address).expect("connects");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /debug/vars HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            .expect("writes");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("reads");
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the tag");
     }
 }
 
