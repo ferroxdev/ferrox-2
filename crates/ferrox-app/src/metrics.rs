@@ -133,18 +133,25 @@ fn bind(listen: &str) -> Result<TcpListener, String> {
     } else {
         listen.to_owned()
     };
-    // This listener carries no credential: refuse non-loopback binds outright, mirroring the commander's refusal, instead of serving counters to any remote peer.
-    let targets: Vec<std::net::SocketAddr> =
-        std::net::ToSocketAddrs::to_socket_addrs(&address.as_str())
-            .map_err(|error| format!("cannot resolve metrics listen `{listen}`: {error}"))?
-            .collect();
-    if targets.iter().any(|target| !target.ip().is_loopback()) {
+    // This listener carries no credential: refuse non-loopback binds outright, mirroring the commander's refusal, instead of serving counters to any remote peer. Resolve once with the same resolver the bind itself uses (the installed dnsapp lookup, not the system resolver), then bind from that list — a second resolution could answer differently and slip a public address past the check.
+    let targets = crate::sockopt::resolve_bind_addrs(&address)
+        .map_err(|error| format!("cannot resolve metrics listen `{listen}`: {error}"))?;
+    if targets.is_empty() || targets.iter().any(|target| !target.ip().is_loopback()) {
         return Err(format!(
             "metrics listen address {listen} is not loopback; the metrics listener has no credential, so it serves loopback only"
         ));
     }
-    crate::sockopt::bind_tcp_address(&address, false, false)
-        .map_err(|error| format!("cannot listen for metrics on `{listen}`: {error}"))
+    let mut refused = None;
+    for addr in targets {
+        match crate::sockopt::bind_tcp(addr, false, false) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => refused = Some(error),
+        }
+    }
+    Err(format!(
+        "cannot listen for metrics on `{listen}`: {}",
+        refused.map_or_else(|| "no address to bind".to_owned(), |e| e.to_string())
+    ))
 }
 
 /// A scrape is short and bounded; a peer past this many concurrent sockets is refused rather than given another thread.
@@ -210,16 +217,16 @@ fn answer(mut stream: TcpStream) {
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
     // A present Host must be loopback (DNS-rebinding scrape guard, as on the browser bridge); an absent Host (HTTP/1.0-style scrapes) is not a browser and passes.
-    let host_ok = head
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("host")
-                .then_some(value.trim())
-        })
-        .is_none_or(crate::browser_dialer::host_is_loopback);
+    let mut hosts = head.lines().skip(1).filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("host")
+            .then_some(value.trim())
+    });
+    let first_host = hosts.next();
+    // A second Host header (including a folded continuation's apparent twin) makes the authority ambiguous: refuse rather than judge only the first.
+    let host_ok =
+        first_host.is_none_or(crate::browser_dialer::host_is_loopback) && hosts.next().is_none();
     if !host_ok {
         let body = "forbidden\n";
         let response = format!(
@@ -770,6 +777,26 @@ mod tests {
         let root = crate::json::parse(r#"{"metrics":{"listen":"0.0.0.0:0"}}"#).expect("parses");
         let error = install(&root).expect_err("refuses");
         assert!(error.contains("not loopback"), "{error}");
+    }
+
+    /// A scrape with two Host headers is refused even when the first is loopback: the authority is ambiguous and only the first would be judged.
+    #[test]
+    fn a_scrape_with_duplicate_host_headers_is_refused() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(r#"{"metrics":{"tag":"metrics"}}"#).expect("parses");
+        install(&root).expect("metrics installs");
+        let address = tagged_address().expect("a tagged lane");
+        let mut stream = TcpStream::connect(address).expect("connects");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /debug/vars HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n")
+            .expect("writes");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("reads");
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the tag");
     }
 
     /// A scrape naming a non-loopback Host (DNS rebinding shape) is refused; loopback-Host scrapes keep working.
