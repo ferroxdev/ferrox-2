@@ -702,3 +702,118 @@ fn no_data(socket: &UdpSocket, limit: &mut Limiter, q: &Query, zone: &Zone, addr
 fn io_string(error: io::Error) -> String {
     error.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use ring::signature::KeyPair as _;
+    use x25519_dalek::StaticSecret;
+
+    use super::{Dest, MAX_HELD, SoarServer};
+    use crate::conn::Connection;
+    use crate::soar::SoarDial;
+    use crate::soar::crypto::{client_finish, public};
+    use crate::soar::dns::{self, Zone};
+    use crate::soar::session::Session;
+
+    const CLIENT_HEAD: u8 = (5 << 4) | 15;
+    const ZONE: &str = "h.example.com";
+    const BUDGET: usize = 1200;
+
+    fn held() -> (SoarServer, UdpSocket, SocketAddr, Zone, Session) {
+        let seed = [9u8; 32];
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut server_key = [0u8; 32];
+        server_key.copy_from_slice(pair.public_key().as_ref());
+        let listener = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()));
+        let dest = listener.local_addr().unwrap().to_string();
+        let dial: SoarDial =
+            Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+        let mut server = SoarServer::bind(ZONE, seed, "127.0.0.1:0", dial).unwrap();
+        let zone = Zone::parse(ZONE).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let secret = StaticSecret::from([3u8; 32]);
+        let mut hello = vec![0u8, 0];
+        hello.extend_from_slice(public(&secret).as_bytes());
+        let query = dns::append_query(1, &hello, &zone, dns::TYPE_TXT, 1232);
+        server.handle(&query, addr);
+        let mut buf = [0u8; 4096];
+        let (n, _) = socket.recv_from(&mut buf).unwrap();
+        let answer = dns::parse_answer(&buf[..n]).unwrap();
+        let (sid, keys) = client_finish(&server_key, &secret, &answer.txt).unwrap();
+        let mut session = Session::client(sid, keys);
+        session.begin(&dest).unwrap();
+        let (_, wire) = session.build(&[CLIENT_HEAD], BUDGET, Instant::now(), 0);
+        let query = dns::append_query(2, &wire, &zone, dns::TYPE_TXT, 1232);
+        server.handle(&query, addr);
+        for _ in 0..200 {
+            if matches!(
+                server.sessions.get(&sid).map(|entry| &entry.dest),
+                Some(Dest::Ready(_))
+            ) {
+                break;
+            }
+            server.handle(&query, addr);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            server.sessions.get(&sid).map(|entry| &entry.dest),
+            Some(Dest::Ready(_))
+        ));
+        socket.set_nonblocking(true).unwrap();
+        while socket.recv_from(&mut buf).is_ok() {}
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        (server, socket, addr, zone, session)
+    }
+
+    #[test]
+    fn held_polls_answer_oldest_first_and_stay_bounded() {
+        let (mut server, socket, addr, zone, mut session) = held();
+        let mut buf = [0u8; 4096];
+        let sid = *server.sessions.keys().next().unwrap();
+
+        let mut first = Vec::new();
+        for txn in 10..13u16 {
+            let (_, wire) = session.build(&[CLIENT_HEAD], BUDGET, Instant::now(), 0);
+            let query = dns::append_query(txn, &wire, &zone, dns::TYPE_TXT, 1232);
+            server.handle(&query, addr);
+            first.push(txn);
+        }
+        for held in &mut server.sessions.get_mut(&sid).unwrap().held {
+            held.due = Instant::now();
+        }
+        server.tick();
+        let mut got = Vec::new();
+        for _ in 0..first.len() {
+            let (n, _) = socket.recv_from(&mut buf).unwrap();
+            got.push(dns::parse_answer(&buf[..n]).unwrap().txn);
+        }
+        assert_eq!(got, first);
+
+        let mut last = Vec::new();
+        for txn in 20..(20 + MAX_HELD as u16 + 2) {
+            let (_, wire) = session.build(&[CLIENT_HEAD], BUDGET, Instant::now(), 0);
+            let query = dns::append_query(txn, &wire, &zone, dns::TYPE_TXT, 1232);
+            server.handle(&query, addr);
+            last.push(txn);
+        }
+        assert_eq!(server.sessions[&sid].held.len(), MAX_HELD);
+        let mut overflow = Vec::new();
+        socket.set_nonblocking(true).unwrap();
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            overflow.push(dns::parse_answer(&buf[..n]).unwrap().txn);
+        }
+        socket.set_nonblocking(false).unwrap();
+        assert_eq!(overflow, last[..2].to_vec());
+    }
+}
