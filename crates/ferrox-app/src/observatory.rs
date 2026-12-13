@@ -369,7 +369,8 @@ fn spawn_legacy(
         .generation
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         + 1;
-    // A refused spawn must not abort the process: probing simply does not start this cycle (the next probe call retries).
+    // A refused spawn must not abort the process (or retire the running loop): restore the generation so the old loop keeps publishing and the next probe call retries.
+    let restore = Arc::clone(&observatory);
     if std::thread::Builder::new()
         .name("ferrox-observatory".to_owned())
         .spawn(move || {
@@ -432,6 +433,9 @@ fn spawn_legacy(
         })
         .is_err()
     {
+        restore
+            .generation
+            .store(generation - 1, std::sync::atomic::Ordering::Relaxed);
         eprintln!("observatory: probe thread spawn refused");
     }
 }
@@ -494,12 +498,35 @@ fn spawn_burst(
         .generation
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         + 1;
-    std::thread::spawn(move || {
-        let window = config
-            .settings
-            .interval
-            .saturating_mul(config.settings.samples as u32);
-        if targets.is_empty() {
+    let restore = Arc::clone(&observatory);
+    let spawned = std::thread::Builder::new()
+        .name("ferrox-observatory-burst".to_owned())
+        .spawn(move || {
+            let window = config
+                .settings
+                .interval
+                .saturating_mul(config.settings.samples as u32);
+            if targets.is_empty() {
+                loop {
+                    if observatory
+                        .generation
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != generation
+                    {
+                        return;
+                    }
+                    std::thread::sleep(window);
+                }
+            }
+            let mut results: Vec<(String, Ring)> = Vec::new();
+            burst_check(
+                &observatory,
+                &targets,
+                &config.settings,
+                &mut results,
+                1,
+                Duration::ZERO,
+            );
             loop {
                 if observatory
                     .generation
@@ -509,36 +536,23 @@ fn spawn_burst(
                     return;
                 }
                 std::thread::sleep(window);
+                burst_check(
+                    &observatory,
+                    &targets,
+                    &config.settings,
+                    &mut results,
+                    config.settings.samples,
+                    window,
+                );
             }
-        }
-        let mut results: Vec<(String, Ring)> = Vec::new();
-        burst_check(
-            &observatory,
-            &targets,
-            &config.settings,
-            &mut results,
-            1,
-            Duration::ZERO,
-        );
-        loop {
-            if observatory
-                .generation
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != generation
-            {
-                return;
-            }
-            std::thread::sleep(window);
-            burst_check(
-                &observatory,
-                &targets,
-                &config.settings,
-                &mut results,
-                config.settings.samples,
-                window,
-            );
-        }
-    });
+        });
+    if spawned.is_err() {
+        // The bumped generation already retired the old loop: restore it so a refused spawn leaves probing running (the next probe call retries).
+        restore
+            .generation
+            .store(generation - 1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("observatory: burst probe thread spawn refused");
+    }
 }
 
 type BurstJob = (
@@ -588,68 +602,83 @@ fn burst_check(
     if count == 0 {
         return;
     }
-    let (send, receive) = std::sync::mpsc::channel();
+    // Bounded channels on both sides: in-flight jobs/results are capped regardless of the target x sample product, and the collector drains concurrently so a full result channel can never deadlock the workers.
+    let (send, receive) = std::sync::mpsc::sync_channel(64);
     let window_nanos = u64::try_from(window.as_nanos()).unwrap_or(0);
-    let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<BurstJob>();
+    let (jobs_tx, jobs_rx) = std::sync::mpsc::sync_channel::<BurstJob>(64);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
     std::thread::scope(|scope| {
+        let collector = scope.spawn(move || {
+            for (tag, value) in receive.iter().take(count) {
+                if value <= 0 {
+                    continue;
+                }
+                let ring =
+                    if let Some((_, ring)) = results.iter_mut().find(|(name, _)| name == &tag) {
+                        ring
+                    } else {
+                        results.push((
+                            tag.clone(),
+                            Ring::new(
+                                settings.samples,
+                                settings
+                                    .interval
+                                    .saturating_mul(settings.samples as u32)
+                                    .saturating_mul(2),
+                            ),
+                        ));
+                        &mut results.last_mut().expect("just pushed").1
+                    };
+                ring.put(value);
+            }
+        });
+        let mut spawned_workers = 0usize;
         for _ in 0..32.min(count.max(1)) {
             let jobs_rx = Arc::clone(&jobs_rx);
             let send = send.clone();
-            scope.spawn(move || {
-                loop {
-                    let job = {
-                        let rx = jobs_rx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        rx.recv()
-                    };
-                    let Ok(job) = job else {
-                        return;
-                    };
-                    let value = burst_probe_once(&job);
-                    let _ = send.send((job.0, value));
+            match std::thread::Builder::new()
+                .name("ferrox-probe-burst".to_owned())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let rx = jobs_rx
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            rx.recv()
+                        };
+                        let Ok(job) = job else {
+                            return;
+                        };
+                        let value = burst_probe_once(&job);
+                        let _ = send.send((job.0, value));
+                    }
+                }) {
+                Ok(_) => spawned_workers += 1,
+                Err(error) => {
+                    eprintln!("observatory: burst worker spawn refused: {error}");
                 }
-            });
+            }
         }
-        for (tag, outbound) in targets {
-            for _ in 0..rounds {
-                let _ = jobs_tx.send((
-                    tag.clone(),
-                    outbound.clone(),
-                    settings.destination.clone(),
-                    settings.connectivity.clone(),
-                    settings.method.clone(),
-                    settings.reads_body,
-                    settings.timeout,
-                    random_below(window_nanos),
-                ));
+        if spawned_workers > 0 {
+            for (tag, outbound) in targets {
+                for _ in 0..rounds {
+                    let _ = jobs_tx.send((
+                        tag.clone(),
+                        outbound.clone(),
+                        settings.destination.clone(),
+                        settings.connectivity.clone(),
+                        settings.method.clone(),
+                        settings.reads_body,
+                        settings.timeout,
+                        random_below(window_nanos),
+                    ));
+                }
             }
         }
         drop(jobs_tx);
+        drop(send);
+        let _ = collector.join();
     });
-    drop(send);
-    for (tag, value) in receive.iter().take(count) {
-        if value <= 0 {
-            continue;
-        }
-        let ring = if let Some((_, ring)) = results.iter_mut().find(|(name, _)| name == &tag) {
-            ring
-        } else {
-            results.push((
-                tag.clone(),
-                Ring::new(
-                    settings.samples,
-                    settings
-                        .interval
-                        .saturating_mul(settings.samples as u32)
-                        .saturating_mul(2),
-                ),
-            ));
-            &mut results.last_mut().expect("just pushed").1
-        };
-        ring.put(value);
-    }
     publish_burst(observatory, results);
 }
 
@@ -956,7 +985,11 @@ fn round_trip(
         return Ok(());
     }
     let already = head.len() - end;
-    if let Some(content) = content_length(&head[start..end]) {
+    let content = content_length_checked(&head[start..end])?;
+    if transfer_encoding_chunked(&head[start..end]) && content.is_none() {
+        return discard_chunked(io, &head[end..]);
+    }
+    if let Some(content) = content {
         let mut left = content.saturating_sub(already);
         let mut buf = [0u8; 4096];
         while left > 0 {
@@ -1038,6 +1071,118 @@ fn status_code(head: &[u8]) -> Option<u16> {
     code.iter().try_fold(0u16, |value, digit| {
         value.checked_mul(10)?.checked_add(u16::from(*digit - b'0'))
     })
+}
+
+/// The declared content length, refusing conflicting duplicates instead of first-wins.
+fn content_length_checked(head: &[u8]) -> Result<Option<usize>, String> {
+    let text =
+        std::str::from_utf8(head).map_err(|_| "the response head is not utf-8".to_owned())?;
+    let mut found: Option<usize> = None;
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "the response content-length is not a number".to_owned())?;
+            match found {
+                None => found = Some(parsed),
+                Some(previous) if previous == parsed => {}
+                Some(_) => return Err("conflicting content-length headers".to_owned()),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the final transfer coding is chunked.
+fn transfer_encoding_chunked(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .rsplit(',')
+                .next()
+                .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+/// Discard exactly one chunked body (primed with bytes already read past the head) including trailers.
+fn discard_chunked(io: &mut (impl Read + Write), primed: &[u8]) -> Result<(), String> {
+    struct Chain<'a> {
+        primed: &'a [u8],
+        io: &'a mut (dyn Read + Send),
+    }
+    impl Read for Chain<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if !self.primed.is_empty() {
+                let take = out.len().min(self.primed.len());
+                out[..take].copy_from_slice(&self.primed[..take]);
+                self.primed = &self.primed[take..];
+                return Ok(take);
+            }
+            self.io.read(out)
+        }
+    }
+    fn read_line(chain: &mut Chain<'_>, line: &mut Vec<u8>) -> Result<(), String> {
+        line.clear();
+        loop {
+            let mut byte = [0u8; 1];
+            match chain.read(&mut byte) {
+                Ok(0) => return Err("the peer closed inside the chunked body".to_owned()),
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        return Ok(());
+                    }
+                    line.push(byte[0]);
+                    if line.len() > 8192 {
+                        return Err("the chunk header is over 8 KiB".to_owned());
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    let mut chain = Chain {
+        primed,
+        io: io as &mut (dyn Read + Send),
+    };
+    let mut line = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        read_line(&mut chain, &mut line)?;
+        let size_text = std::str::from_utf8(&line)
+            .map_err(|_| "the chunk size is not utf-8".to_owned())?
+            .trim()
+            .trim_end_matches('\r');
+        let size_text = size_text.split(';').next().unwrap_or(size_text).trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| "the chunk size is not hexadecimal".to_owned())?;
+        if size == 0 {
+            loop {
+                read_line(&mut chain, &mut line)?;
+                if line.iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
+                    return Ok(());
+                }
+            }
+        }
+        let mut left = size + 2;
+        while left > 0 {
+            let want = left.min(scratch.len());
+            match chain.read(&mut scratch[..want]) {
+                Ok(0) => return Err("the peer closed inside the chunked body".to_owned()),
+                Ok(read) => left -= read,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
 }
 
 fn content_length(head: &[u8]) -> Option<usize> {
