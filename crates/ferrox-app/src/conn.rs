@@ -2320,7 +2320,23 @@ impl Connection {
             | Connection::Codec { inner, .. } => {
                 inner.set_read_until(until);
             }
-            _ => {}
+            // Belt for the shapes with no per-read deadline state: arm the socket timeout to the remaining time so a silent peer still stops at the deadline (a trickling peer needs the masked wrap above).
+            Connection::Tcp(stream) => {
+                if let Some(until) = until {
+                    let _ = stream
+                        .set_read_timeout(Some(until.saturating_duration_since(Instant::now())));
+                }
+            }
+            #[cfg(any(unix, windows))]
+            Connection::Unix(stream) => {
+                if let Some(until) = until {
+                    let _ = set_socket_timeout(
+                        stream,
+                        SO_RCVTIMEO,
+                        Some(until.saturating_duration_since(Instant::now())),
+                    );
+                }
+            }
         }
     }
 
@@ -7101,6 +7117,36 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         trickle.join().expect("joins");
+    }
+
+    /// A bare TCP connection arms its socket timeout from `set_read_until`: a silent peer stops at the deadline instead of holding the read forever.
+    #[test]
+    fn a_plain_tcp_read_deadline_arms_the_socket_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let peer_addr = listener.local_addr().expect("addr");
+        let peer = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accepts");
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let mut connection =
+            Connection::Tcp(std::net::TcpStream::connect(peer_addr).expect("connects"));
+        connection.set_read_until(Some(Instant::now() + Duration::from_millis(150)));
+        let started = Instant::now();
+        let mut buf = [0u8; 16];
+        let result = connection.read_exact(&mut buf);
+        let kind = result
+            .expect_err("the deadline must stop the silent read")
+            .kind();
+        assert!(
+            matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            "stopped by timeout, got {kind:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopped at the deadline, not at the peer: {:?}",
+            started.elapsed()
+        );
+        drop(peer);
     }
 
     /// The record shape rewrites the first hello's record version and leaves every other write
