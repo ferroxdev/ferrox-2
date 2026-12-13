@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::budgets;
 use crate::conn::Connection;
 use crate::json::Json;
-use crate::proxy::{self, Destination, LaneWrite, Push};
+use crate::proxy::{self, Destination, FrameWait, LaneWrite, Push};
 
 use super::keys::{PrivateKey, authorized_keys};
 use super::packet::{
@@ -434,6 +434,16 @@ fn charge(inner: &mut ChannelInner, bytes: u32) -> Option<(u32, u32)> {
     Some((inner.remote_id, amount))
 }
 
+/// Pops the front queued record under the channel lock and charges the window, leaving the caller
+/// to send the adjustment after the lock is released.
+fn pop_locked(inner: &mut ChannelInner) -> Option<(Chunk, Option<(u32, u32)>, bool)> {
+    let front = inner.data.front()?;
+    let length = u32::try_from(front.end - front.start).ok()?;
+    let chunk = inner.data.pop_front()?;
+    let adjustment = charge(inner, length);
+    Some((chunk, adjustment, inner.opened))
+}
+
 impl ChannelState {
     fn new(transport: Weak<Transport>, id: u32) -> Self {
         Self {
@@ -483,6 +493,43 @@ impl ChannelState {
             }
             let (next, _) = self.ready.wait_timeout(inner, left).map_err(poison)?;
             inner = next;
+        }
+    }
+
+    /// Blocks up to `turn` for a queued record so a drained lane adopts the next one instead of
+    /// copying it through a read; the window is charged exactly as `take_frame` charges it.
+    fn wait_frame(&self, turn: Duration) -> FrameWait<SshFrame> {
+        let transport = self.transport.upgrade();
+        loop {
+            let (chunk, adjustment, opened) = {
+                let mut inner = match self.inner.lock() {
+                    Ok(inner) => inner,
+                    Err(_) => return FrameWait::Lost,
+                };
+                match pop_locked(&mut inner) {
+                    Some(popped) => popped,
+                    None if inner.eof || inner.closed => return FrameWait::Eof,
+                    None => {
+                        let (next, wait) = match self.ready.wait_timeout(inner, turn) {
+                            Ok((next, wait)) => (next, wait),
+                            Err(_) => return FrameWait::Lost,
+                        };
+                        drop(next);
+                        if wait.timed_out() {
+                            return FrameWait::Idle;
+                        }
+                        continue;
+                    }
+                }
+            };
+            if opened
+                && let Some((remote, amount)) = adjustment
+                && let Some(transport) = &transport
+            {
+                transport.window_adjust(remote, amount);
+            }
+            let recycle = transport.map(|transport| Arc::clone(&transport.recycle));
+            return FrameWait::Frame(SshFrame::new(chunk, recycle));
         }
     }
 }
@@ -679,11 +726,7 @@ impl SshChannel {
         let transport = self.state.transport.upgrade();
         let (chunk, adjustment, opened) = {
             let mut inner = self.state.inner.lock().ok()?;
-            let front = inner.data.front()?;
-            let length = u32::try_from(front.end - front.start).ok()?;
-            let chunk = inner.data.pop_front()?;
-            let adjustment = charge(&mut inner, length);
-            (chunk, adjustment, inner.opened)
+            pop_locked(&mut inner)?
         };
         if opened
             && let Some((remote, amount)) = adjustment
@@ -693,6 +736,12 @@ impl SshChannel {
         }
         let recycle = transport.map(|transport| Arc::clone(&transport.recycle));
         Some(SshFrame::new(chunk, recycle))
+    }
+
+    /// Blocks up to `turn` for the next queued record so the download lane adopts it instead of
+    /// copying it through a read.
+    pub(crate) fn wait_frame(&self, turn: Duration) -> FrameWait<SshFrame> {
+        self.state.wait_frame(turn)
     }
 }
 
@@ -1404,5 +1453,64 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].as_ptr(), base);
         assert_eq!(pool[0].capacity(), capacity);
+    }
+
+    #[inline(never)]
+    fn adopt_probe(state: &ChannelState, count: usize) -> usize {
+        let mut total = 0;
+        for _ in 0..count {
+            match state.wait_frame(Duration::ZERO) {
+                FrameWait::Frame(frame) => total += frame.payload().len(),
+                _ => break,
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_queued_record_adopts_the_reader_allocation() {
+        let state = Arc::new(ChannelState::new(Weak::new(), 7));
+        let payload: Vec<u8> = (0..97).map(|byte| byte as u8).collect();
+        let len = payload.len();
+        let mut buffer = vec![0u8; 9 + len];
+        buffer[9..].copy_from_slice(&payload);
+        let base = buffer.as_ptr();
+        let producer = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                state.inner.lock().expect("inner").data.push_back(Chunk {
+                    buffer,
+                    start: 9,
+                    end: 9 + len,
+                });
+                state.ready.notify_all();
+            })
+        };
+        let frame = match state.wait_frame(Duration::from_secs(2)) {
+            FrameWait::Frame(frame) => frame,
+            _ => panic!("the wait must adopt the queued record"),
+        };
+        assert_eq!(frame.payload().as_ptr(), base.wrapping_add(9));
+        assert_eq!(frame.payload(), payload.as_slice());
+        producer.join().expect("producer");
+    }
+
+    #[test]
+    fn the_queue_adoption_costs_the_queue_move() {
+        let state = Arc::new(ChannelState::new(Weak::new(), 9));
+        let mut expected = 0;
+        for index in 0..16u8 {
+            let len = 32 + usize::from(index);
+            let mut buffer = vec![0u8; len];
+            buffer.fill(index);
+            expected += len;
+            state.inner.lock().expect("inner").data.push_back(Chunk {
+                buffer,
+                start: 0,
+                end: len,
+            });
+        }
+        assert_eq!(adopt_probe(&state, 16), expected);
     }
 }

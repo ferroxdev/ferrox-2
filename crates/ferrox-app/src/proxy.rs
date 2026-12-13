@@ -17561,6 +17561,19 @@ impl FrameSource for Half<crate::ssh::SshChannel> {
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
         }
     }
+
+    fn wait_frame(&self, turn: Duration) -> FrameWait<Self::Frame> {
+        match self {
+            Self::Split { read, .. } => match read.lock() {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(_) => FrameWait::Lost,
+            },
+            Self::Shared { inner, .. } => match Self::spin_lock(inner) {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(()) => FrameWait::Lost,
+            },
+        }
+    }
 }
 
 impl<T: LaneWrite> Write for Half<T> {
@@ -17924,12 +17937,28 @@ pub(crate) trait Adopted {
     fn bytes(&self) -> &[u8];
 }
 
+/// What blocking for a queued payload found: a record to adopt, a turn that elapsed empty, the
+/// channel's end, a poisoned lane, or a source that can only copy through `Read`.
+pub(crate) enum FrameWait<F> {
+    Frame(F),
+    Idle,
+    Eof,
+    Lost,
+    Unsupported,
+}
+
 /// A stream that can hand over whole queued payloads; whatever it has not queued is read through
 /// `Half::read_once`.
 trait FrameSource {
     type Frame: Adopted + Send + 'static;
 
     fn take_frame(&self) -> Option<Self::Frame>;
+
+    /// Blocks up to `turn` for a queued record, so a lane that drained the queue adopts the next
+    /// one instead of copying it through a read.
+    fn wait_frame(&self, _turn: Duration) -> FrameWait<Self::Frame> {
+        FrameWait::Unsupported
+    }
 }
 
 /// The queued frames one download batch gathers into a single `writev`, kept to `sendmsg_ready`'s
@@ -18045,8 +18074,20 @@ where
         lane.sent = 0;
         return flush_batch(lane, to, ended).unwrap_or(Next::More);
     }
-    match from.read_once(lane.buffer.as_mut()) {
-        Ok(0) => {
+    match from.wait_frame(crate::budgets::RELAY_POLL) {
+        FrameWait::Frame(frame) => {
+            lane.frames.push(frame);
+            while lane.frames.len() < DOWNLOAD_FRAMES {
+                match from.take_frame() {
+                    Some(frame) => lane.frames.push(frame),
+                    None => break,
+                }
+            }
+            lane.total = lane.frames.iter().map(|frame| frame.bytes().len()).sum();
+            lane.sent = 0;
+            flush_batch(lane, to, ended).unwrap_or(Next::More)
+        }
+        FrameWait::Eof => {
             if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
                 if lane.at.lost {
                     lane.at.lost = false;
@@ -18057,13 +18098,7 @@ where
             to.spill_write();
             Next::Done
         }
-        Ok(n) => {
-            lane.at.pending = n;
-            lane.at.sent = 0;
-            let _ = lane.buffer.filled(n);
-            flush_lane(&lane.buffer, &sink, &mut lane.at, ended).unwrap_or(Next::More)
-        }
-        Err(error) if is_timeout(&error) => {
+        FrameWait::Idle => {
             if ended.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE) {
                 ended.mark_failed();
                 Next::Done
@@ -18073,10 +18108,43 @@ where
                 settle_lane(&sink, &mut lane.at, ended).unwrap_or(Next::Idle)
             }
         }
-        Err(_) => {
+        FrameWait::Lost => {
             ended.mark_failed();
             Next::Done
         }
+        FrameWait::Unsupported => match from.read_once(lane.buffer.as_mut()) {
+            Ok(0) => {
+                if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
+                    if lane.at.lost {
+                        lane.at.lost = false;
+                        ended.mark_failed();
+                    }
+                    return next;
+                }
+                to.spill_write();
+                Next::Done
+            }
+            Ok(n) => {
+                lane.at.pending = n;
+                lane.at.sent = 0;
+                let _ = lane.buffer.filled(n);
+                flush_lane(&lane.buffer, &sink, &mut lane.at, ended).unwrap_or(Next::More)
+            }
+            Err(error) if is_timeout(&error) => {
+                if ended.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE) {
+                    ended.mark_failed();
+                    Next::Done
+                } else {
+                    note_wait_finish(ended);
+                    lane.buffer.release();
+                    settle_lane(&sink, &mut lane.at, ended).unwrap_or(Next::Idle)
+                }
+            }
+            Err(_) => {
+                ended.mark_failed();
+                Next::Done
+            }
+        },
     }
 }
 
