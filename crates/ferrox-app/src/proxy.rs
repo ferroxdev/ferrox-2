@@ -35648,7 +35648,7 @@ fn dial_soar(
     let Ok(mut writer) = client.try_clone() else {
         return false;
     };
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
         loop {
@@ -50604,7 +50604,11 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
         .get("address")
         .and_then(Json::as_str)
         .ok_or("soar outbound names no address")?
+        .trim()
         .to_owned();
+    if address.is_empty() {
+        return Err("soar outbound names no address".to_owned());
+    }
     let port = match settings.get("port") {
         None | Some(Json::Null) => 53,
         Some(value) => {
