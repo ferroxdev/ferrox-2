@@ -1674,7 +1674,9 @@ fn parse_duration_ms(text: &str) -> Option<u64> {
         }
     }
     let value: f64 = text.parse().ok()?;
-    (value >= 0.0 && value < 18_446_744_073_709_551_616.0).then_some(value as u64)
+    (0.0..18_446_744_073_709_551_616.0)
+        .contains(&value)
+        .then_some(value as u64)
 }
 
 /// The outbound's `evasion.sniSpoof`: how the first hello keeps its server name from a filter that

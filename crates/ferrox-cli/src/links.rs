@@ -1044,7 +1044,7 @@ mod tests {
         );
     }
 
-    /// The base64 VMess spellings are case-insensitive like the standard URI path: `TLS`/`WS` must not downgrade to plaintext TCP.
+    /// The base64 `VMess` spellings are case-insensitive like the standard URI path: `TLS`/`WS` must not downgrade to plaintext TCP.
     #[test]
     fn a_vmess_base64_link_honors_uppercase_net_and_tls() {
         let json = r#"{"v":"2","add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"WS","path":"/ws","host":"cdn.example","tls":"TLS"}"#;
