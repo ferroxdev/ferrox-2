@@ -95,12 +95,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     var pendingRestore by remember { mutableStateOf<String?>(null) }
     val connected = state.connection.isConnected || state.connection.isBusy
 
-    fun portsValid(value: Settings): Boolean =
-        value.localSocksPort in 1..65535 && value.localHttpPort in 1..65535 &&
-            value.localSocksPort != value.localHttpPort && value.engineSocksPort in 0..65535 &&
+    fun portsValid(value: Settings): Boolean {
+        val socksOk = !value.localSocksEnabled || value.localSocksPort in 1..65535
+        val httpOk = !value.localHttpEnabled || value.localHttpPort in 1..65535
+        val listeners = value.localSocksEnabled || value.localHttpEnabled
+        val distinct = !(value.localSocksEnabled && value.localHttpEnabled) ||
+            value.localSocksPort != value.localHttpPort
+        val engineClear = value.engineSocksPort in 0..65535 &&
             (value.engineSocksPort == 0 ||
-                (value.engineSocksPort != value.localSocksPort &&
-                    value.engineSocksPort != value.localHttpPort))
+                ((!value.localSocksEnabled || value.engineSocksPort != value.localSocksPort) &&
+                    (!value.localHttpEnabled || value.engineSocksPort != value.localHttpPort)))
+        return socksOk && httpOk && listeners && distinct && engineClear
+    }
 
     fun authValid(value: Settings): Boolean =
         !value.allowLan || (value.proxyUsername.isNotBlank() && value.proxyPassword.isNotEmpty())
@@ -302,6 +308,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     },
                 )
             }
+            ToggleRow(
+                title = t("local_socks"),
+                checked = draft.localSocksEnabled,
+                onCheckedChange = { persist(draft.copy(localSocksEnabled = it)) },
+                enabled = !connected && !(draft.localSocksEnabled && !draft.localHttpEnabled),
+            )
+            ToggleRow(
+                title = t("local_http"),
+                checked = draft.localHttpEnabled,
+                onCheckedChange = { persist(draft.copy(localHttpEnabled = it)) },
+                enabled = !connected && !(draft.localHttpEnabled && !draft.localSocksEnabled),
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = draft.localSocksPort.toString(),
@@ -312,7 +330,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    enabled = !connected,
+                    enabled = !connected && draft.localSocksEnabled,
                 )
                 OutlinedTextField(
                     value = draft.localHttpPort.toString(),
@@ -323,7 +341,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    enabled = !connected,
+                    enabled = !connected && draft.localHttpEnabled,
                 )
             }
             OutlinedTextField(

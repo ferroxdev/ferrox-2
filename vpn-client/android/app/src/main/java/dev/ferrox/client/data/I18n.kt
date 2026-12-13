@@ -174,6 +174,8 @@ object I18n {
         "allow_lan" to listOf("Allow LAN", "اجازه شبکه محلی", "允许局域网", "Разрешить LAN", "Permitir LAN", "السماح بالشبكة المحلية"),
         "socks_port" to listOf("SOCKS port", "درگاه SOCKS", "SOCKS 端口", "Порт SOCKS", "Puerto SOCKS", "منفذ SOCKS"),
         "http_port" to listOf("HTTP port", "درگاه HTTP", "HTTP 端口", "Порт HTTP", "Puerto HTTP", "منفذ HTTP"),
+        "local_socks" to listOf("SOCKS proxy", "پروکسی SOCKS", "SOCKS 代理", "Прокси SOCKS", "Proxy SOCKS", "وكيل SOCKS"),
+        "local_http" to listOf("HTTP proxy", "پروکسی HTTP", "HTTP 代理", "Прокси HTTP", "Proxy HTTP", "وكيل HTTP"),
         "engine" to listOf("Engine", "موتور", "内核", "Движок", "Motor", "المحرك"),
         "engine_path" to listOf("Engine path", "مسیر موتور", "内核路径", "Путь к движку", "Ruta del motor", "مسار المحرك"),
         "singbox_path" to listOf("sing-box path", "مسیر sing-box", "sing-box 路径", "Путь к sing-box", "Ruta de sing-box", "مسار sing-box"),

@@ -274,6 +274,8 @@ data class Settings(
     @SerialName("tun_exclude") val tunExclude: List<String> = emptyList(),
     @SerialName("local_socks_port") val localSocksPort: Int = 10808,
     @SerialName("local_http_port") val localHttpPort: Int = 10809,
+    @SerialName("local_socks_enabled") val localSocksEnabled: Boolean = true,
+    @SerialName("local_http_enabled") val localHttpEnabled: Boolean = true,
     @SerialName("engine_socks_port") val engineSocksPort: Int = 0,
     @SerialName("allow_lan") val allowLan: Boolean = false,
     @SerialName("proxy_username") val proxyUsername: String = "",

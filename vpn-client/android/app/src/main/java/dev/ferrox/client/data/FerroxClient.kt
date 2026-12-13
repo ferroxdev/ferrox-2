@@ -372,6 +372,8 @@ class FerroxClient(context: Context) {
                     launch.socksPort,
                     settings.proxyUsername,
                     settings.proxyPassword,
+                    socksEnabled = settings.localSocksEnabled,
+                    httpEnabled = settings.localHttpEnabled,
                     onError = { message -> log(LogLevel.WARN, "front", message) },
                 )
             } catch (error: Exception) {

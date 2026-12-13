@@ -115,15 +115,15 @@ class Front private constructor(
     val httpPort: Int,
     val meter: Meter,
     private val stop: AtomicBoolean,
-    private val socksListener: ServerSocket,
-    private val httpListener: ServerSocket,
+    private val socksListener: ServerSocket?,
+    private val httpListener: ServerSocket?,
     private val flows: MutableSet<Socket>,
     private val threads: List<Thread>,
 ) {
     fun stop() {
         if (!stop.compareAndSet(false, true)) return
-        bestEffort { socksListener.close() }
-        bestEffort { httpListener.close() }
+        socksListener?.let { listener -> bestEffort { listener.close() } }
+        httpListener?.let { listener -> bestEffort { listener.close() } }
         for (client in flows) bestEffort { client.close() }
         for (thread in threads) bestEffort { thread.join(1000) }
     }
@@ -136,8 +136,13 @@ class Front private constructor(
             upstreamPort: Int,
             username: String = "",
             password: String = "",
+            socksEnabled: Boolean = true,
+            httpEnabled: Boolean = true,
             onError: (String) -> Unit = {},
         ): Front {
+            if (!socksEnabled && !httpEnabled) {
+                throw IllegalArgumentException("Enable at least one local proxy")
+            }
             if (allowLan && (username.isBlank() || password.isEmpty())) {
                 throw IllegalArgumentException("LAN proxy requires a username and password")
             }
@@ -147,31 +152,52 @@ class Front private constructor(
             } else {
                 InetAddress.getByName("127.0.0.1")
             }
-            val socks = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(bind, socksPort))
-            }
-            val http = try {
+            val socks = if (socksEnabled) {
                 ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(bind, httpPort))
+                    bind(InetSocketAddress(bind, socksPort))
                 }
-            } catch (error: IOException) {
-                bestEffort { socks.close() }
-                throw error
+            } else {
+                null
+            }
+            val http = if (httpEnabled) {
+                try {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(bind, httpPort))
+                    }
+                } catch (error: IOException) {
+                    socks?.let { listener -> bestEffort { listener.close() } }
+                    throw error
+                }
+            } else {
+                null
             }
             val stop = AtomicBoolean(false)
             val meter = Meter()
             val slots = Semaphore(MAX_FLOWS)
             val flows = ConcurrentHashMap.newKeySet<Socket>()
             val threads = mutableListOf<Thread>()
-            threads += acceptLoop("ferrox-front-socks", socks, stop, slots, flows, onError) { client ->
-                serveSocks(client, upstreamPort, meter, credential)
+            socks?.let { listener ->
+                threads += acceptLoop("ferrox-front-socks", listener, stop, slots, flows, onError) { client ->
+                    serveSocks(client, upstreamPort, meter, credential)
+                }
             }
-            threads += acceptLoop("ferrox-front-http", http, stop, slots, flows, onError) { client ->
-                serveHttp(client, upstreamPort, meter, credential)
+            http?.let { listener ->
+                threads += acceptLoop("ferrox-front-http", listener, stop, slots, flows, onError) { client ->
+                    serveHttp(client, upstreamPort, meter, credential)
+                }
             }
-            return Front(socks.localPort, http.localPort, meter, stop, socks, http, flows, threads)
+            return Front(
+                socks?.localPort ?: 0,
+                http?.localPort ?: 0,
+                meter,
+                stop,
+                socks,
+                http,
+                flows,
+                threads,
+            )
         }
     }
 }

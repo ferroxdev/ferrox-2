@@ -1360,8 +1360,8 @@ private fun prepareDocument(
     var tunSeen = false
     val frontPorts = mutableSetOf<Int>()
     if (socksPort in 1..65535) frontPorts += socksPort
-    if (settings.localSocksPort in 1..65535) frontPorts += settings.localSocksPort
-    if (settings.localHttpPort in 1..65535) frontPorts += settings.localHttpPort
+    if (settings.localSocksEnabled && settings.localSocksPort in 1..65535) frontPorts += settings.localSocksPort
+    if (settings.localHttpEnabled && settings.localHttpPort in 1..65535) frontPorts += settings.localHttpPort
     if (metricsPort != null && metricsPort in 1..65535) frontPorts += metricsPort
     // The front owns this tag, and its enabled ports in every spelling the engine accepts (number, string, comma list, range; `env:` cannot be resolved here and counts as a potential collision), so an imported listener on any of them fights it.
     val imported = (document["inbounds"] as? JsonArray).orEmpty().filterNot { entry ->
