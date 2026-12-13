@@ -15359,15 +15359,25 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
 #[cfg(test)]
 pub(crate) static H2_DIAL_WITNESS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// The 24-byte preface a carrier's first read carries, put back in front of the connection, and
-/// whether it names HTTP/2: `None` when the handshake budget ran out before the connection spoke.
-fn sniff_xhttp<R: Read>(
+/// The outcome of reading a carrier's 24-byte preface: the prefix and whether it names HTTP/2, a
+/// peer that has not spoken yet (handed back so the caller can wait off its worker), or a close.
+enum Sniffed<R> {
+    Ready(crate::xhttp::ChainReader<R>, bool),
+    Deferred(R),
+    Closed,
+}
+
+/// Reads the 24-byte preface a carrier's first read carries and puts it back in front of the
+/// connection. `wait` reads to the handshake deadline; otherwise the first silent poll hands the
+/// connection back as `Deferred`, so an upload-first peer cannot pin the caller's worker for it.
+fn sniff_xhttp_outcome<R: Read>(
     mut read: R,
     sealed: bool,
-    mut arm: impl FnMut(&R, Option<Duration>) -> bool,
-) -> Option<(crate::xhttp::ChainReader<R>, bool)> {
+    arm: &mut impl FnMut(&R, Option<Duration>) -> bool,
+    wait: bool,
+) -> Sniffed<R> {
     if !arm(&read, Some(budgets::handshake())) {
-        return None;
+        return Sniffed::Closed;
     }
     let until = Instant::now() + budgets::handshake();
     let mut magic = [0u8; 24];
@@ -15377,6 +15387,9 @@ fn sniff_xhttp<R: Read>(
             Ok(0) => break,
             Ok(n) => at += n,
             Err(error) if is_timeout(&error) => {
+                if !wait && at == 0 {
+                    return Sniffed::Deferred(read);
+                }
                 if Instant::now() >= until {
                     break;
                 }
@@ -15386,13 +15399,25 @@ fn sniff_xhttp<R: Read>(
     }
     let _ = arm(&read, if sealed { Some(RELAY_POLL) } else { None });
     if at < magic.len() && Instant::now() >= until {
-        return None;
+        return Sniffed::Closed;
     }
     let h2 = at == magic.len() && magic == *crate::h2::MAGIC;
-    Some((
+    Sniffed::Ready(
         crate::xhttp::ChainReader::new(magic[..at].to_vec(), read),
         h2,
-    ))
+    )
+}
+
+/// The preface a caller that already owns a worker reads to the deadline, without handing the wait back.
+fn sniff_xhttp<R: Read>(
+    mut read: R,
+    sealed: bool,
+    mut arm: impl FnMut(&R, Option<Duration>) -> bool,
+) -> Option<(crate::xhttp::ChainReader<R>, bool)> {
+    match sniff_xhttp_outcome(read, sealed, &mut arm, true) {
+        Sniffed::Ready(chained, h2) => Some((chained, h2)),
+        Sniffed::Deferred(_) | Sniffed::Closed => None,
+    }
 }
 
 fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send + 'static>(
@@ -15402,11 +15427,52 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     users: &[VlessUser],
     freedom: bool,
     decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
-    arm: impl FnMut(&R, Option<Duration>) -> bool,
+    mut arm: impl FnMut(&R, Option<Duration>) -> bool + Send + 'static,
 ) {
-    let Some((mut chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
-        return;
+    let (chained, h2) = match sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, false) {
+        Sniffed::Ready(chained, h2) => (chained, h2),
+        Sniffed::Closed => return,
+        // A silent preface means the packet-up GET is waiting on a POST that needs a setup lane itself.
+        Sniffed::Deferred(read) => {
+            let settings = settings.clone();
+            let users: Arc<[VlessUser]> = Arc::from(users);
+            let decryption = decryption.cloned();
+            spawn_carried(move || {
+                let mut arm = arm;
+                if let Sniffed::Ready(chained, h2) =
+                    sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, true)
+                {
+                    serve_xhttp_classified(
+                        chained,
+                        h2,
+                        write,
+                        &settings,
+                        &users,
+                        freedom,
+                        decryption.as_ref(),
+                        true,
+                    );
+                }
+            });
+            return;
+        }
     };
+    serve_xhttp_classified(
+        chained, h2, write, settings, users, freedom, decryption, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_xhttp_classified<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send + 'static>(
+    mut chained: crate::xhttp::ChainReader<R>,
+    h2: bool,
+    write: W,
+    settings: &crate::xhttp::XhttpSettings,
+    users: &[VlessUser],
+    freedom: bool,
+    decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
+    carried: bool,
+) {
     if h2 {
         #[cfg(test)]
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
@@ -15441,6 +15507,18 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     }
     // A packet-up GET waits in decode_request_gated for the POST that carries its VLESS header, read on another socket that needs a setup lane itself; serving it inline pins the lane across the wait and self-starves the pool. Only stream-up carries its upload on this socket, so only it keeps the wait key, and a TLS reader has no fd to hand over.
     chained.arm_relay_poll();
+    if carried {
+        serve_session_xhttp(
+            chained,
+            write,
+            settings,
+            users,
+            freedom,
+            decryption.map(|server| &**server),
+            None,
+        );
+        return;
+    }
     let settings = settings.clone();
     let users: Arc<[VlessUser]> = Arc::from(users);
     let decryption = decryption.cloned();
@@ -61735,6 +61813,34 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("a TLS packet-up GET must not hold its serving thread for the post");
         drop(peer);
+        serving.join().expect("joins");
+    }
+
+    /// The upload half of a packet-up dial opens before its header is written, so its preface can
+    /// arrive long after the TLS handshake. Waiting for it on the serving thread pins the lane the
+    /// download handshake needs; the wait must move off the thread as soon as the first poll is silent.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_xhttp_stream_hands_its_wait_off_the_serving_thread() {
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = front.local_addr().expect("addr");
+        let users = one_vless_user(&[0xacu8; 16]);
+        let settings = xhttp_settings_mode("/share", crate::xhttp::XhttpMode::PacketUp);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = front.accept().expect("accepts");
+            // A TLS reader's own cipher poll bounds the first read; a socket timeout stands in here.
+            stream
+                .set_read_timeout(Some(budgets::RELAY_POLL))
+                .expect("poll");
+            let read = stream.try_clone().expect("clones");
+            serve_xhttp_stream(read, stream, &settings, &users, true, None, |_, _| true);
+            done_tx.send(()).expect("done");
+        });
+        let _peer = Connection::connect(addr).expect("connects");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a silent xhttp stream must not hold its serving thread for the preface");
         serving.join().expect("joins");
     }
 
