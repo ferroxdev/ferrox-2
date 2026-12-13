@@ -21,8 +21,9 @@ ambiguous fallback key, then the replay window. `tls-crypt` computes an
 HMAC-SHA256 tag over the header, the long-form id and the body, encrypts the
 body with AES-256-CTR keyed by the first sixteen tag bytes, and writes
 `header || id || tag || ciphertext`. The replay window is the reference's:
-64 packets by default, 65,536 at most, a fifteen-second time bound, and a
-long-form timestamp that may not go backwards.
+64 packets by default, 65,536 at most, and a long-form timestamp that may
+not go backwards; a newer timestamp resets the bitmap. The wall-clock skew
+bound is the endpoint's, because `ferrox-core` reads no clock.
 
 The data channel is `packet id || tag || ciphertext`, with the packet id in the
 first four nonce bytes, the slot's HMAC key prefix as the other eight, and the

@@ -7,8 +7,6 @@
 //! these are the pieces a client or server lane shares, kept apart so each can
 //! be checked without a socket.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit as _, StreamCipher as _};
 
@@ -31,8 +29,6 @@ pub const KEY_METHOD_2: u8 = 2;
 pub const DEFAULT_REPLAY_WINDOW: u32 = 64;
 /// The largest window the reference accepts.
 pub const MAX_REPLAY_WINDOW: u32 = 65_536;
-/// The default time the window remembers a packet id.
-pub const DEFAULT_REPLAY_TIME: Duration = Duration::from_secs(15);
 
 /// A five-bit OpenVPN opcode.
 ///
@@ -230,32 +226,28 @@ impl Packet {
     }
 }
 
-/// The upstream `--replay-window` state: a sliding bitmap over the newest ids
-/// plus a time bound, and the long-form timestamp rules on top of it.
+/// The upstream `--replay-window` state: a sliding bitmap over the newest ids,
+/// with the long-form timestamp rules on top of it.
 #[derive(Clone, Debug)]
 pub struct ReplayWindow {
     window_size: u32,
-    time_window: Option<Duration>,
     initialized: bool,
     highest_id: u32,
     highest_timestamp: u32,
     bitmap: Vec<u64>,
-    arrival: Vec<Option<Instant>>,
     minimum_id: u32,
 }
 
 impl ReplayWindow {
     #[must_use]
-    pub fn new(window_size: u32, time_window: Duration) -> Self {
+    pub fn new(window_size: u32) -> Self {
         let words = usize::try_from(u64::from(window_size).div_ceil(64)).unwrap_or(0);
         Self {
             window_size,
-            time_window: (!time_window.is_zero()).then_some(time_window),
             initialized: false,
             highest_id: 0,
             highest_timestamp: 0,
             bitmap: vec![0; words],
-            arrival: vec![None; usize::try_from(window_size).unwrap_or(0)],
             minimum_id: 0,
         }
     }
@@ -263,7 +255,7 @@ impl ReplayWindow {
     /// The default window the data channel runs.
     #[must_use]
     pub fn defaults() -> Self {
-        Self::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME)
+        Self::new(DEFAULT_REPLAY_WINDOW)
     }
 
     /// Accept a short packet id.
@@ -311,25 +303,17 @@ impl ReplayWindow {
             self.highest_id = packet_id;
             return true;
         }
-        self.reap();
         if packet_id > self.highest_id {
             let shift = packet_id - self.highest_id;
             if shift >= self.window_size {
                 for word in &mut self.bitmap {
                     *word = 0;
                 }
-                for slot in &mut self.arrival {
-                    *slot = None;
-                }
             } else {
                 shift_bitmap(&mut self.bitmap, shift);
-                shift_arrival(&mut self.arrival, shift);
             }
             if let Some(word) = self.bitmap.first_mut() {
                 *word |= 1;
-            }
-            if let Some(slot) = self.arrival.first_mut() {
-                *slot = Some(Instant::now());
             }
             self.highest_id = packet_id;
             return true;
@@ -351,9 +335,6 @@ impl ReplayWindow {
             return false;
         }
         *word |= mask;
-        if let Some(slot) = self.arrival.get_mut(usize::try_from(offset).unwrap_or(0)) {
-            *slot = Some(Instant::now());
-        }
         true
     }
 
@@ -365,37 +346,10 @@ impl ReplayWindow {
         for word in &mut self.bitmap {
             *word = 0;
         }
-        for slot in &mut self.arrival {
-            *slot = None;
-        }
         if self.window_size > 0 {
             if let Some(word) = self.bitmap.first_mut() {
                 *word = 1;
             }
-            if let Some(slot) = self.arrival.first_mut() {
-                *slot = Some(Instant::now());
-            }
-        }
-    }
-
-    fn reap(&mut self) {
-        let Some(time_window) = self.time_window else {
-            return;
-        };
-        let cutoff = Instant::now().checked_sub(time_window);
-        for (offset, slot) in self.arrival.iter().enumerate() {
-            let Some(arrival) = slot else {
-                continue;
-            };
-            let expired = cutoff.is_some_and(|cutoff| *arrival < cutoff);
-            if !expired {
-                continue;
-            }
-            let minimum = self.highest_id.wrapping_sub(offset as u32).wrapping_add(1);
-            if minimum > self.minimum_id {
-                self.minimum_id = minimum;
-            }
-            return;
         }
     }
 }
@@ -413,20 +367,6 @@ fn shift_bitmap(bitmap: &mut [u64], shift: u32) {
             }
         }
         bitmap[target] = result;
-    }
-}
-
-fn shift_arrival(arrival: &mut [Option<Instant>], shift: u32) {
-    let shift = usize::try_from(shift).unwrap_or(usize::MAX);
-    if shift >= arrival.len() {
-        for slot in arrival {
-            *slot = None;
-        }
-        return;
-    }
-    arrival.copy_within(..arrival.len() - shift, shift);
-    for slot in &mut arrival[..shift] {
-        *slot = None;
     }
 }
 
@@ -510,12 +450,6 @@ pub fn resolve_key_direction(direction: i8) -> (usize, usize, usize) {
         d if d < 0 => (0, 0, 1),
         _ => (0, 1, 0),
     }
-}
-
-fn now_seconds() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as u32)
 }
 
 /// The long-form packet id a control channel sends: a sequence that advances
@@ -686,20 +620,22 @@ impl ControlAuth {
             receive_keys,
             digest,
             send: LongPacketId::default(),
-            receive: ReplayWindow::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME),
+            receive: ReplayWindow::new(DEFAULT_REPLAY_WINDOW),
         }
     }
 
     /// Wrap a control packet, leaving a packet too short to carry a header
     /// untouched as the reference does.
-    pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+    pub fn encode(&mut self, raw: &[u8], now_seconds: u32) -> Vec<u8> {
         if raw.len() < TLS_CONTROL_HEADER_LENGTH {
             return raw.to_vec();
         }
         let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
-        let packet_id = self.send.next(now_seconds());
-        let digest = self.digest.mac(&self.send_key, &[packet_id.as_slice(), header, body]);
+        let packet_id = self.send.next(now_seconds);
+        let digest = self
+            .digest
+            .mac(&self.send_key, &[packet_id.as_slice(), header, body]);
         let mut out = Vec::with_capacity(raw.len() + digest.len() + packet_id.len());
         out.extend_from_slice(header);
         out.extend_from_slice(&digest);
@@ -787,17 +723,17 @@ impl ControlCrypt {
             send,
             receive,
             send_state: LongPacketId::default(),
-            receive_state: ReplayWindow::new(DEFAULT_REPLAY_WINDOW, DEFAULT_REPLAY_TIME),
+            receive_state: ReplayWindow::new(DEFAULT_REPLAY_WINDOW),
         }
     }
 
-    pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+    pub fn encode(&mut self, raw: &[u8], now_seconds: u32) -> Vec<u8> {
         if raw.len() < TLS_CONTROL_HEADER_LENGTH {
             return raw.to_vec();
         }
         let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
-        let packet_id = self.send_state.next(now_seconds());
+        let packet_id = self.send_state.next(now_seconds);
         let tag = hmac_sha256(&self.send.auth, &[header, packet_id.as_slice(), body]);
         let mut tag_iv = [0u8; 16];
         tag_iv.copy_from_slice(&tag[..16]);
@@ -825,16 +761,14 @@ impl ControlCrypt {
         let ciphertext = &raw[body_start..];
         let mut tag_iv = [0u8; 16];
         tag_iv.copy_from_slice(&tag[..16]);
-        let mut sequence = 0u32;
-        let mut timestamp = 0u32;
         for keys in &self.receive {
             let plaintext = ctr_aes256(&keys.encrypt, &tag_iv, ciphertext);
             let expected = hmac_sha256(&keys.auth, &[header, packet_id, &plaintext]);
             if !constant_time_equal(tag, &expected) {
                 continue;
             }
-            sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
-            timestamp = u32::from_be_bytes(packet_id[4..].try_into().unwrap());
+            let sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
+            let timestamp = u32::from_be_bytes(packet_id[4..].try_into().unwrap());
             if !self.receive_state.accept_long_form(sequence, timestamp) {
                 return None;
             }
@@ -918,7 +852,6 @@ impl DataCodec {
         server: bool,
         cipher: DataCipher,
         replay_window_size: u32,
-        replay_window_time: Duration,
     ) -> Result<Self, &'static str> {
         if key_material.len() < 256 {
             return Err("data key material is shorter than 256 bytes");
@@ -933,16 +866,11 @@ impl DataCodec {
         } else {
             replay_window_size
         };
-        let window_time = if replay_window_time.is_zero() {
-            DEFAULT_REPLAY_TIME
-        } else {
-            replay_window_time
-        };
         Ok(Self {
             cipher,
             send: AeadDirection::from_slot(&key.slots[send_slot], key_length),
             receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length),
-            replay: ReplayWindow::new(window_size, window_time),
+            replay: ReplayWindow::new(window_size),
         })
     }
 
@@ -1372,7 +1300,7 @@ mod tests {
 
     #[test]
     fn the_replay_window_admits_reorders_within_its_size_and_refuses_replays() {
-        let mut window = ReplayWindow::new(64, Duration::ZERO);
+        let mut window = ReplayWindow::new(64);
         assert!(window.accept(1));
         assert!(window.accept(3));
         assert!(window.accept(2));
@@ -1385,7 +1313,7 @@ mod tests {
 
     #[test]
     fn the_long_form_window_refuses_a_timestamp_that_goes_backwards() {
-        let mut window = ReplayWindow::new(64, Duration::ZERO);
+        let mut window = ReplayWindow::new(64);
         assert!(window.accept_long_form(1, 100));
         assert!(window.accept_long_form(2, 100));
         assert!(!window.accept_long_form(3, 99));
@@ -1395,7 +1323,7 @@ mod tests {
 
     #[test]
     fn a_zero_sized_window_only_takes_the_next_id() {
-        let mut window = ReplayWindow::new(0, Duration::ZERO);
+        let mut window = ReplayWindow::new(0);
         assert!(window.accept(1));
         assert!(!window.accept(3));
         assert!(window.accept(2));
@@ -1433,7 +1361,7 @@ mod tests {
         packet.local_session_id = SessionId([1; 8]);
         packet.id = 1;
         let raw = packet.serialize().unwrap();
-        let wrapped = client.encode(&raw);
+        let wrapped = client.encode(&raw, 1_000);
         assert_eq!(server.decode(&wrapped).as_deref(), Some(raw.as_slice()));
         assert!(server.decode(&wrapped).is_none(), "a replay is refused");
 
@@ -1452,7 +1380,7 @@ mod tests {
         packet.local_session_id = SessionId([2; 8]);
         packet.id = 1;
         let raw = packet.serialize().unwrap();
-        let wrapped = client.encode(&raw);
+        let wrapped = client.encode(&raw, 1_000);
         assert_eq!(server.decode(&wrapped).as_deref(), Some(raw.as_slice()));
         assert!(server.decode(&wrapped).is_none());
 
@@ -1476,12 +1404,11 @@ mod tests {
             DataCipher::Aes256Gcm,
             DataCipher::ChaCha20Poly1305,
         ] {
-            let mut client = DataCodec::new(
+            let client = DataCodec::new(
                 &key_material(),
                 false,
                 cipher,
                 DEFAULT_REPLAY_WINDOW,
-                DEFAULT_REPLAY_TIME,
             )
             .unwrap();
             let mut server = DataCodec::new(
@@ -1489,7 +1416,6 @@ mod tests {
                 true,
                 cipher,
                 DEFAULT_REPLAY_WINDOW,
-                DEFAULT_REPLAY_TIME,
             )
             .unwrap();
             let wire = client.encode(1, b"", b"a packet");
@@ -1508,15 +1434,13 @@ mod tests {
             true,
             DataCipher::Aes256Gcm,
             DEFAULT_REPLAY_WINDOW,
-            DEFAULT_REPLAY_TIME,
         )
         .unwrap();
-        let mut client = DataCodec::new(
+        let client = DataCodec::new(
             &key_material(),
             false,
             DataCipher::Aes256Gcm,
             DEFAULT_REPLAY_WINDOW,
-            DEFAULT_REPLAY_TIME,
         )
         .unwrap();
         let mut wire = client.encode(7, b"aad", b"plaintext");

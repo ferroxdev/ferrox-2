@@ -54913,11 +54913,15 @@ mod tests {
         );
         assert_eq!(
             diagnose(r#"{"outbounds":[{"protocol":"openvpn","settings":{}}]}"#),
-            ["outbound `<untagged>` (openvpn) cannot be built: the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"]
+            [
+                "outbound `<untagged>` (openvpn) cannot be built: the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"
+            ]
         );
         assert_eq!(
             diagnose(r#"{"outbounds":[{"protocol":"openconnect","settings":{}}]}"#),
-            ["outbound `<untagged>` (openconnect) cannot be built: the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"]
+            [
+                "outbound `<untagged>` (openconnect) cannot be built: the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"
+            ]
         );
         assert_eq!(diagnose(r#"{"outbounds":[]}"#), [] as [String; 0]);
     }
