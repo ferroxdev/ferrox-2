@@ -265,6 +265,32 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         }
         object(pairs)
     };
+    // Fan-out budget: one handler cloned per port can amplify a small config into a large resident tree, so refuse before cloning past it.
+    fn json_bytes(value: &Json) -> usize {
+        match value {
+            Json::Null | Json::Bool(_) | Json::Num(_) => 16,
+            Json::Str(text) => text.len() + 16,
+            Json::Arr(items) => 16 + items.iter().map(json_bytes).sum::<usize>(),
+            Json::Obj(pairs) => {
+                16 + pairs
+                    .iter()
+                    .map(|(key, value)| key.len() + json_bytes(value))
+                    .sum::<usize>()
+            }
+        }
+    }
+    const FANOUT_BUDGET: usize = 16 * 1024 * 1024;
+    if protocol != "tun" {
+        let per_port = json_bytes(&inbound_settings)
+            + sniffing.as_ref().map_or(0, json_bytes)
+            + stream.as_ref().map_or(0, json_bytes)
+            + listen.len()
+            + tag.as_ref().map_or(0, String::len)
+            + 64;
+        if per_port.saturating_mul(ports.len()) > FANOUT_BUDGET {
+            return Err("xray inbound fan-out exceeds the cloning budget".to_owned());
+        }
+    }
     if protocol == "tun" {
         Ok(vec![make(None)])
     } else {
@@ -12977,6 +13003,35 @@ mod tests {
         assert!(fragment_stage(&delays).is_err());
         let matched = message(&[varint_field(9, 1), varint_field(10, 4)]);
         assert!(fragment_stage(&matched).is_ok());
+    }
+
+    /// A 64-port fan-out of a large-settings handler refuses before cloning: the expanded tree is budgeted, not multiplied blindly.
+    #[test]
+    fn a_large_settings_fanout_is_refused_before_cloning() {
+        let account = message(&[
+            bytes_field(1, b"user"),
+            bytes_field(2, &vec![b'p'; 256 * 1024]),
+        ]);
+        let settings = message(&[bytes_field(1, &account)]);
+        let wire = config(
+            &http_inbound(
+                &receiver_range(1000, 1063, Some(&[127, 0, 0, 1])),
+                &settings,
+            ),
+            &freedom_outbound(),
+        );
+        let input = wire.len();
+        let (result, counts) = ferrox_core::alloc_count::measure(|| to_json(&wire));
+        assert!(
+            result.is_err(),
+            "a 64x fan-out of 256 KiB settings must refuse, got Ok"
+        );
+        assert!(
+            counts.bytes < 8 * input.max(1),
+            "the refusal allocated {} bytes for a {}-byte config",
+            counts.bytes,
+            input
+        );
     }
 
     #[test]

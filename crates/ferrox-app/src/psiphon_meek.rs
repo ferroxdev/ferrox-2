@@ -823,6 +823,22 @@ pub(crate) fn post(
     http.round_trip(body)
 }
 
+/// `post` with an explicit reply bound for callers whose payload has a tighter known ceiling than the one-shot wire cap.
+pub(crate) fn post_bounded(
+    meek: &Meek,
+    path: &'static str,
+    endpoint: Option<&'static str>,
+    body: &[u8],
+    timeout: Duration,
+    proxy: Option<&Proxy>,
+    dns: &crate::psiphon_dns::Config,
+    max_body: usize,
+) -> Result<Vec<u8>, String> {
+    let mut http =
+        MeekHttp::new(meek.clone(), proxy.cloned(), timeout, path, endpoint)?.with_dns(dns.clone());
+    http.round_trip_bounded(body, max_body)
+}
+
 fn start_relay(
     meek: &Meek,
     timeout: Duration,

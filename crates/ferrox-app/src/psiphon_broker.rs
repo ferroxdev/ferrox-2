@@ -180,6 +180,10 @@ pub(crate) fn cbor_tactics_to_json(bytes: &[u8]) -> Option<Json> {
 
 /// Decode the inner tactics bytes, inflating them first when the compression field says zlib.
 fn tactics_bytes(bytes: &[u8], compression: Option<&Value>) -> Option<Json> {
+    // The uncompressed inner payload obeys the same ceiling as the decompressed one: an 8 MiB outer reply must not parse into an unbounded tactics tree.
+    if bytes.len() > MAX_TACTICS_BYTES {
+        return None;
+    }
     let compression = compression.and_then(Value::uint).unwrap_or(0);
     match compression {
         0 => parse_tactics(bytes),
@@ -1224,6 +1228,14 @@ fn wrap_session_packet(
     payload: &[u8],
     key: &Aes256Gcm,
 ) -> Result<Vec<u8>, String> {
+    if session_id
+        .len()
+        .checked_add(payload.len())
+        .and_then(|total| total.checked_add(64))
+        .is_none_or(|total| total > 0xffff)
+    {
+        return Err("psiphon broker: record is too long".to_owned());
+    }
     let mut fields = vec![(Value::UInt(1), Value::Bytes(session_id.to_vec()))];
     if nonce != 0 {
         fields.push((Value::UInt(2), Value::UInt(nonce)));
@@ -1332,6 +1344,15 @@ fn record(kind: u8, payload: &Value) -> Result<Vec<u8>, String> {
 
 /// The two-field integer-key map records the relay writes, built without a value tree or a second copy of either field.
 fn record_pair(kind: u8, first: &[u8], second: &[u8]) -> Result<Vec<u8>, String> {
+    // Refuse before building: the record cap is judged on the sum, not after allocating the output.
+    if first
+        .len()
+        .checked_add(second.len())
+        .and_then(|total| total.checked_add(64))
+        .is_none_or(|total| total > 0xffff)
+    {
+        return Err("psiphon broker: record is too long".to_owned());
+    }
     record_with(kind, |out| {
         encode_head(5, 2, out);
         encode_head(0, 1, out);

@@ -83,8 +83,18 @@ impl Tactics {
         obfuscator.obfuscate(&mut boxed);
         let mut body = obfuscator.preamble.clone();
         body.extend_from_slice(&boxed);
-        let mut reply =
-            psiphon_meek::post(&keys.meek, "/", Some("tactics"), &body, timeout, proxy, dns)?;
+        // The tactics payload is capped at 1 MiB inside the seal; bound the buffered reply at that plus the fixed framing overhead (preamble seed+pad, ephemeral key, box tag) instead of the general 8 MiB one-shot cap.
+        const REPLY_BOUND: usize = 1024 * 1024 + MAX_PADDING + SEED_LENGTH + 8 + 32 + 16 + 4096;
+        let mut reply = psiphon_meek::post_bounded(
+            &keys.meek,
+            "/",
+            Some("tactics"),
+            &body,
+            timeout,
+            proxy,
+            dns,
+            REPLY_BOUND,
+        )?;
         let boxed = open_preamble(&keyword, &mut reply)?;
         let plain = open(
             &keys.public_key,
