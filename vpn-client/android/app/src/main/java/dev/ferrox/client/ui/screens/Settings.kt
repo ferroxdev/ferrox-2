@@ -50,8 +50,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.ferrox.client.data.bestEffort
@@ -68,6 +66,7 @@ import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
+import dev.ferrox.client.ui.components.passwordVisualTransformation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,11 +77,6 @@ private data class AppEntry(val packageName: String, val label: String)
 private enum class BackupExport { CLIPBOARD, SHARE, FILE }
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
 
-// Value-based fields keep PasswordVisualTransformation until they migrate to SecureTextField.
-@Suppress("DEPRECATION")
-@Composable
-private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
-
 @Composable
 fun SettingsScreen(client: FerroxClient, state: AppState) {
     val context = LocalContext.current
@@ -90,6 +84,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     val language = state.settings.language
     val t: (String) -> String = { I18n.t(language, it) }
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
+    var persisted by remember(state.settings) { mutableStateOf(state.settings) }
     var excludeText by remember(state.settings.tunExclude) {
         mutableStateOf(state.settings.tunExclude.joinToString(", "))
     }
@@ -99,11 +94,6 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     var pendingExport by remember { mutableStateOf<BackupExport?>(null) }
     var pendingRestore by remember { mutableStateOf<String?>(null) }
     val connected = state.connection.isConnected || state.connection.isBusy
-
-    fun persist(next: Settings) {
-        draft = next
-        client.updateSettings(next)
-    }
 
     fun portsValid(value: Settings): Boolean =
         value.localSocksPort in 1..65535 && value.localHttpPort in 1..65535 &&
@@ -115,9 +105,21 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     fun authValid(value: Settings): Boolean =
         !value.allowLan || (value.proxyUsername.isNotBlank() && value.proxyPassword.isNotEmpty())
 
+    fun persist(next: Settings) {
+        draft = next
+        if (portsValid(next) && authValid(next)) {
+            client.updateSettings(next)
+            persisted = next
+        }
+    }
+
     LaunchedEffect(draft) {
-        delay(600)
-        if (portsValid(draft) && authValid(draft)) client.updateSettings(draft)
+        if (draft == persisted) return@LaunchedEffect
+        delay(500)
+        if (portsValid(draft) && authValid(draft)) {
+            client.updateSettings(draft)
+            persisted = draft
+        }
     }
     val version = remember {
         runCatching {
@@ -282,7 +284,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     onValueChange = { draft = draft.copy(proxyPassword = it) },
                     label = { Text(t("proxy_password")) },
                     singleLine = true,
-                    visualTransformation = passwordTransformation(),
+                    visualTransformation = passwordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val authMissing = draft.proxyUsername.isBlank() || draft.proxyPassword.isEmpty()
@@ -911,7 +913,7 @@ private fun FoxyDialog(
                     onValueChange = { password = it },
                     label = { Text(t("password")) },
                     singleLine = true,
-                    visualTransformation = passwordTransformation(),
+                    visualTransformation = passwordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth(),
                 )

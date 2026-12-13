@@ -60,12 +60,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +84,7 @@ import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.EmptyState
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.ToggleRow
+import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.formatTime
 
 private enum class ProfileSort(val label: String) {
@@ -485,12 +482,6 @@ private fun credentialLabel(protocol: Protocol): String = when (protocol) {
     else -> "Credential"
 }
 
-/// Masks a credential with one bullet per character; the deprecated `PasswordVisualTransformation` points to `BasicSecureTextField`, which this form does not use.
-private val PasswordMask = object : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(AnnotatedString("\u2022".repeat(text.text.length)), OffsetMapping.Identity)
-}
-
 @Composable
 private fun ProfileEditorDialog(
     profile: Profile?,
@@ -612,7 +603,7 @@ private fun ProfileEditorDialog(
                         onValueChange = { userinfo = it },
                         label = { Text(credentialLabel(protocol)) },
                         singleLine = true,
-                        visualTransformation = PasswordMask,
+                        visualTransformation = passwordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(

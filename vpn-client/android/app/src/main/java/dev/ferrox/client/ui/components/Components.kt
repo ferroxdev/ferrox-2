@@ -19,12 +19,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -45,11 +44,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import dev.ferrox.client.data.I18n
-import dev.ferrox.client.model.ConnectionState
-import dev.ferrox.client.model.Language
+
+@Suppress("DEPRECATION")
+fun passwordVisualTransformation(): VisualTransformation = PasswordVisualTransformation()
 
 @Composable
 fun SectionCard(
@@ -62,7 +63,7 @@ fun SectionCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         border = BorderStroke(
-            1.dp,
+            0.75.dp,
             MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
         ),
         colors = CardDefaults.outlinedCardColors(
@@ -70,11 +71,16 @@ fun SectionCard(
         ),
     ) {
         Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (title != null) {
-                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
             if (subtitle != null) {
                 Text(
@@ -96,7 +102,7 @@ fun LabeledValue(label: String, value: String, modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text(value, style = MaterialTheme.typography.bodyMedium)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -112,6 +118,7 @@ fun ToggleRow(
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -141,7 +148,7 @@ fun SearchField(
         placeholder = { Text(placeholder) },
         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         singleLine = true,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
     )
 }
 
@@ -163,14 +170,34 @@ fun <T> DropdownField(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Box {
-            OutlinedButton(
+            Surface(
                 onClick = { expanded = true },
-                modifier = Modifier.fillMaxWidth(),
                 enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    0.75.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+                ),
             ) {
-                Text(selectedLabel, modifier = Modifier.weight(1f), textAlign = TextAlign.Start)
-                Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        selectedLabel,
+                        modifier = Modifier.weight(1f),
+                        textAlign = TextAlign.Start,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                    )
+                    Icon(
+                        Icons.Filled.ArrowDropDown,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEach { (text, item) ->
@@ -197,7 +224,8 @@ fun StatTile(
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        color = accent.copy(alpha = 0.10f),
+        border = BorderStroke(0.75.dp, accent.copy(alpha = 0.22f)),
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Text(
@@ -210,6 +238,7 @@ fun StatTile(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
+                maxLines = 1,
             )
         }
     }
@@ -242,11 +271,21 @@ fun TrafficChart(
 ) {
     val upColor = MaterialTheme.colorScheme.primary
     val downColor = MaterialTheme.colorScheme.secondary
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
     Canvas(modifier) {
         val count = maxOf(up.size, down.size)
         if (count < 2) return@Canvas
         val max = maxOf(down.maxOrNull() ?: 0L, up.maxOrNull() ?: 0L).coerceAtLeast(1L).toFloat()
         val step = size.width / (count - 1)
+        repeat(3) { index ->
+            val y = size.height * index / 2f
+            drawLine(
+                color = gridColor,
+                start = Offset(0f, y),
+                end = Offset(size.width, y),
+                strokeWidth = 1.dp.toPx(),
+            )
+        }
         fun line(values: List<Long>): Path {
             val path = Path()
             values.forEachIndexed { index, value ->
@@ -330,14 +369,19 @@ fun EmptyState(
     Column(
         modifier = modifier.fillMaxWidth().padding(vertical = 32.dp, horizontal = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(
-            icon,
-            contentDescription = null,
-            modifier = Modifier.size(40.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                modifier = Modifier.padding(16.dp).size(28.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        }
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Text(
             body,
