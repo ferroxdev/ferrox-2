@@ -12,11 +12,21 @@ use super::crypto::{server_hello, sign, unknown_session_msg};
 use super::dns::{self, Query, Zone};
 use super::session::Session;
 
+enum Dest {
+    Idle,
+    Pending(std::sync::mpsc::Receiver<Option<TcpStream>>),
+    Ready(TcpStream),
+    Failed,
+}
+
 struct Entry {
     session: Arc<Mutex<Session>>,
-    dest: Option<TcpStream>,
+    dest: Dest,
     write_closed: bool,
+    last_seen: Instant,
 }
+
+const MAX_SESSIONS: usize = 4096;
 
 pub(crate) struct SoarServer {
     zone: Zone,
@@ -110,14 +120,23 @@ impl SoarServer {
                 break sid;
             }
         };
+        if self.sessions.len() >= MAX_SESSIONS
+            && let Some((&oldest, _)) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+        {
+            self.sessions.remove(&oldest);
+        }
         match server_hello(&self.seed, &client_eph, sid) {
             Ok((reply_bytes, keys)) => {
                 self.sessions.insert(
                     sid,
                     Entry {
                         session: Arc::new(Mutex::new(Session::server(sid, keys))),
-                        dest: None,
+                        dest: Dest::Idle,
                         write_closed: false,
+                        last_seen: Instant::now(),
                     },
                 );
                 reply(&self.socket, q, addr, 0, Some(&reply_bytes));
@@ -127,6 +146,7 @@ impl SoarServer {
     }
 
     fn data(socket: &UdpSocket, q: Query, addr: SocketAddr, payload: &[u8], entry: &mut Entry) {
+        entry.last_seen = Instant::now();
         let shared = Arc::clone(&entry.session);
         let mut session = shared
             .lock()
@@ -137,30 +157,44 @@ impl SoarServer {
         if !session.has_dest()
             && let Some(dest) = session.take_dest()
         {
-            match TcpStream::connect(&dest) {
-                Ok(stream) => {
-                    session.opened_frame(0);
-                    if let Ok(reader) = stream.try_clone() {
-                        let shared = Arc::clone(&shared);
-                        thread::spawn(move || pump_read(shared, reader));
-                    }
-                    entry.dest = Some(stream);
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(TcpStream::connect(&dest).ok());
+            });
+            entry.dest = Dest::Pending(rx);
+        }
+        let dialed = if let Dest::Pending(rx) = &entry.dest {
+            match rx.try_recv() {
+                Ok(Some(stream)) => Some(Ok(stream)),
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        match dialed {
+            Some(Ok(stream)) => {
+                session.opened_frame(0);
+                if let Ok(reader) = stream.try_clone() {
+                    let shared = Arc::clone(&shared);
+                    thread::spawn(move || pump_read(shared, reader));
                 }
-                Err(_) => session.reset_stream(1),
+                entry.dest = Dest::Ready(stream);
             }
+            Some(Err(())) => {
+                session.reset_stream(1);
+                entry.dest = Dest::Failed;
+            }
+            None => {}
         }
-        if session.has_dest() {
-            let inbound = session.take_read();
-            if !inbound.is_empty()
-                && let Some(dest) = entry.dest.as_mut()
-            {
-                let _ = dest.write_all(&inbound);
-            }
-        }
-        if session.peer_fin() && !entry.write_closed {
-            if let Some(dest) = entry.dest.as_mut() {
-                let _ = dest.shutdown(std::net::Shutdown::Write);
-            }
+        let ready = matches!(&entry.dest, Dest::Ready(_));
+        let inbound = if ready {
+            session.take_read()
+        } else {
+            Vec::new()
+        };
+        let fin = ready && session.peer_fin() && !entry.write_closed;
+        if fin {
             entry.write_closed = true;
         }
         session.expire(Instant::now(), Duration::from_millis(800));
@@ -174,6 +208,14 @@ impl SoarServer {
         };
         let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
+        if let Dest::Ready(dest) = &mut entry.dest {
+            if !inbound.is_empty() {
+                let _ = dest.write_all(&inbound);
+            }
+            if fin {
+                let _ = dest.shutdown(std::net::Shutdown::Write);
+            }
+        }
         reply(socket, &q, addr, 0, Some(&wire));
     }
 }
