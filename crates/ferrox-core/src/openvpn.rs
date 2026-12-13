@@ -1052,7 +1052,7 @@ impl DataCodec {
     }
 }
 
-/// The block size every CBC cipher OpenVPN negotiates uses.
+/// The block size every CBC cipher `OpenVPN` negotiates uses.
 pub const CBC_BLOCK_SIZE: usize = 16;
 
 /// An AES-CBC data-channel cipher this tree carries.
@@ -1130,11 +1130,12 @@ where
     C: BlockCipherEncrypt,
 {
     let mut previous = *iv;
-    for chunk in data.chunks_exact_mut(CBC_BLOCK_SIZE) {
+    for chunk in data.as_chunks_mut::<CBC_BLOCK_SIZE>().0 {
         for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
             *byte ^= mask;
         }
-        cipher.encrypt_block(Block::<C>::from_mut_slice(chunk));
+        let block: &mut Block<C> = chunk.as_mut_slice().try_into().expect("a 16-byte block");
+        cipher.encrypt_block(block);
         previous.copy_from_slice(chunk);
     }
 }
@@ -1144,10 +1145,11 @@ where
     C: BlockCipherDecrypt,
 {
     let mut previous = *iv;
-    for chunk in data.chunks_exact_mut(CBC_BLOCK_SIZE) {
+    for chunk in data.as_chunks_mut::<CBC_BLOCK_SIZE>().0 {
         let mut ciphertext = [0u8; CBC_BLOCK_SIZE];
         ciphertext.copy_from_slice(chunk);
-        cipher.decrypt_block(Block::<C>::from_mut_slice(chunk));
+        let block: &mut Block<C> = chunk.as_mut_slice().try_into().expect("a 16-byte block");
+        cipher.decrypt_block(block);
         for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
             *byte ^= mask;
         }
@@ -1268,7 +1270,7 @@ impl CbcDataCodec {
             }
             protected = rest;
         }
-        if protected.len() < CBC_BLOCK_SIZE * 2 || protected.len() % CBC_BLOCK_SIZE != 0 {
+        if protected.len() < CBC_BLOCK_SIZE * 2 || !protected.len().is_multiple_of(CBC_BLOCK_SIZE) {
             return None;
         }
         let mut iv = [0u8; CBC_BLOCK_SIZE];
