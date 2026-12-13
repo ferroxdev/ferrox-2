@@ -13937,7 +13937,7 @@ fn handle_mux_control_new(
     });
     let flow = Arc::new(MuxFlow { control, pending });
     let refused = match table.lock() {
-        Ok(mut table) if table.flows.len() >= 1024 => true,
+        Ok(table) if table.flows.len() >= 1024 => true,
         Ok(mut table) => match table.flows.entry(frame.id) {
             std::collections::hash_map::Entry::Occupied(_) => true,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -13987,7 +13987,7 @@ fn handle_mux_tcp_new(
         pending,
     });
     let refused = match table.lock() {
-        Ok(mut table) if table.flows.len() >= 1024 => true,
+        Ok(table) if table.flows.len() >= 1024 => true,
         Ok(mut table) => match table.flows.entry(frame.id) {
             std::collections::hash_map::Entry::Occupied(_) => true,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -14021,6 +14021,7 @@ fn handle_mux_tcp_new(
         lane_pool::submit_mux(Box::new(move || lane.step()), complete);
     } else {
         // The pool could not start a worker: run the lane on its own thread rather than inline on the session.
+        let err_tx = done_tx.clone();
         if thread::Builder::new()
             .name("ferrox-bridge-lane".to_owned())
             .spawn(move || {
@@ -14036,7 +14037,7 @@ fn handle_mux_tcp_new(
             })
             .is_err()
         {
-            let _ = done_tx.send(Err(()));
+            let _ = err_tx.send(Err(()));
         }
     }
     out.handles.retain(|done| done.try_recv().is_err());
@@ -37616,7 +37617,7 @@ fn serve_socks_udp_portal(
                     continue;
                 }
                 // Prune lanes whose pump already exited (session ended the flow) so the map cannot accumulate dead lanes.
-                lanes.retain(|dest, lane| {
+                lanes.retain(|_dest, lane| {
                     let finished = lane.pump.is_finished();
                     if finished {
                         lane.session.end(lane.id);
@@ -37645,13 +37646,13 @@ fn serve_socks_udp_portal(
         seen = activity.load(Ordering::Relaxed);
         last = Instant::now();
         pin_source(&mut pinned, &source, src);
+        if !lanes.contains_key(&dest) && lanes.len() >= MAX_PORTAL_UDP_LANES {
+            continue;
+        }
         let sent = {
             let lane = match lanes.entry(dest) {
                 std::collections::hash_map::Entry::Occupied(lane) => lane.into_mut(),
                 std::collections::hash_map::Entry::Vacant(lane) => {
-                    if lanes.len() >= MAX_PORTAL_UDP_LANES {
-                        continue;
-                    }
                     let target = ferrox_core::mux::Target {
                         network: ferrox_core::mux::Network::Udp,
                         port: dest.port(),
