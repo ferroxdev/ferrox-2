@@ -631,36 +631,32 @@ impl Read for Reader {
             self.at += take;
             return Ok(take);
         }
-        loop {
-            match self.version {
-                Version::V1 => return self.io.read(buf),
-                Version::V2 => {
-                    if self.remaining == 0 {
-                        self.v2_fill_header()?;
-                    }
-                    let take = buf.len().min(self.remaining);
-                    let read = self.io.read(&mut buf[..take])?;
-                    self.remaining -= read;
-                    return Ok(read);
+        match self.version {
+            Version::V1 => self.io.read(buf),
+            Version::V2 => {
+                while self.remaining == 0 {
+                    self.v2_fill_header()?;
                 }
-                Version::V3 => {
-                    loop {
-                        if self.at < self.pending_end {
-                            let take = buf.len().min(self.pending_end - self.at);
-                            buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
-                            self.at += take;
-                            return Ok(take);
-                        }
-                        // Resumable fill: a timeout mid-record parks with head/body progress kept, and no alert is sent for a mere poll timeout (alerts are for integrity failures in `verify_record`).
-                        self.fill_record()?;
-                        match self.verify_record() {
-                            Verified::Payload => {}
-                            Verified::Skip => continue,
-                            Verified::End => return Ok(0),
-                        }
-                    }
-                }
+                let take = buf.len().min(self.remaining);
+                let read = self.io.read(&mut buf[..take])?;
+                self.remaining -= read;
+                Ok(read)
             }
+            Version::V3 => loop {
+                if self.at < self.pending_end {
+                    let take = buf.len().min(self.pending_end - self.at);
+                    buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
+                    self.at += take;
+                    return Ok(take);
+                }
+                // Resumable fill: a timeout mid-record parks with head/body progress kept, and no alert is sent for a mere poll timeout (alerts are for integrity failures in `verify_record`).
+                self.fill_record()?;
+                match self.verify_record() {
+                    Verified::Payload => {}
+                    Verified::Skip => {}
+                    Verified::End => return Ok(0),
+                }
+            },
         }
     }
 }
@@ -845,7 +841,7 @@ impl Reader {
                     self.fill_record()?;
                     match self.verify_record() {
                         Verified::Payload => break,
-                        Verified::Skip => continue,
+                        Verified::Skip => {}
                         Verified::End => return Ok(0),
                     }
                 }

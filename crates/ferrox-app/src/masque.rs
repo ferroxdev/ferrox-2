@@ -296,8 +296,7 @@ fn lane_deliver(
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
-/// Releases a claimed lane route on drop: every lane_bridge exit path (deliver failure, disconnect, re-lease) drops the same claim, so the port can be claimed again instead of leaking one routes entry per teardown.
+/// Releases a claimed lane route on drop: every `lane_bridge` exit path (deliver failure, disconnect, re-lease) drops the same claim, so the port can be claimed again instead of leaking one routes entry per teardown.
 struct RouteReclaim {
     routes: crate::wg_stack::UdpRoutes,
     port: u16,
@@ -312,6 +311,7 @@ impl Drop for RouteReclaim {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn lane_bridge(
     tunnel: &MasqueOut,
     target: SocketAddr,
