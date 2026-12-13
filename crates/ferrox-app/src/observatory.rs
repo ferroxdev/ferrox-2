@@ -608,6 +608,7 @@ fn burst_check(
     let (jobs_tx, jobs_rx) = std::sync::mpsc::sync_channel::<BurstJob>(64);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
     std::thread::scope(|scope| {
+        let results = &mut *results;
         let collector = scope.spawn(move || {
             for (tag, value) in receive.iter().take(count) {
                 if value <= 0 {
