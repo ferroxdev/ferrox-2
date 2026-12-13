@@ -749,14 +749,14 @@ impl TuicOut {
         )
         .with_stop(Arc::clone(&lane.stop))
         .with_blocking_send()
-        .with_lone_lane(single)
-        .with_upload(Arc::new(LaneUpload {
-            lane: Arc::downgrade(&lane.0),
-        }));
+        .with_lone_lane(single);
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
         }
+        stream.set_upload(Arc::new(LaneUpload {
+            lane: Arc::downgrade(&lane.0),
+        }));
         proxy::relay_quic_stream(client, stream, None);
     }
 

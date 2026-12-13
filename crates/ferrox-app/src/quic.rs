@@ -6096,9 +6096,8 @@ impl QuicStream {
 
     /// A client lane funnels its uploads through the driver's turn: `push`, `write` and `fin`
     /// enqueue on the sink instead of taking the connection lock the driver holds across a batch.
-    pub(crate) fn with_upload(mut self, sink: Arc<dyn UploadSink>) -> Self {
+    pub(crate) fn set_upload(&mut self, sink: Arc<dyn UploadSink>) {
         self.upload = Some(sink);
-        self
     }
 
     /// The request clock this stream's two directions share.
