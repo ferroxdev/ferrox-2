@@ -5638,13 +5638,10 @@ impl AssetBytes {
         if meta.len() > crate::geodata::MAX_DOWNLOAD {
             return Err("asset is too large".to_owned());
         }
-        let mut bytes = Vec::new();
-        file.take(crate::geodata::MAX_DOWNLOAD + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > crate::geodata::MAX_DOWNLOAD {
-            return Err("asset is too large".to_owned());
-        }
+        let len = usize::try_from(meta.len())
+            .map_err(|_| "asset is larger than this address space".to_owned())?;
+        let mut bytes = vec![0u8; len];
+        std::io::Read::read_exact(&mut file, &mut bytes).map_err(|error| error.to_string())?;
         Ok(Self { bytes })
     }
 }

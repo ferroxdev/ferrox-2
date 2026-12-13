@@ -95,7 +95,7 @@ impl HeaderCustom {
                     return None;
                 }
                 // Random-run lengths allocate before the first read and delays sleep outside the caller's handshake deadline: cap both like the fragment stage caps its delays.
-                if item.rand > MAX_ITEM as i32 || item.delay.0 < 0 || item.delay.1 > 60_000 {
+                if item.rand > 1_048_576 || item.delay.0 < 0 || item.delay.1 > 60_000 {
                     return None;
                 }
                 if let Some(expr) = &item.transform {
@@ -188,12 +188,10 @@ impl StateStore {
         let key = (local, remote);
         if vars.is_empty() {
             self.entries.remove(&key);
-        } else if self.entries.len() >= MAX_STATE_ENTRIES && !self.entries.contains_key(&key) {
-            // Past the cap, new pairs simply do not remember: reuse still works for pairs already stored.
-            return;
-        } else {
+        } else if self.entries.len() < MAX_STATE_ENTRIES || self.entries.contains_key(&key) {
             self.entries.insert(key, (vars.clone(), now));
         }
+        // Past the cap, new pairs simply do not remember: reuse still works for pairs already stored.
     }
 
     fn prune(&mut self, now: Duration) {
