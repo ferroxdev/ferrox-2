@@ -1487,9 +1487,8 @@ mod tests {
                 state.ready.notify_all();
             })
         };
-        let frame = match state.wait_frame(Duration::from_secs(2)) {
-            FrameWait::Frame(frame) => frame,
-            _ => panic!("the wait must adopt the queued record"),
+        let FrameWait::Frame(frame) = state.wait_frame(Duration::from_secs(2)) else {
+            panic!("the wait must adopt the queued record");
         };
         assert_eq!(frame.payload().as_ptr(), base.wrapping_add(9));
         assert_eq!(frame.payload(), payload.as_slice());
