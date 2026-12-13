@@ -35,7 +35,8 @@ length-prefixed strings (option string, user, password, peer-info); a reader
 tolerates a message that ends after the option string. The PRF is the OpenVPN
 TLS-1 shape — MD5 over the first secret half XOR SHA-1 over the second — with
 the master-secret and key-expansion labels, and the 256-byte result splits into
-the two static-key slots the data channel reads.
+the two static-key slots the data channel reads. A `PUSH_REPLY` is split into
+its comma-separated options and can be read by name.
 
 ## Data path
 
@@ -77,12 +78,14 @@ third cipher library.
 What was not removed, and is not carried: the TLS control channel itself
 (`control_channel.go`), both endpoints (`protocol/openvpn/`), `tls-crypt-v2`
 and its wrapped client key, the CBC and stream data ciphers, AES-192-GCM, the
-compression settings, the `PUSH_REPLY` option parser and the userspace IP stack
-wiring. The OpenConnect half has no wire code at all: `protocol: openconnect`
-is recognised and refused by name, and no AnyConnect, GlobalProtect, Fortinet,
-F5 or Pulse exchange is parsed. No operation, syscall, copy or duration has
-been blessed; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh`
-or `bench.yml` has an endpoint to measure, which this slice does not add.
+compression settings, and the userspace IP stack wiring. `PUSH_REPLY` is split
+into its comma-separated options and read by name; applying those options
+(routes, `ifconfig`, DNS) is the endpoint's. The OpenConnect half has no wire
+code at all: `protocol: openconnect` is recognised and refused by name, and no
+AnyConnect, GlobalProtect, Fortinet, F5 or Pulse exchange is parsed. No
+operation, syscall, copy or duration has been blessed; the four rows above stay
+`UNBLESSED` until `scripts/count-ops.sh` or `bench.yml` has an endpoint to
+measure, which this slice does not add.
 
 ## Time
 

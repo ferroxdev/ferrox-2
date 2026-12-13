@@ -1218,6 +1218,27 @@ pub fn peer_info_mtu(peer_info: &str) -> Option<u32> {
     (mtu != 0).then_some(mtu)
 }
 
+/// The comma-separated options of a `PUSH_REPLY` control payload. A leading
+/// `PUSH_REPLY` with no comma is an empty list; any other payload is not one.
+#[must_use]
+pub fn push_reply_options(payload: &str) -> Option<Vec<&str>> {
+    let rest = payload.strip_prefix("PUSH_REPLY")?;
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(rest.split(',').filter(|option| !option.is_empty()).collect())
+}
+
+/// The value of one option in a `PUSH_REPLY`, splitting it at the first space.
+#[must_use]
+pub fn push_reply_value<'a>(payload: &'a str, key: &str) -> Option<&'a str> {
+    push_reply_options(payload)?.into_iter().find_map(|option| {
+        let (name, value) = option.split_once(' ')?;
+        (name == key).then_some(value)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -1498,5 +1519,22 @@ mod tests {
         assert_eq!(peer_info_mtu(peer_info), Some(1400));
         assert_eq!(peer_info_value(peer_info, "IV_VER"), Some("2.6.14"));
         assert_eq!(peer_info_mtu("IV_MTU=0\n"), None);
+    }
+
+    #[test]
+    fn a_push_reply_splits_into_its_options() {
+        let reply = "PUSH_REPLY,route 10.8.0.0 255.255.255.0,topology net30,ping 10,ping-restart 60,ifconfig 10.8.0.6 10.8.0.5,peer-id 0,cipher AES-256-GCM";
+        let options = push_reply_options(reply).expect("a push reply");
+        assert_eq!(options.len(), 7);
+        assert_eq!(options[0], "route 10.8.0.0 255.255.255.0");
+        assert_eq!(push_reply_value(reply, "cipher"), Some("AES-256-GCM"));
+        assert_eq!(push_reply_value(reply, "peer-id"), Some("0"));
+        assert_eq!(push_reply_value(reply, "missing"), None);
+        assert_eq!(
+            push_reply_value("PUSH_REPLY,persist-key,ping 10", "persist-key"),
+            None
+        );
+        assert_eq!(push_reply_options("PUSH_REPLY"), Some(Vec::new()));
+        assert_eq!(push_reply_options("AUTH_FAILED"), None);
     }
 }

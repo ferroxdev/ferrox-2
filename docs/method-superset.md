@@ -44,7 +44,7 @@ The shared protocol in `crates/ferrox-prompt/prompts.md` states it as "a superse
 | amneziawg | protocol | planned | upstream/zeronet/crates/zero-protocol/src/amnezia.rs | junk + S1–S4 + H1–H4 parameter set |
 | tailscale | protocol | planned | upstream/sing-box/protocol/tailscale | tsnet endpoint, DERP, MagicDNS, exit node |
 | tor | protocol | planned | upstream/sing-box/protocol/tor, upstream/zeronet/crates/zero-tor | spawned `tor` binary or an arti lane; TCP only, so no UDP carrier above it |
-| openvpn | protocol | partial | upstream/sing-box/protocol/openvpn, upstream/sing-box/transport/openvpn, docs/function/openvpn.md | wire primitives in `ferrox-core`: framing, replay window, `tls_auth`/`tls_crypt`, key-method 2, AES-GCM/ChaCha20 AEAD data channel; open: TLS control channel and both endpoints, `tls_crypt_v2`, CBC/stream ciphers, `PUSH_REPLY`; README row 143 |
+| openvpn | protocol | partial | upstream/sing-box/protocol/openvpn, upstream/sing-box/transport/openvpn, docs/function/openvpn.md | wire primitives in `ferrox-core`: framing, replay window, `tls_auth`/`tls_crypt`, key-method 2, AES-GCM/ChaCha20 AEAD data channel, `PUSH_REPLY` splitter; open: TLS control channel and both endpoints, `tls_crypt_v2`, CBC/stream ciphers, `PUSH_REPLY` application; README row 143 |
 | openconnect | protocol | planned | upstream/sing-box/protocol/openconnect, upstream/sing-box/transport/openconnect | anyconnect/gp/fortinet/f5/pulse/nc flavours; `protocol: openconnect` is recognised and refused by name, no flavour parsed; README row 143 |
 | cloudflared | protocol | planned | upstream/sing-box/protocol/cloudflare | Argo tunnel inbound |
 | bridge | protocol | planned | upstream/sing-box/protocol/bridge | L2 bridge: pf, netlink/nft, WinDivert NAT |
