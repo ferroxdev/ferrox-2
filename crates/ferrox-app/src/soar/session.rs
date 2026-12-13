@@ -1,0 +1,538 @@
+//! The transport-independent session: one stream, flow control, acknowledgement,
+//! retransmission and the frame/packet assembly shared by both roles.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use super::crypto::{Cipher, Keys};
+use super::frames::{self, Frame, Ranges};
+use super::{INITIAL_WINDOW, MIN_PLAIN, Res, packet, varint};
+
+const REPLAY: u64 = 1 << 14;
+const WINDOW: u64 = 1 << 20;
+const MAX_ACK: usize = 16;
+
+struct Sent {
+    at: Instant,
+    lo: u64,
+    hi: u64,
+    stream: bool,
+    fin: bool,
+    ctrls: Vec<Vec<u8>>,
+    lost: Vec<u64>,
+}
+
+pub(super) struct Session {
+    client: bool,
+    pub(super) sid: u16,
+    send: Cipher,
+    recv: Cipher,
+    next_pn: u64,
+    peer_largest: Option<u64>,
+    peer_seen: Ranges,
+    to_ack: Ranges,
+    lost_q: Vec<u64>,
+    reply_of: HashMap<u64, u64>,
+    ctrl_q: Vec<Vec<u8>>,
+    sent: HashMap<u64, Sent>,
+
+    sbuf: Vec<u8>,
+    sbase: u64,
+    spending: Ranges,
+    sacked: Ranges,
+    smax: u64,
+    sfin: bool,
+    sfin_sent: bool,
+    sfin_acked: bool,
+    sabort: bool,
+
+    rbuf: Vec<u8>,
+    rread: u64,
+    rooo: BTreeMap<u64, Vec<u8>>,
+    rgot: Ranges,
+    rfin: bool,
+    rfin_off: u64,
+    rhigh: u64,
+    rmax: u64,
+    rclosed: bool,
+
+    dest_parsed: bool,
+    pub(super) opened: Option<u64>,
+    pub(super) reset: Option<String>,
+    pub(super) close_code: Option<u64>,
+}
+
+impl Session {
+    fn base(client: bool, sid: u16, send: Cipher, recv: Cipher) -> Self {
+        let mut session = Session {
+            client,
+            sid,
+            send,
+            recv,
+            next_pn: 0,
+            peer_largest: None,
+            peer_seen: Ranges::new(),
+            to_ack: Ranges::new(),
+            lost_q: Vec::new(),
+            reply_of: HashMap::new(),
+            ctrl_q: Vec::new(),
+            sent: HashMap::new(),
+            sbuf: Vec::new(),
+            sbase: 0,
+            spending: Ranges::new(),
+            sacked: Ranges::new(),
+            smax: INITIAL_WINDOW,
+            sfin: false,
+            sfin_sent: false,
+            sfin_acked: false,
+            sabort: false,
+            rbuf: Vec::new(),
+            rread: 0,
+            rooo: BTreeMap::new(),
+            rgot: Ranges::new(),
+            rfin: false,
+            rfin_off: 0,
+            rhigh: 0,
+            rmax: WINDOW,
+            rclosed: false,
+            dest_parsed: false,
+            opened: None,
+            reset: None,
+            close_code: None,
+        };
+        session.ctrl(frames::MAX_STREAM, 0, 0, WINDOW);
+        session
+    }
+
+    pub(super) fn client(sid: u16, keys: Keys) -> Self {
+        Session::base(true, sid, keys.up, keys.down)
+    }
+
+    pub(super) fn server(sid: u16, keys: Keys) -> Self {
+        Session::base(false, sid, keys.down, keys.up)
+    }
+
+    fn ctrl(&mut self, typ: u8, id: u64, _code: u64, val: u64) {
+        if typ == frames::CLOSE {
+            let mut frame = vec![frames::CLOSE];
+            varint::put(&mut frame, val);
+            self.ctrl_q.push(frame);
+            return;
+        }
+        let mut frame = vec![typ];
+        varint::put(&mut frame, id);
+        varint::put(&mut frame, val);
+        self.ctrl_q.push(frame);
+    }
+
+    pub(super) fn begin(&mut self, dest: &str) {
+        let mut prefix = vec![dest.len() as u8];
+        prefix.extend_from_slice(dest.as_bytes());
+        let start = self.send_pos();
+        self.sbuf.extend_from_slice(&prefix);
+        frames::add(&mut self.spending, start, start + prefix.len() as u64);
+    }
+
+    pub(super) fn write(&mut self, data: &[u8]) {
+        let start = self.send_pos();
+        self.sbuf.extend_from_slice(data);
+        frames::add(&mut self.spending, start, start + data.len() as u64);
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.sfin = true;
+    }
+
+    pub(super) fn abort(&mut self) {
+        self.sabort = true;
+    }
+
+    pub(super) fn reset_stream(&mut self, code: u64) {
+        self.ctrl(frames::RESET, 0, code, code);
+        self.sabort = true;
+    }
+
+    pub(super) fn close(&mut self, code: u64) {
+        self.ctrl(frames::CLOSE, 0, code, code);
+    }
+
+    pub(super) fn opened_frame(&mut self, code: u64) {
+        self.ctrl(frames::OPENED, 0, code, code);
+    }
+
+    fn send_pos(&self) -> u64 {
+        self.sbase + self.sbuf.len() as u64
+    }
+
+    fn rcontig(&self) -> u64 {
+        self.rread + self.rbuf.len() as u64
+    }
+
+    pub(super) fn take_read(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rbuf)
+    }
+
+    pub(super) fn read_len(&self) -> usize {
+        self.rbuf.len()
+    }
+
+    pub(super) fn eof(&self) -> bool {
+        self.rfin && self.rread == self.rfin_off && self.rbuf.is_empty()
+    }
+
+    pub(super) fn take_dest(&mut self) -> Option<String> {
+        if self.dest_parsed {
+            return None;
+        }
+        let n = usize::from(*self.rbuf.first()?);
+        if self.rbuf.len() < 1 + n {
+            return None;
+        }
+        let dest = String::from_utf8(self.rbuf[1..1 + n].to_vec()).ok()?;
+        self.rbuf.drain(..1 + n);
+        self.rread += 1 + n as u64;
+        self.dest_parsed = true;
+        Some(dest)
+    }
+
+    pub(super) fn pending_send(&self) -> bool {
+        !self.spending.is_empty() || (self.sfin && !self.sfin_sent)
+    }
+
+    pub(super) fn peer_fin(&self) -> bool {
+        self.rfin
+    }
+
+    pub(super) fn has_outgoing(&self) -> bool {
+        !self.ctrl_q.is_empty()
+            || !self.lost_q.is_empty()
+            || !self.spending.is_empty()
+            || (self.sfin && !self.sfin_sent)
+            || !self.to_ack.is_empty()
+    }
+
+    pub(super) fn wants_send(&self) -> bool {
+        !self.sabort
+            && ((!self.spending.is_empty() && self.spending[0].0 < self.smax)
+                || (self.sfin && !self.sfin_sent && !self.sfin_acked && self.spending.is_empty()))
+    }
+
+    pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
+        let stale: Vec<u64> = self
+            .sent
+            .iter()
+            .filter(|(_, packet)| now.duration_since(packet.at) > timeout)
+            .map(|(&pn, _)| pn)
+            .collect();
+        for pn in stale {
+            self.declare_lost(pn);
+        }
+    }
+
+    fn declare_lost(&mut self, pn: u64) {
+        let Some(packet) = self.sent.remove(&pn) else {
+            return;
+        };
+        if self.client {
+            self.lost_q.push(pn);
+        }
+        if packet.stream {
+            self.on_lost(packet.lo, packet.hi, packet.fin);
+        }
+        for frame in packet.ctrls {
+            self.ctrl_q.push(frame);
+        }
+        self.lost_q.extend(packet.lost);
+        if self.client && self.lost_q.len() > 256 {
+            self.lost_q.drain(..self.lost_q.len() - 256);
+        }
+    }
+
+    fn on_lost(&mut self, lo: u64, hi: u64, fin: bool) {
+        if self.sabort {
+            return;
+        }
+        let lo = lo.max(self.sbase);
+        if lo < hi {
+            frames::add(&mut self.spending, lo, hi);
+            for &(alo, ahi) in &self.sacked {
+                frames::remove(&mut self.spending, alo, ahi);
+            }
+        }
+        if fin && !self.sfin_acked {
+            self.sfin_sent = false;
+        }
+    }
+
+    fn on_acked(&mut self, lo: u64, hi: u64, fin: bool) {
+        if self.sabort {
+            return;
+        }
+        frames::add(&mut self.sacked, lo, hi);
+        frames::remove(&mut self.spending, lo, hi);
+        let base = frames::covered_from(&self.sacked, self.sbase);
+        if base > self.sbase {
+            self.sbuf.drain(..(base - self.sbase) as usize);
+            self.sbase = base;
+            frames::trim_below(&mut self.sacked, base);
+        }
+        if fin {
+            self.sfin_acked = true;
+        }
+    }
+
+    fn on_data(&mut self, off: u64, data: &[u8], fin: bool) -> Res<()> {
+        let end = off + data.len() as u64;
+        if end > self.rmax {
+            return Err("soar: peer exceeded stream flow control".to_owned());
+        }
+        if self.rfin && end > self.rfin_off {
+            return Err("soar: stream data beyond its final size".to_owned());
+        }
+        if fin {
+            if (self.rfin && self.rfin_off != end) || end < self.rhigh {
+                return Err("soar: inconsistent stream FIN".to_owned());
+            }
+            self.rfin = true;
+            self.rfin_off = end;
+        }
+        self.rhigh = self.rhigh.max(end);
+        if self.rclosed {
+            return Ok(());
+        }
+        let contig = self.rcontig();
+        if end <= contig {
+            return Ok(());
+        }
+        if off > contig {
+            let mut novel = vec![(off, end)];
+            for &(lo, hi) in &self.rgot {
+                frames::remove(&mut novel, lo, hi);
+            }
+            for &(lo, hi) in &novel {
+                self.rooo
+                    .insert(lo, data[(lo - off) as usize..(hi - off) as usize].to_vec());
+                frames::add(&mut self.rgot, lo, hi);
+            }
+            return Ok(());
+        }
+        self.rbuf
+            .extend_from_slice(&data[(contig - off) as usize..]);
+        let mut contig = self.rcontig();
+        while let Some(&(lo, hi)) = self.rgot.first() {
+            if lo > contig {
+                break;
+            }
+            let mut o = lo;
+            while o < hi {
+                let Some(piece) = self.rooo.remove(&o) else {
+                    break;
+                };
+                let e = o + piece.len() as u64;
+                if e > contig {
+                    self.rbuf.extend_from_slice(&piece[(contig - o) as usize..]);
+                    contig = e;
+                }
+                o = e;
+            }
+            self.rgot.remove(0);
+        }
+        if !self.rgot.is_empty() {
+            let contig = self.rcontig();
+            frames::trim_below(&mut self.rgot, contig);
+        }
+        Ok(())
+    }
+
+    pub(super) fn build(&mut self, budget: usize, now: Instant, up_pn: u64) -> (u64, Vec<u8>) {
+        let pn = self.next_pn;
+        self.next_pn += 1;
+        let mut b = Vec::new();
+        let mut packet = Sent {
+            at: now,
+            lo: 0,
+            hi: 0,
+            stream: false,
+            fin: false,
+            ctrls: Vec::new(),
+            lost: Vec::new(),
+        };
+        while let Some(frame) = self.ctrl_q.first() {
+            if b.len() + frame.len() > budget {
+                break;
+            }
+            b.extend_from_slice(frame);
+            packet.ctrls.push(self.ctrl_q.remove(0));
+        }
+        if self.client && !self.lost_q.is_empty() && budget > b.len() + 4 {
+            let mut pns = self.lost_q.clone();
+            pns.sort_unstable();
+            pns.dedup();
+            pns.reverse();
+            let mut take = pns.len().min(frames::MAX_LOST);
+            let mut encoded = Vec::new();
+            while take > 0 {
+                encoded.clear();
+                frames::append_lost(&mut encoded, &pns[..take]);
+                if encoded.len() <= budget - b.len() {
+                    break;
+                }
+                take -= 1;
+            }
+            if take > 0 {
+                b.extend_from_slice(&encoded);
+                packet.lost.extend_from_slice(&pns[..take]);
+                self.lost_q.drain(..take);
+            }
+        }
+        if !self.to_ack.is_empty() && self.to_ack.len() <= MAX_ACK {
+            let mut encoded = Vec::new();
+            frames::append_ack(&mut encoded, &self.to_ack);
+            if encoded.len() <= budget - b.len() {
+                b.extend_from_slice(&encoded);
+                self.to_ack.clear();
+            }
+        }
+        if !self.sabort && self.wants_send() {
+            if self.spending.is_empty() {
+                let off = self.send_pos();
+                let header = frames::stream_header_len(0, off, 0);
+                if header <= budget - b.len() {
+                    frames::append_stream(&mut b, 0, off, &[], true, false);
+                    self.sfin_sent = true;
+                    packet.stream = true;
+                    packet.lo = off;
+                    packet.hi = off;
+                    packet.fin = true;
+                }
+            } else {
+                let (lo, range_hi) = self.spending[0];
+                let header = frames::stream_header_len(0, lo, 0);
+                if header < budget - b.len() {
+                    let mut hi = range_hi.min(self.smax);
+                    hi = hi.min(lo + (budget - b.len() - header) as u64);
+                    let fin = self.sfin && !self.sfin_acked && hi == self.send_pos();
+                    let start = (lo - self.sbase) as usize;
+                    let end = (hi - self.sbase) as usize;
+                    let chunk = self.sbuf[start..end].to_vec();
+                    frames::append_stream(&mut b, 0, lo, &chunk, fin, false);
+                    frames::remove(&mut self.spending, lo, hi);
+                    if fin {
+                        self.sfin_sent = true;
+                    }
+                    packet.stream = true;
+                    packet.lo = lo;
+                    packet.hi = hi;
+                    packet.fin = fin;
+                }
+            }
+        }
+        while b.len() < MIN_PLAIN {
+            b.push(frames::PADDING);
+        }
+        if packet.stream || !packet.ctrls.is_empty() || !packet.lost.is_empty() {
+            self.sent.insert(pn, packet);
+            if !self.client {
+                self.reply_of.insert(up_pn, pn);
+            }
+        }
+        let wire = if self.client {
+            packet::seal_up(&self.send, self.sid, pn, &b)
+        } else {
+            packet::seal_down(&self.send, pn, up_pn, &b)
+        };
+        (pn, wire)
+    }
+
+    pub(super) fn receive(&mut self, wire: &[u8], up_pn: u64) -> Option<u64> {
+        let opened = if self.client {
+            packet::open_down(&self.recv, wire, up_pn, self.peer_largest)
+        } else {
+            packet::open_up(&self.recv, wire, self.peer_largest)
+        };
+        let (pn, plain) = opened?;
+        if frames::contains(&self.peer_seen, pn)
+            || self
+                .peer_largest
+                .is_some_and(|largest| pn + REPLAY < largest)
+        {
+            return Some(pn);
+        }
+        frames::add(&mut self.peer_seen, pn, pn + 1);
+        if self.peer_largest.is_none_or(|largest| pn > largest) {
+            self.peer_largest = Some(pn);
+        }
+        if let Some(largest) = self.peer_largest
+            && largest > REPLAY
+        {
+            frames::trim_below(&mut self.peer_seen, largest - REPLAY);
+        }
+        let parsed = frames::parse(&plain).ok()?;
+        let mut eliciting = false;
+        for frame in parsed {
+            match frame {
+                Frame::Ping => {}
+                Frame::Ack(ranges) => {
+                    for (lo, hi) in ranges {
+                        let pns: Vec<u64> = self
+                            .sent
+                            .iter()
+                            .filter(|(pn, _)| lo <= **pn && **pn < hi)
+                            .map(|(&pn, _)| pn)
+                            .collect();
+                        for pn in pns {
+                            if let Some(packet) = self.sent.remove(&pn)
+                                && packet.stream
+                            {
+                                self.on_acked(packet.lo, packet.hi, packet.fin);
+                            }
+                        }
+                    }
+                }
+                Frame::Lost(pns) => {
+                    for up in pns {
+                        if let Some(&down) = self.reply_of.get(&up) {
+                            self.reply_of.remove(&up);
+                            self.declare_lost(down);
+                        }
+                    }
+                }
+                Frame::MaxStream { id: 0, limit } => {
+                    self.smax = self.smax.max(limit);
+                }
+                Frame::Opened { id: 0, code } => {
+                    self.opened = Some(code);
+                }
+                Frame::Reset { id: 0, .. } => {
+                    self.reset = Some("soar: stream reset by peer".to_owned());
+                    self.sabort = true;
+                }
+                Frame::Close { code } => {
+                    self.close_code = Some(code);
+                }
+                Frame::Stream {
+                    id: 0,
+                    offset,
+                    data,
+                    fin,
+                } => {
+                    eliciting = true;
+                    if let Err(error) = self.on_data(offset, &data, fin) {
+                        self.reset = Some(error);
+                        self.sabort = true;
+                    }
+                }
+                _ => {
+                    eliciting = true;
+                }
+            }
+        }
+        if eliciting {
+            frames::add(&mut self.to_ack, pn, pn + 1);
+            if self.to_ack.len() > MAX_ACK {
+                self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
+            }
+        }
+        Some(pn)
+    }
+}
