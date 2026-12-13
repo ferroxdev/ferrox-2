@@ -369,6 +369,30 @@ CASES = [
         },
     },
     {
+        "name": "vmess standard uri through --link",
+        "args": [
+            "--link",
+            f"vmess://{ID}@example.com:443?type=ws&security=tls&sni=example.com"
+            "&host=example.com&path=%2Fv&encryption=aes-128-gcm#standard",
+        ],
+        "want": {
+            "protocol": "vmess",
+            "settings.vnext.0.users.0.id": ID,
+            "settings.vnext.0.users.0.security": "aes-128-gcm",
+            "streamSettings.network": "ws",
+            "streamSettings.wsSettings.path": "/v",
+            "streamSettings.security": "tls",
+        },
+    },
+    {
+        "name": "hysteria2 auth keeps its colon",
+        "args": ["--link", "hysteria2://user%3Apass@example.com:443#H"],
+        "want": {
+            "protocol": "hysteria",
+            "settings.auth": "user:pass",
+        },
+    },
+    {
         "name": "vmess standard uri",
         "args": [
             "--vmess",

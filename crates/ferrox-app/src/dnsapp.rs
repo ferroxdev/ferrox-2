@@ -4628,16 +4628,16 @@ mod resolver_tests {
         )
     }
 
-    /// Windows runners intermittently reserve ephemeral ranges, so a same-port TCP bind can be denied; retry on a fresh port.
+    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and retry the rare collision.
     fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-            let port = udp.local_addr().expect("addr").port();
-            if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+        for _ in 0..64 {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp bind");
+            let port = tcp.local_addr().expect("addr").port();
+            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
                 return (udp, tcp, port);
             }
         }
-        panic!("tcp on the same port as udp");
+        panic!("udp on the same port as tcp");
     }
 
     fn answer_with(query: &[u8], octets: [u8; 4]) -> Vec<u8> {

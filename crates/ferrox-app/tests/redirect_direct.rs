@@ -11,6 +11,15 @@ use ferrox_core::tls::{TlsConfig, TlsProvider as _};
 use ferrox_core::vless::{Command as VlessCommand, VlessLink};
 use ferrox_core::vless_encryption::{Client, ClientConfig, generate_pair};
 
+// One ferrox-app and its ports per test: a released probe port races another test, and the loser dials the winner's key.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 trait ReadWrite: Read + Write {}
 
 impl<T: Read + Write> ReadWrite for T {}
@@ -420,6 +429,7 @@ fn udp(stream: &mut dyn ReadWrite, payload: &[u8]) {
 /// that does not resolve still reaches the configured target.
 #[test]
 fn a_redirect_lane_dials_before_resolving_the_requested_name() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_echo();
     let port = unbound_port();
     let _app = start(
@@ -449,6 +459,7 @@ fn a_redirect_lane_dials_before_resolving_the_requested_name() {
 /// its tcp and udp branches.
 #[test]
 fn an_encrypted_redirect_lane_dials_before_resolving_the_requested_name() {
+    let _serial = serial();
     let (echo_port, echo, udp_echo) = tcp_echo_with_udp_watch();
     let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
     let port = unbound_port();
@@ -492,6 +503,7 @@ fn an_encrypted_redirect_lane_dials_before_resolving_the_requested_name() {
 /// A blackhole default never lets a VLESS flow bypass it for a redirect-only lane.
 #[test]
 fn a_blackhole_default_does_not_enable_direct_forwarding() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_observer();
     let port = unbound_port();
     let _app = start(
@@ -520,6 +532,7 @@ fn a_blackhole_default_does_not_enable_direct_forwarding() {
 /// target is refused before the dial on both name and address requests.
 #[test]
 fn a_final_rule_blocks_the_redirect_target() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_observer();
     let port = unbound_port();
     let _app = start(
@@ -552,6 +565,7 @@ fn a_final_rule_blocks_the_redirect_target() {
 /// The encrypted raw path enforces the same final rule before its tcp dial.
 #[test]
 fn an_encrypted_final_rule_blocks_the_redirect_target() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_observer();
     let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
     let port = unbound_port();
@@ -585,6 +599,7 @@ fn an_encrypted_final_rule_blocks_the_redirect_target() {
 /// The raw udp association checks the final rule against its redirected target before replying.
 #[test]
 fn a_final_rule_blocks_the_redirected_udp_target() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let port = unbound_port();
@@ -620,6 +635,7 @@ fn a_final_rule_blocks_the_redirected_udp_target() {
 /// The encrypted udp association checks the same final rule before replying.
 #[test]
 fn an_encrypted_final_rule_blocks_the_redirected_udp_target() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
@@ -656,6 +672,7 @@ fn an_encrypted_final_rule_blocks_the_redirected_udp_target() {
 /// A redirected udp association reaches its target when no final rule blocks it.
 #[test]
 fn a_redirected_udp_association_reaches_the_redirect_target() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let port = unbound_port();
@@ -688,6 +705,7 @@ fn a_redirected_udp_association_reaches_the_redirect_target() {
 /// An encrypted redirected udp association reaches its target when no final rule blocks it.
 #[test]
 fn an_encrypted_redirected_udp_association_reaches_the_redirect_target() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
@@ -721,6 +739,7 @@ fn an_encrypted_redirected_udp_association_reaches_the_redirect_target() {
 /// A TLS TCP request applies the direct redirect before the requested name is resolved.
 #[test]
 fn a_tls_redirect_lane_dials_before_resolving_the_requested_name() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_echo();
     let (material, cert_der) = tls_material();
     let port = unbound_port();
@@ -746,6 +765,7 @@ fn a_tls_redirect_lane_dials_before_resolving_the_requested_name() {
 /// A TLS TCP request whose redirect target a final rule blocks is refused without a fallback.
 #[test]
 fn a_tls_final_rule_blocks_the_redirect_target() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_observer();
     let (material, cert_der) = tls_material();
     let port = unbound_port();
@@ -771,6 +791,7 @@ fn a_tls_final_rule_blocks_the_redirect_target() {
 /// A TLS TCP request with no redirect still reaches the address the client named.
 #[test]
 fn a_tls_lane_without_a_redirect_keeps_the_requested_target() {
+    let _serial = serial();
     let (echo_port, echo) = tcp_echo();
     let (material, cert_der) = tls_material();
     let port = unbound_port();
@@ -797,6 +818,7 @@ fn a_tls_lane_without_a_redirect_keeps_the_requested_target() {
 /// and a changed address whose redirected port a final rule blocks never reaches that port.
 #[test]
 fn a_redirected_mux_keep_target_is_checked_before_it_sends() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let blocked = UdpSocket::bind("127.0.0.1:0").expect("bind blocked udp");
@@ -883,6 +905,7 @@ fn a_redirected_mux_keep_target_is_checked_before_it_sends() {
 /// sees the redirected address rather than the one the client named.
 #[test]
 fn a_packet_addr_redirect_precedes_name_resolution_and_the_block_rule() {
+    let _serial = serial();
     let echo = UdpEchoWatch::start();
     let echo_port = echo.port();
     let blocked = UdpSocket::bind("127.0.0.1:0").expect("bind blocked udp");

@@ -81,22 +81,37 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         Some((a, b)) => (a, b),
         None => ("", before_query),
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((host, port_text)) => {
-            let port = port_text
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| ImportError(format!("`{hostport}` is not a bracketed IPv6 host")))?;
+        let port = match tail.strip_prefix(':') {
+            Some(port_text) if !port_text.is_empty() => port_text
                 .parse()
-                .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?;
-            (host, port)
+                .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?,
+            Some(_) => {
+                return Err(ImportError(format!("`{hostport}` has an empty port")));
+            }
+            None if tail.is_empty() => default_port_for_scheme(&scheme.to_ascii_lowercase()),
+            None => {
+                return Err(ImportError(format!("`{hostport}` has text after its host")));
+            }
+        };
+        (host, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port_text)) => {
+                let port = port_text
+                    .parse()
+                    .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?;
+                (host, port)
+            }
+            None => (
+                hostport,
+                default_port_for_scheme(&scheme.to_ascii_lowercase()),
+            ),
         }
-        None => (
-            hostport,
-            default_port_for_scheme(&scheme.to_ascii_lowercase()),
-        ),
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -204,6 +219,18 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
 fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
     let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
+    if body
+        .split_once('?')
+        .map_or(body, |(head, _)| head)
+        .contains('@')
+    {
+        let share = split_share(link)?;
+        let mut profile = Profile::new(pick_name(&share, "VMess"), Protocol::Vmess);
+        profile.address = share.host;
+        profile.port = share.port;
+        profile.link = Some(link.to_owned());
+        return Ok(profile);
+    }
     let bytes =
         decode_base64(body).ok_or_else(|| ImportError("vmess: body is not base64".into()))?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -252,6 +279,10 @@ fn parse_shadowsocks(link: &str) -> Result<Profile, ImportError> {
         let port = port
             .parse()
             .map_err(|_| ImportError("ss: legacy port is not a number".into()))?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
         (credentials.to_owned(), host.to_owned(), port)
     } else {
         let decoded = decode_base64(&share.userinfo).map_or_else(
@@ -791,9 +822,33 @@ mod tests {
                 "vless://11111111-1111-1111-1111-111111111111@example.com#V".to_owned(),
                 443,
             ),
+            (
+                "vless://11111111-1111-1111-1111-111111111111@[::1]#V".to_owned(),
+                443,
+            ),
         ] {
             assert_eq!(split_share(&link).expect("share").port, port, "{link}");
         }
+    }
+
+    #[test]
+    fn a_standard_vmess_link_parses() {
+        let profile = parse_link(
+            "vmess://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws#S",
+        )
+        .expect("standard vmess");
+        assert_eq!(profile.protocol, Protocol::Vmess);
+        assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.port, 443);
+        assert_eq!(profile.name, "S");
+    }
+
+    #[test]
+    fn a_legacy_shadowsocks_ipv6_host_loses_its_brackets() {
+        let body = STANDARD.encode("aes-256-gcm:the-password@[::1]:8388");
+        let profile = parse_link(&format!("ss://{body}#L")).expect("ss");
+        assert_eq!(profile.address, "::1");
+        assert_eq!(profile.port, 8388);
     }
 
     #[test]

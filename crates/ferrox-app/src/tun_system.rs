@@ -727,6 +727,23 @@ fn packet_loop(
     }
 }
 
+fn finish_flow_spawn(
+    started: std::io::Result<std::thread::JoinHandle<()>>,
+    nat: &std::sync::Arc<std::sync::Mutex<Nat>>,
+    port: u16,
+    generation: u64,
+    flows: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    match started {
+        Ok(handle) => flows.push(handle),
+        Err(_) => {
+            if let Ok(mut nat) = nat.lock() {
+                nat.closed(port, generation);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::needless_pass_by_value)]
 fn accept_loop(
@@ -753,10 +770,10 @@ fn accept_loop(
                     continue;
                 };
                 let out = out.clone();
-                let nat = std::sync::Arc::clone(&nat);
+                let flow_nat = std::sync::Arc::clone(&nat);
                 let port = peer.port();
                 // A refused spawn drops only this flow (its stream closes with the closure), never the accept loop or the process.
-                if let Ok(handle) = thread::Builder::new()
+                let started = thread::Builder::new()
                     .name("ferrox-tun-flow".to_owned())
                     .spawn(move || {
                         let conn = crate::conn::Connection::Tcp(stream);
@@ -790,13 +807,12 @@ fn accept_loop(
                         };
                         let _ =
                             crate::proxy::serve_device_flow(conn, None, &out, &destination, &dial);
-                        if let Ok(mut nat) = nat.lock() {
+                        if let Ok(mut nat) = flow_nat.lock() {
                             nat.closed(port, generation);
                         }
-                    })
-                {
-                    flows.push(handle);
-                }
+                    });
+                // No flow owns the mapping when its thread never starts; retire it here so the next connection is not refused.
+                finish_flow_spawn(started, &nat, port, generation, &mut flows);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -971,6 +987,43 @@ mod tests {
         assert_eq!(nat.accepted(SocketAddr::new(peer.into(), port)), None);
         nat.closed(port, generation);
         assert!(nat.ports.get(&port).is_some_and(|mapping| mapping.closed));
+    }
+
+    #[test]
+    fn a_refused_flow_spawn_retires_the_mapping() {
+        let local = Ipv4Addr::new(198, 18, 0, 1);
+        let peer = Ipv4Addr::new(198, 18, 0, 2);
+        let remote = Ipv4Addr::new(203, 0, 113, 7);
+        let mut nat = Nat::new(local.into(), peer.into(), 40_000, false);
+        let mut packet = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut packet) == Outcome::Handled);
+        let port = fields(&packet).2;
+        let (_, generation) = nat
+            .accepted(SocketAddr::new(peer.into(), port))
+            .expect("the flow is accepted");
+        let nat = std::sync::Arc::new(std::sync::Mutex::new(nat));
+        let mut flows = Vec::new();
+        finish_flow_spawn(
+            Err(std::io::Error::other("spawn refused")),
+            &nat,
+            port,
+            generation,
+            &mut flows,
+        );
+        assert!(flows.is_empty());
+        assert!(
+            nat.lock()
+                .expect("nat")
+                .ports
+                .get(&port)
+                .is_some_and(|mapping| mapping.closed),
+            "a flow whose thread never started must not own the mapping"
+        );
+        let mut retry = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(
+            nat.lock().expect("nat").rewrite(&mut retry) == Outcome::Handled,
+            "the next connection is not refused"
+        );
     }
 
     #[test]

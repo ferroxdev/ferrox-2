@@ -4869,6 +4869,8 @@ struct PortSet {
 
 impl PortSet {
     fn finish(&mut self) {
+        // An inverted range never contains a port; dropping it keeps the end-sorted binary search monotonic for every range that does.
+        self.ranges.retain(|&(start, end)| start <= end);
         self.ranges.sort_unstable();
         let mut merged: Vec<(u16, u16)> = Vec::with_capacity(self.ranges.len());
         for &(start, end) in &self.ranges {
@@ -6830,6 +6832,17 @@ mod tests {
             "an inverted range contains nothing"
         );
         assert!(!inverted.contains(80), "an inverted range contains nothing");
+        let mut mixed = PortSet::default();
+        add_port_pieces(&mut mixed, "100-150,200-50", "port").expect("ranges load");
+        mixed.finish();
+        assert!(
+            mixed.contains(120),
+            "an inverted sibling must not hide a valid range from the binary search"
+        );
+        assert!(
+            !mixed.contains(200),
+            "the inverted range still contains nothing"
+        );
     }
 
     /// Concurrent random picks each advance the seed exactly once (CAS loop): two barrier-released picks land both advancements instead of drawing the same index twice.

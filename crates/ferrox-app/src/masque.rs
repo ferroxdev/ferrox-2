@@ -7067,13 +7067,20 @@ mod tests {
         std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None, None));
         std::thread::sleep(Duration::from_secs(1));
         let app = std::net::UdpSocket::bind("127.0.0.1:0").expect("app");
-        app.set_read_timeout(Some(Duration::from_secs(20)))
+        app.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
         let mut frame = Vec::new();
         crate::proxy::socks_udp_frame(&mut frame, &target, b"hello");
-        app.send_to(&frame, relay_address).expect("send");
         let mut received = [0u8; 2048];
-        let (n, _) = app.recv_from(&mut received).expect("framed reply");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let n = loop {
+            app.send_to(&frame, relay_address).expect("send");
+            match app.recv_from(&mut received) {
+                Ok((n, _)) => break n,
+                Err(_) if Instant::now() < deadline => {}
+                Err(error) => panic!("framed reply: {error}"),
+            }
+        };
         let (remote, payload) = crate::proxy::parse_socks_udp(&received[..n]).expect("frame");
         assert_eq!(remote, target);
         assert_eq!(payload, b"hello");
@@ -7100,13 +7107,20 @@ mod tests {
         std::thread::spawn(move || masque.serve_udp(&thread_relay, None, None, None));
         std::thread::sleep(Duration::from_secs(1));
         let app = std::net::UdpSocket::bind("127.0.0.1:0").expect("app");
-        app.set_read_timeout(Some(Duration::from_secs(20)))
+        app.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
         let mut frame = Vec::new();
         crate::proxy::socks_udp_frame(&mut frame, &target, b"hello");
-        app.send_to(&frame, relay_address).expect("send");
         let mut received = [0u8; 2048];
-        let (n, _) = app.recv_from(&mut received).expect("framed reply");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let n = loop {
+            app.send_to(&frame, relay_address).expect("send");
+            match app.recv_from(&mut received) {
+                Ok((n, _)) => break n,
+                Err(_) if Instant::now() < deadline => {}
+                Err(error) => panic!("framed reply: {error}"),
+            }
+        };
         let (remote, payload) = crate::proxy::parse_socks_udp(&received[..n]).expect("frame");
         assert_eq!(remote, target);
         assert_eq!(payload, b"hello");
