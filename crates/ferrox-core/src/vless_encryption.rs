@@ -1428,8 +1428,7 @@ impl ReadSide {
                 let at = match self.take_wire(inner, 16) {
                     Ok(at) => at,
                     Err(error) => {
-                        // The peer stopped before answering: a ticket it refused here is dead, but
-                        // a retryable read must resume rather than spend it.
+                        // A peer that stopped before answering refused a ticket; a retryable read did not.
                         let retryable = matches!(
                             error.kind(),
                             io::ErrorKind::Interrupted
