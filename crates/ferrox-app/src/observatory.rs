@@ -1759,6 +1759,29 @@ mod tests {
         assert_eq!(ring.stats().all, 10);
     }
 
+    /// A chunked body is framed and drained exactly (trailers included), and conflicting Content-Length headers refuse.
+    #[test]
+    fn a_chunked_probe_body_is_framed_and_conflicting_lengths_refuse() {
+        let url = crate::conn::HttpUrl::parse("http://probe.test/").expect("parses");
+        let mut io = Canned {
+            parts: &[
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: done\r\n\r\n",
+            ],
+            at: 0,
+            reads: 0,
+        };
+        round_trip(&mut io, &url, "GET", true).expect("chunked body drains framed");
+        let mut io = Canned {
+            parts: &[b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello"],
+            at: 0,
+            reads: 0,
+        };
+        assert!(
+            round_trip(&mut io, &url, "GET", true).is_err(),
+            "conflicting lengths refuse"
+        );
+    }
+
     /// A 5xx answer is a broken lane, not a healthy one: the probe fails instead of steering traffic to an erroring edge.
     #[test]
     fn a_server_error_answer_fails_the_probe() {
