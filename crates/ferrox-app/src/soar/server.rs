@@ -125,10 +125,9 @@ impl SoarServer {
                 .sessions
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_seen)
+            && let Some(entry) = self.sessions.remove(&oldest)
         {
-            if let Some(entry) = self.sessions.remove(&oldest) {
-                retire(entry);
-            }
+            retire(entry);
         }
         match server_hello(&self.seed, &client_eph, sid) {
             Ok((reply_bytes, keys)) => {
