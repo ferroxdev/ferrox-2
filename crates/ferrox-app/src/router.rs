@@ -6140,7 +6140,7 @@ fn domain_entry(bytes: &[u8], wanted: &[&str]) -> Result<Option<DomainEntry>, St
                 } else if let Some(attr) = domain_attribute(reader.bytes()?)? {
                     // Retain only attributes the rule names (once each): collecting every attr would let one entry retain unbounded count before the wanted check runs.
                     if wanted.iter().any(|want| attr.as_ref() == *want)
-                        && !attrs.iter().any(|have| have.as_ref() == attr.as_ref())
+                        && !attrs.iter().any(|have| *have == attr)
                     {
                         attrs.push(attr);
                     }
@@ -6589,7 +6589,7 @@ mod tests {
     /// Compiled regexes cap far below the plain-entry ceiling: the matcher refuses rather than holding programs without bound.
     #[test]
     fn regex_entries_are_capped_in_the_matcher() {
-        let mut matcher = DomainMatcher::default();
+        let mut matcher = DomainMatcher::new();
         for _ in 0..MAX_REGEX_ENTRIES {
             matcher
                 .add(DomainKind::Regex, Arc::from("a"))
@@ -6669,7 +6669,10 @@ mod tests {
         file.set_len(crate::geodata::MAX_DOWNLOAD + 1)
             .expect("sparses");
         drop(file);
-        let error = AssetBytes::read(&path).expect_err("refuses");
+        let error = match AssetBytes::read(&path) {
+            Ok(_) => panic!("an oversized asset must refuse"),
+            Err(error) => error,
+        };
         assert!(error.contains("too large"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }

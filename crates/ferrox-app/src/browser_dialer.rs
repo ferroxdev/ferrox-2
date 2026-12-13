@@ -639,7 +639,7 @@ pub(crate) fn dial_packet(
     parts: &HeadParts,
     payload: &[u8],
 ) -> PacketOutcome {
-    if !url_dialable(url) {
+    if !url_dialable(&url) {
         return PacketOutcome::NotSent;
     }
     let Some(bridge) = bridge() else {
