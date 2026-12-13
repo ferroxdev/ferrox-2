@@ -986,6 +986,30 @@ impl Read for BoundedRead<'_> {
     }
 }
 
+impl ferrox_core::finalmask::PeekRead for BoundedRead<'_> {
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(until) = self.until else {
+            return self.stream.peek(buf);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the masked read deadline passed",
+            ));
+        }
+        // Arm only for this peek, then put the caller's timeout back, mirroring `Read` above.
+        let prior = self.stream.read_timeout().ok();
+        self.stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let result = self.stream.peek(buf);
+        if let Some(prior) = prior {
+            let _ = self.stream.set_read_timeout(prior);
+        }
+        result
+    }
+}
+
 impl Connection {
     /// The same socket with this chain's clone beneath it, armed for a dialling client; `None`, or a
     /// chain with no stage, leaves the stream exactly as it came, which is the ordinary case.
@@ -5646,7 +5670,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("address");
         let client = TcpStream::connect(address).expect("connects");
-        let (mut server, _) = listener.accept().expect("accepts");
+        let (server, _) = listener.accept().expect("accepts");
         let header = Item {
             packet: Some(vec![7]),
             save: "tx".to_owned(),
@@ -5715,7 +5739,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("address");
         let client = TcpStream::connect(address).expect("connects");
-        let (mut server, _) = listener.accept().expect("accepts");
+        let (server, _) = listener.accept().expect("accepts");
         let header = Item {
             packet: Some(vec![7]),
             save: "tx".to_owned(),
