@@ -5630,7 +5630,7 @@ pub(crate) struct AssetBytes {
 impl AssetBytes {
     fn read(path: &Path) -> Result<Self, String> {
         use std::io::Read as _;
-        let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
         let meta = file.metadata().map_err(|error| error.to_string())?;
         if !meta.is_file() {
             return Err("asset is not a regular file".to_owned());
