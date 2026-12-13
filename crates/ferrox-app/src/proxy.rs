@@ -8286,16 +8286,34 @@ fn serve_accepted(
     front_dispatch(stream, role);
 }
 
+/// The per-flow settings a carried thread must read: captured on the thread that owns the connection
+/// so a serve thread created later (after a header wait) still runs with them, not a worker's defaults.
+struct CarriedContext {
+    sniffing: Option<Arc<crate::sniff::Sniffing>>,
+    access: crate::accesslog::Snapshot,
+    dial: FlowDial,
+}
+
+impl CarriedContext {
+    fn capture() -> Self {
+        Self {
+            sniffing: crate::sniff::current(),
+            access: crate::accesslog::snapshot(),
+            dial: FlowDial::capture(),
+        }
+    }
+
+    fn spawn<F: FnOnce() + Send + 'static>(self, body: F) {
+        crate::budgets::spawn(move || {
+            crate::sniff::install_current(self.sniffing);
+            let _flow = crate::accesslog::install_snapshot(self.access);
+            self.dial.run(body);
+        });
+    }
+}
+
 pub(crate) fn spawn_carried<F: FnOnce() + Send + 'static>(body: F) {
-    let sniffing = crate::sniff::current();
-    let access = crate::accesslog::snapshot();
-    let dial = FlowDial::capture();
-    // The carried flow reads the waits and dial settings its caller armed, not the constants a new thread defaults to.
-    crate::budgets::spawn(move || {
-        crate::sniff::install_current(sniffing);
-        let _flow = crate::accesslog::install_snapshot(access);
-        dial.run(body);
-    });
+    CarriedContext::capture().spawn(body);
 }
 
 fn spawn_trojan_udp<R, W, C>(reader: R, writer: W, close: C)
@@ -15382,7 +15400,37 @@ fn serve_xhttp_accepted_h1(
         );
         return;
     }
-    serve_session_xhttp_with(creader, &cwriter, users, freedom);
+    // A packet-up GET opens before the POST that carries its header; wait off the setup lane, then serve once it lands.
+    let carried = CarriedContext::capture();
+    let users: Arc<[VlessUser]> = Arc::from(users);
+    let deadline = Instant::now() + budgets::handshake();
+    let mut reader = Some(creader);
+    let mut writer = Some(cwriter);
+    let mut carried = Some(carried);
+    lane_pool::submit(
+        Box::new(move || {
+            let ready = match reader.as_ref() {
+                Some(pending) => pending.header_ready(),
+                None => return Next::Done,
+            };
+            if ready {
+                let reader = reader.take().expect("one session xhttp prelude");
+                let writer = writer.take().expect("one session xhttp prelude");
+                let carried = carried.take().expect("one session xhttp prelude");
+                let users = Arc::clone(&users);
+                carried.spawn(move || serve_session_xhttp_with(reader, &writer, &users, freedom));
+                return Next::Done;
+            }
+            if Instant::now() >= deadline {
+                return Next::Done;
+            }
+            if let Some(fd) = reader.as_ref().and_then(|pending| pending.header_wake()) {
+                note_wait_fd(fd);
+            }
+            Next::Idle
+        }),
+        Box::new(|| {}),
+    );
 }
 
 #[cfg(test)]
@@ -42611,16 +42659,17 @@ pub(crate) mod lane_pool {
         }
     }
 
-    /// The descriptor a parker writes to wake the reaper for a lane the reaper has not seen yet.
+    /// The descriptor a parker writes to wake the reaper for a lane the reaper has not seen yet. A
+    /// session reuses the same pair so the GET that reads its header off the POST's socket parks on it.
     #[cfg(unix)]
-    struct WakePipe {
+    pub(crate) struct WakePipe {
         read: std::os::fd::RawFd,
         write: std::os::fd::RawFd,
     }
 
     #[cfg(unix)]
     impl WakePipe {
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             let mut fds = [-1; 2];
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return None;
@@ -42640,14 +42689,14 @@ pub(crate) mod lane_pool {
             })
         }
 
-        fn post(&self) {
+        pub(crate) fn post(&self) {
             let byte = 1u8;
             unsafe {
                 libc::write(self.write, std::ptr::from_ref(&byte).cast(), 1);
             }
         }
 
-        fn drain(&self) {
+        pub(crate) fn drain(&self) {
             let mut byte = 0u8;
             loop {
                 let read =
@@ -42658,7 +42707,7 @@ pub(crate) mod lane_pool {
             }
         }
 
-        fn key(&self) -> WaitFd {
+        pub(crate) fn key(&self) -> WaitFd {
             self.read
         }
     }
@@ -42676,14 +42725,14 @@ pub(crate) mod lane_pool {
     /// The same wake on Windows: `WSAPoll` watches sockets, so a loopback datagram pair stands in
     /// for the pipe. A full receive buffer drops the extra posts, and one already queued wakes.
     #[cfg(windows)]
-    struct WakePipe {
+    pub(crate) struct WakePipe {
         read: std::net::UdpSocket,
         write: std::net::UdpSocket,
     }
 
     #[cfg(windows)]
     impl WakePipe {
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             let read = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
             let write = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
             write.connect(read.local_addr().ok()?).ok()?;
@@ -42692,16 +42741,16 @@ pub(crate) mod lane_pool {
             Some(Self { read, write })
         }
 
-        fn post(&self) {
+        pub(crate) fn post(&self) {
             let _ = self.write.send(&[1]);
         }
 
-        fn drain(&self) {
+        pub(crate) fn drain(&self) {
             let mut byte = [0u8; 64];
             while matches!(self.read.recv(&mut byte), Ok(n) if n > 0) {}
         }
 
-        fn key(&self) -> WaitFd {
+        pub(crate) fn key(&self) -> WaitFd {
             use std::os::windows::io::AsRawSocket as _;
             self.read.as_raw_socket()
         }
@@ -46366,6 +46415,17 @@ pub(crate) trait WindowRead: Read {
     fn awaits_head(&self) -> bool {
         false
     }
+
+    /// Whether a header can be read now: a session's packet-up GET waits for an upload or first
+    /// packet on another connection, so its reader says so instead of blocking the lane in `read`.
+    fn header_ready(&self) -> bool {
+        true
+    }
+
+    /// The descriptor a waiting header read parks on until the upload or its first packet lands.
+    fn header_wake(&self) -> Option<WaitFd> {
+        None
+    }
 }
 
 impl<T: WindowRead + ?Sized> WindowRead for Box<T> {
@@ -46383,6 +46443,14 @@ impl<T: WindowRead + ?Sized> WindowRead for Box<T> {
 
     fn awaits_head(&self) -> bool {
         (**self).awaits_head()
+    }
+
+    fn header_ready(&self) -> bool {
+        (**self).header_ready()
+    }
+
+    fn header_wake(&self) -> Option<WaitFd> {
+        (**self).header_wake()
     }
 }
 
