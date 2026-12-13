@@ -84,7 +84,7 @@ impl Padding {
         if scheme.is_empty() {
             return None;
         }
-        let stop = scheme.get("stop")?.parse::<i64>().ok()? as u32;
+        let stop = scheme.get("stop")?.parse::<u32>().ok()?;
         let md5 = format!("{:x}", md5::compute(raw));
         let mut records = BTreeMap::new();
         for (key, value) in &scheme {
@@ -641,6 +641,8 @@ impl Shared {
             return Ok(());
         }
         let mut data = packet;
+        // A peer controls the step list, so one packet's emitted padding is capped exactly as in `encode_packet`: past the budget, steps pass payload through with no waste instead of expanding the packet without bound.
+        let mut padding_left = PADDING_LIMIT;
         for size in padding.steps(count) {
             let size = match size {
                 PaddingSize::Check => {
@@ -657,10 +659,14 @@ impl Shared {
                 continue;
             }
             if data.is_empty() {
-                write_padded(&mut **writer, &[], size, true)?;
+                let waste = size.min(padding_left);
+                write_padded(&mut **writer, &[], waste, true)?;
+                padding_left -= waste;
             } else {
                 let remaining = size - data.len();
-                write_padded(&mut **writer, data, remaining, false)?;
+                let waste = remaining.min(padding_left);
+                write_padded(&mut **writer, data, waste, false)?;
+                padding_left -= waste;
                 data = &[];
             }
         }
@@ -3194,6 +3200,52 @@ mod tests {
         assert!(
             encoded.ends_with(b"abc"),
             "the rejected padding record dropped the payload: {encoded:?}"
+        );
+    }
+
+    struct SharedCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl std::io::Write for SharedCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(buf.len(), Ordering::Relaxed);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::proxy::FrameWrite for SharedCount {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            self.0
+                .fetch_add(parts.iter().map(|part| part.len()).sum(), Ordering::Relaxed);
+            true
+        }
+    }
+
+    /// The blocking writer path obeys the same per-packet padding budget as `encode_packet`: a peer-scheduled scheme with thousands of 1 MiB steps cannot expand one write to gigabytes.
+    #[test]
+    fn a_peer_padding_scheme_cannot_expand_one_blocking_write() {
+        let mut scheme = String::from("stop=1000000\n1=");
+        for step in 0..4_000 {
+            if step > 0 {
+                scheme.push(',');
+            }
+            scheme.push_str("1048576-1048576");
+        }
+        assert!(
+            Padding::new(b"stop=-1\n1=100-100").is_none(),
+            "a negative stop refuses the whole scheme instead of meaning never"
+        );
+        let padding = Padding::new(scheme.as_bytes()).expect("parses");
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared::new(Box::new(SharedCount(Arc::clone(&counted))), padding, false);
+        shared.write_frame(PSH, 1, b"abc").expect("writes");
+        let emitted = counted.load(Ordering::Relaxed);
+        assert!(
+            emitted <= PADDING_LIMIT + MAX_FRAME + 64,
+            "one blocking write emitted {emitted} bytes under a peer scheme"
         );
     }
 
