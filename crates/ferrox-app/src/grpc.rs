@@ -6072,9 +6072,13 @@ mod tests {
             drop(writer);
             let mut got = [0u8; 8];
             let outcome = reader.read(&mut got);
+            let ended = match &outcome {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            };
             assert!(
-                outcome.is_err() || outcome.expect("read") == 0,
-                "malformed frame must end the read, got payload instead: {outcome:?}"
+                ended,
+                "malformed frame must end the read, not deliver payload"
             );
         }
     }
