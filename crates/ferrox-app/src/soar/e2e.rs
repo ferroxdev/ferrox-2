@@ -14,10 +14,8 @@ fn a_stream_crosses_the_tunnel() {
     let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
     let echo_addr = echo.local_addr().expect("echo addr");
     thread::spawn(move || {
-        for stream in echo.incoming() {
-            if let Ok(stream) = stream {
-                thread::spawn(move || echo_one(stream));
-            }
+        for stream in echo.incoming().flatten() {
+            thread::spawn(move || echo_one(stream));
         }
     });
 

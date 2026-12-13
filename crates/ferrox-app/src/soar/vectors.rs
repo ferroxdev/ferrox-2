@@ -107,8 +107,7 @@ fn truncated_packet_numbers_expand_by_quic_rules() {
 
 #[test]
 fn frames_encode_exactly() {
-    let mut out = Vec::new();
-    out.push(frames::PING);
+    let out = vec![frames::PING];
     assert_eq!(out, h("01"));
 
     let mut out = Vec::new();
