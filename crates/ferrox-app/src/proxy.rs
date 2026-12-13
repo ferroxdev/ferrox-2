@@ -8611,6 +8611,7 @@ fn serve_ss_xhttp_carrier<
                     write,
                     &settings,
                     None,
+                    None,
                     |_, _| {},
                 ) else {
                     return lane_pool::Next::Done;
@@ -15444,6 +15445,7 @@ fn finish_session_ws<R: Read + Send + 'static>(
     relay_sink_ws(creader, &cwriter, &uplink);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'static>(
     read: R,
     write: W,
@@ -15452,6 +15454,7 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
     freedom: bool,
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
     fd: Option<WaitFd>,
+    keep_fd: Option<WaitFd>,
 ) {
     // A pooled h1 client sends its GET on the connection its packet-up POST just used; the accept answers that GET through this hook, so the session is served instead of dropped with the idle connection.
     let first_users = Arc::clone(&users);
@@ -15461,7 +15464,7 @@ fn serve_session_xhttp<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'st
         serve_xhttp_accepted_h1(reader, writer, &users, freedom, decryption.as_deref());
     };
     let Some((creader, cwriter)) =
-        crate::xhttp::accept_split_with_settings(read, write, settings, fd, on_session)
+        crate::xhttp::accept_split_with_settings(read, write, settings, fd, keep_fd, on_session)
     else {
         echo_trace("session xhttp accept refused");
         return;
@@ -15524,13 +15527,94 @@ fn serve_xhttp_accepted_h1(
             if Instant::now() >= deadline {
                 return Next::Done;
             }
-            if let Some(fd) = reader.as_ref().and_then(|pending| pending.header_wake()) {
+            if let Some(fd) = reader.as_ref().and_then(WindowRead::header_wake) {
                 note_wait_fd(fd);
             }
             Next::Idle
         }),
         Box::new(|| {}),
     );
+}
+
+/// A keep-alive connection parked on its socket between requests: the head read hands its wait to the
+/// lane pool, so an idle pooled connection costs a poll slot instead of an OS thread.
+pub(crate) fn park_keep_alive<R, W, S>(
+    mut read: crate::xhttp::ChainReader<R>,
+    write: W,
+    settings: crate::xhttp::XhttpSettings,
+    carry: Vec<u8>,
+    on_session: S,
+    fd: WaitFd,
+) where
+    R: Read + Send + 'static + RelayPoll,
+    W: FrameWrite + Send + 'static,
+    S: FnOnce(Box<dyn WindowRead + Send>, crate::xhttp::XhttpWriter) + Send + 'static,
+{
+    read.set_carry(carry);
+    let ctx = CarriedContext::capture();
+    let deadline = Instant::now() + budgets::head_arrival();
+    let mut state = Some((read, write, settings, on_session, ctx, HeadBuf::new()));
+    lane_pool::submit(
+        Box::new(move || {
+            let Some((mut read, write, settings, on_session, ctx, mut buf)) = state.take() else {
+                return Next::Done;
+            };
+            read.arm_relay_poll();
+            match pump_head(&mut read, &mut buf, crate::xhttp::HEAD_LIMIT, deadline) {
+                HeadRound::Ready(at) => {
+                    let prefix = buf.data.split_off(at);
+                    let head = buf.data;
+                    ctx.spawn(move || {
+                        keep_alive_serve(&head, prefix, read, write, settings, on_session, fd);
+                    });
+                    Next::Done
+                }
+                HeadRound::End | HeadRound::More => Next::Done,
+                HeadRound::Idle => {
+                    state = Some((read, write, settings, on_session, ctx, buf));
+                    if Instant::now() >= deadline {
+                        return Next::Done;
+                    }
+                    note_wait_fd(fd);
+                    Next::Idle
+                }
+            }
+        }),
+        Box::new(|| {}),
+    );
+}
+
+/// Serves one request a parked connection woke for, then parks it again or hands its session on.
+fn keep_alive_serve<R, W, S>(
+    head: &[u8],
+    prefix: Vec<u8>,
+    read: crate::xhttp::ChainReader<R>,
+    write: W,
+    settings: crate::xhttp::XhttpSettings,
+    on_session: S,
+    fd: WaitFd,
+) where
+    R: Read + Send + 'static + RelayPoll,
+    W: FrameWrite + Send + 'static,
+    S: FnOnce(Box<dyn WindowRead + Send>, crate::xhttp::XhttpWriter) + Send + 'static,
+{
+    match crate::xhttp::accept_core(
+        head,
+        prefix,
+        crate::xhttp::Upload::Read(read),
+        write,
+        &settings,
+        None,
+        None,
+    ) {
+        crate::xhttp::Served::Again(next, next_write, carry) => {
+            park_keep_alive(next, next_write, settings, carry, on_session, fd);
+        }
+        crate::xhttp::Served::Session(reader, writer) => on_session(reader, writer),
+        crate::xhttp::Served::Closed
+        | crate::xhttp::Served::Deferred
+        | crate::xhttp::Served::Refused => {}
+    }
 }
 
 #[cfg(test)]
@@ -15604,6 +15688,7 @@ fn sniff_xhttp<R: Read>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send + 'static>(
     read: R,
     write: W,
@@ -15657,6 +15742,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
                                 freedom,
                                 decryption.as_ref(),
                                 false,
+                                wake_fd,
                             );
                             Next::Done
                         }
@@ -15668,7 +15754,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
         }
     };
     serve_xhttp_classified(
-        chained, h2, write, settings, users, freedom, decryption, false,
+        chained, h2, write, settings, users, freedom, decryption, false, wake_fd,
     );
 }
 
@@ -15682,6 +15768,7 @@ fn serve_xhttp_classified<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 
     freedom: bool,
     decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
     carried: bool,
+    keep_fd: Option<WaitFd>,
 ) {
     if h2 {
         #[cfg(test)]
@@ -15719,13 +15806,19 @@ fn serve_xhttp_classified<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 
     chained.arm_relay_poll();
     let users: Arc<[VlessUser]> = Arc::from(users);
     let decryption: Option<Arc<ferrox_core::vless_encryption::Server>> = decryption.cloned();
+    // A sealed session's reads run through a decryption a lane cannot park on, so only the plain carrier keeps the socket wake.
+    let keep_fd = if decryption.is_some() { None } else { keep_fd };
     if carried {
-        serve_session_xhttp(chained, write, settings, users, freedom, decryption, None);
+        serve_session_xhttp(
+            chained, write, settings, users, freedom, decryption, None, keep_fd,
+        );
         return;
     }
     let settings = settings.clone();
     spawn_carried(move || {
-        serve_session_xhttp(chained, write, &settings, users, freedom, decryption, None);
+        serve_session_xhttp(
+            chained, write, &settings, users, freedom, decryption, None, keep_fd,
+        );
     });
 }
 
@@ -15763,7 +15856,7 @@ fn serve_vless_xhttp(
         let settings = settings.clone();
         let users = shared.cloned().unwrap_or_else(|| Arc::from(users));
         spawn_carried(move || {
-            serve_session_xhttp(chained, stream, &settings, users, freedom, None, keep);
+            serve_session_xhttp(chained, stream, &settings, users, freedom, None, keep, fd);
         });
         return;
     }
@@ -33903,7 +33996,7 @@ fn serve_session_trojan_xhttp<
     freedom: bool,
 ) {
     let Some((creader, cwriter)) =
-        crate::xhttp::accept_split_with_settings(read, write, settings, None, |_, _| {})
+        crate::xhttp::accept_split_with_settings(read, write, settings, None, None, |_, _| {})
     else {
         echo_trace("session xhttp trojan accept refused");
         return;
@@ -46328,6 +46421,76 @@ fn kept_head_into(
         let from = base.saturating_sub(3);
         if let Some(at) = ferrox_core::foxy::head_end(&head[from..]).map(|hit| hit + from) {
             return Some((head, at + 4));
+        }
+    }
+}
+
+/// The head a parked keep-alive connection is re-reading across idle wakes: the bytes so far and the
+/// first byte no read has initialised.
+struct HeadBuf {
+    data: Vec<u8>,
+    init: usize,
+}
+
+impl HeadBuf {
+    fn new() -> Self {
+        Self {
+            data: Vec::with_capacity(HEAD_ROUND),
+            init: 0,
+        }
+    }
+}
+
+/// One round of a resumable head read: a whole head, bytes that leave it unfinished, a quiet socket,
+/// or its end.
+enum HeadRound {
+    Ready(usize),
+    More,
+    Idle,
+    End,
+}
+
+/// One round of the resumable head read that keeps the partial bytes a timed-out round would drop, so
+/// a lane can park between rounds and finish the head when the peer speaks again.
+fn read_head_round(read: &mut dyn Read, buf: &mut HeadBuf, limit: usize) -> HeadRound {
+    let base = buf.data.len();
+    if base >= limit {
+        return HeadRound::End;
+    }
+    let want = HEAD_ROUND.min(limit - base);
+    // SAFETY: `init` is the first byte no earlier round initialised, and every byte below it is zeroed or was written by a read that kept its length.
+    unsafe { ferrox_core::read::init_room(&mut buf.data, &mut buf.init, base + want) };
+    match read.read(&mut buf.data[base..]) {
+        Ok(0) => {
+            buf.data.truncate(base);
+            HeadRound::End
+        }
+        Ok(n) => {
+            buf.data.truncate(base + n);
+            let from = base.saturating_sub(3);
+            ferrox_core::foxy::head_end(&buf.data[from..])
+                .map_or(HeadRound::More, |hit| HeadRound::Ready(from + hit + 4))
+        }
+        Err(error) if is_timeout(&error) => {
+            buf.data.truncate(base);
+            HeadRound::Idle
+        }
+        Err(_) => {
+            buf.data.truncate(base);
+            HeadRound::End
+        }
+    }
+}
+
+/// Reads rounds until a head is whole, the socket goes quiet, or the head deadline passes.
+fn pump_head(read: &mut dyn Read, buf: &mut HeadBuf, limit: usize, deadline: Instant) -> HeadRound {
+    loop {
+        if Instant::now() >= deadline {
+            return HeadRound::End;
+        }
+        match read_head_round(read, buf, limit) {
+            HeadRound::More => {}
+            done => return done,
         }
     }
 }
@@ -63070,6 +63233,7 @@ mod tests {
                     stream,
                     &settings,
                     None,
+                    None,
                     |_, _| {},
                 );
             });
@@ -72330,6 +72494,7 @@ mod tests {
             read,
             write,
             &xhttp_settings("/share"),
+            None,
             None,
             |_, _| {},
         )?;
