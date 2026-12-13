@@ -1,8 +1,8 @@
 //! The client role: handshake through a resolver, then one stream over the tunnel.
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use x25519_dalek::StaticSecret;
@@ -36,6 +36,8 @@ pub(crate) struct SoarClient {
     srtt: Option<Duration>,
     rttvar: Duration,
     inflight: HashMap<u16, (u64, Instant, bool)>,
+    tcp: Option<TcpStream>,
+    tcp_buf: Vec<u8>,
     session: Session,
     recv: Vec<u8>,
     last_data: Instant,
@@ -77,6 +79,8 @@ impl SoarClient {
             srtt: None,
             rttvar: Duration::ZERO,
             inflight: HashMap::new(),
+            tcp: None,
+            tcp_buf: Vec::new(),
             session,
             recv: Vec::new(),
             last_data: Instant::now(),
@@ -223,11 +227,113 @@ impl SoarClient {
         let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
         let txn = self.next_txn();
         let message = dns::append_query(txn, &wire, &self.zone, self.qtype, 1232);
-        self.socket
-            .send_to(&message, self.resolver)
-            .map_err(io_string)?;
+        let mut failed = false;
+        if let Some(tcp) = self.tcp.as_mut() {
+            let mut frame = Vec::with_capacity(2 + message.len());
+            frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&message);
+            failed = tcp.write_all(&frame).is_err();
+        }
+        if failed {
+            self.tcp = None;
+            self.tcp_buf.clear();
+        }
+        if self.tcp.is_none() {
+            self.socket
+                .send_to(&message, self.resolver)
+                .map_err(io_string)?;
+        }
         self.inflight.insert(txn, (pn, Instant::now(), poll));
         Ok(())
+    }
+
+    fn use_tcp(&mut self) {
+        let Ok(tcp) = TcpStream::connect_timeout(&self.resolver, self.timeout(false)) else {
+            return;
+        };
+        let _ = tcp.set_nonblocking(true);
+        self.tcp_buf.clear();
+        self.tcp = Some(tcp);
+    }
+
+    fn take_tcp_messages(&mut self) -> Vec<Vec<u8>> {
+        let Some(tcp) = self.tcp.as_mut() else {
+            return Vec::new();
+        };
+        let mut buf = [0u8; 4096];
+        let mut closed = false;
+        loop {
+            match tcp.read(&mut buf) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => self.tcp_buf.extend_from_slice(&buf[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.tcp = None;
+            self.tcp_buf.clear();
+            return Vec::new();
+        }
+        let mut messages = Vec::new();
+        loop {
+            if self.tcp_buf.len() < 2 {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([self.tcp_buf[0], self.tcp_buf[1]]));
+            if self.tcp_buf.len() < 2 + len {
+                break;
+            }
+            messages.push(self.tcp_buf[2..2 + len].to_vec());
+            self.tcp_buf.drain(..2 + len);
+        }
+        messages
+    }
+
+    fn answer(&mut self, bytes: &[u8]) -> bool {
+        let Ok(answer) = dns::parse_answer(bytes) else {
+            return false;
+        };
+        if answer.rcode == 5 && self.qtype == dns::TYPE_TXT {
+            self.qtype = dns::TYPE_AAAA;
+            if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
+                self.session.declare_lost(pn);
+            }
+            return false;
+        }
+        if answer.truncated {
+            if self.tcp.is_none() {
+                self.use_tcp();
+                if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
+                    self.session.declare_lost(pn);
+                }
+            }
+            return false;
+        }
+        let Some(&(pn, sent, _)) = self.inflight.get(&answer.txn) else {
+            return false;
+        };
+        if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
+            return false;
+        }
+        let Some((_, _, age)) = self.session.receive(&answer.txt, pn, 2) else {
+            return false;
+        };
+        let rtt = Instant::now().saturating_duration_since(sent);
+        self.sample_rtt(rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)));
+        self.inflight.remove(&answer.txn);
+        self.session.ack_upstream(pn);
+        if self.session.read_len() > 0 {
+            self.last_data = Instant::now();
+            return true;
+        }
+        false
     }
 
     /// Pipelines queries while data moves and paces an idle poll otherwise.
@@ -256,6 +362,9 @@ impl SoarClient {
                 self.session.declare_lost(pn);
             }
             self.session.expire(now, polled);
+            for message in self.take_tcp_messages() {
+                progress |= self.answer(&message);
+            }
             let flowing = self.session.pending_data()
                 || !self.recv.is_empty()
                 || self.session.read_len() > 0
@@ -290,36 +399,8 @@ impl SoarClient {
             let mut buf = [0u8; 4096];
             match self.socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    if from != self.resolver {
-                        continue;
-                    }
-                    let Ok(answer) = dns::parse_answer(&buf[..n]) else {
-                        continue;
-                    };
-                    if answer.rcode == 5 && self.qtype == dns::TYPE_TXT {
-                        self.qtype = dns::TYPE_AAAA;
-                        if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
-                            self.session.declare_lost(pn);
-                        }
-                        continue;
-                    }
-                    let Some(&(pn, sent, _)) = self.inflight.get(&answer.txn) else {
-                        continue;
-                    };
-                    if answer.truncated || !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
-                        continue;
-                    }
-                    if let Some((_, _, age)) = self.session.receive(&answer.txt, pn, 2) {
-                        let rtt = Instant::now().saturating_duration_since(sent);
-                        self.sample_rtt(
-                            rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)),
-                        );
-                        self.inflight.remove(&answer.txn);
-                        self.session.ack_upstream(pn);
-                        if self.session.read_len() > 0 {
-                            self.last_data = Instant::now();
-                        }
-                        progress = true;
+                    if from == self.resolver {
+                        progress |= self.answer(&buf[..n]);
                     }
                 }
                 Err(error)
@@ -420,6 +501,8 @@ mod tests {
             srtt: None,
             rttvar: Duration::ZERO,
             inflight: HashMap::new(),
+            tcp: None,
+            tcp_buf: Vec::new(),
             session: Session::client(sid, keys),
             recv: Vec::new(),
             last_data: Instant::now() - IDLE,
