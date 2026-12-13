@@ -145,6 +145,7 @@ class FerroxClient(context: Context) {
 
     @Volatile
     private var validationGeneration = 0L
+    private var validateJob: kotlinx.coroutines.Job? = null
 
     private val versionName: String by lazy {
         runCatching {
@@ -259,7 +260,10 @@ class FerroxClient(context: Context) {
                     }
                 }
             } finally {
-                if (connectionGeneration.get() != generation) closeTunnel(tun)
+                if (connectionGeneration.get() != generation && ownedTun === tun) {
+                    ownedTun = null
+                    closeTunnel(tun)
+                }
             }
         }
     }
@@ -1623,7 +1627,9 @@ class FerroxClient(context: Context) {
         _state.update {
             it.copy(configValid = ConfigValid(true, "Syntax is valid; checking with ferrox-app…"))
         }
-        scope.launch {
+        validateJob?.cancel()
+        validateJob = scope.launch {
+            if (validationGeneration != generation) return@launch
             val checked = runCatching {
                 val settings = _state.value.settings
                 engine.validate(settings, prepareForValidation(trimmed, settings))

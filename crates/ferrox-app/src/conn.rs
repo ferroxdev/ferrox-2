@@ -94,7 +94,7 @@ pub(crate) struct Masked {
     /// untouched.
     mark: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The absolute instant a masked read must stop, carried under a chain that may loop inside one call.
-    read_until: std::sync::Mutex<Option<Instant>>,
+    read_until: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     /// The spacing a readiness write deferred, so the next offer parks on the lane's clock.
     ready_until: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     /// Serializes the descriptor's non-blocking window per socket, shared by its handles.
@@ -695,7 +695,16 @@ impl Masked {
         }
         self.ensure_header()?;
         let Some(chain) = &self.read_chain else {
-            let read = (&self.stream).read(buf)?;
+            // The plain shape honors the same absolute deadline as the chain shape: a peer trickling below the per-read timeout must still stop at `read_until`.
+            let until = *self
+                .read_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut source = BoundedRead {
+                stream: &self.stream,
+                until,
+            };
+            let read = source.read(buf)?;
             return Ok(read + self.drain_past_mark(buf, read));
         };
         let Ok(mut chain) = chain.lock() else {
@@ -832,7 +841,7 @@ impl Masked {
         chain.read(&mut ReadySource(&self.stream), buf)
     }
 
-    /// Look ahead through the codec's pending plaintext without consuming it.
+    /// Look ahead through the codec's pending plaintext without consuming it. A pending header handshake answers `WouldBlock` (the blocking path owns it, as in `recv_ready`): peeking must never run the handshake or consume its bytes on a poll.
     fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         if self.xmc.is_some() {
             return Err(io::Error::new(
@@ -840,14 +849,29 @@ impl Masked {
                 "an xmc stream cannot be peeked",
             ));
         }
-        self.ensure_header()?;
+        if let Some(header) = &self.header {
+            let Ok(run) = header.lock() else {
+                return Err(io::Error::other("the header handshake is gone"));
+            };
+            if !run.is_done() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
         let Some(chain) = &self.read_chain else {
             return self.stream.peek(buf);
         };
         let Ok(mut chain) = chain.lock() else {
             return Err(io::Error::other("the mask chain is gone"));
         };
-        let mut source = &self.stream;
+        // The read deadline bounds the fill loop too: each fill re-arms only the time remaining.
+        let until = *self
+            .read_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut source = BoundedRead {
+            stream: &self.stream,
+            until,
+        };
         chain.peek(&mut source, buf)
     }
 }
@@ -940,18 +964,49 @@ struct BoundedRead<'a> {
 
 impl Read for BoundedRead<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(until) = self.until {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the masked read deadline passed",
-                ));
-            }
-            self.stream
-                .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let Some(until) = self.until else {
+            return (&*self.stream).read(buf);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the masked read deadline passed",
+            ));
         }
-        (&*self.stream).read(buf)
+        // Arm only for this underlying read, then put the caller's timeout back: leaving the clamped deadline armed would park the next poll-style read for up to the full remaining window.
+        let prior = self.stream.read_timeout().ok();
+        self.stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let result = (&*self.stream).read(buf);
+        if let Some(prior) = prior {
+            let _ = self.stream.set_read_timeout(prior);
+        }
+        result
+    }
+}
+
+impl ferrox_core::finalmask::PeekRead for BoundedRead<'_> {
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(until) = self.until else {
+            return self.stream.peek(buf);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the masked read deadline passed",
+            ));
+        }
+        // Arm only for this peek, then put the caller's timeout back, mirroring `Read` above.
+        let prior = self.stream.read_timeout().ok();
+        self.stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let result = self.stream.peek(buf);
+        if let Some(prior) = prior {
+            let _ = self.stream.set_read_timeout(prior);
+        }
+        result
     }
 }
 
@@ -1001,7 +1056,7 @@ impl Connection {
                     xmc,
                     sni: None,
                     mark: None,
-                    read_until: std::sync::Mutex::new(None),
+                    read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     #[cfg(windows)]
                     ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1044,7 +1099,7 @@ impl Connection {
                 xmc: None,
                 sni: Some(state()),
                 mark: None,
-                read_until: std::sync::Mutex::new(None),
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1071,6 +1126,45 @@ impl Connection {
         }
     }
 
+    /// Wrap a plain TCP stream in the deadline-enforcing masked shape (empty chain, no sni/mark) so an armed absolute read deadline bounds multi-read handshakes; metered/proxied/policied recurse, Unix/Codec pass through (no arm-once caller reaches them).
+    pub(crate) fn with_read_deadline_arm(self) -> Self {
+        match self {
+            Connection::Tcp(stream) => Connection::Masked(Masked {
+                stream,
+                chain: std::sync::Arc::new(std::sync::Mutex::new(
+                    ferrox_core::finalmask::Chain::default(),
+                )),
+                read_chain: None,
+                header: None,
+                xmc: None,
+                sni: None,
+                mark: None,
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                #[cfg(windows)]
+                ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
+            }),
+            Connection::Metered(metered) => Connection::Metered(Metered {
+                inner: Box::new(metered.inner.with_read_deadline_arm()),
+                meter: metered.meter,
+            }),
+            Connection::Proxied { inner, peer } => Connection::Proxied {
+                inner: Box::new(inner.with_read_deadline_arm()),
+                peer,
+            },
+            Connection::Policied { inner, flow } => Connection::Policied {
+                inner: Box::new(inner.with_read_deadline_arm()),
+                flow,
+            },
+            this @ Connection::Codec { .. } => this,
+            Connection::Masked(masked) => Connection::Masked(masked),
+            #[cfg(any(unix, windows))]
+            Connection::Unix(stream) => Connection::Unix(stream),
+            #[cfg(not(any(unix, windows)))]
+            Connection::Unix(stream) => Connection::Unix(stream),
+        }
+    }
+
     /// Arm the server's read-past-mark window on this stream ([`Masked::drain_past_mark`]).
     pub(crate) fn read_past_mark(self) -> Self {
         let mark = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1085,7 +1179,7 @@ impl Connection {
                 xmc: None,
                 sni: None,
                 mark: Some(mark),
-                read_until: std::sync::Mutex::new(None),
+                read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1336,9 +1430,11 @@ impl Connection {
                     }
                     Err(error) => Err(error),
                 },
-                Connection::Proxied { inner, .. }
-                | Connection::Policied { inner, .. }
-                | Connection::Codec { inner, .. } => inner.read_ready(buf),
+                Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                    inner.read_ready(buf)
+                }
+                // A codec's readiness is undecidable without decoding a record: raw framed bytes must never be served as plaintext, so the lane parks and the blocking codec read owns this stream.
+                Connection::Codec { .. } => Err(io::ErrorKind::WouldBlock.into()),
                 Connection::Unix(stream) => recv_ready(stream, buf),
             };
             if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1412,9 +1508,11 @@ impl Connection {
                 }
                 Err(error) => Err(error),
             },
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.write_ready(parts),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.write_ready(parts)
+            }
+            // Same reasoning as `read_ready`: plaintext offered here would bypass framing entirely.
+            Connection::Codec { .. } => Err(io::ErrorKind::WouldBlock.into()),
             Connection::Unix(stream) => sendmsg_ready(stream, parts),
         };
         if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1434,10 +1532,18 @@ impl Connection {
     pub(crate) fn flush_ready_outcome(&mut self) -> (usize, io::Result<()>) {
         match self {
             Connection::Masked(masked) if masked.xmc.is_none() => masked.flush_chain(),
+            Connection::Codec { inner, codec } => {
+                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
+                if codec.writer_pending() {
+                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                } else {
+                    inner.flush_ready_outcome()
+                }
+            }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.flush_ready_outcome()
+            }
             _ => (0, Ok(())),
         }
     }
@@ -1466,10 +1572,11 @@ impl Connection {
                 }
                 return outcome;
             }
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => {
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 return inner.write_ready(parts);
+            }
+            Connection::Codec { .. } => {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             _ => {}
         }
@@ -1589,10 +1696,18 @@ impl Connection {
             return (written, result.and(restored));
         }
         match self {
+            Connection::Codec { inner, codec } => {
+                // A codec writer with retained framed bytes is not clear, whatever the inner socket reports.
+                if codec.writer_pending() {
+                    (0, Err(io::Error::from(io::ErrorKind::WouldBlock)))
+                } else {
+                    inner.flush_ready_outcome()
+                }
+            }
             Connection::Metered(metered) => metered.inner.flush_ready_outcome(),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.flush_ready_outcome(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.flush_ready_outcome()
+            }
             _ => (0, Ok(())),
         }
     }
@@ -2012,7 +2127,7 @@ impl Connection {
                     xmc: masked.xmc.as_ref().map(std::sync::Arc::clone),
                     sni: masked.sni.as_ref().map(std::sync::Arc::clone),
                     mark: masked.mark.as_ref().map(std::sync::Arc::clone),
-                    read_until: std::sync::Mutex::new(None),
+                    read_until: std::sync::Arc::clone(&masked.read_until),
                     ready_until: std::sync::Arc::clone(&masked.ready_until),
                     #[cfg(windows)]
                     ready_mode: std::sync::Arc::clone(&masked.ready_mode),
@@ -2057,12 +2172,22 @@ impl Connection {
                 {
                     session.stop();
                 }
+                // Drain retained mask output before the raw shutdown, or the peer sees EOF mid-burst.
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    let _ = masked.flush_chain();
+                }
                 masked.stream.shutdown(how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.shutdown(how),
+            Connection::Codec { inner, codec } => {
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    let _ = codec.flush();
+                }
+                inner.shutdown(how)
+            }
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.shutdown(how)
+            }
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.shutdown(how),
         }
@@ -5523,6 +5648,80 @@ mod tests {
     /// A readiness read never runs the header handshake, so a pending header is left whole for the
     /// blocking path instead of being read part way and failed on the readiness lane.
     #[cfg(unix)]
+    /// A peek on a masked connection whose header handshake is pending answers `WouldBlock` and sends nothing: peeking never runs (or consumes) the handshake.
+    #[test]
+    fn a_peek_leaves_a_pending_header_handshake_to_the_blocking_path() {
+        use ferrox_core::finalmask::{Chain, HeaderCustom, Item, MaskRole, Sequence};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        let header = Item {
+            packet: Some(vec![7]),
+            save: "tx".to_owned(),
+            ..Item::default()
+        };
+        let answer = Item {
+            reuse: "tx".to_owned(),
+            ..Item::default()
+        };
+        let mask = HeaderCustom::new(
+            vec![Sequence {
+                items: vec![header],
+            }],
+            vec![Sequence {
+                items: vec![answer],
+            }],
+            Vec::new(),
+        )
+        .expect("config is valid");
+        let mut chain = Chain::default();
+        chain.push_header_custom(mask);
+        let client = Connection::Tcp(client).with_mask_role(Some(&chain), MaskRole::Client);
+
+        server.set_nonblocking(true).expect("nonblocking");
+        let mut probe = [0u8; 8];
+        let error = client.peek(&mut probe).expect_err("the header is pending");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let unseen = server.peek(&mut probe).expect_err("nothing was sent");
+        assert_eq!(
+            unseen.kind(),
+            io::ErrorKind::WouldBlock,
+            "the peek did not start the handshake"
+        );
+    }
+
+    /// A codec connection's readiness arms answer `WouldBlock` instead of offering raw framed bytes as plaintext or writing plaintext raw onto the tunnel socket.
+    /// (Unix only: the windows `read_ready` fallback is a blocking read by design, so there is no readiness refusal to witness there.)
+    #[cfg(unix)]
+    #[test]
+    fn a_codec_connection_reports_no_readiness() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (_server, _) = listener.accept().expect("accepts");
+        let mut codec =
+            crate::shadowtls::v2_codec_for_test(Connection::Tcp(client)).expect("codec");
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            codec
+                .read_ready(&mut buf)
+                .expect_err("no raw readiness")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            codec
+                .write_ready(&[b"hi"])
+                .expect_err("no raw readiness")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    /// (Unix only: the windows `read_ready` fallback is a blocking read by design, so there is no readiness refusal to witness there.)
+    #[cfg(unix)]
     #[test]
     fn a_readiness_read_leaves_a_pending_header_to_the_blocking_path() {
         use ferrox_core::finalmask::{Chain, HeaderCustom, Item, MaskRole, Sequence};
@@ -6970,7 +7169,7 @@ mod tests {
                 written: std::sync::atomic::AtomicU8::new(0),
             })),
             mark: None,
-            read_until: std::sync::Mutex::new(None),
+            read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ready_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(windows)]
             ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -7024,6 +7223,46 @@ mod tests {
 
     /// The record shape rewrites the first hello's record version and leaves every other write
     /// alone, because a second rewrite would corrupt a later record.
+    /// The plain masked shape (sni-only, no read chain) enforces the same absolute deadline: a peer trickling one byte at a time stops at the deadline instead of resetting the per-read timeout forever.
+    #[test]
+    fn a_plain_masked_read_stops_at_its_absolute_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let peer_addr = listener.local_addr().expect("addr");
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if stream.write_all(&[7]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let client = std::net::TcpStream::connect(peer_addr).expect("connects");
+        let masked = masked_with(client, ferrox_core::evasion::SniShape::Record);
+        let mut connection = Connection::Masked(masked);
+        connection.set_read_until(Some(std::time::Instant::now() + Duration::from_millis(150)));
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let result = connection.read_exact(&mut buf);
+        let kind = result
+            .expect_err("the deadline must stop the trickle")
+            .kind();
+        assert!(
+            matches!(
+                kind,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "stopped by timeout, got {kind:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopped at the deadline, not at the peer: {:?}",
+            started.elapsed()
+        );
+        drop(peer);
+    }
+
     #[test]
     fn a_record_shape_rewrites_one_header() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");

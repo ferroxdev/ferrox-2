@@ -182,6 +182,12 @@ impl Sniffing {
         let mut attrs = Vec::new();
         let deadline = Instant::now() + SNIFF_WAIT;
         let found = loop {
+            // Arm each peek with only the time left to the deadline, so a byte arriving just before it cannot buy a full extra socket timeout of probe time.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break None;
+            }
+            let _ = client.set_read_timeout(Some(remaining.min(SNIFF_WAIT)));
             match client.peek(buffer) {
                 Ok(0) => break None,
                 Ok(n) => {
@@ -469,6 +475,13 @@ fn sniff_http(
                     set_attr(attrs, name, value);
                 }
                 if name.eq_ignore_ascii_case("host") {
+                    if host.is_some() {
+                        // A second Host header is a parser-differential trap: fail closed instead of selecting first or last.
+                        if let Some(attrs) = attrs.as_deref_mut() {
+                            attrs.clear();
+                        }
+                        return None;
+                    }
                     let Some(host_value) = http_host(value) else {
                         if let Some(attrs) = attrs.as_deref_mut() {
                             attrs.clear();
@@ -545,7 +558,18 @@ fn http_host(value: &str) -> Option<&str> {
         return None;
     }
     let host = if let Some(rest) = value.strip_prefix('[') {
-        &rest[..rest.find(']')?]
+        let close = rest.find(']')?;
+        let inside = &rest[..close];
+        let after = &rest[close + 1..];
+        // Brackets spell an IP literal and may only be followed by end-of-value or a valid :port — trailing junk (or a DNS name in brackets) is not a host this parser may invent a verdict for.
+        let valid_tail = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        if !valid_tail || inside.parse::<std::net::IpAddr>().is_err() {
+            return None;
+        }
+        inside
     } else if let Some((host, port)) = value.rsplit_once(':') {
         if host.contains(':') || (!port.is_empty() && port.parse::<u16>().is_err()) {
             return None;
@@ -577,6 +601,15 @@ fn sniff_tls(bytes: &[u8]) -> Option<String> {
             return Some(domain);
         }
         handshake.extend_from_slice(body);
+        if handshake.first().copied() == Some(0x01) && handshake.len() >= 4 {
+            let hello_len = usize::from(handshake[1]) << 16
+                | usize::from(handshake[2]) << 8
+                | usize::from(handshake[3]);
+            if handshake.len() >= 4 + hello_len {
+                // The declared hello is fully assembled: later records cannot change its verdict, so stop rescanning it per trailing record.
+                return sniff_client_hello(&handshake);
+            }
+        }
         if let Some(domain) = sniff_client_hello(&handshake) {
             return Some(domain);
         }
@@ -1335,6 +1368,44 @@ mod tests {
         assert_eq!(sniff_tls(&records).unwrap(), "split.test");
     }
 
+    /// A byte landing just before the sniff deadline must not buy a full extra socket timeout: each peek is armed with only the time remaining.
+    #[test]
+    fn a_probe_ends_at_its_deadline_not_one_timeout_later() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let writer = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accepts");
+            std::thread::sleep(Duration::from_millis(180));
+            let _ = std::io::Write::write_all(&mut peer, b"G");
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let client =
+            crate::conn::Connection::from(std::net::TcpStream::connect(address).expect("connects"));
+        let sniffing = Sniffing {
+            enabled: true,
+            protocols: Vec::new(),
+            domains_excluded: None,
+            ips_excluded: None,
+            metadata_only: false,
+            route_only: false,
+        };
+        let mut buffer = vec![0u8; SNIFF_LIMIT];
+        let started = Instant::now();
+        let (found, _) = sniffing.probe_tcp(
+            &Destination::Address("192.0.2.1:80".parse().expect("parses")),
+            &client,
+            false,
+            &mut buffer,
+        );
+        assert!(found.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "the probe ended at its deadline, not a full timeout later: {:?}",
+            started.elapsed()
+        );
+        writer.join().expect("joins");
+    }
+
     #[test]
     fn a_probe_restores_the_timeout_it_found() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
@@ -1380,15 +1451,32 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_host_headers_take_the_last_line_in_both_modes() {
+    fn duplicate_host_headers_fail_closed_in_both_modes() {
         let head = b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
-        assert_eq!(sniff_http(head, None), Some(("http1", "b.test".to_owned())));
+        assert_eq!(sniff_http(head, None), None);
         let mut attrs = Vec::new();
+        assert_eq!(sniff_http(head, Some(&mut attrs)), None);
+        assert!(attrs.is_empty(), "attributes are cleared on the duplicate");
+    }
+
+    #[test]
+    fn a_bracketed_host_with_trailing_junk_is_not_a_sniffed_name() {
         assert_eq!(
-            sniff_http(head, Some(&mut attrs)),
-            Some(("http1", "b.test".to_owned()))
+            sniff_http(b"GET / HTTP/1.1\r\nHost: [::1]@evil.test:443\r\n\r\n", None),
+            None
         );
-        assert!(attrs.contains(&("Host".to_owned(), "b.test".to_owned())));
+        assert_eq!(
+            sniff_http(b"GET / HTTP/1.1\r\nHost: [::1]:999999\r\n\r\n", None),
+            None
+        );
+        assert_eq!(
+            sniff_http(b"GET / HTTP/1.1\r\nHost: [not-an-ip]\r\n\r\n", None),
+            None
+        );
+        assert_eq!(
+            sniff_http(b"GET / HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n", None),
+            Some(("http1", "::1".to_owned()))
+        );
     }
 
     #[test]

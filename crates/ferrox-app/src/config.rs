@@ -1649,7 +1649,10 @@ fn outbound_tls_fragment(
 /// or spell the number alone.
 pub(crate) fn duration_ms(node: &Json) -> Option<u64> {
     match node {
-        Json::Num(value) if *value >= 0.0 && value.is_finite() => Some(*value as u64),
+        // `as u64` saturates at u64::MAX: a value at/above 2^64 would become a near-forever wait instead of a refusal (the trap `as_whole` already guards).
+        Json::Num(value) if *value >= 0.0 && *value < 18_446_744_073_709_551_616.0 => {
+            Some(*value as u64)
+        }
         Json::Str(text) => parse_duration_ms(text),
         _ => None,
     }
@@ -1665,11 +1668,15 @@ fn parse_duration_ms(text: &str) -> Option<u64> {
     ] {
         if let Some(number) = text.strip_suffix(suffix) {
             let value: f64 = number.trim().parse().ok()?;
-            return (value >= 0.0 && value.is_finite()).then_some((value * scale) as u64);
+            let scaled = value * scale;
+            return (value >= 0.0 && scaled.is_finite() && scaled < 18_446_744_073_709_551_616.0)
+                .then_some(scaled as u64);
         }
     }
     let value: f64 = text.parse().ok()?;
-    (value >= 0.0 && value.is_finite()).then_some(value as u64)
+    (0.0..18_446_744_073_709_551_616.0)
+        .contains(&value)
+        .then_some(value as u64)
 }
 
 /// The outbound's `evasion.sniSpoof`: how the first hello keeps its server name from a filter that
@@ -2717,8 +2724,8 @@ fn udphop_spec(conf: Option<&Json>) -> Option<ferrox_core::kcp::HopSpec> {
         return None;
     }
     let interval = (
-        u64::try_from(low).ok()? * 1000,
-        u64::try_from(high).ok()? * 1000,
+        u64::try_from(low).ok()?.checked_mul(1000)?,
+        u64::try_from(high).ok()?.checked_mul(1000)?,
     );
     let remote_ips = match conf.get("remoteIPs") {
         None | Some(Json::Null) => Vec::new(),
@@ -2762,6 +2769,10 @@ fn hop_ports(value: &Json) -> Option<Vec<u16>> {
                 if from > to {
                     return None;
                 }
+                // Cap the expansion: repeated full ranges would otherwise allocate unboundedly from a small spec (the distinct-port ceiling is 65536, so refusing past it loses nothing legitimate).
+                if ports.len() as u64 + u64::from(to) - u64::from(from) + 1 > 65_536 {
+                    return None;
+                }
                 ports.extend(from..=to);
             }
             Some(ports)
@@ -2770,6 +2781,9 @@ fn hop_ports(value: &Json) -> Option<Vec<u16>> {
             let mut ports = Vec::new();
             for item in items {
                 ports.extend(hop_ports(item)?);
+                if ports.len() > 65_536 {
+                    return None;
+                }
             }
             Some(ports)
         }
@@ -3469,7 +3483,9 @@ fn bandwidth(node: &Json) -> Result<u64, String> {
     let text = match node {
         Json::Null => return Ok(0),
         // The reference spells a bandwidth as a string; a bare number is the same unitless bit rate.
-        Json::Num(n) if *n >= 0.0 => return Ok(*n as u64 / 8),
+        Json::Num(n) if *n >= 0.0 && *n < 18_446_744_073_709_551_616.0 => {
+            return Ok(*n as u64 / 8);
+        }
         Json::Str(text) => text.trim().to_lowercase(),
         _ => return Err("bandwidth is not a number".to_owned()),
     };
@@ -3492,7 +3508,11 @@ fn bandwidth(node: &Json) -> Result<u64, String> {
         "t" | "tb" | "tbps" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         other => return Err(format!("unsupported unit: {other}")),
     };
-    Ok((value * multiplier) as u64 / 8)
+    let scaled = value * multiplier;
+    if !(scaled.is_finite() && scaled < 18_446_744_073_709_551_616.0) {
+        return Err(format!("bandwidth `{text}` is above the supported range"));
+    }
+    Ok(scaled as u64 / 8)
 }
 
 /// `hysteriaSettings.udpIdleTimeout`: absent or 0 is the reference's 60-second default, anything else must lie in 2..=600.
@@ -4072,6 +4092,8 @@ fn hysteria_hop(hy: Option<&Json>) -> Option<ferrox_core::hysteria::Hop> {
 fn push_port_spec(text: Option<&str>, ranges: &mut Vec<ferrox_core::hysteria::PortRange>) {
     use ferrox_core::hysteria::PortRange;
     let Some(text) = text else { return };
+    // Total-span cap, matching `hop_ports`: ranges are stored unexpanded here, but every dial iterates them, so an unbounded spec is still unbounded per-dial work.
+    let mut span_total = 0u64;
     for token in text.split(',') {
         let token = token.trim();
         match token.split_once('-') {
@@ -4081,11 +4103,18 @@ fn push_port_spec(text: Option<&str>, ranges: &mut Vec<ferrox_core::hysteria::Po
                     continue;
                 };
                 if start > 0 && start <= end {
-                    ranges.push(PortRange { start, end });
+                    let span = u64::from(end) - u64::from(start) + 1;
+                    if span_total + span <= 65_536 {
+                        span_total += span;
+                        ranges.push(PortRange { start, end });
+                    }
                 }
             }
             None => {
-                if let Some(port) = token.parse::<u16>().ok().filter(|port| *port > 0) {
+                if let Some(port) = token.parse::<u16>().ok().filter(|port| *port > 0)
+                    && span_total < 65_536
+                {
+                    span_total += 1;
                     ranges.push(PortRange {
                         start: port,
                         end: port,
@@ -4100,15 +4129,20 @@ fn push_port_spec(text: Option<&str>, ranges: &mut Vec<ferrox_core::hysteria::Po
 /// suffix is seconds, an `ms` suffix is milliseconds; `None` when absent or malformed.
 fn stay_ms(value: Option<&Json>) -> Option<u64> {
     match value? {
-        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 => Some(*n as u64 * 1000),
+        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 => (*n as u64).checked_mul(1000),
         Json::Str(text) => {
             let text = text.trim();
             if let Some(ms) = text.strip_suffix("ms") {
                 ms.trim().parse::<u64>().ok()
             } else if let Some(s) = text.strip_suffix('s') {
-                s.trim().parse::<u64>().ok().map(|secs| secs * 1000)
+                s.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|secs| secs.checked_mul(1000))
             } else {
-                text.parse::<u64>().ok().map(|secs| secs * 1000)
+                text.parse::<u64>()
+                    .ok()
+                    .and_then(|secs| secs.checked_mul(1000))
             }
         }
         _ => None,
@@ -4946,12 +4980,15 @@ mod tests {
         );
 
         for refused in [
-            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"bogus"}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":"4-9"}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":-1}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remoteIPs":["192.0.2.0/33"]}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":"70000"}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote"}},{"type":"udphop","settings":{"mode":"intervalLocal"}}]}}"#,
+            // Repeated full ranges expand without bound without the ceiling: refusal, not allocation.
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":"1-65535,1-65535"}}]}}"#,
+            // An interval whose milliseconds overflow u64 refuses instead of wrapping (debug panic / release near-zero).
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":"9000000000000000000"}}]}}"#,
         ] {
             let settings = crate::json::parse(refused).expect("parses");
             assert!(
@@ -5592,6 +5629,21 @@ mod tests {
             ),
             Carrier::Unknown { .. }
         ));
+    }
+
+    /// Float durations/bandwidths saturate at `u64::MAX` under `as`: values past the range refuse instead of becoming near-forever waits or windows.
+    #[test]
+    fn a_saturating_float_duration_is_refused() {
+        assert_eq!(duration_ms(&Json::Num(1e30)), None);
+        assert_eq!(duration_ms(&Json::Num(5.0)), Some(5));
+        assert_eq!(duration_ms(&Json::Str("1e30s".to_owned())), None);
+        assert!(bandwidth(&Json::Num(1e30)).is_err());
+        assert_eq!(stay_ms(Some(&Json::Num(1e19))), None);
+        assert_eq!(stay_ms(Some(&Json::Num(5.0))), Some(5_000));
+        assert_eq!(
+            stay_ms(Some(&Json::Str("18446744073709551615s".to_owned()))),
+            None
+        );
     }
 
     #[test]

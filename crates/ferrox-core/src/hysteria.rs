@@ -98,20 +98,30 @@ impl Hop {
             .iter()
             .fold(0usize, |sum, range| sum.saturating_add(range.count()));
         if total > 65_536 {
-            let mut seen = [0u64; 1024];
-            let mut set = Vec::with_capacity(65_536);
-            for range in &self.ranges {
-                for port in range.start..=range.end {
-                    let at = usize::from(port);
-                    let bit = 1u64 << (at % 64);
-                    let word = &mut seen[at / 64];
-                    if *word & bit == 0 {
-                        *word |= bit;
-                        set.push(port);
+            // Coalesce overlapping/adjacent ranges first: merged spans are disjoint, so expansion iterates at most 65,536 ports however many times the config repeats a range.
+            let mut ranges: Vec<PortRange> = self
+                .ranges
+                .iter()
+                .filter(|range| range.start <= range.end)
+                .copied()
+                .collect();
+            ranges.sort_unstable_by_key(|range| (range.start, range.end));
+            let mut merged: Vec<PortRange> = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                match merged.last_mut() {
+                    Some(last) if range.start <= last.end.saturating_add(1) => {
+                        if range.end > last.end {
+                            last.end = range.end;
+                        }
                     }
+                    _ => merged.push(range),
                 }
             }
-            set.sort_unstable();
+            let merged_total = merged.iter().fold(0usize, |sum, range| sum + range.count());
+            let mut set = Vec::with_capacity(merged_total);
+            for range in &merged {
+                set.extend(range.start..=range.end);
+            }
             return set;
         }
         let mut set = Vec::with_capacity(total);
@@ -3123,6 +3133,26 @@ mod tests {
                 "one reserve per plan"
             );
         }
+    }
+
+    /// A plan repeating the full range a thousand times still expands to the 65,536 distinct ports — coalesced, not iterated per repetition.
+    #[test]
+    fn a_repeated_full_range_expands_to_the_distinct_ceiling() {
+        let hop = Hop {
+            ranges: vec![
+                PortRange {
+                    start: 0,
+                    end: 65535
+                };
+                1000
+            ],
+            interval_ms: (5000, 5000),
+        };
+        let ports = hop.ports();
+        assert_eq!(ports.len(), 65_536);
+        assert_eq!(ports.first(), Some(&0));
+        assert_eq!(ports.last(), Some(&65535));
+        assert!(ports.windows(2).all(|w| w[1] == w[0] + 1));
     }
 
     /// One modulo and one skip lands the same survivor the two filters walked

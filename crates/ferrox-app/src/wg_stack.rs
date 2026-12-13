@@ -1949,10 +1949,15 @@ impl ClientStack {
         if !datagram.verified {
             return Some(packet);
         }
-        let Ok(table) = self.routes.lock() else {
-            return Some(packet);
+        let destination_port = datagram.destination_port;
+        let lane = {
+            let table = self
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.get(&destination_port).cloned()
         };
-        let Some(lane) = table.get(&datagram.destination_port) else {
+        let Some(lane) = lane else {
             return Some(packet);
         };
         let handed = LanePacket {
@@ -1962,7 +1967,14 @@ impl ClientStack {
         };
         match lane.send(handed) {
             Ok(()) => None,
-            Err(back) => Some(back.0.into_bytes()),
+            Err(back) => {
+                // The lane is gone (its receiver dropped): remove the stale route so the port is claimable again instead of wedging on a dead entry.
+                self.routes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&destination_port);
+                Some(back.0.into_bytes())
+            }
         }
     }
 
@@ -3212,6 +3224,10 @@ fn query_tunnel(
     let destination = ip_bytes_into(server, &mut destination_room);
     let (reply_tx, reply_rx) = mpsc::channel();
     let source_port = reserve_dns_port(routes, &reply_tx)?;
+    let _dns_guard = RouteRemoval {
+        routes: Arc::clone(routes),
+        port: source_port,
+    };
     let mut packet = Vec::with_capacity(source.len() + 8 + query.len());
     let datagram = UdpDatagram {
         source,
@@ -3224,7 +3240,7 @@ fn query_tunnel(
     let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
     let sent =
         udp_datagram(&datagram, &mut packet) && to_tunnel.send_timeout(packet, deadline).is_ok();
-    let answer = if sent {
+    if sent {
         loop {
             let Some(left) = deadline.checked_duration_since(StdInstant::now()) else {
                 break None;
@@ -3261,17 +3277,15 @@ fn query_tunnel(
         }
     } else {
         None
-    };
-    if let Ok(mut table) = routes.lock() {
-        table.remove(&source_port);
     }
-    answer
 }
 
 /// Reserve the port the answer will be addressed to; a lane that already owns it
 /// is skipped so the query never steals a reply from a live call.
 fn reserve_dns_port(routes: &UdpRoutes, sender: &Sender<LanePacket>) -> Option<u16> {
-    let mut table = routes.lock().ok()?;
+    let mut table = routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for _ in 0..DNS_PORT_SPAN {
         let port = DNS_PORT_BASE + (NEXT_DNS_PORT.fetch_add(1, Ordering::Relaxed) % DNS_PORT_SPAN);
         if let std::collections::hash_map::Entry::Vacant(entry) = table.entry(port) {
@@ -3289,18 +3303,23 @@ fn lane_reply(
     key: &(String, u16),
     remote: SocketAddr,
 ) -> bool {
-    match winners.get(key).map(|(won, _)| *won) {
-        Some(won) if won != remote => false,
-        _ => {
-            winners.insert(key.clone(), (remote, StdInstant::now()));
-            true
+    // An expired pin re-races here too, not only on the next query: otherwise takeover depends on whether a reply or a query lands first.
+    if let Some((won, at)) = winners.get(key) {
+        if at.elapsed() >= LANE_RACE_AGAIN {
+            winners.remove(key);
+        } else if *won != remote {
+            return false;
         }
     }
+    winners.insert(key.clone(), (remote, StdInstant::now()));
+    true
 }
 
 /// Reserve a tunnel source port for one name on this lane.
 fn lane_port(routes: &UdpRoutes, sender: &Sender<LanePacket>, lane: u16) -> Option<u16> {
-    let mut table = routes.lock().ok()?;
+    let mut table = routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for _ in 0..LANE_PORTS {
         let port = 20000 + (NEXT_LANE_PORT.fetch_add(1, Ordering::Relaxed) % 40000);
         if port != lane && !table.contains_key(&port) {
@@ -3344,7 +3363,16 @@ fn lane_source_port(
         return Some(*port);
     }
     if owned.len() >= LANE_PORTS {
-        return None;
+        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
+        let evict = owned[1];
+        if let Some(old_key) = replies.remove(&evict) {
+            sources.remove(&old_key);
+        }
+        routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&evict);
+        owned.remove(1);
     }
     let port = lane_port(routes, sender, lane)?;
     owned.push(port);
@@ -3365,6 +3393,41 @@ pub(crate) struct ForwardControl {
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) ready: Option<Sender<Result<(), String>>>,
     pub(crate) preclaimed: Option<Receiver<LanePacket>>,
+    /// The port the caller already claimed for `preclaimed`, so the lane can release it on every exit path — including the local-address failure that returns before the port is otherwise known.
+    pub(crate) port: Option<u16>,
+}
+
+/// Releases a claimed lane route on drop, recovering a poisoned table instead of skipping the removal.
+struct RouteRemoval {
+    routes: UdpRoutes,
+    port: u16,
+}
+
+impl Drop for RouteRemoval {
+    fn drop(&mut self) {
+        self.routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.port);
+    }
+}
+
+/// Every port a client lane claimed, released together on drop (including poisoned-table recovery and loop panics).
+struct OwnedRoutes {
+    routes: UdpRoutes,
+    ports: Vec<u16>,
+}
+
+impl Drop for OwnedRoutes {
+    fn drop(&mut self) {
+        let mut table = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for port in &self.ports {
+            table.remove(port);
+        }
+    }
 }
 
 /// Claims one relay port for a datagram lane, so a second owner reports the collision before it reads.
@@ -3414,7 +3477,10 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
     let mut winners: HashMap<(String, u16), (SocketAddr, StdInstant)> = HashMap::new();
     let mut sources: HashMap<(String, u16), u16> = HashMap::new();
     let mut replies: HashMap<u16, (String, u16)> = HashMap::new();
-    let mut owned = vec![port];
+    let mut owned = OwnedRoutes {
+        routes: Arc::clone(routes),
+        ports: vec![port],
+    };
     let mut quiet = StdInstant::now();
     'lane: loop {
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
@@ -3473,7 +3539,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     key.as_ref(),
                     &mut sources,
                     &mut replies,
-                    &mut owned,
+                    &mut owned.ports,
                     routes,
                     &reply_tx,
                     port,
@@ -3506,11 +3572,6 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
             Err(_) => break,
         }
     }
-    if let Ok(mut table) = routes.lock() {
-        for port in owned {
-            table.remove(&port);
-        }
-    }
     true
 }
 
@@ -3528,7 +3589,16 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
         stop,
         ready,
         preclaimed,
+        port: claimed_port,
     } = control;
+    // A caller-claimed route releases on drop: the local-address failure below returns before the port is otherwise known, and loop panics must not leak the claim either.
+    let _claimed_guard = match (preclaimed.is_some(), claimed_port) {
+        (true, Some(port)) => Some(RouteRemoval {
+            routes: Arc::clone(routes),
+            port,
+        }),
+        _ => None,
+    };
     let to_tunnel: ToTunnel = to_tunnel.clone().into();
     let Ok(local) = relay.local_addr() else {
         if let Some(ready) = ready {
@@ -3537,10 +3607,17 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
         return false;
     };
     let port = local.port();
+    let mut _self_guard = None;
     let reply_rx = match preclaimed {
         Some(reply_rx) => reply_rx,
         None => match claim_udp_route(routes, port) {
-            Ok((_reply_tx, reply_rx)) => reply_rx,
+            Ok((_reply_tx, reply_rx)) => {
+                _self_guard = Some(RouteRemoval {
+                    routes: Arc::clone(routes),
+                    port,
+                });
+                reply_rx
+            }
             Err(reason) => {
                 if let Some(ready) = ready {
                     let _ = ready.send(Err(reason));
@@ -3593,9 +3670,6 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-    }
-    if let Ok(mut table) = routes.lock() {
-        table.remove(&port);
     }
     true
 }
@@ -6554,6 +6628,96 @@ mod tests {
         );
     }
 
+    /// A datagram for a lane whose receiver is gone comes back untouched and removes the stale route, so the port is claimable again instead of wedging.
+    #[test]
+    fn a_datagram_for_a_dead_lane_removes_its_route() {
+        let (to_tunnel, _packets) = std::sync::mpsc::channel();
+        let stack = ClientStack::new(&device(&["10.0.0.1"], true), to_tunnel, 0);
+        let (lane, replies) = std::sync::mpsc::channel();
+        stack.routes.lock().expect("routes").insert(4321, lane);
+        drop(replies);
+        let mut bytes = vec![0u8; 16];
+        assert!(udp_datagram(
+            &UdpDatagram {
+                source: &[10, 0, 0, 2],
+                destination: &[10, 0, 0, 1],
+                source_port: 1234,
+                destination_port: 4321,
+                payload: b"hi",
+            },
+            &mut bytes,
+        ));
+        let want = bytes.clone();
+        let returned = stack
+            .deliver_udp(Buf::from(bytes), 16)
+            .expect("the packet comes back");
+        assert_eq!(
+            returned.as_ref() as &[u8],
+            &want[..],
+            "untouched packet bytes"
+        );
+        assert!(
+            !stack.routes.lock().expect("routes").contains_key(&4321),
+            "the dead lane's route was removed"
+        );
+    }
+
+    /// An expired lane pin re-races on the reply path too; an unexpired loser is still rejected and the same remote refreshes.
+    #[test]
+    fn an_expired_lane_pin_re_races_on_reply() {
+        let key = ("example.test".to_owned(), 53);
+        let winner: SocketAddr = "198.51.100.1:53".parse().expect("addr");
+        let loser: SocketAddr = "198.51.100.2:53".parse().expect("addr");
+        let mut winners = HashMap::new();
+        winners.insert(
+            key.clone(),
+            (
+                winner,
+                StdInstant::now()
+                    .checked_sub(LANE_RACE_AGAIN + Duration::from_secs(1))
+                    .expect("a past instant"),
+            ),
+        );
+        assert!(lane_reply(&mut winners, &key, loser), "expired pin loses");
+        assert_eq!(winners[&key].0, loser);
+        assert!(
+            !lane_reply(&mut winners, &key, winner),
+            "unexpired loser rejected"
+        );
+        assert!(
+            lane_reply(&mut winners, &key, loser),
+            "same remote refreshes"
+        );
+    }
+
+    /// A poisoned route table still releases claimed routes: the guard recovers the lock instead of skipping removal forever.
+    #[test]
+    fn a_route_removal_guard_releases_through_a_poisoned_table() {
+        let routes: UdpRoutes = Arc::default();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        routes.lock().expect("lock").insert(4321, reply_tx);
+        let poison_routes = Arc::clone(&routes);
+        let panicked = std::thread::spawn(move || {
+            let _held = poison_routes.lock().expect("lock");
+            panic!("poison the table");
+        })
+        .join();
+        assert!(panicked.is_err());
+        {
+            let _guard = RouteRemoval {
+                routes: Arc::clone(&routes),
+                port: 4321,
+            };
+        }
+        assert!(
+            !routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&4321),
+            "the guarded route was released through the poison"
+        );
+    }
+
     /// A reply datagram reaches its lane in the buffer the tunnel read, and the lane's return puts
     /// that same allocation back in the pool; a packet no lane claims comes back untouched.
     #[test]
@@ -6847,6 +7011,7 @@ mod client_tests {
                 ForwardControl {
                     stop: thread_stop,
                     ready: None,
+                    port: None,
                     preclaimed: None,
                 },
             );

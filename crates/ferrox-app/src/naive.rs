@@ -21,6 +21,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PADDING_COUNT: usize = 8;
+/// Pre-authentication TCP workers the naive inbound admits at once, mirroring the `AnyTLS` listener cap: an unauthenticated peer cannot park unbounded threads in the handshake.
+const MAX_TCP_SESSIONS: usize = 256;
 const MAX_PADDING_CHUNK: usize = 65_535;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
 const MAX_UOT_LANES: usize = 256;
@@ -3487,6 +3489,23 @@ impl StartGate {
 
 type Start = Box<dyn FnOnce(ListenerExit, Arc<StartGate>) + Send>;
 
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Take one worker slot, or nothing when the cap is already held.
+fn admit_slot(live: &Arc<AtomicUsize>, cap: usize) -> Option<WorkerSlot> {
+    live.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        (current < cap).then_some(current + 1)
+    })
+    .ok()
+    .map(|_| WorkerSlot(Arc::clone(live)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tcp_start(
     address: &str,
@@ -3514,6 +3533,7 @@ fn tcp_start(
     };
     let bound = listener.local_addr().ok()?;
     let wake = proxy::swapped_port(address, bound.port());
+    let live = Arc::new(AtomicUsize::new(0));
     Some((
         Box::new(move |exit, gate| {
             if !gate.wait() {
@@ -3537,9 +3557,13 @@ fn tcp_start(
                         None => None,
                     },
                 };
+                let Some(slot) = admit_slot(&live, MAX_TCP_SESSIONS) else {
+                    continue;
+                };
                 let _ = std::thread::Builder::new()
                     .name("ferrox-naive-h2".to_owned())
                     .spawn(move || {
+                        let _slot = slot;
                         let _session = session;
                         serve_h2_connection(stream, identity, users, freedom, plan);
                     });
@@ -3764,6 +3788,21 @@ mod tests {
         fn write_ready(&mut self, parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
             Some(Ok(parts[0].len().min(3)))
         }
+    }
+
+    /// The pre-auth worker cap admits to the bound and releases on drop, so an unauthenticated peer cannot park unbounded handshake threads.
+    #[test]
+    fn a_naive_admission_slot_is_released_when_its_worker_exits() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let first = admit_slot(&live, 2).expect("first admits");
+        let second = admit_slot(&live, 2).expect("second admits");
+        assert!(admit_slot(&live, 2).is_none(), "the cap refuses the next");
+        drop(first);
+        assert!(
+            admit_slot(&live, 2).is_some(),
+            "a released slot admits again"
+        );
+        drop(second);
     }
 
     #[test]
