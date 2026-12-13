@@ -77,9 +77,11 @@ struct ControllerIvars {
     home_rates: Retained<NSTextField>,
     home_uptime: Retained<NSTextField>,
     home_log: Retained<NSTextField>,
+    home_exit: Retained<NSTextField>,
     home_activity: Retained<NSTextView>,
     home_connect: Retained<NSButton>,
     home_test: Retained<NSButton>,
+    home_check_exit: Retained<NSButton>,
     home_import: Retained<NSButton>,
     home_proxy: Retained<NSButton>,
     home_tun: Retained<NSButton>,
@@ -350,6 +352,11 @@ define_class!(
                     .handle
                     .send(Command::TestLatency(vec![profile.id]));
             }
+        }
+
+        #[unsafe(method(checkExit:))]
+        fn check_exit(&self, _sender: &AnyObject) {
+            let _ = self.ivars().handle.send(Command::CheckExit);
         }
 
         #[unsafe(method(resetStats:))]
@@ -2463,6 +2470,13 @@ impl Controller {
         home_status.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
         home_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
+        let home_exit = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        home_exit.setFrame(rect(600.0, 486.0, 280.0, 18.0));
+        home_exit.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
+        home_exit.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        home_exit.setAlignment(NSTextAlignment::Right);
+        anchor_right(&home_exit);
+
         let home_profile =
             NSTextField::labelWithString(&NSString::from_str("No profile selected"), mtm);
         home_profile.setFrame(rect(20.0, 452.0, 880.0, 32.0));
@@ -2589,6 +2603,16 @@ impl Controller {
         home_tun.setButtonType(NSButtonType::Switch);
         home_tun.setFrame(rect(700.0, 218.0, 140.0, 24.0));
 
+        let home_check_exit = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Check exit"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        home_check_exit.setFrame(rect(360.0, 218.0, 140.0, 24.0));
+
         let subscription_label =
             NSTextField::labelWithString(&NSString::from_str("ADD SUBSCRIPTION URL"), mtm);
         subscription_label.setFrame(rect(20.0, 476.0, 300.0, 16.0));
@@ -2644,6 +2668,7 @@ impl Controller {
         }
 
         home_panel.addSubview(&home_status);
+        home_panel.addSubview(&home_exit);
         home_panel.addSubview(&home_profile);
         home_panel.addSubview(&home_endpoint);
         home_panel.addSubview(&home_diagnostics);
@@ -2655,6 +2680,7 @@ impl Controller {
         home_panel.addSubview(&home_activity_scroll);
         home_panel.addSubview(&home_connect);
         home_panel.addSubview(&home_test);
+        home_panel.addSubview(&home_check_exit);
         home_panel.addSubview(&home_import);
         home_panel.addSubview(&home_proxy);
         home_panel.addSubview(&home_tun);
@@ -2862,9 +2888,11 @@ impl Controller {
             home_rates,
             home_uptime,
             home_log,
+            home_exit,
             home_activity,
             home_connect,
             home_test,
+            home_check_exit,
             home_import,
             home_proxy,
             home_tun,
@@ -3006,6 +3034,10 @@ impl Controller {
             self.ivars().home_connect.setAction(Some(sel!(connect:)));
             self.ivars().home_test.setTarget(Some(target));
             self.ivars().home_test.setAction(Some(sel!(test:)));
+            self.ivars().home_check_exit.setTarget(Some(target));
+            self.ivars()
+                .home_check_exit
+                .setAction(Some(sel!(checkExit:)));
             self.ivars().home_import.setTarget(Some(target));
             self.ivars().home_import.setAction(Some(sel!(openFile:)));
             self.ivars().home_proxy.setTarget(Some(target));
@@ -3933,6 +3965,17 @@ impl Controller {
                     },
                     if warp { " · WARP" } else { "" }
                 ));
+                self.ivars()
+                    .home_exit
+                    .setStringValue(&NSString::from_str(&format!(
+                        "Exit {ip}{}{} · {latency_ms} ms",
+                        if country.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {country}")
+                        },
+                        if warp { " · WARP" } else { "" }
+                    )));
             }
             Event::Shutdown => {}
         }
