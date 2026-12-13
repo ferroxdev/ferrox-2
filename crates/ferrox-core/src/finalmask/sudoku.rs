@@ -1575,10 +1575,13 @@ mod tests {
         let mut consumed = 0usize;
         while consumed < plain.len() {
             reader.peek_from(&mut source, &mut peeked).expect("peeks");
+            let pending = reader
+                .reader
+                .as_ref()
+                .map_or(0, |inner| inner.pending.len());
             assert!(
-                reader.pending.len() <= 3 * READ_CHUNK,
-                "pending grew to {} at {consumed}",
-                reader.pending.len()
+                pending <= 3 * READ_CHUNK,
+                "pending grew to {pending} at {consumed}"
             );
             let mut chunk = [0u8; 16];
             let n = reader.read_from(&mut source, &mut chunk).expect("reads");
