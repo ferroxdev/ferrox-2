@@ -2262,6 +2262,36 @@ impl Connection {
 
     /// The socket's own peer, without a PROXY header's reported address: process ownership names a
     /// socket on this host, which a remote-reported peer cannot.
+    /// The peer credential uid of a unix-socket connection (Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED`): both layouts carry the uid at byte offset 4. `None` on every other shape or platform.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn peer_uid(&self) -> Option<u32> {
+        use std::os::fd::AsRawFd as _;
+        let fd = match self {
+            Connection::Unix(stream) => stream.as_raw_fd(),
+            _ => return None,
+        };
+        let mut buffer = [0u8; 64];
+        let mut len = buffer.len() as libc::socklen_t;
+        let level = if cfg!(target_os = "linux") {
+            libc::SOL_SOCKET
+        } else {
+            0 // SOL_LOCAL on macOS
+        };
+        let optname = if cfg!(target_os = "linux") {
+            libc::SO_PEERCRED
+        } else {
+            1 // LOCAL_PEERCRED on macOS
+        };
+        let rc =
+            unsafe { libc::getsockopt(fd, level, optname, buffer.as_mut_ptr().cast(), &mut len) };
+        if rc != 0 || len < 8 {
+            return None;
+        }
+        Some(u32::from_ne_bytes(
+            buffer[4..8].try_into().expect("four bytes"),
+        ))
+    }
+
     pub(crate) fn socket_peer(&self) -> io::Result<SocketAddr> {
         match self {
             Connection::Tcp(stream) => stream.peer_addr(),
