@@ -5782,8 +5782,6 @@ fn build_pooled_peers_within(
     None
 }
 
-/// One VLESS session on a serving connection: stream bytes through the shared connection lock.
-#[derive(Clone)]
 /// A client relay lane hands its upload bytes to the driver's turn instead of taking the
 /// connection lock itself, so a flow's encrypt never contends with the batch's decrypt.
 pub(crate) trait UploadSink: Send + Sync {
@@ -5791,6 +5789,8 @@ pub(crate) trait UploadSink: Send + Sync {
     fn fin(&self, id: u64) -> bool;
 }
 
+/// One VLESS session on a serving connection: stream bytes through the shared connection lock.
+#[derive(Clone)]
 pub(crate) struct QuicStream {
     conn: Arc<Mutex<QuicheConnection>>,
     sock: Arc<Datagram>,
