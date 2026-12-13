@@ -818,7 +818,21 @@ fn origin_matches_bridge(origin: &str, addr: std::net::SocketAddr) -> bool {
     else {
         return false;
     };
-    port == addr.port() && host_is_loopback(authority)
+    if port != addr.port() {
+        return false;
+    }
+    // The host must name this bridge's own loopback address (either spelling), not merely some loopback address on the same port.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(rest, |(ip, _)| ip)
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip == addr.ip())
 }
 
 pub(crate) fn host_is_loopback(host: &str) -> bool {
