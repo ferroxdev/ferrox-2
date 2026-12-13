@@ -153,7 +153,8 @@ impl Legacy {
             interval: interval
                 .and_then(|nanos| u64::try_from(nanos).ok())
                 .filter(|nanos| *nanos != 0)
-                .map_or(DEFAULT_INTERVAL, Duration::from_nanos),
+                .map_or(DEFAULT_INTERVAL, Duration::from_nanos)
+                .max(Duration::from_secs(10)),
             concurrency,
         })
     }
@@ -897,12 +898,46 @@ impl<S: Write> Write for DeadlineIo<'_, S> {
     }
 }
 
+/// Whether a probe method token is a valid HTTP token (RFC 9110 tchar).
+fn probe_method_ok(method: &str) -> bool {
+    !method.is_empty()
+        && method.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ) || byte.is_ascii_alphanumeric()
+        })
+}
+
 fn round_trip(
     io: &mut (impl Read + Write),
     url: &HttpUrl,
     method: &str,
     read_body: bool,
 ) -> Result<(), String> {
+    // Config strings are interpolated into the request head verbatim: a method token or authority/path carrying separators would smuggle extra request lines/headers at the probe destination.
+    if !probe_method_ok(method)
+        || url
+            .authority
+            .bytes()
+            .any(|byte| byte <= b' ' || byte == 0x7f)
+        || url.path.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
+    {
+        return Err("invalid probe request line".to_owned());
+    }
     let request = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\nAccept-Language: en-US,en;q=0.9\r\nDNT: 1\r\nCache-Control: max-age=0\r\nUpgrade-Insecure-Requests: 1\r\nSec-CH-UA: \"Not:A-Brand\";v=\"99\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nPriority: u=0, i\r\nConnection: close\r\n\r\n",
         url.path, url.authority, CHROME_MAJOR
@@ -911,11 +946,15 @@ fn round_trip(
         .map_err(|error| error.to_string())?;
     io.flush().map_err(|error| error.to_string())?;
     let (head, start, end) = read_final_head(io)?;
+    let status = status_code(&head[start..end])
+        .ok_or_else(|| "the response has no status code".to_owned())?;
+    // A 5xx answer is a broken lane, not a healthy one, whatever the method: fail the probe instead of steering traffic to an erroring edge.
+    if (500..600).contains(&status) {
+        return Err(format!("the probe answered {status}"));
+    }
     if !read_body || method != "GET" {
         return Ok(());
     }
-    let status = status_code(&head[start..end])
-        .ok_or_else(|| "the response has no status code".to_owned())?;
     let already = head.len() - end;
     if let Some(content) = content_length(&head[start..end]) {
         let mut left = content.saturating_sub(already);
@@ -1573,6 +1612,60 @@ mod tests {
         });
         assert_eq!(counts.allocs, 0);
         assert_eq!(ring.stats().all, 10);
+    }
+
+    /// A 5xx answer is a broken lane, not a healthy one: the probe fails instead of steering traffic to an erroring edge.
+    #[test]
+    fn a_server_error_answer_fails_the_probe() {
+        let url = crate::conn::HttpUrl::parse("http://probe.test/").expect("parses");
+        let mut io = Canned {
+            parts: &[b"HTTP/1.1 500 Broken\r\nContent-Length: 0\r\n\r\n"],
+            at: 0,
+            reads: 0,
+        };
+        let error = round_trip(&mut io, &url, "HEAD", false).expect_err("5xx fails");
+        assert!(error.contains("500"), "{error}");
+    }
+
+    /// A method or authority carrying separators refuses before a single byte is written.
+    #[test]
+    fn a_probe_request_line_injection_is_refused_before_writing() {
+        struct Recording {
+            written: Vec<u8>,
+        }
+        impl std::io::Read for Recording {
+            fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl std::io::Write for Recording {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let url = crate::conn::HttpUrl::parse("http://probe.test/").expect("parses");
+        let mut io = Recording {
+            written: Vec::new(),
+        };
+        assert!(
+            round_trip(&mut io, &url, "GET\r\nX-Injected: 1", true).is_err(),
+            "a CRLF method refuses"
+        );
+        assert!(io.written.is_empty(), "nothing was written");
+        let evil = crate::conn::HttpUrl::parse("http://probe.test/a b").expect("parses");
+        let mut io = Recording {
+            written: Vec::new(),
+        };
+        assert!(
+            round_trip(&mut io, &evil, "GET", true).is_err(),
+            "a space in the path refuses"
+        );
+        assert!(io.written.is_empty());
     }
 
     #[test]

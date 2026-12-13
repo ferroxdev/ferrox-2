@@ -34,6 +34,57 @@ mod pure {
             .collect()
     }
 
+    /// Strict modified-UTF-8 (CESU-8) decode: valid UTF-8 passes through; surrogate pairs combine; lone surrogates, overlong forms, and invalid sequences refuse instead of lossy substitution.
+    #[allow(
+        dead_code,
+        reason = "exercised by host tests; called from the android JNI path"
+    )]
+    pub(crate) fn decode_cesu8(bytes: &[u8]) -> Option<String> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            // `from_utf8` already rejects surrogate encodings, so a clean decode needs no combining.
+            return Some(text.to_owned());
+        }
+        let mut out = String::with_capacity(bytes.len());
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let first = bytes[at];
+            if first < 0x80 {
+                out.push(first as char);
+                at += 1;
+                continue;
+            }
+            let unit = |at: usize| -> Option<u32> {
+                let b0 = *bytes.get(at)?;
+                let b1 = *bytes.get(at + 1)?;
+                let b2 = *bytes.get(at + 2)?;
+                if !(0xe0..=0xef).contains(&b0) || b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 {
+                    return None;
+                }
+                Some(
+                    (u32::from(b0 & 0x0f) << 12)
+                        | (u32::from(b1 & 0x3f) << 6)
+                        | u32::from(b2 & 0x3f),
+                )
+            };
+            let code = unit(at)?;
+            at += 3;
+            if (0xd800..0xdc00).contains(&code) {
+                let low = unit(at)?;
+                if !(0xdc00..0xe000).contains(&low) {
+                    return None;
+                }
+                at += 3;
+                let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                out.push(char::from_u32(combined)?);
+            } else if (0xdc00..0xe000).contains(&code) {
+                return None;
+            } else {
+                out.push(char::from_u32(code)?);
+            }
+        }
+        Some(out)
+    }
+
     /// The key of one `KEY=value` env pair (the whole pair when it has no `=`).
     #[allow(
         dead_code,
@@ -86,6 +137,11 @@ mod pure {
 
 #[cfg(target_os = "android")]
 pub(crate) mod android {
+    // The exports rely on catch_unwind; a panic=abort build would abort the host app instead. The release-unwind profile exists for this shim alone.
+    #[cfg(panic = "abort")]
+    compile_error!(
+        "ferrox-spawn JNI shim requires the release-unwind profile (panic = \"unwind\"); plain --release aborts the host app on any panic"
+    );
     use crate::pure;
     use jni::JNIEnv;
     use jni::objects::{JClass, JObjectArray, JString};
@@ -110,7 +166,12 @@ pub(crate) mod android {
     }
 
     fn string(env: &mut JNIEnv, value: &JString) -> Result<String, ()> {
-        env.get_string(value).map(Into::into).map_err(|_| {
+        let java = env.get_string(value).map_err(|_| {
+            fail(env);
+            ()
+        })?;
+        // Strict decode: the lossy fallback would silently substitute U+FFFD for lone surrogates, contradicting the module contract that failed conversions fail the call.
+        pure::decode_cesu8(&java.to_bytes()).ok_or_else(|| {
             fail(env);
             ()
         })
@@ -879,6 +940,25 @@ mod tests {
             pure::dedupe_env(&pairs),
             vec!["B=2".to_owned(), "A=3".to_owned()]
         );
+    }
+
+    #[test]
+    fn cesu8_decodes_ascii_utf8_and_surrogate_pairs_strictly() {
+        assert_eq!(pure::decode_cesu8(b"plain").as_deref(), Some("plain"));
+        assert_eq!(
+            pure::decode_cesu8("héllo".as_bytes()).as_deref(),
+            Some("héllo")
+        );
+        // U+1F600 as a CESU-8 surrogate pair.
+        assert_eq!(
+            pure::decode_cesu8(&[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]).as_deref(),
+            Some("\u{1f600}")
+        );
+        // Lone high surrogate and lone low surrogate refuse.
+        assert_eq!(pure::decode_cesu8(&[0xed, 0xa0, 0xbd]), None);
+        assert_eq!(pure::decode_cesu8(&[0xed, 0xb0, 0x80]), None);
+        // Invalid continuation refuses.
+        assert_eq!(pure::decode_cesu8(&[0xe2, 0x28, 0xa1]), None);
     }
 
     #[test]

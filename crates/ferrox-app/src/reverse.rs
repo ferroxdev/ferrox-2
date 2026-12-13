@@ -263,6 +263,7 @@ pub(crate) struct Flow {
 struct Slot {
     down: SyncSender<(Vec<u8>, Option<std::net::SocketAddr>)>,
     cancelled: Arc<AtomicBool>,
+    half_closed: bool,
 }
 
 /// A live portal session: one mux client over the bridge's tunnel.
@@ -312,135 +313,162 @@ impl Session {
         reader
     }
 
-    /// Registers the session and starts its reader and heartbeat.
-    pub(crate) fn attach(portal: &Arc<Portal>, tunnel: Tunnel) -> Arc<Self> {
+    /// Registers the session and starts its reader and heartbeat. The cap is re-checked under the list lock at push time: the caller's earlier check races concurrent attaches, and an over-cap session is finished instead of registered.
+    pub(crate) fn attach(portal: &Arc<Portal>, tunnel: Tunnel) -> Option<Arc<Self>> {
         let session = Self::new(portal, tunnel);
+        if session.done() {
+            return None;
+        }
         if let Ok(mut list) = portal.sessions.lock() {
+            list.retain(|seen| !seen.done());
+            if list.len() >= PORTAL_SESSION_CAP {
+                drop(list);
+                session.finish();
+                return None;
+            }
             list.push(session.clone());
         }
-        session
+        Some(session)
     }
 
     fn read_loop(self: Arc<Self>, mut reader: TunnelReader) -> Arc<Self> {
         let worker = Arc::clone(&self);
-        std::thread::spawn(move || {
-            let mut chunk = vec![0u8; READ_SLICE];
-            // Only a frame that straddles two reads is copied here: a whole frame is parsed where the read landed it.
-            let mut carry: Vec<u8> = Vec::new();
-            let drain_frames = |data: &[u8]| -> Option<usize> {
-                let mut at = 0;
-                loop {
-                    match ferrox_core::mux::decode(&data[at..], ferrox_core::mux::NewTail::Forward)
-                    {
-                        Err(ferrox_core::mux::Error::Short { .. }) => return Some(at),
-                        Err(_) => return None,
-                        Ok((frame, used)) => {
-                            at += used;
-                            match frame.status {
-                                ferrox_core::mux::Status::Keep => {
-                                    let Some(payload) = frame.data else { continue };
-                                    let Some(sender) = worker.sender(frame.id) else {
-                                        continue;
-                                    };
-                                    let source = frame.target.and_then(source_addr);
-                                    // A full queue is back-pressure: park the session until the flow's writer drains, as the bridge side does.
-                                    if sender.send((payload.to_vec(), source)).is_err() {
-                                        worker.end_async(frame.id);
+        let failure = Arc::clone(&self);
+        let spawned = std::thread::Builder::new()
+            .name("ferrox-portal-reader".to_owned())
+            .spawn(move || {
+                let mut chunk = vec![0u8; READ_SLICE];
+                // Only a frame that straddles two reads is copied here: a whole frame is parsed where the read landed it.
+                let mut carry: Vec<u8> = Vec::new();
+                let drain_frames = |data: &[u8]| -> Option<usize> {
+                    let mut at = 0;
+                    loop {
+                        match ferrox_core::mux::decode(
+                            &data[at..],
+                            ferrox_core::mux::NewTail::Forward,
+                        ) {
+                            Err(ferrox_core::mux::Error::Short { .. }) => return Some(at),
+                            Err(_) => return None,
+                            Ok((frame, used)) => {
+                                at += used;
+                                match frame.status {
+                                    ferrox_core::mux::Status::Keep => {
+                                        let Some(payload) = frame.data else { continue };
+                                        let Some(sender) = worker.sender(frame.id) else {
+                                            continue;
+                                        };
+                                        let source = frame.target.and_then(source_addr);
+                                        // A full queue is back-pressure: park the session until the flow's writer drains, as the bridge side does.
+                                        if sender.send((payload.to_vec(), source)).is_err() {
+                                            worker.end_async(frame.id);
+                                        }
                                     }
+                                    ferrox_core::mux::Status::End => worker.end_async(frame.id),
+                                    ferrox_core::mux::Status::New
+                                    | ferrox_core::mux::Status::KeepAlive => {}
                                 }
-                                ferrox_core::mux::Status::End => worker.end_async(frame.id),
-                                ferrox_core::mux::Status::New
-                                | ferrox_core::mux::Status::KeepAlive => {}
                             }
                         }
                     }
-                }
-            };
-            loop {
-                let n = match reader.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        std::thread::sleep(MONITOR);
-                        continue;
-                    }
-                    Err(_) => break,
                 };
-                if carry.is_empty() {
-                    let data = &chunk[..n];
-                    let Some(at) = drain_frames(data) else {
-                        worker.finish();
-                        return;
+                loop {
+                    let n = match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if worker.done.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(MONITOR);
+                            continue;
+                        }
+                        Err(_) => break,
                     };
-                    if at < n {
-                        carry.extend_from_slice(&data[at..]);
-                    }
-                } else {
-                    carry.extend_from_slice(&chunk[..n]);
-                    let Some(at) = drain_frames(&carry) else {
-                        worker.finish();
-                        return;
-                    };
-                    if at == carry.len() {
-                        carry.clear();
+                    if carry.is_empty() {
+                        let data = &chunk[..n];
+                        let Some(at) = drain_frames(data) else {
+                            worker.finish();
+                            return;
+                        };
+                        if at < n {
+                            carry.extend_from_slice(&data[at..]);
+                        }
                     } else {
-                        carry.drain(..at);
+                        carry.extend_from_slice(&chunk[..n]);
+                        let Some(at) = drain_frames(&carry) else {
+                            worker.finish();
+                            return;
+                        };
+                        if at == carry.len() {
+                            carry.clear();
+                        } else {
+                            carry.drain(..at);
+                        }
                     }
                 }
-            }
-            worker.finish();
-        });
+                worker.finish();
+            });
+        if spawned.is_err() {
+            failure.finish();
+        }
         self
     }
 
     fn heartbeat(self: Arc<Self>) {
-        std::thread::spawn(move || {
-            let id = self.open_control();
-            let Some(id) = id else {
-                self.finish();
-                return;
-            };
-            let mut counter = 0u32;
-            let mut scratch = Vec::with_capacity(64);
-            loop {
-                std::thread::sleep(HEARTBEAT);
-                if self.done.load(Ordering::Relaxed) {
+        let spawned = std::thread::Builder::new()
+            .name("ferrox-portal-heartbeat".to_owned())
+            .spawn(move || {
+                let id = self.open_control();
+                let Some(id) = id else {
+                    self.finish();
                     return;
-                }
-                let state = if self.total.load(Ordering::Relaxed) > SESSION_FLOWS {
-                    DRAIN
-                } else {
-                    ACTIVE
                 };
-                counter = (counter + 1) % 5;
-                if state == DRAIN || counter == 1 {
-                    let bytes = Control::of(state).encode();
-                    let keep = ferrox_core::mux::Outgoing {
-                        id,
-                        status: ferrox_core::mux::Status::Keep,
-                        options: ferrox_core::mux::DATA,
-                        target: None,
-                        global_id: None,
-                    };
-                    if !self.write_frame_to(&mut scratch, &keep, Some(&bytes)) {
-                        self.finish();
+                let mut counter = 0u32;
+                let mut scratch = Vec::with_capacity(64);
+                loop {
+                    std::thread::sleep(HEARTBEAT);
+                    if self.done.load(Ordering::Relaxed) {
                         return;
                     }
-                    if state == DRAIN {
-                        self.draining.store(true, Ordering::Relaxed);
-                        if let Ok(mut control) = self.control.lock() {
-                            *control = None;
+                    let state = if self.total.load(Ordering::Relaxed) > SESSION_FLOWS {
+                        DRAIN
+                    } else {
+                        ACTIVE
+                    };
+                    counter = (counter + 1) % 5;
+                    if state == DRAIN || counter == 1 {
+                        let bytes = Control::of(state).encode();
+                        let keep = ferrox_core::mux::Outgoing {
+                            id,
+                            status: ferrox_core::mux::Status::Keep,
+                            options: ferrox_core::mux::DATA,
+                            target: None,
+                            global_id: None,
+                        };
+                        if !self.write_frame_to(&mut scratch, &keep, Some(&bytes)) {
+                            self.finish();
+                            return;
                         }
-                        return;
+                        if state == DRAIN {
+                            self.draining.store(true, Ordering::Relaxed);
+                            if let Ok(mut control) = self.control.lock() {
+                                *control = None;
+                            }
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
+        if spawned.is_err() {
+            eprintln!(
+                "reverse: cannot start the portal heartbeat thread; the session runs without one"
+            );
+        }
     }
 
     /// Opens the internal datagram stream the reference calls `reverse`; its first datagram is
@@ -475,6 +503,7 @@ impl Session {
                 Slot {
                     down,
                     cancelled: Arc::clone(&cancelled),
+                    half_closed: false,
                 },
             );
         } else {
@@ -520,39 +549,68 @@ impl Session {
             .map(|slot| slot.down.clone())
     }
 
-    /// Ends one flow: the downlink queue drops so its pump sees EOF, and the peer learns the id
-    /// is done.
-    pub(crate) fn end(&self, id: u16) {
-        let cancelled = self
+    /// Half-closes one flow: the peer learns the upload is done (End frame) while the downlink slot stays alive, so late replies still reach the client. The slot is removed only by `end`/`end_async` (bridge End or downlink failure).
+    pub(crate) fn half_close(&self, id: u16) {
+        let send = self
             .slots
             .lock()
-            .ok()
-            .and_then(|mut slots| slots.remove(&id))
-            .map(|slot| slot.cancelled);
-        if let Some(cancelled) = cancelled {
-            cancelled.store(true, Ordering::Relaxed);
-            self.active.fetch_sub(1, Ordering::Relaxed);
-            if let Ok(mut ids) = self.ids.lock() {
-                ids.give_back();
-            }
+            .is_ok_and(|mut slots| match slots.get_mut(&id) {
+                Some(slot) if !slot.half_closed => {
+                    slot.half_closed = true;
+                    true
+                }
+                _ => false,
+            });
+        if send {
             let end = ferrox_core::mux::Outgoing::bare(id, ferrox_core::mux::Status::End, 0);
             let mut scratch = Vec::with_capacity(16);
             let _ = self.write_frame_to(&mut scratch, &end, None);
         }
     }
 
-    /// End a flow without making the reader wait for the writer lock; the id returns to the pool
-    /// only after the End frame is written, so a new flow cannot reuse it first.
-    fn end_async(self: &Arc<Self>, id: u16) {
-        let cancelled = self
+    /// Ends one flow: the downlink queue drops so its pump sees EOF, and the peer learns the id
+    /// is done (unless `half_close` already told it).
+    pub(crate) fn end(&self, id: u16) {
+        let removed = self
             .slots
             .lock()
             .ok()
-            .and_then(|mut slots| slots.remove(&id))
-            .map(|slot| slot.cancelled);
-        let Some(cancelled) = cancelled else {
+            .and_then(|mut slots| slots.remove(&id));
+        if let Some(slot) = removed {
+            slot.cancelled.store(true, Ordering::Relaxed);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            if let Ok(mut ids) = self.ids.lock() {
+                ids.give_back();
+            }
+            if !slot.half_closed {
+                let end = ferrox_core::mux::Outgoing::bare(id, ferrox_core::mux::Status::End, 0);
+                let mut scratch = Vec::with_capacity(16);
+                let _ = self.write_frame_to(&mut scratch, &end, None);
+            }
+        }
+    }
+
+    /// End a flow without making the reader wait for the writer lock; the id returns to the pool
+    /// only after the End frame is written, so a new flow cannot reuse it first.
+    fn end_async(self: &Arc<Self>, id: u16) {
+        let removed = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|mut slots| slots.remove(&id));
+        let Some(slot) = removed else {
             return;
         };
+        let cancelled = slot.cancelled;
+        if slot.half_closed {
+            // The End frame already went out at half-close; just retire the slot.
+            cancelled.store(true, Ordering::Relaxed);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            if let Ok(mut ids) = self.ids.lock() {
+                ids.give_back();
+            }
+            return;
+        }
         cancelled.store(true, Ordering::Relaxed);
         self.active.fetch_sub(1, Ordering::Relaxed);
         let Ok(mut ends) = self.ends.lock() else {
@@ -565,7 +623,19 @@ impl Session {
         ends.1 = true;
         drop(ends);
         let worker = Arc::clone(self);
-        std::thread::spawn(move || worker.flush_ends());
+        if std::thread::Builder::new()
+            .name("ferrox-portal-ends".to_owned())
+            .spawn(move || worker.flush_ends())
+            .is_err()
+        {
+            // The worker never started: clear the running flag so the next end retries instead of stranding the queue.
+            if let Ok(mut ends) = self.ends.lock() {
+                ends.1 = false;
+            }
+            eprintln!(
+                "reverse: cannot start the portal end-flush thread; ends retry on the next close"
+            );
+        }
     }
 
     /// Writes the queued End frames on one worker, so a stalled tunnel cannot turn every closed flow into a thread.
@@ -701,7 +771,7 @@ impl Portal {
                 return None;
             }
         }
-        Some(Session::attach(self, tunnel))
+        Session::attach(self, tunnel)
     }
 
     pub(crate) fn forget(&self, session: &Arc<Session>) {
@@ -922,41 +992,47 @@ where
 {
     let owned = tag.to_owned();
     let spawned = owned.clone();
-    std::thread::spawn(move || {
-        let mut workers: Vec<BridgeHandle> = Vec::new();
-        let mut attached = false;
-        loop {
-            let usable = |state: &Arc<WorkerState>| {
-                !state.gone() && !state.stale(WORKER_IDLE) && !state.draining()
-            };
-            let usable_count = workers
-                .iter()
-                .filter(|worker| usable(&worker.state))
-                .count();
-            let connections: u32 = workers
-                .iter()
-                .filter(|worker| usable(&worker.state))
-                .map(|worker| worker.state.connections())
-                .sum();
-            workers.retain(|worker| {
-                let state = &worker.state;
-                // A worker the portal stopped heartbeating closes; a drained one keeps serving flows already in flight.
-                let done = state.gone() || state.stale(WORKER_IDLE);
-                if done {
-                    worker.tunnel.close();
+    if std::thread::Builder::new()
+        .name("ferrox-bridge-monitor".to_owned())
+        .spawn(move || {
+            let mut workers: Vec<BridgeHandle> = Vec::new();
+            let mut attached = false;
+            loop {
+                let usable = |state: &Arc<WorkerState>| {
+                    !state.gone() && !state.stale(WORKER_IDLE) && !state.draining()
+                };
+                let usable_count = workers
+                    .iter()
+                    .filter(|worker| usable(&worker.state))
+                    .count();
+                let connections: u32 = workers
+                    .iter()
+                    .filter(|worker| usable(&worker.state))
+                    .map(|worker| worker.state.connections())
+                    .sum();
+                workers.retain(|worker| {
+                    let state = &worker.state;
+                    // A worker the portal stopped heartbeating closes; a drained one keeps serving flows already in flight.
+                    let done = state.gone() || state.stale(WORKER_IDLE);
+                    if done {
+                        worker.tunnel.close();
+                    }
+                    !done
+                });
+                if (usable_count == 0 || connections / usable_count as u32 > 16)
+                    && workers.len() < 32
+                    && let Some(handle) = start(&spawned)
+                {
+                    attached = true;
+                    workers.push(handle);
                 }
-                !done
-            });
-            if (usable_count == 0 || connections / usable_count as u32 > 16)
-                && workers.len() < 32
-                && let Some(handle) = start(&spawned)
-            {
-                attached = true;
-                workers.push(handle);
+                std::thread::sleep(if attached { MONITOR } else { STARTUP_RETRY });
             }
-            std::thread::sleep(if attached { MONITOR } else { STARTUP_RETRY });
-        }
-    });
+        })
+        .is_err()
+    {
+        eprintln!("reverse: cannot start the bridge monitor thread for `{tag}`");
+    }
 }
 
 #[cfg(test)]
