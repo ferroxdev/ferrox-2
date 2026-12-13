@@ -576,169 +576,58 @@ jobs:
           BODY: |-
             ## Ferrox VERSION_PLACEHOLDER
 
-            Unpack the package for your platform. The engine and launcher are side by side; no cargo, repository, or config is needed.
+            Unpack the package for your platform; the engine and launcher sit side by side. No toolchain, account, or config is required to start.
 
-            ### What is new in this 0.0.1 rerelease
+            ### Quickstart
 
-            - **Every lane is named here, including Psiphon CDN.** Foxy, VeePN, Psiphon, **Psiphon CDN** (`--psiphon-cdn`), WARP, and every protocol the engine carries: VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP, or any raw config.
-            - **All of them are one `--link`** in both launchers (`ferrox-cli.sh` and `ferrox-cli.exe`); the per-protocol shortcuts still exist but are no longer the only way.
-            - **The same protocols are now typed into every app, not only pasted.** The Slint, macOS, Linux GTK and Android editors build the share link from protocol, address, port, credential, SNI, transport, path and security. Editing a profile rewrites its link, so changing the address or port actually moves the connection.
-            - **Android adds Snell** and the same manual editor; it dials the shared `ferrox-app` engine.
-            - **The CLI matches the reference:** `--vmess` accepts a `vmess://` link as well as `HOST:PORT --uuid`; `--vless` now also builds h2/h3, KCP and QUIC transports and carries the TLS extras (`cs`, `cp`, `esr`, `vcn`, `pcs`, `ech`, `pqv`).
-
-            ### What this build carries
-
-            - **`--vpn` is a TUN device on every platform.** The launcher opens a TUN device, installs the default routes, and captures the whole host — TCP, UDP and ICMP, including apps that ignore proxies. It needs root on macOS/Linux (only the app process runs under `sudo`; the CLI and its files stay user-owned) or Administrator on Windows (the zip ships `wintun.dll` beside the binary). `down` restores every route, and so do SIGTERM and Ctrl-C. Pick the engine with `--vpn-engine`: `native` (default, the `hev` translator), `userspace` (smoltcp/gvisor), `system` (Linux kernel stack) or `hybrid` (Linux kernel TCP plus userspace UDP); `--vpn-ipv6`, `--vpn-mtu`, `--vpn-name` and `--vpn-dns` tune it. The old system-proxy behaviour moved to `--vpn-proxy`.
-            - **`--udp-via`: one lane, two egresses.** Keep TCP on the Foxy lane and send every datagram that reaches the proxy — DNS included — through a second, tagged outbound in the same config. `warp` reuses the `--warp` outbound when both are named, or registers one on its own; `psiphon` and `psiphon-cdn` ride Psiphon's udpgw in both launchers; `direct` sends datagrams unencrypted; `block` drops them; `foxy` (the default) leaves the single-outbound config untouched. The catch-all `network: udp` rule fixes one association per lane instead of choosing per datagram; IPv4, IPv6 and port 53 behave alike, and a rule added through the management API before the first packet is the one dialled.
-            - **`--warp`: the WARP lane, on Foxy, Psiphon and VeePN.** Chain any carrier through a one-tap Cloudflare WARP registration with no account and no client binary: `ferrox-cli up --foxy --warp`, `ferrox-cli up --psiphon --warp`, `ferrox-cli up --veepn --warp`, or `--udp-via warp` to put only datagrams there. It is one process and one config: a hidden loopback front is routed to a tagged `warp` outbound, so `down`, the lane log and a TUN capture cover it. `--warp-mode` picks `auto` (default), `wireguard`, `masque`, `gool` (WireGuard over MASQUE), `gool-classic` (WARP in WARP) or `mim` (MASQUE in MASQUE), and `--warp-identity` names the identity file. Both flags work in `ferrox-cli.sh` and `ferrox-cli.exe`.
-            - **Carrier sign-in over WARP.** On the Foxy and VeePN lanes `--warp` is applied before the account plane, so the Firefox sign-in, the VeePN launch and every listed edge see a WARP exit instead of a region block. An explicit `--upstream` still wins; when none is set, a 451 from the Foxy sign-in moves the lane onto WARP by itself once. `--vpn --warp` pins the tagged WARP edge rather than looping.
-            - **The Foxy lane.** A Firefox account is the only input; the edge comes from Mozilla's catalogue with `locations`, `location` and `--country`, and `--carrier` picks h1, h2 or the QUIC-h3 carrier that also carries UDP natively.
-            - **VeePN, with nothing typed.** Anonymous and serverless: the plane launches this device, names the region and lists the upstream pairs that answer, with `--region` to pin one.
-            - **Native Psiphon.** No account and no `psiphon-tunnel-core`: the lane fetches the signed server list and speaks OSSH/SSH itself. `--psiphon-cdn` adds CDN fronting and the wider establishment race, while `--psiphon-conduit-mode private` names the WebRTC path that needs volunteer relays.
-            - **Every protocol, one `--link`.** `ferrox-cli up --link 'SCHEME://...'` accepts any share link the engine carries: VLESS (including REALITY's `pbk`/`sid`/`spx`, `flow`, `alpn`, fingerprint, `allowInsecure`, certificate pins), VMess (both the base64-JSON `vmess://` and URI forms), Trojan, Shadowsocks and Shadowsocks-2022, Hysteria and Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell (v4/v5/v6 with `obfs`/`obfs-host`/`userkey`/`reuse`), Naive (`naive+https`/`naive+http`), WireGuard and SOCKS/HTTP. The per-protocol shortcuts (`--vless`, `--vmess HOST:PORT --uuid ID`, `--trojan HOST:PORT --password PW`, `--ss HOST:PORT --method METHOD --password PW`) and `--config` still work; `--link` is the one flag that covers them all. The Windows launcher carries the same `--link` converter.
-            - **The same links work in every app.** The Slint desktop app, the macOS native app, the Linux GTK app and the Android app import a pasted share link, a raw outbound JSON, or a whole subscription, so every protocol above is reachable without the CLI. The Android app speaks the same schema (`ferrox-app`), so a Snell, TUIC, AnyTLS or ShadowTLS profile pasted there dials the same engine as the desktop.
-            - **`--psiphon-cdn`: fronted Psiphon for a blocked network.** The same native OSSH/SSH tunnel with CDN fronting and the wider establishment race; the fronted-meek relay carries the handshake in `POST /` bodies over one TLS/HTTP/HTTP3 CDN connection and the first request carries the reference's version-4 cookie. `--psiphon-fronted` is the same shortcut, `--psiphon-cdn-profile fronted` asks for the front only, and `--psiphon-aggressive` for the wider race; when the signed list has no fronted entry the lane prints one line and falls back to direct SSH/OSSH.
-            - **Routing and ports.** `--exclude-domains` and `--exclude-ports` take named targets out of the tunnel; named `--instance` lanes keep separate configs, pids, logs and ports; every lane serves SOCKS5, HTTP+HTTPS and mixed fronts.
-            - **Carriers.** xHTTP (including h2/h3 and stream modes), HTTP/3, MASQUE/Connect-UDP, REALITY over QUIC and KCP, and the tree's own TUN engine on macOS, Linux and Windows.
-
-            These packages are rebuilt from the commit that carries this release; `SHA256SUMS` is regenerated for every asset, so a download from an older date cannot be mixed with this one.
-
-            ### Windows: use `ferrox-cli.exe`
-
-            It is native and needs no Bash, WSL, or Python.
+            Windows (native, no Bash or WSL):
 
             ```powershell
             Expand-Archive ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip -DestinationPath .
             cd ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc
-            .\ferrox-cli.exe up --foxy --vpn    # run from an elevated terminal for the TUN device
-            .\ferrox-cli.exe status
+            .\ferrox-cli.exe up --vpn --psiphon   # elevated terminal for the TUN device
             .\ferrox-cli.exe down
             ```
 
-            If PowerShell opens WSL and prints `execvpe(/bin/bash) failed`, use `.\ferrox-cli.exe` as shown; do not run `bash ./ferrox-cli.sh`. `ferrox-cli.cmd` forwards to the same binary from `cmd.exe`; the zip's `ferrox-cli.sh` is Git Bash only and ports-only.
-
-            ### macOS and Linux
+            macOS and Linux:
 
             ```bash
             tar xzf ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin.tar.gz   # choose your package
             cd ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin
-            ./ferrox-cli.sh up --foxy --vpn    # sudo prompt for the app, then whole-device capture
-            ./ferrox-cli.sh status
-            ./ferrox-cli.sh down               # restores the routes
+            ./ferrox-cli.sh up --vpn --psiphon    # sudo prompt for the TUN device
+            ./ferrox-cli.sh down
             ```
 
-            Without `--vpn`, point apps at the loopback fronts. `--vpn-proxy` keeps the old system-proxy behaviour.
+            Swap `--psiphon` for `--veepn` (anonymous), `--foxy` (Firefox account), `--warp`, a `--link 'SCHEME://...'` share link, or `--config mine.json`. Without `--vpn`, the lane serves loopback fronts only; `ferrox-cli ports` prints them.
 
-            On Windows, replace `./ferrox-cli.sh` with `.\ferrox-cli.exe` in the Foxy, VeePN, Psiphon and protocol lane commands below. The native launcher accepts `--psiphon`, `--psiphon-cdn`, `locations --psiphon`, `location --psiphon CC`, `locations --veepn`, `location --veepn CC`, `--warp`, `--warp-mode`, `--warp-identity`, `--udp-via foxy|warp|psiphon|psiphon-cdn|direct|block` and `--link 'SCHEME://...'` for every protocol (it no longer needs the `--vmess HOST:PORT --uuid ID` form).
+            ### This build
 
-            ### Lanes
+            - **Every lane, both launchers.** Foxy, VeePN, Psiphon, Psiphon CDN, WARP, and every engine protocol — VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP — through one `--link`, on `ferrox-cli.sh` and `ferrox-cli.exe`.
+            - **TUN on every platform.** `--vpn` captures TCP, UDP and ICMP; `--vpn-proxy` keeps the system-proxy mode. `--vpn-engine`, `--vpn-mtu`, `--vpn-ipv6` and `--vpn-dns` tune the device.
+            - **Split the lanes.** `--warp` chains a free Cloudflare exit through any carrier; `--udp-via` sends datagrams to a second egress (`warp`, `psiphon`, `psiphon-cdn`, `direct`, `block`).
+            - **Apps.** The Slint desktop package ships beside the engine, and the Android APKs (arm64-v8a and x86_64) dial the same engine. The desktop and Android editors import a share link, a raw outbound, or a subscription.
 
-            | lane | what it needs | start it |
-            | --- | --- | --- |
-            | Foxy | a Firefox account: email and password; no server | `ferrox-cli up --foxy` |
-            | VeePN | nothing: anonymous, no account, no server | `ferrox-cli up --veepn` |
-            | Psiphon | nothing: no account, no client binary | `ferrox-cli up --psiphon` |
-            | Psiphon CDN | nothing: CDN-fronted Psiphon for a blocked network | `ferrox-cli up --psiphon-cdn` |
-            | WARP | nothing: a one-tap Cloudflare WARP identity; chains on Foxy/VeePN/Psiphon | `ferrox-cli up --warp` |
-            | VLESS | a `vless://` link | `ferrox-cli up --link 'vless://...'` |
-            | VMess | a `vmess://` link | `ferrox-cli up --link 'vmess://...'` |
-            | Trojan | a `trojan://` link | `ferrox-cli up --link 'trojan://...'` |
-            | Shadowsocks / 2022 | an `ss://` link | `ferrox-cli up --link 'ss://...'` |
-            | Hysteria / Hysteria2 | a `hysteria://` or `hysteria2://` link | `ferrox-cli up --link 'hysteria2://...'` |
-            | TUIC | a `tuic://` link | `ferrox-cli up --link 'tuic://...'` |
-            | AnyTLS | an `anytls://` link | `ferrox-cli up --link 'anytls://...'` |
-            | ShadowTLS | a `shadowtls://` link | `ferrox-cli up --link 'shadowtls://...'` |
-            | Snell | a `snell://` link | `ferrox-cli up --link 'snell://...'` |
-            | Naive | a `naive+https://` link | `ferrox-cli up --link 'naive+https://...'` |
-            | WireGuard | a `wireguard://` link | `ferrox-cli up --link 'wireguard://...'` |
-            | SOCKS / HTTP | a `socks://` or `http://` link | `ferrox-cli up --link 'socks://...'` |
-            | Any config | a JSON config the binary serves | `ferrox-cli up --config mine.json` |
-
-            `--link` is the same converter in `ferrox-cli.sh` (macOS/Linux) and `ferrox-cli.exe` (Windows), so every row above is one command on every platform. Point any app at the loopback fronts, or add `--vpn` to capture the host.
-
-            Every Foxy command above also accepts `--udp-via foxy|warp|psiphon|psiphon-cdn|direct|block` to split TCP and UDP inside one lane; both launchers carry every lane.
-
-            Psiphon is native: the lane fetches the signed server list and speaks OSSH/SSH itself, with no `psiphon-tunnel-core` and no account.
-
-            Direct SSH/OSSH:
-
-            ```bash
-            ./ferrox-cli.sh up --psiphon
-            ```
-
-            CDN-fronted, for a network that blocks direct SSH/OSSH:
-
-            ```bash
-            ./ferrox-cli.sh up --psiphon-cdn
-            ```
-
-            `--psiphon-cdn` keeps the entries that carry a CDN front and widens the establishment race ("beast mode"), so more fronted servers are tried inside the readiness window. The tunnel is still the same OSSH/SSH transport: the fronted-meek relay carries the handshake in `POST /` bodies over one CDN connection (TLS, plain HTTP or HTTP/3), and the first request carries the reference's version-4 meek cookie. If the signed list has no fronted entry, the lane prints one line and falls back to direct SSH/OSSH instead of refusing to start.
-
-            `--psiphon-fronted` is the same shortcut. To ask for one half only, use `--psiphon-cdn-profile fronted` for the CDN front or `--psiphon-aggressive` for the wider race. `--psiphon-conduit-mode private` is a separate in-proxy WebRTC path, not the CDN shortcut, and it needs volunteer relays.
-
-            Add `--vpn` to either command on any platform to capture the whole host. Without it, point apps at the local fronts: SOCKS5 `127.0.0.1:10808`, HTTP `127.0.0.1:8080`, or mixed `127.0.0.1:10809`.
-
-            Every lane takes the same country spelling. `--country DE` and `--psiphon-region DE` are the same on this lane; `--region nl` is the VeePN spelling. List before you pick:
-
-            ```bash
-            ./ferrox-cli.sh locations --psiphon
-            ./ferrox-cli.sh location --psiphon DE
-            ```
-
-            ### Exit locations
-
-            Each lane lists and remembers its own exit:
-
-            ```bash
-            ./ferrox-cli.sh locations --foxy              # countries and cities
-            ./ferrox-cli.sh locations --veepn             # VeePN region ids (ferrox-cli.sh only)
-            ./ferrox-cli.sh locations --psiphon           # regions in the signed list
-            ./ferrox-cli.sh location DE --foxy
-            ./ferrox-cli.sh location nl --veepn
-            ./ferrox-cli.sh location US --psiphon
-            ```
-
-            All lanes serve the same loopback fronts: SOCKS5 `127.0.0.1:10808`, HTTP and HTTPS `127.0.0.1:8080`, and mixed `127.0.0.1:10809`.
-
-            `--vpn` opens a TUN device and routes the whole host; it waits for the app's readiness line before reporting the lane up. `--vpn-proxy` points the macOS system proxy (or the Windows WinINET proxy) at the fronts only after a real flow answers. Without either, point apps at a front directly. `--udp-via` only routes datagrams that reach the proxy; `--vpn` captures raw UDP as well.
+            ### Packages
 
             | package | platform |
             | --- | --- |
-            | `ferrox-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz` | macOS on Apple Silicon |
-            | `ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin.tar.gz` | macOS on Intel |
-            | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux on aarch64 |
-            | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux on x86_64 |
-            | `ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip` | Windows x86_64: native launcher, `ferrox-cli.cmd`, and Git Bash fallback |
-            | `ferrox-VERSION_PLACEHOLDER-android-arm64-v8a.apk` | Android APK for phones (arm64-v8a) |
-            | `ferrox-VERSION_PLACEHOLDER-android-x86_64.apk` | Android APK for x86_64 emulators |
+            | `ferrox-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz` | macOS, Apple Silicon |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin.tar.gz` | macOS, Intel |
+            | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux, aarch64 |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux, x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip` | Windows x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu-slint.tar.gz` | Slint desktop, Linux aarch64 |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu-slint.tar.gz` | Slint desktop, Linux x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc-slint.zip` | Slint desktop, Windows x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-android-arm64-v8a.apk` | Android, arm64-v8a |
+            | `ferrox-VERSION_PLACEHOLDER-android-x86_64.apk` | Android, x86_64 |
+            | `GeoLite2-Country.mmdb` | optional country database |
 
-            ### Verify the download
+            ### Verify
 
-            `SHA256SUMS` lists every package; compare it with the matching line. Linux:
+            `SHA256SUMS` covers every package. Linux: `grep -F -f <(ls ferrox-VERSION_PLACEHOLDER-*.tar.gz) SHA256SUMS | sha256sum --check -`; macOS: the same line with `shasum -a 256 -c -`; Windows: `Get-FileHash .\ferrox-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256`.
 
-            ```bash
-            for pkg in ferrox-VERSION_PLACEHOLDER-*.tar.gz; do
-              grep -Fq "$pkg" SHA256SUMS || { echo "no SHA256SUMS entry for $pkg" >&2; exit 1; }
-            done
-            grep -F -f <(ls ferrox-VERSION_PLACEHOLDER-*.tar.gz) SHA256SUMS | sha256sum --check -
-            ```
-
-            macOS:
-
-            ```bash
-            for pkg in ferrox-VERSION_PLACEHOLDER-*.tar.gz; do
-              grep -Fq "$pkg" SHA256SUMS || { echo "no SHA256SUMS entry for $pkg" >&2; exit 1; }
-            done
-            grep -F -f <(ls ferrox-VERSION_PLACEHOLDER-*.tar.gz) SHA256SUMS | shasum -a 256 -c -
-            ```
-
-            Windows:
-
-            ```powershell
-            Get-FileHash .\ferrox-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-            ```
-
-            `README.md` in each package is the quickstart; `USAGE.md` is the full manual. `GeoLite2-Country.mmdb` is a separate optional asset for configs that ask the binary for country data; it is not unpacked by the lane packages. Its checksum is in the same `SHA256SUMS`.
+            `README.md` in each package is the quickstart; `USAGE.md` is the full manual.
         run: |
           printf "%s\n\nBuilt by \`release.yml\` from commit \`%s\`.\n" "$BODY" "${COMMIT::8}" \
             | sed "s/VERSION_PLACEHOLDER/${VERSION#v}/g" >RELEASE-BODY.md
