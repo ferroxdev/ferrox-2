@@ -7,7 +7,8 @@
 //! these are the pieces a client or server lane shares, kept apart so each can
 //! be checked without a socket.
 
-use aes::Aes256;
+use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes192, Aes256};
 use ctr::cipher::{KeyIvInit as _, StreamCipher as _};
 
 /// The eight-byte session id a control packet carries.
@@ -1051,6 +1052,241 @@ impl DataCodec {
     }
 }
 
+/// The block size every CBC cipher OpenVPN negotiates uses.
+pub const CBC_BLOCK_SIZE: usize = 16;
+
+/// An AES-CBC data-channel cipher this tree carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CbcCipher {
+    Aes128Cbc,
+    Aes192Cbc,
+    Aes256Cbc,
+}
+
+impl CbcCipher {
+    /// The reference spelling.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "AES-128-CBC" => Some(Self::Aes128Cbc),
+            "AES-192-CBC" => Some(Self::Aes192Cbc),
+            "AES-256-CBC" => Some(Self::Aes256Cbc),
+            _ => None,
+        }
+    }
+
+    /// The key bytes a data slot uses.
+    #[must_use]
+    pub const fn key_length(self) -> usize {
+        match self {
+            Self::Aes128Cbc => 16,
+            Self::Aes192Cbc => 24,
+            Self::Aes256Cbc => 32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CbcState {
+    Aes128(Aes128),
+    Aes192(Aes192),
+    Aes256(Aes256),
+}
+
+impl CbcState {
+    fn new(cipher: CbcCipher, key: &[u8]) -> Self {
+        match cipher {
+            CbcCipher::Aes128Cbc => {
+                Self::Aes128(Aes128::new_from_slice(&key[..16]).expect("a 16-byte AES-128 key"))
+            }
+            CbcCipher::Aes192Cbc => {
+                Self::Aes192(Aes192::new_from_slice(&key[..24]).expect("a 24-byte AES-192 key"))
+            }
+            CbcCipher::Aes256Cbc => {
+                Self::Aes256(Aes256::new_from_slice(&key[..32]).expect("a 32-byte AES-256 key"))
+            }
+        }
+    }
+
+    fn encrypt(&self, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+        match self {
+            Self::Aes128(cipher) => cbc_encrypt_blocks(cipher, iv, data),
+            Self::Aes192(cipher) => cbc_encrypt_blocks(cipher, iv, data),
+            Self::Aes256(cipher) => cbc_encrypt_blocks(cipher, iv, data),
+        }
+    }
+
+    fn decrypt(&self, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+        match self {
+            Self::Aes128(cipher) => cbc_decrypt_blocks(cipher, iv, data),
+            Self::Aes192(cipher) => cbc_decrypt_blocks(cipher, iv, data),
+            Self::Aes256(cipher) => cbc_decrypt_blocks(cipher, iv, data),
+        }
+    }
+}
+
+fn cbc_encrypt_blocks<C>(cipher: &C, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8])
+where
+    C: BlockCipherEncrypt,
+{
+    let mut previous = *iv;
+    for chunk in data.chunks_exact_mut(CBC_BLOCK_SIZE) {
+        for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
+            *byte ^= mask;
+        }
+        cipher.encrypt_block(Block::<C>::from_mut_slice(chunk));
+        previous.copy_from_slice(chunk);
+    }
+}
+
+fn cbc_decrypt_blocks<C>(cipher: &C, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8])
+where
+    C: BlockCipherDecrypt,
+{
+    let mut previous = *iv;
+    for chunk in data.chunks_exact_mut(CBC_BLOCK_SIZE) {
+        let mut ciphertext = [0u8; CBC_BLOCK_SIZE];
+        ciphertext.copy_from_slice(chunk);
+        cipher.decrypt_block(Block::<C>::from_mut_slice(chunk));
+        for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
+            *byte ^= mask;
+        }
+        previous = ciphertext;
+    }
+}
+
+fn pkcs7_pad(data: &mut Vec<u8>, block_size: usize) {
+    let padding = block_size - data.len() % block_size;
+    data.resize(data.len() + padding, padding as u8);
+}
+
+fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
+    let padding = usize::from(*data.last()?);
+    if padding == 0 || padding > block_size || padding > data.len() {
+        return None;
+    }
+    let start = data.len() - padding;
+    if data[start..]
+        .iter()
+        .any(|byte| usize::from(*byte) != padding)
+    {
+        return None;
+    }
+    Some(&data[..start])
+}
+
+#[derive(Clone, Debug)]
+struct CbcDirection {
+    cipher: CbcState,
+    hmac_key: Vec<u8>,
+}
+
+impl CbcDirection {
+    fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, hmac_size: usize) -> Self {
+        Self {
+            cipher: CbcState::new(cipher, &slot.cipher_key[..cipher.key_length()]),
+            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+        }
+    }
+}
+
+/// The CBC data channel: `hmac || iv || ciphertext`, where the plaintext is a
+/// four-byte packet id and PKCS#7 padding. The caller supplies the IV so a
+/// record is replayable; the endpoint draws it from its own randomness.
+#[derive(Clone, Debug)]
+pub struct CbcDataCodec {
+    auth: Option<AuthDigest>,
+    send: CbcDirection,
+    receive: CbcDirection,
+    replay: ReplayWindow,
+}
+
+impl CbcDataCodec {
+    /// Build from the 256-byte key material the PRF derives; a server swaps
+    /// the two slots. `None` auth carries no HMAC, as `auth NONE` does.
+    pub fn new(
+        key_material: &[u8],
+        server: bool,
+        cipher: CbcCipher,
+        auth: Option<AuthDigest>,
+        replay_window_size: u32,
+    ) -> Result<Self, &'static str> {
+        if key_material.len() < 256 {
+            return Err("data key material is shorter than 256 bytes");
+        }
+        let mut material = [0u8; 256];
+        material.copy_from_slice(&key_material[..256]);
+        let key = StaticKey::from_material(&material);
+        let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
+        let hmac_size = auth.map_or(0, AuthDigest::size);
+        let window_size = if replay_window_size == 0 {
+            DEFAULT_REPLAY_WINDOW
+        } else {
+            replay_window_size
+        };
+        Ok(Self {
+            auth,
+            send: CbcDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
+            receive: CbcDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            replay: ReplayWindow::new(window_size),
+        })
+    }
+
+    /// Seal one payload, returning the on-wire bytes.
+    #[must_use]
+    pub fn encode(&self, packet_id: u32, iv: &[u8; CBC_BLOCK_SIZE], payload: &[u8]) -> Vec<u8> {
+        let mut ciphertext = Vec::with_capacity(PACKET_ID_LENGTH + payload.len() + CBC_BLOCK_SIZE);
+        ciphertext.extend_from_slice(&packet_id.to_be_bytes());
+        ciphertext.extend_from_slice(payload);
+        pkcs7_pad(&mut ciphertext, CBC_BLOCK_SIZE);
+        self.send.cipher.encrypt(iv, &mut ciphertext);
+        let mut protected = Vec::with_capacity(CBC_BLOCK_SIZE + ciphertext.len());
+        protected.extend_from_slice(iv);
+        protected.extend_from_slice(&ciphertext);
+        let Some(auth) = self.auth else {
+            return protected;
+        };
+        let tag = auth.mac(&self.send.hmac_key, &[&protected]);
+        let mut out = Vec::with_capacity(tag.len() + protected.len());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&protected);
+        out
+    }
+
+    /// Open one payload; a replayed packet id is refused after the tag verifies.
+    pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        let mut protected = payload;
+        if let Some(auth) = self.auth {
+            let hmac_size = auth.size();
+            if protected.len() < hmac_size {
+                return None;
+            }
+            let (tag, rest) = protected.split_at(hmac_size);
+            let expected = auth.mac(&self.receive.hmac_key, &[rest]);
+            if !constant_time_equal(tag, &expected) {
+                return None;
+            }
+            protected = rest;
+        }
+        if protected.len() < CBC_BLOCK_SIZE * 2 || protected.len() % CBC_BLOCK_SIZE != 0 {
+            return None;
+        }
+        let mut iv = [0u8; CBC_BLOCK_SIZE];
+        iv.copy_from_slice(&protected[..CBC_BLOCK_SIZE]);
+        let mut plaintext = protected[CBC_BLOCK_SIZE..].to_vec();
+        self.receive.cipher.decrypt(&iv, &mut plaintext);
+        let plaintext = pkcs7_unpad(&plaintext, CBC_BLOCK_SIZE)?;
+        if plaintext.len() < PACKET_ID_LENGTH {
+            return None;
+        }
+        let packet_id = u32::from_be_bytes(plaintext[..PACKET_ID_LENGTH].try_into().unwrap());
+        if !self.replay.accept(packet_id) {
+            return None;
+        }
+        Some((packet_id, plaintext[PACKET_ID_LENGTH..].to_vec()))
+    }
+}
+
 // --- Key method 2 ---------------------------------------------------------
 
 /// The fresh randomness a key-method-2 exchange contributes.
@@ -1331,8 +1567,18 @@ pub fn peer_info_mtu(peer_info: &str) -> Option<u32> {
 /// payload is not one.
 #[must_use]
 pub fn push_reply_options(payload: &str) -> Option<Vec<&str>> {
+    push_command_options(payload, "PUSH_REPLY")
+}
+
+/// The comma-separated options of a `PUSH_UPDATE`, with the same grammar.
+#[must_use]
+pub fn push_update_options(payload: &str) -> Option<Vec<&str>> {
+    push_command_options(payload, "PUSH_UPDATE")
+}
+
+fn push_command_options<'a>(payload: &'a str, command: &str) -> Option<Vec<&'a str>> {
     let mut parts = payload.split(',');
-    if !parts.next()?.trim().eq_ignore_ascii_case("PUSH_REPLY") {
+    if !parts.next()?.trim().eq_ignore_ascii_case(command) {
         return None;
     }
     Some(
@@ -1346,10 +1592,22 @@ pub fn push_reply_options(payload: &str) -> Option<Vec<&str>> {
 /// The value of one option in a `PUSH_REPLY`, splitting it at the first space.
 #[must_use]
 pub fn push_reply_value<'a>(payload: &'a str, key: &str) -> Option<&'a str> {
-    push_reply_options(payload)?.into_iter().find_map(|option| {
-        let (name, value) = option.split_once(' ')?;
-        (name == key).then_some(value)
-    })
+    push_command_value(payload, "PUSH_REPLY", key)
+}
+
+/// The value of one option in a `PUSH_UPDATE`, splitting it at the first space.
+#[must_use]
+pub fn push_update_value<'a>(payload: &'a str, key: &str) -> Option<&'a str> {
+    push_command_value(payload, "PUSH_UPDATE", key)
+}
+
+fn push_command_value<'a>(payload: &'a str, command: &str, key: &str) -> Option<&'a str> {
+    push_command_options(payload, command)?
+        .into_iter()
+        .find_map(|option| {
+            let (name, value) = option.split_once(' ')?;
+            (name == key).then_some(value)
+        })
 }
 
 #[cfg(test)]
@@ -1660,6 +1918,100 @@ mod tests {
             push_reply_options("push_reply,ping 10"),
             Some(vec!["ping 10"])
         );
+    }
+
+    #[test]
+    fn a_push_update_splits_into_its_options() {
+        let update = "PUSH_UPDATE,ping 10,dns 10.8.0.1";
+        assert_eq!(
+            push_update_options(update),
+            Some(vec!["ping 10", "dns 10.8.0.1"])
+        );
+        assert_eq!(push_update_value(update, "dns"), Some("10.8.0.1"));
+        assert_eq!(push_update_options("PUSH_UPDATE"), Some(Vec::new()));
+        assert_eq!(push_update_options("PUSH_REPLY,ping 10"), None);
+    }
+
+    #[test]
+    fn aes_cbc_matches_the_known_vector() {
+        let key = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let mut block = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let cipher = Aes256::new_from_slice(&key).unwrap();
+        cbc_encrypt_blocks(&cipher, &[0u8; CBC_BLOCK_SIZE], &mut block);
+        assert_eq!(
+            block,
+            [
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
+                0x60, 0x89,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cbc_record_is_hmac_iv_ciphertext_and_round_trips() {
+        let key_material = material();
+        let iv = [0x5au8; CBC_BLOCK_SIZE];
+        let tag_size = AuthDigest::Sha256.size();
+        let mut client = CbcDataCodec::new(
+            &key_material,
+            false,
+            CbcCipher::Aes256Cbc,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        assert_eq!(
+            CbcCipher::from_name("AES-256-CBC"),
+            Some(CbcCipher::Aes256Cbc)
+        );
+        assert_eq!(CbcCipher::from_name("BF-CBC"), None);
+
+        let encoded = client.encode(1, &iv, b"hello");
+        assert_eq!(encoded.len(), tag_size + CBC_BLOCK_SIZE * 2);
+        assert_eq!(&encoded[tag_size..tag_size + CBC_BLOCK_SIZE], &iv);
+        assert_eq!(client.decode(&encoded), Some((1, b"hello".to_vec())));
+        assert_eq!(client.decode(&encoded), None);
+
+        let mut server = CbcDataCodec::new(
+            &key_material,
+            true,
+            CbcCipher::Aes256Cbc,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        assert_eq!(server.decode(&encoded), Some((1, b"hello".to_vec())));
+
+        let mut forged = encoded.clone();
+        forged[0] ^= 1;
+        let mut other = CbcDataCodec::new(
+            &key_material,
+            true,
+            CbcCipher::Aes256Cbc,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        assert_eq!(other.decode(&forged), None);
+    }
+
+    #[test]
+    fn a_cbc_record_without_auth_is_iv_then_ciphertext() {
+        let key_material = material();
+        let iv = [1u8; CBC_BLOCK_SIZE];
+        let mut codec =
+            CbcDataCodec::new(&key_material, false, CbcCipher::Aes128Cbc, None, 64).unwrap();
+        let encoded = codec.encode(7, &iv, &[0xabu8; 12]);
+        assert_eq!(encoded.len(), CBC_BLOCK_SIZE * 3);
+        assert_eq!(&encoded[..CBC_BLOCK_SIZE], &iv);
+        assert_eq!(codec.decode(&encoded), Some((7, vec![0xab; 12])));
     }
 
     #[test]
