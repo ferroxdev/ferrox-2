@@ -977,9 +977,13 @@ impl DataCodec {
                     &mut ciphertext,
                 )
             }
-            DataCipher::Aes192Gcm => {
-                aes192_gcm_seal(&self.send.key, &nonce, &additional, payload, &mut ciphertext)
-            }
+            DataCipher::Aes192Gcm => aes192_gcm_seal(
+                &self.send.key,
+                &nonce,
+                &additional,
+                payload,
+                &mut ciphertext,
+            ),
             DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.send.key).seal_from(
                 &nonce,
                 &additional,
