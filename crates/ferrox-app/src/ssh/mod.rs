@@ -6,4 +6,4 @@ mod packet;
 mod session;
 mod wire;
 
-pub(crate) use session::{SshChannel, SshOut, outbound};
+pub(crate) use session::{SshChannel, SshFrame, SshOut, outbound};

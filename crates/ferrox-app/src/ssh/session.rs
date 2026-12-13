@@ -35,8 +35,9 @@ const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
 const LOCAL_MAX_PACKET: u32 = 128 * 1024;
 /// The largest `CHANNEL_DATA` payload this side sends in one packet.
 const MAX_SEND: usize = 32 * 1024;
-/// How many received buffers the reader reuses instead of allocating a fresh one per packet.
-const RECYCLE_BUFFERS: usize = 8;
+/// How many received buffers the reader reuses instead of allocating a fresh one per packet:
+/// the local window is at most sixteen 128 KiB records, so the pool can hold a whole window.
+const RECYCLE_BUFFERS: usize = 16;
 
 pub(crate) struct SshOut {
     config: Arc<SshConfig>,
@@ -253,6 +254,15 @@ impl Session {
     }
 }
 
+/// Return a received buffer to the reader's pool unless it already holds a whole window.
+fn recycle_into(pool: &Mutex<Vec<Vec<u8>>>, buffer: Vec<u8>) {
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < RECYCLE_BUFFERS
+    {
+        pool.push(buffer);
+    }
+}
+
 struct Transport {
     writer: Mutex<PacketWriter>,
     io: Connection,
@@ -263,11 +273,7 @@ struct Transport {
 
 impl Transport {
     fn recycle_buffer(&self, buffer: Vec<u8>) {
-        if let Ok(mut pool) = self.recycle.lock()
-            && pool.len() < RECYCLE_BUFFERS
-        {
-            pool.push(buffer);
-        }
+        recycle_into(&self.recycle, buffer);
     }
 
     fn send(&self, payload: &[u8]) -> io::Result<()> {
@@ -377,6 +383,57 @@ struct Chunk {
     end: usize,
 }
 
+/// A whole queued `CHANNEL_DATA` payload the download lane adopts: the payload keeps the reader's
+/// packet allocation, and that allocation returns to the session's pool once the client takes it.
+pub(crate) struct SshFrame {
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+    recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl SshFrame {
+    fn new(chunk: Chunk, recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>) -> Self {
+        Self {
+            buffer: chunk.buffer,
+            start: chunk.start,
+            end: chunk.end,
+            recycle,
+        }
+    }
+
+    fn payload(&self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+}
+
+impl crate::proxy::Adopted for SshFrame {
+    fn bytes(&self) -> &[u8] {
+        self.payload()
+    }
+}
+
+impl Drop for SshFrame {
+    fn drop(&mut self) {
+        let Some(recycle) = self.recycle.take() else {
+            return;
+        };
+        recycle_into(&recycle, std::mem::take(&mut self.buffer));
+    }
+}
+
+/// Charge bytes handed to the flow and return the window adjust they earn, if half is spent.
+fn charge(inner: &mut ChannelInner, bytes: u32) -> Option<(u32, u32)> {
+    inner.consumed = inner.consumed.saturating_add(bytes);
+    if inner.consumed < LOCAL_WINDOW / 2 {
+        return None;
+    }
+    let amount = inner.consumed;
+    inner.consumed = 0;
+    inner.window_in = inner.window_in.saturating_add(amount);
+    Some((inner.remote_id, amount))
+}
+
 impl ChannelState {
     fn new(transport: Weak<Transport>, id: u32) -> Self {
         Self {
@@ -482,23 +539,14 @@ impl Read for SshChannel {
                 }
             }
             if take > 0 {
-                inner.consumed = inner.consumed.saturating_add(take as u32);
-                let remote = inner.remote_id;
+                let adjustment = charge(&mut inner, take as u32);
                 let opened = inner.opened;
-                let adjust = if inner.consumed >= LOCAL_WINDOW / 2 {
-                    let amount = inner.consumed;
-                    inner.consumed = 0;
-                    inner.window_in = inner.window_in.saturating_add(amount);
-                    amount
-                } else {
-                    0
-                };
                 drop(inner);
-                if adjust > 0
-                    && opened
+                if opened
+                    && let Some((remote, amount)) = adjustment
                     && let Some(transport) = &transport
                 {
-                    transport.window_adjust(remote, adjust);
+                    transport.window_adjust(remote, amount);
                 }
                 return Ok(take);
             }
@@ -621,6 +669,30 @@ impl proxy::HalfShut for SshChannel {
         if opened && let Some(transport) = self.state.transport.upgrade() {
             transport.channel_eof(remote);
         }
+    }
+}
+
+impl SshChannel {
+    /// Hand the download lane a whole queued record, keeping the reader's allocation and charging
+    /// the window as a read would; `None` leaves the lane to wait on `Read`.
+    pub(crate) fn take_frame(&self) -> Option<SshFrame> {
+        let transport = self.state.transport.upgrade();
+        let (chunk, adjustment, opened) = {
+            let mut inner = self.state.inner.lock().ok()?;
+            let front = inner.data.front()?;
+            let length = u32::try_from(front.end - front.start).ok()?;
+            let chunk = inner.data.pop_front()?;
+            let adjustment = charge(&mut inner, length);
+            (chunk, adjustment, inner.opened)
+        };
+        if opened
+            && let Some((remote, amount)) = adjustment
+            && let Some(transport) = &transport
+        {
+            transport.window_adjust(remote, amount);
+        }
+        let recycle = transport.map(|transport| Arc::clone(&transport.recycle));
+        Some(SshFrame::new(chunk, recycle))
     }
 }
 
@@ -1309,5 +1381,28 @@ mod tests {
                 .expect("config")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_taken_frame_adopts_the_queued_allocation() {
+        let payload: Vec<u8> = (0..97).map(|byte| byte as u8).collect();
+        let mut buffer = vec![0u8; 9 + payload.len()];
+        buffer[9..].copy_from_slice(&payload);
+        let base = buffer.as_ptr();
+        let capacity = buffer.capacity();
+        let recycle = Arc::new(Mutex::new(Vec::new()));
+        let chunk = Chunk {
+            buffer,
+            start: 9,
+            end: 9 + payload.len(),
+        };
+        let frame = SshFrame::new(chunk, Some(Arc::clone(&recycle)));
+        assert_eq!(frame.payload().as_ptr(), base.wrapping_add(9));
+        assert_eq!(frame.payload(), payload.as_slice());
+        drop(frame);
+        let pool = recycle.lock().expect("pool");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].as_ptr(), base);
+        assert_eq!(pool[0].capacity(), capacity);
     }
 }
