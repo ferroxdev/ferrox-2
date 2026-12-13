@@ -1961,7 +1961,7 @@ mod tests {
         let key_material = material();
         let iv = [0x5au8; CBC_BLOCK_SIZE];
         let tag_size = AuthDigest::Sha256.size();
-        let mut client = CbcDataCodec::new(
+        let client = CbcDataCodec::new(
             &key_material,
             false,
             CbcCipher::Aes256Cbc,
@@ -1978,8 +1978,6 @@ mod tests {
         let encoded = client.encode(1, &iv, b"hello");
         assert_eq!(encoded.len(), tag_size + CBC_BLOCK_SIZE * 2);
         assert_eq!(&encoded[tag_size..tag_size + CBC_BLOCK_SIZE], &iv);
-        assert_eq!(client.decode(&encoded), Some((1, b"hello".to_vec())));
-        assert_eq!(client.decode(&encoded), None);
 
         let mut server = CbcDataCodec::new(
             &key_material,
@@ -1990,6 +1988,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(server.decode(&encoded), Some((1, b"hello".to_vec())));
+        assert_eq!(server.decode(&encoded), None);
 
         let mut forged = encoded.clone();
         forged[0] ^= 1;
@@ -2008,12 +2007,14 @@ mod tests {
     fn a_cbc_record_without_auth_is_iv_then_ciphertext() {
         let key_material = material();
         let iv = [1u8; CBC_BLOCK_SIZE];
-        let mut codec =
+        let sender =
             CbcDataCodec::new(&key_material, false, CbcCipher::Aes128Cbc, None, 64).unwrap();
-        let encoded = codec.encode(7, &iv, &[0xabu8; 12]);
+        let mut receiver =
+            CbcDataCodec::new(&key_material, true, CbcCipher::Aes128Cbc, None, 64).unwrap();
+        let encoded = sender.encode(7, &iv, &[0xabu8; 12]);
         assert_eq!(encoded.len(), CBC_BLOCK_SIZE * 3);
         assert_eq!(&encoded[..CBC_BLOCK_SIZE], &iv);
-        assert_eq!(codec.decode(&encoded), Some((7, vec![0xab; 12])));
+        assert_eq!(receiver.decode(&encoded), Some((7, vec![0xab; 12])));
     }
 
     #[test]
