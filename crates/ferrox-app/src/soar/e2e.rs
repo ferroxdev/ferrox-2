@@ -2,12 +2,15 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread;
 
 use ring::signature::KeyPair as _;
 
+use super::SoarDial;
 use super::client::SoarClient;
 use super::server::SoarServer;
+use crate::conn::Connection;
 
 #[test]
 fn a_stream_crosses_the_tunnel() {
@@ -35,7 +38,8 @@ fn round_trip(payload: &[u8]) {
     server_key.copy_from_slice(pair.public_key().as_ref());
     let zone = "t.example.com";
 
-    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0").expect("server");
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
     let resolver = server.local_addr().expect("resolver");
     thread::spawn(move || {
         let _ = server.run();

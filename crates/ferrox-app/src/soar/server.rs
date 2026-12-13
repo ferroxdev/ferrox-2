@@ -2,20 +2,21 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::Res;
 use super::crypto::{server_hello, sign, unknown_session_msg};
 use super::dns::{self, Query, Zone};
 use super::session::Session;
+use super::{Res, SoarDial};
+use crate::conn::Connection;
 
 enum Dest {
     Idle,
-    Pending(std::sync::mpsc::Receiver<Option<TcpStream>>),
-    Ready(TcpStream),
+    Pending(std::sync::mpsc::Receiver<Option<Connection>>),
+    Ready(Connection),
     Failed,
 }
 
@@ -23,20 +24,127 @@ struct Entry {
     session: Arc<Mutex<Session>>,
     dest: Dest,
     write_closed: bool,
+    hello_key: [u8; 32],
     last_seen: Instant,
 }
 
-const MAX_SESSIONS: usize = 4096;
+const MAX_SESSIONS: usize = 8192;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PREFIXES: usize = 1 << 16;
+const ANSWER_RATE: f64 = 8.0 * (1 << 20) as f64;
+const ANSWER_BURST: f64 = ANSWER_RATE / 2.0;
+const SIGN_RATE: f64 = 200.0;
+const HELLO_RATE: f64 = 512.0;
+const HELLO_BURST: f64 = 1024.0;
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn full(tokens: f64) -> Self {
+        Bucket {
+            tokens,
+            last: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, now: Instant, rate: f64, burst: f64, cost: f64) -> bool {
+        self.tokens = (self.tokens + now.saturating_duration_since(self.last).as_secs_f64() * rate)
+            .min(burst);
+        self.last = now;
+        if self.tokens < cost {
+            return false;
+        }
+        self.tokens -= cost;
+        true
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Prefix {
+    six: bool,
+    net: [u8; 16],
+}
+
+impl Prefix {
+    fn of(addr: SocketAddr) -> Self {
+        let mut net = [0u8; 16];
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                net[..3].copy_from_slice(&o[..3]);
+                Prefix { six: false, net }
+            }
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    let o = v4.octets();
+                    net[..3].copy_from_slice(&o[..3]);
+                    Prefix { six: false, net }
+                }
+                None => {
+                    let o = v6.octets();
+                    net[..6].copy_from_slice(&o[..6]);
+                    Prefix { six: true, net }
+                }
+            },
+        }
+    }
+}
+
+struct Limiter {
+    answers: HashMap<Prefix, Bucket>,
+    overflow: Bucket,
+    sign: Bucket,
+    hello: Bucket,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Limiter {
+            answers: HashMap::new(),
+            overflow: Bucket::full(ANSWER_BURST),
+            sign: Bucket::full(SIGN_RATE),
+            hello: Bucket::full(HELLO_BURST),
+        }
+    }
+
+    fn answer(&mut self, addr: SocketAddr, bytes: usize) -> bool {
+        let key = Prefix::of(addr);
+        if !self.answers.contains_key(&key) && self.answers.len() < MAX_PREFIXES {
+            self.answers.insert(key, Bucket::full(ANSWER_BURST));
+        }
+        match self.answers.get_mut(&key) {
+            Some(bucket) => bucket.take(Instant::now(), ANSWER_RATE, ANSWER_BURST, bytes as f64),
+            None => self
+                .overflow
+                .take(Instant::now(), ANSWER_RATE, ANSWER_BURST, bytes as f64),
+        }
+    }
+
+    fn sign(&mut self) -> bool {
+        self.sign.take(Instant::now(), SIGN_RATE, SIGN_RATE, 1.0)
+    }
+
+    fn hello(&mut self) -> bool {
+        self.hello
+            .take(Instant::now(), HELLO_RATE, HELLO_BURST, 1.0)
+    }
+}
 
 pub(crate) struct SoarServer {
     zone: Zone,
     seed: [u8; 32],
     socket: UdpSocket,
     sessions: HashMap<u16, Entry>,
+    hellos: HashMap<[u8; 32], (u16, Vec<u8>)>,
+    dial: SoarDial,
+    limit: Limiter,
 }
 
 impl SoarServer {
-    pub(crate) fn bind(zone: &str, seed: [u8; 32], addr: &str) -> Res<Self> {
+    pub(crate) fn bind(zone: &str, seed: [u8; 32], addr: &str, dial: SoarDial) -> Res<Self> {
         let zone = Zone::parse(zone)?;
         let socket = UdpSocket::bind(addr).map_err(io_string)?;
         Ok(SoarServer {
@@ -44,6 +152,9 @@ impl SoarServer {
             seed,
             socket,
             sessions: HashMap::new(),
+            hellos: HashMap::new(),
+            dial,
+            limit: Limiter::new(),
         })
     }
 
@@ -53,6 +164,7 @@ impl SoarServer {
 
     pub(crate) fn run(&mut self) -> Res<()> {
         let mut buf = [0u8; 4096];
+        let mut ticks = 0usize;
         loop {
             let (n, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
@@ -61,6 +173,10 @@ impl SoarServer {
             };
             let message = buf[..n].to_vec();
             self.handle(&message, addr);
+            ticks += 1;
+            if ticks % 1024 == 0 {
+                self.sweep();
+            }
         }
     }
 
@@ -69,19 +185,19 @@ impl SoarServer {
             return;
         };
         if !q.in_zone {
-            reply(&self.socket, &q, addr, 5, None);
+            reply(&self.socket, &mut self.limit, &q, addr, 5, None);
             return;
         }
         if q.qtype != dns::TYPE_TXT && q.qtype != dns::TYPE_AAAA {
-            no_data(&self.socket, &q, &self.zone, addr);
+            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
         let Some(payload) = q.payload.clone() else {
-            no_data(&self.socket, &q, &self.zone, addr);
+            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         };
         if payload.len() < 2 {
-            no_data(&self.socket, &q, &self.zone, addr);
+            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
         let sid = u16::from_be_bytes([payload[0], payload[1]]);
@@ -90,9 +206,14 @@ impl SoarServer {
             return;
         }
         let Some(entry) = self.sessions.get_mut(&sid) else {
+            if !self.limit.sign() {
+                no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+                return;
+            }
             let signature = sign(&self.seed, &unknown_session_msg(&q.question)).ok();
             reply(
                 &self.socket,
+                &mut self.limit,
                 &q,
                 addr,
                 3,
@@ -101,33 +222,45 @@ impl SoarServer {
             return;
         };
         if payload.len() < 16 {
-            no_data(&self.socket, &q, &self.zone, addr);
+            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
-        Self::data(&self.socket, q, addr, &payload, entry);
+        Self::data(&self.socket, &mut self.limit, q, addr, &payload, entry);
     }
 
     fn hello(&mut self, q: &Query, addr: SocketAddr, eph: &[u8]) {
         if eph.len() < 32 {
-            no_data(&self.socket, q, &self.zone, addr);
+            no_data(&self.socket, &mut self.limit, q, &self.zone, addr);
             return;
         }
         let mut client_eph = [0u8; 32];
         client_eph.copy_from_slice(&eph[..32]);
+        if let Some((sid, cached)) = self.hellos.get(&client_eph)
+            && self.sessions.contains_key(sid)
+        {
+            let cached = cached.clone();
+            reply(&self.socket, &mut self.limit, q, addr, 0, Some(&cached));
+            return;
+        }
+        if !self.limit.hello() {
+            reply(&self.socket, &mut self.limit, q, addr, 5, None);
+            return;
+        }
         let sid = loop {
             let sid = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
             if sid != 0 && !self.sessions.contains_key(&sid) {
                 break sid;
             }
         };
-        if self.sessions.len() >= MAX_SESSIONS
-            && let Some((&oldest, _)) = self
+        if self.sessions.len() >= MAX_SESSIONS {
+            let oldest = self
                 .sessions
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_seen)
-            && let Some(entry) = self.sessions.remove(&oldest)
-        {
-            retire(entry);
+                .map(|(&sid, _)| sid);
+            if let Some(sid) = oldest {
+                self.drop_session(sid);
+            }
         }
         match server_hello(&self.seed, &client_eph, sid) {
             Ok((reply_bytes, keys)) => {
@@ -137,16 +270,33 @@ impl SoarServer {
                         session: Arc::new(Mutex::new(Session::server(sid, keys))),
                         dest: Dest::Idle,
                         write_closed: false,
+                        hello_key: client_eph,
                         last_seen: Instant::now(),
                     },
                 );
-                reply(&self.socket, q, addr, 0, Some(&reply_bytes));
+                self.hellos.insert(client_eph, (sid, reply_bytes.clone()));
+                reply(
+                    &self.socket,
+                    &mut self.limit,
+                    q,
+                    addr,
+                    0,
+                    Some(&reply_bytes),
+                );
             }
-            Err(_) => no_data(&self.socket, q, &self.zone, addr),
+            Err(_) => no_data(&self.socket, &mut self.limit, q, &self.zone, addr),
         }
     }
 
-    fn data(socket: &UdpSocket, q: Query, addr: SocketAddr, payload: &[u8], entry: &mut Entry) {
+    fn data(
+        socket: &UdpSocket,
+        limit: &mut Limiter,
+        dial: &SoarDial,
+        q: Query,
+        addr: SocketAddr,
+        payload: &[u8],
+        entry: &mut Entry,
+    ) {
         entry.last_seen = Instant::now();
         let shared = Arc::clone(&entry.session);
         let mut session = shared
@@ -159,8 +309,9 @@ impl SoarServer {
             && let Some(dest) = session.take_dest()
         {
             let (tx, rx) = std::sync::mpsc::channel();
+            let dial = Arc::clone(dial);
             thread::spawn(move || {
-                let _ = tx.send(TcpStream::connect(&dest).ok());
+                let _ = tx.send(dial(&dest));
             });
             entry.dest = Dest::Pending(rx);
         }
@@ -199,8 +350,8 @@ impl SoarServer {
             entry.write_closed = true;
         }
         session.expire(Instant::now(), Duration::from_millis(800));
-        let limit = if q.has_opt { q.edns.max(512) } else { 512 };
-        let capacity = dns::capacity(&q, limit);
+        let limit_opt = if q.has_opt { q.edns.max(512) } else { 512 };
+        let capacity = dns::capacity(&q, limit_opt);
         let frames = capacity.saturating_sub(2 + super::TAG + 2);
         let backlog = if capacity > 2 + super::TAG {
             (session.pending_bytes() / (capacity - 2 - super::TAG)).min(255) as u8
@@ -214,22 +365,50 @@ impl SoarServer {
                 let _ = dest.write_all(&inbound);
             }
             if fin {
-                let _ = dest.shutdown(std::net::Shutdown::Write);
+                let _ = dest.shutdown(Shutdown::Write);
             }
         }
-        reply(socket, &q, addr, 0, Some(&wire));
+        reply(socket, limit, &q, addr, 0, Some(&wire));
+    }
+
+    fn drop_session(&mut self, sid: u16) {
+        if let Some(entry) = self.sessions.remove(&sid) {
+            self.hellos.remove(&entry.hello_key);
+            retire(entry);
+        }
+    }
+
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        let stale: Vec<u16> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_seen) > IDLE_TIMEOUT)
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in stale {
+            self.drop_session(sid);
+        }
     }
 }
 
 fn retire(entry: Entry) {
     if let Dest::Ready(dest) = &entry.dest {
-        let _ = dest.shutdown(std::net::Shutdown::Both);
+        let _ = dest.shutdown(Shutdown::Both);
     }
 }
 
-fn pump_read(shared: Arc<Mutex<Session>>, mut reader: TcpStream) {
+fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
     let mut buf = [0u8; 16384];
     loop {
+        let full = match shared.lock() {
+            Ok(session) => session.buffered() > 1 << 20,
+            Err(_) => return,
+        };
+        if full {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => match shared.lock() {
@@ -244,15 +423,28 @@ fn pump_read(shared: Arc<Mutex<Session>>, mut reader: TcpStream) {
     }
 }
 
-fn reply(socket: &UdpSocket, q: &Query, addr: SocketAddr, rcode: u8, payload: Option<&[u8]>) {
+fn reply(
+    socket: &UdpSocket,
+    limit: &mut Limiter,
+    q: &Query,
+    addr: SocketAddr,
+    rcode: u8,
+    payload: Option<&[u8]>,
+) {
     let mut message = Vec::with_capacity(512);
     dns::append_answer(&mut message, q, rcode, payload);
+    if message.len() > q.size && !limit.answer(addr, message.len() - q.size) {
+        return;
+    }
     let _ = socket.send_to(&message, addr);
 }
 
-fn no_data(socket: &UdpSocket, q: &Query, zone: &Zone, addr: SocketAddr) {
+fn no_data(socket: &UdpSocket, limit: &mut Limiter, q: &Query, zone: &Zone, addr: SocketAddr) {
     let mut message = Vec::with_capacity(256);
     dns::append_no_data(&mut message, q, zone);
+    if message.len() > q.size && !limit.answer(addr, message.len() - q.size) {
+        return;
+    }
     let _ = socket.send_to(&message, addr);
 }
 

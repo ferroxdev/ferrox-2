@@ -271,6 +271,24 @@ fn dokodemo_destination(host: &str, port: u16) -> Destination {
     }
 }
 
+/// A destination the tunnel's client named, as the routed dialer takes it.
+fn soar_destination(authority: &str) -> Option<Destination> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (host, tail) = rest.split_once(']')?;
+            (host, tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        }
+        None => {
+            let (host, port) = authority.rsplit_once(':')?;
+            (host, port.parse::<u16>().ok()?)
+        }
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(dokodemo_destination(host, port))
+}
+
 fn dokodemo_with_port(dest: &Destination, port: u16) -> Destination {
     match dest {
         Destination::Name(host, _) => Destination::Name(host.clone(), port),
@@ -1282,11 +1300,20 @@ fn serve_inbounds_counted(
                             }
                             continue;
                         };
-                        match crate::soar::SoarServer::bind(zone, seed, address.as_str()) {
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let dial: crate::soar::SoarDial = std::sync::Arc::new(move |dest: &str| {
+                            let target = soar_destination(dest)?;
+                            bridge_tunnel(out.clone(), target, None)
+                        });
+                        match crate::soar::SoarServer::bind(zone, seed, address.as_str(), dial) {
                             Ok(mut server) => {
-                                eprintln!(
-                                    "soar inbound {address}: destinations dial directly; routing is not applied"
-                                );
                                 thread::spawn(move || {
                                     let _ = server.run();
                                 });

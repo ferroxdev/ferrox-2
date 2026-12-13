@@ -28,6 +28,10 @@ pub(crate) use server::SoarServer;
 
 pub(crate) type Res<T> = std::result::Result<T, String>;
 
+/// How the server opens a destination: the routing table's lane, or a direct TCP dial in tests.
+pub(crate) type SoarDial =
+    std::sync::Arc<dyn Fn(&str) -> Option<crate::conn::Connection> + Send + Sync>;
+
 /// The Soar outbound: the zone the queries ride under, the server's Ed25519 key, and the
 /// resolver the queries go to.
 #[derive(Debug, Clone)]
@@ -44,7 +48,6 @@ pub(crate) const MIN_PLAIN: usize = 4;
 pub(crate) const HELLO_REPLY: usize = 98;
 pub(crate) const PUB: usize = 32;
 pub(crate) const SIG: usize = 64;
-pub(crate) const DEFAULT_PORT: u16 = 53;
 pub(crate) const INITIAL_WINDOW: u64 = 32768;
 
 pub(crate) fn wrong(what: &str) -> String {

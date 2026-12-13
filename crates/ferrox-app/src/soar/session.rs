@@ -161,17 +161,9 @@ impl Session {
         self.sfin = true;
     }
 
-    pub(super) fn abort(&mut self) {
-        self.sabort = true;
-    }
-
     pub(super) fn reset_stream(&mut self, code: u64) {
         self.ctrl(frames::RESET, 0, code, code);
         self.sabort = true;
-    }
-
-    pub(super) fn close(&mut self, code: u64) {
-        self.ctrl(frames::CLOSE, 0, code, code);
     }
 
     pub(super) fn opened_frame(&mut self, code: u64) {
@@ -236,16 +228,16 @@ impl Session {
         !self.spending.is_empty() || (self.sfin && !self.sfin_sent)
     }
 
-    pub(super) fn peer_fin(&self) -> bool {
-        self.rfin
+    pub(super) fn pending_data(&self) -> bool {
+        !self.sbuf.is_empty() || (self.sfin && !self.sfin_acked)
     }
 
-    pub(super) fn has_outgoing(&self) -> bool {
-        !self.ctrl_q.is_empty()
-            || !self.lost_q.is_empty()
-            || !self.spending.is_empty()
-            || (self.sfin && !self.sfin_sent)
-            || !self.to_ack.is_empty()
+    pub(super) fn buffered(&self) -> usize {
+        self.sbuf.len()
+    }
+
+    pub(super) fn peer_fin(&self) -> bool {
+        self.rfin
     }
 
     pub(super) fn wants_send(&self) -> bool {

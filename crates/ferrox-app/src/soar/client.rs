@@ -1,5 +1,6 @@
 //! The client role: handshake through a resolver, then one stream over the tunnel.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -12,14 +13,23 @@ use super::dns::{self, Zone};
 use super::session::Session;
 
 const TIMEOUT: Duration = Duration::from_millis(800);
+const POLL: Duration = Duration::from_millis(50);
+const IDLE: Duration = Duration::from_millis(500);
+const IDLE_POLL: Duration = Duration::from_millis(100);
+const SEND_CAP: usize = 256 << 10;
+const MAX_INFLIGHT: usize = 32;
+const FLOW_QUOTA: usize = 64;
 
 pub(crate) struct SoarClient {
     zone: Zone,
     resolver: SocketAddr,
     socket: UdpSocket,
     txn: u16,
+    inflight: HashMap<u16, (u64, Instant)>,
     session: Session,
     recv: Vec<u8>,
+    last_data: Instant,
+    last_poll: Instant,
 }
 
 impl SoarClient {
@@ -41,18 +51,23 @@ impl SoarClient {
         let (sid, keys) = client_finish(&server_key, &secret, &reply)?;
         let mut session = Session::client(sid, keys);
         session.begin(dest)?;
+        socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
         let mut client = SoarClient {
             zone,
             resolver,
             socket,
             txn,
+            inflight: HashMap::new(),
             session,
             recv: Vec::new(),
+            last_data: Instant::now(),
+            last_poll: Instant::now() - IDLE_POLL,
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(code) = client.session.opened {
                 if code == 0 {
+                    client.session.opened = None;
                     return Ok(client);
                 }
                 return Err(format!("soar: destination dial failed (code {code})"));
@@ -63,18 +78,21 @@ impl SoarClient {
             if Instant::now() > deadline {
                 return Err("soar: connect timeout".to_owned());
             }
-            client.drive_once()?;
+            client.pump(deadline.min(Instant::now() + POLL))?;
         }
     }
 
     pub(crate) fn flush(&mut self, data: &[u8]) -> Res<()> {
         self.session.write(data);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.session.pending_send() {
+        while self.session.pending_send() || self.session.buffered() > SEND_CAP {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            self.drive_once()?;
+            if let Some(error) = &self.session.reset {
+                return Err(error.clone());
+            }
+            self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
     }
@@ -97,7 +115,7 @@ impl SoarClient {
             if Instant::now() > deadline {
                 return Err("soar: read timeout".to_owned());
             }
-            self.drive_once()?;
+            self.pump(deadline.min(Instant::now() + POLL))?;
             self.recv.extend(self.session.take_read());
         }
     }
@@ -120,7 +138,7 @@ impl SoarClient {
             if Instant::now() >= deadline {
                 return Ok(0);
             }
-            self.drive_once()?;
+            self.pump(deadline.min(Instant::now() + POLL))?;
             self.recv.extend(self.session.take_read());
         }
     }
@@ -132,11 +150,14 @@ impl SoarClient {
     pub(crate) fn close_write(&mut self) -> Res<()> {
         self.session.finish();
         let deadline = Instant::now() + Duration::from_secs(30);
-        while self.session.pending_send() {
+        while self.session.pending_data() {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            self.drive_once()?;
+            if let Some(error) = &self.session.reset {
+                return Err(error.clone());
+            }
+            self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
     }
@@ -145,31 +166,98 @@ impl SoarClient {
         let _ = self.close_write();
     }
 
-    fn drive_once(&mut self) -> Res<bool> {
+    fn next_txn(&mut self) -> u16 {
+        loop {
+            self.txn = self.txn.wrapping_add(1);
+            if !self.inflight.contains_key(&self.txn) {
+                return self.txn;
+            }
+        }
+    }
+
+    fn send(&mut self, budget: usize) -> Res<()> {
+        let (pn, wire) = self.session.build(&[0], budget, Instant::now(), 0);
+        let txn = self.next_txn();
+        let message = dns::append_query(txn, &wire, &self.zone, dns::TYPE_TXT, 1232);
+        self.socket
+            .send_to(&message, self.resolver)
+            .map_err(io_string)?;
+        self.inflight.insert(txn, (pn, Instant::now()));
+        Ok(())
+    }
+
+    /// Pipelines queries while data moves and paces an idle poll otherwise.
+    fn pump(&mut self, deadline: Instant) -> Res<bool> {
         let budget = self
             .zone
             .max_payload(253)
             .saturating_sub(4 + super::TAG + 1);
-        let (pn, wire) = self.session.build(&[0], budget, Instant::now(), 0);
-        match exchange(
-            &self.socket,
-            &self.zone,
-            self.resolver,
-            &mut self.txn,
-            &wire,
-            dns::TYPE_TXT,
-        )? {
-            Some(payload) if payload.len() > 2 + super::TAG => {
-                if self.session.receive(&payload, pn, 2).is_some() {
-                    self.session.ack_upstream(pn);
-                    return Ok(true);
+        let mut progress = false;
+        let mut built = 0usize;
+        loop {
+            let now = Instant::now();
+            self.inflight
+                .retain(|_, (_, at)| now.duration_since(*at) < TIMEOUT);
+            self.session.expire(now, TIMEOUT);
+            let flowing = self.session.pending_data()
+                || !self.recv.is_empty()
+                || self.session.read_len() > 0
+                || now.duration_since(self.last_data) < IDLE;
+            if flowing {
+                while self.inflight.len() < MAX_INFLIGHT && built < FLOW_QUOTA {
+                    self.send(budget)?;
+                    built += 1;
                 }
-                self.session.expire(Instant::now(), TIMEOUT);
-                Ok(false)
+                if self.inflight.is_empty() && built >= FLOW_QUOTA {
+                    return Ok(progress);
+                }
+            } else if self.inflight.is_empty() && built == 0 {
+                if now < self.last_poll + IDLE_POLL {
+                    let wait = (self.last_poll + IDLE_POLL).saturating_duration_since(now);
+                    let wait = wait.min(deadline.saturating_duration_since(now));
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+                if Instant::now() < deadline {
+                    self.send(budget)?;
+                    built = 1;
+                    self.last_poll = Instant::now();
+                }
             }
-            _ => {
-                self.session.expire(Instant::now(), TIMEOUT);
-                Ok(false)
+            if self.session.opened.is_some() || self.session.reset.is_some() {
+                return Ok(progress);
+            }
+            if Instant::now() >= deadline {
+                return Ok(progress);
+            }
+            let mut buf = [0u8; 4096];
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    let Ok(answer) = dns::parse_answer(&buf[..n]) else {
+                        continue;
+                    };
+                    let Some((pn, _)) = self.inflight.remove(&answer.txn) else {
+                        continue;
+                    };
+                    if answer.truncated || !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
+                        continue;
+                    }
+                    if self.session.receive(&answer.txt, pn, 2).is_some() {
+                        self.session.ack_upstream(pn);
+                        if self.session.read_len() > 0 {
+                            self.last_data = Instant::now();
+                        }
+                        progress = true;
+                    }
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(progress);
+                }
+                Err(error) => return Err(io_string(error)),
             }
         }
     }
