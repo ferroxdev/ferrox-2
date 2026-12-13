@@ -5720,6 +5720,8 @@ mod tests {
         );
     }
 
+    /// (Unix only: the windows `read_ready` fallback is a blocking read by design, so there is no readiness refusal to witness there.)
+    #[cfg(unix)]
     #[test]
     fn a_readiness_read_leaves_a_pending_header_to_the_blocking_path() {
         use ferrox_core::finalmask::{Chain, HeaderCustom, Item, MaskRole, Sequence};
