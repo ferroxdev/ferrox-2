@@ -3471,8 +3471,10 @@ pub(crate) fn accept_core<
                     return Served::Closed;
                 }
                 let Some(session) = bound_session(sid, h2.as_ref(), true) else {
+                    crate::proxy::echo_trace(&format!("xhttp GET {sid} refused"));
                     return Served::Refused;
                 };
+                crate::proxy::echo_trace(&format!("xhttp GET {sid} served"));
                 sse_ok(&mut write, settings, &padded);
                 let writer = writer_for(write, h2);
                 return Served::Session(
@@ -3630,11 +3632,13 @@ pub(crate) fn accept_core<
                 return Served::Closed;
             }
             if !session.push_packet(seq_num, payload, settings.sc_max_buffered) {
+                crate::proxy::echo_trace(&format!("xhttp POST {sid} seq {seq_num} refused"));
                 // A refused packet is a lost one — the reader waits on strict sequence — so the session is over; keeping it alive would park its reader on a sequence that can never arrive.
                 end_session_handle(sid, &SessionHandle::of(&session));
                 emit_500(&mut write);
                 return Served::Closed;
             }
+            crate::proxy::echo_trace(&format!("xhttp POST {sid} seq {seq_num} pushed"));
             plain_ok(&mut write, settings, &padded);
             if resumable
                 && h2.is_none()
