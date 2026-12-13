@@ -11,6 +11,16 @@ use super::server::SoarServer;
 
 #[test]
 fn a_stream_crosses_the_tunnel() {
+    round_trip(b"hello through the zone");
+}
+
+#[test]
+fn a_stream_crosses_the_tunnel_past_the_window() {
+    let payload: Vec<u8> = (0..1_200_000u32).map(|i| (i % 251) as u8).collect();
+    round_trip(&payload);
+}
+
+fn round_trip(payload: &[u8]) {
     let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
     let echo_addr = echo.local_addr().expect("echo addr");
     thread::spawn(move || {
@@ -33,15 +43,15 @@ fn a_stream_crosses_the_tunnel() {
 
     let mut client =
         SoarClient::connect(zone, server_key, resolver, &echo_addr.to_string()).expect("connect");
-    client.flush(b"hello through the zone").expect("write");
-    let mut reply = [0u8; 64];
-    let mut got = 0;
-    while got < b"hello through the zone".len() {
-        let n = client.read(&mut reply[got..]).expect("read");
+    client.flush(payload).expect("write");
+    let mut got = vec![0u8; payload.len()];
+    let mut filled = 0;
+    while filled < payload.len() {
+        let n = client.read(&mut got[filled..]).expect("read");
         assert!(n > 0, "the echo closed before the reply");
-        got += n;
+        filled += n;
     }
-    assert_eq!(&reply[..got], b"hello through the zone");
+    assert_eq!(got, payload);
     client.close();
 }
 
