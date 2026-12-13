@@ -4,6 +4,7 @@ import dev.ferrox.client.ui.copySensitive
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -306,8 +308,14 @@ private fun ProfileRow(
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     Card(
+        onClick = onSelect,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = if (selected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        },
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(10.dp),
@@ -333,19 +341,54 @@ private fun ProfileRow(
                         )
                     }
                 }
-                Text(
-                    "${profile.protocol.label} · ${profile.endpoint()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        contentColor = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Text(
+                            profile.protocol.label,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text(
-                        profile.latencyMs?.let { "$it ms" } ?: "—",
-                        style = MaterialTheme.typography.labelSmall,
+                        profile.endpoint(),
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val latency = profile.latencyMs
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = when {
+                            latency == null -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            latency <= 150 -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
+                            latency <= 400 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            else -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                        },
+                    ) {
+                        Text(
+                            latency?.let { "$it ms" } ?: "—",
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                latency == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                latency <= 150 -> MaterialTheme.colorScheme.tertiary
+                                latency <= 400 -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.error
+                            },
+                        )
+                    }
                     if (!profile.enabled) {
                         Text(
                             "disabled",

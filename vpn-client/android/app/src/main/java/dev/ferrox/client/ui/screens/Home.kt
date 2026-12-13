@@ -508,9 +508,20 @@ private fun RouteCard(
                                 onClick = { onProfileMenu(false) },
                             )
                         }
-                        profiles.forEach { profile ->
+                        profiles.sortedByDescending { it.favorite }.forEach { profile ->
                             DropdownMenuItem(
-                                text = { Text(profile.name) },
+                                text = {
+                                    Column {
+                                        Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${profile.protocol.label} · ${profile.endpoint()}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                },
                                 onClick = {
                                     onProfileMenu(false)
                                     onSelectProfile(profile.id)
