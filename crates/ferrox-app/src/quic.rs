@@ -225,6 +225,7 @@ impl PooledStream {
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         }
     }
@@ -5783,6 +5784,13 @@ fn build_pooled_peers_within(
 
 /// One VLESS session on a serving connection: stream bytes through the shared connection lock.
 #[derive(Clone)]
+/// A client relay lane hands its upload bytes to the driver's turn instead of taking the
+/// connection lock itself, so a flow's encrypt never contends with the batch's decrypt.
+pub(crate) trait UploadSink: Send + Sync {
+    fn push(&self, id: u64, data: &[u8]) -> crate::proxy::Push;
+    fn fin(&self, id: u64) -> bool;
+}
+
 pub(crate) struct QuicStream {
     conn: Arc<Mutex<QuicheConnection>>,
     sock: Arc<Datagram>,
@@ -5807,6 +5815,8 @@ pub(crate) struct QuicStream {
     window_poll: Duration,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
+    /// A client relay lane's uploads, drained by the lane's own driver turn instead of this handle.
+    upload: Option<Arc<dyn UploadSink>>,
 }
 
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
@@ -5899,6 +5909,42 @@ pub(crate) static PROBE_SEND_WAIT_NS: std::sync::atomic::AtomicU64 =
 
 impl Write for QuicStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(sink) = &self.upload {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            let deadline = Instant::now() + SEND_WAIT;
+            let mut sent = 0;
+            while sent < buf.len() {
+                match sink.push(self.id, &buf[sent..]) {
+                    crate::proxy::Push::Took(n) if n > 0 => {
+                        sent += n;
+                        self.meter.write(n);
+                        self.activity.touch();
+                    }
+                    crate::proxy::Push::Took(_) | crate::proxy::Push::Parked => {
+                        if Instant::now() >= deadline {
+                            if sent > 0 {
+                                self.stalled.store(true, Ordering::Relaxed);
+                                return Ok(sent);
+                            }
+                            return Err(std::io::Error::other("quic stream send timed out"));
+                        }
+                        std::thread::sleep(SEND_POLL);
+                    }
+                    crate::proxy::Push::Lost => {
+                        if sent > 0 {
+                            return Ok(sent);
+                        }
+                        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                    }
+                }
+            }
+            return Ok(buf.len());
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -5940,6 +5986,9 @@ impl Write for QuicStream {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.upload.is_some() {
+            return Ok(());
+        }
         let Ok(mut conn) = self.conn.lock() else {
             return Err(std::io::Error::other("quic connection lock poisoned"));
         };
@@ -5952,6 +6001,17 @@ impl crate::proxy::LaneWrite for QuicStream {
     fn push(&mut self, data: &[u8]) -> crate::proxy::Push {
         if !data.is_empty() && self.stalled.load(Ordering::Relaxed) {
             return crate::proxy::Push::Lost;
+        }
+        if let Some(sink) = &self.upload {
+            if self.stop.load(Ordering::Relaxed) {
+                return crate::proxy::Push::Lost;
+            }
+            let pushed = sink.push(self.id, data);
+            if let crate::proxy::Push::Took(n) = pushed {
+                self.meter.write(n);
+                self.activity.touch();
+            }
+            return pushed;
         }
         match self.try_write(data) {
             Ok(0) => crate::proxy::Push::Parked,
@@ -6006,6 +6066,7 @@ impl QuicStream {
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         }
     }
@@ -6030,6 +6091,13 @@ impl QuicStream {
         if lone {
             self.window_poll = SEND_POLL;
         }
+        self
+    }
+
+    /// A client lane funnels its uploads through the driver's turn: `push`, `write` and `fin`
+    /// enqueue on the sink instead of taking the connection lock the driver holds across a batch.
+    pub(crate) fn with_upload(mut self, sink: Arc<dyn UploadSink>) -> Self {
+        self.upload = Some(sink);
         self
     }
 
@@ -6135,6 +6203,16 @@ impl QuicStream {
     /// poll at a time, so a lane finishing never parks every other stream behind it. `stream_finished`
     /// is the peer's FIN, not ours, so it cannot stand in for the FIN this call exists to send.
     pub(crate) fn fin(&self) -> bool {
+        if let Some(sink) = &self.upload {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let drained = sink.fin(self.id);
+            if drained {
+                self.fin_sent.store(true, Ordering::Relaxed);
+            }
+            return drained;
+        }
         let deadline = Instant::now() + SEND_WAIT;
         loop {
             let outcome = {
@@ -6742,6 +6820,7 @@ fn reap(
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: Some(owner),
         };
         let serve = Arc::clone(serve);
@@ -9510,6 +9589,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let error = stream
@@ -9537,6 +9617,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let payload = [0x5au8; 8192];
@@ -9577,6 +9658,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let _step = crate::proxy::RelayStep::enter();
@@ -9625,6 +9707,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9677,6 +9760,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9710,6 +9794,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
@@ -10800,6 +10885,7 @@ mod tests {
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
+            upload: None,
             owner: None,
         };
         assert!(!stream.preface_h3(), "the first call found no lock");

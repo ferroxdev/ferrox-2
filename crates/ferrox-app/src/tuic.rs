@@ -8,7 +8,7 @@ use bytes::BufMut as _;
 use ferrox_core::tls::Anchors;
 use ferrox_core::tuic as wire;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -150,6 +150,7 @@ struct Lane {
     stop: Arc<AtomicBool>,
     sinks: Mutex<HashMap<u16, Arc<UdpSink>>>,
     pending: Mutex<Vec<Pending>>,
+    upload: Mutex<Uploads>,
     session: Arc<Mutex<Option<Vec<u8>>>>,
     zero_rtt: bool,
     heartbeat: thread::Thread,
@@ -263,6 +264,97 @@ struct Pending {
     data: bytes::Bytes,
     at: usize,
     finish: bool,
+}
+
+/// A client lane's upload frames, one ordered queue per stream so a stalled stream never reorders or
+/// blocks another; the lane's own driver drains these under the lock it already holds for the batch.
+#[derive(Default)]
+struct Uploads {
+    streams: HashMap<u64, UploadStream>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct UploadStream {
+    frames: VecDeque<Pending>,
+    failed: bool,
+}
+
+/// Upload bytes a client lane buffers before a writer parks, so a fast flow cannot grow the queue
+/// past one shared bound while the driver catches up.
+const UPLOAD_CAP: usize = 512 * 1024;
+
+/// How long a flow's FIN waits for the driver to send its queued bytes before the stream is reset.
+const UPLOAD_FIN_WAIT: Duration = Duration::from_secs(5);
+
+/// Hands a client flow's uploads to the lane driver instead of taking the connection lock here.
+struct LaneUpload {
+    lane: std::sync::Weak<Lane>,
+}
+
+impl crate::quic::UploadSink for LaneUpload {
+    fn push(&self, id: u64, data: &[u8]) -> crate::proxy::Push {
+        let Some(lane) = self.lane.upgrade() else {
+            return crate::proxy::Push::Lost;
+        };
+        if data.is_empty() {
+            return crate::proxy::Push::Took(0);
+        }
+        let Ok(mut uploads) = lane.upload.lock() else {
+            return crate::proxy::Push::Lost;
+        };
+        if uploads.bytes >= UPLOAD_CAP {
+            return crate::proxy::Push::Parked;
+        }
+        let stream = uploads.streams.entry(id).or_default();
+        if stream.failed {
+            return crate::proxy::Push::Lost;
+        }
+        stream.frames.push_back(Pending {
+            id: Some(id),
+            data: bytes::Bytes::copy_from_slice(data),
+            at: 0,
+            finish: false,
+        });
+        uploads.bytes += data.len();
+        crate::proxy::Push::Took(data.len())
+    }
+
+    fn fin(&self, id: u64) -> bool {
+        let Some(lane) = self.lane.upgrade() else {
+            return false;
+        };
+        match lane.upload.lock() {
+            Ok(mut uploads) => {
+                let stream = uploads.streams.entry(id).or_default();
+                if stream.failed {
+                    return false;
+                }
+                stream.frames.push_back(Pending {
+                    id: Some(id),
+                    data: bytes::Bytes::new(),
+                    at: 0,
+                    finish: true,
+                });
+            }
+            Err(_) => return false,
+        }
+        let deadline = Instant::now() + UPLOAD_FIN_WAIT;
+        loop {
+            match lane.upload.lock() {
+                Ok(uploads) => match uploads.streams.get(&id) {
+                    None => return true,
+                    Some(stream) if stream.failed => return false,
+                    Some(_) => {}
+                },
+                Err(_) => return false,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 enum Sent {
@@ -554,6 +646,7 @@ impl TuicOut {
             stop,
             sinks: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
+            upload: Mutex::new(Uploads::default()),
             session: Arc::clone(&self.session),
             zero_rtt: self.zero_rtt,
             heartbeat,
@@ -644,7 +737,10 @@ impl TuicOut {
         )
         .with_stop(Arc::clone(&lane.stop))
         .with_blocking_send()
-        .with_lone_lane(single);
+        .with_lone_lane(single)
+        .with_upload(Arc::new(LaneUpload {
+            lane: Arc::downgrade(&lane),
+        }));
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
@@ -1114,7 +1210,61 @@ fn service(conn: &mut QuicheConnection, lane: &Lane) -> bool {
         conn.on_timeout();
     }
     flush_lane(lane, conn);
+    drain_upload(conn, lane);
     !conn.is_closed()
+}
+
+/// Send the client lane's buffered uploads under the connection lock the driver already holds, in
+/// per-stream order, so a flow's encrypt costs no wait on the lock another flow's decrypt holds.
+fn drain_upload(conn: &mut QuicheConnection, lane: &Lane) {
+    let Ok(mut uploads) = lane.upload.lock() else {
+        return;
+    };
+    if uploads.streams.is_empty() {
+        return;
+    }
+    let mut freed = 0usize;
+    let mut done: Vec<u64> = Vec::new();
+    for (&id, stream) in uploads.streams.iter_mut() {
+        if stream.failed {
+            done.push(id);
+            continue;
+        }
+        loop {
+            if stream.frames.is_empty() {
+                break;
+            }
+            let outcome = match stream.frames.front_mut() {
+                Some(frame) => flush_one(conn, frame, &lane.next_uni),
+                None => break,
+            };
+            match outcome {
+                Sent::Done => {
+                    if let Some(frame) = stream.frames.pop_front() {
+                        freed += frame.data.len();
+                    }
+                }
+                Sent::Failed => {
+                    freed += stream
+                        .frames
+                        .iter()
+                        .map(|frame| frame.data.len())
+                        .sum::<usize>();
+                    stream.failed = true;
+                    break;
+                }
+                Sent::Blocked => break,
+            }
+        }
+        if stream.frames.is_empty() {
+            done.push(id);
+        }
+    }
+    for id in done {
+        uploads.streams.remove(&id);
+    }
+    uploads.bytes = uploads.bytes.saturating_sub(freed);
+    quic::flush_egress(conn, &lane.sock);
 }
 
 fn reply_worker(weak: &std::sync::Weak<Lane>) -> SyncSender<Reply> {
