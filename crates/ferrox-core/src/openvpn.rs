@@ -1,9 +1,9 @@
-//! OpenVPN wire primitives.
+//! `OpenVPN` wire primitives.
 //!
-//! The bytes on an OpenVPN packet, the long-form replay window behind its
+//! The bytes on an `OpenVPN` packet, the long-form replay window behind its
 //! packet ids, the two ways a static key protects the control channel
 //! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2 and the
-//! OpenVPN PRF. The TLS control channel and the two endpoints are not here:
+//! `OpenVPN` PRF. The TLS control channel and the two endpoints are not here:
 //! these are the pieces a client or server lane shares, kept apart so each can
 //! be checked without a socket.
 
@@ -30,7 +30,7 @@ pub const DEFAULT_REPLAY_WINDOW: u32 = 64;
 /// The largest window the reference accepts.
 pub const MAX_REPLAY_WINDOW: u32 = 65_536;
 
-/// A five-bit OpenVPN opcode.
+/// A five-bit `OpenVPN` opcode.
 ///
 /// Unknown values are kept rather than refused: the reference parses an
 /// unrecognised opcode as a plain payload and lets a later stage reject it.
@@ -90,7 +90,7 @@ impl Opcode {
     }
 }
 
-/// An eight-byte OpenVPN session id.
+/// An eight-byte `OpenVPN` session id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SessionId(pub [u8; SESSION_ID_LENGTH]);
 
@@ -98,7 +98,7 @@ pub struct SessionId(pub [u8; SESSION_ID_LENGTH]);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PeerId(pub [u8; 3]);
 
-/// One OpenVPN packet, control or data.
+/// One `OpenVPN` packet, control or data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Packet {
     pub opcode: Opcode,
@@ -304,9 +304,7 @@ impl ReplayWindow {
         if packet_id > self.highest_id {
             let shift = packet_id - self.highest_id;
             if shift >= self.window_size {
-                for word in &mut self.bitmap {
-                    *word = 0;
-                }
+                self.bitmap.fill(0);
             } else {
                 shift_bitmap(&mut self.bitmap, shift);
             }
@@ -337,13 +335,9 @@ impl ReplayWindow {
         self.initialized = true;
         self.highest_timestamp = timestamp;
         self.highest_id = packet_id;
-        for word in &mut self.bitmap {
-            *word = 0;
-        }
-        if self.window_size > 0 {
-            if let Some(word) = self.bitmap.first_mut() {
-                *word = 1;
-            }
+        self.bitmap.fill(0);
+        if let Some(word) = self.bitmap.first_mut() {
+            *word = 1;
         }
     }
 }
@@ -364,7 +358,7 @@ fn shift_bitmap(bitmap: &mut [u64], shift: u32) {
     }
 }
 
-/// One half of a 256-byte OpenVPN static key: a 64-byte cipher key and a
+/// One half of a 256-byte `OpenVPN` static key: a 64-byte cipher key and a
 /// 64-byte HMAC key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticKeySlot {
@@ -419,7 +413,7 @@ impl StaticKey {
         }
         let mut material = [0u8; 256];
         let bytes = hex.as_bytes();
-        for (index, chunk) in bytes.chunks_exact(2).enumerate() {
+        for (index, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
             material[index] = (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?;
         }
         Ok(Self::from_material(&material))
@@ -1118,7 +1112,7 @@ fn tls1_phash_sha1(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> 
     out
 }
 
-/// The OpenVPN TLS-1 PRF: MD5 over the first half of the secret XOR SHA-1 over
+/// The `OpenVPN` TLS-1 PRF: MD5 over the first half of the secret XOR SHA-1 over
 /// the second.
 #[must_use]
 pub fn openvpn_tls1_prf(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
@@ -1202,10 +1196,10 @@ pub fn derive_key_material(
 pub fn peer_info_value<'a>(peer_info: &'a str, key: &str) -> Option<&'a str> {
     for line in peer_info.split('\n') {
         let line = line.trim_end_matches('\r');
-        if let Some((name, value)) = line.split_once('=') {
-            if name == key {
-                return Some(value);
-            }
+        if let Some((name, value)) = line.split_once('=')
+            && name == key
+        {
+            return Some(value);
         }
     }
     None
