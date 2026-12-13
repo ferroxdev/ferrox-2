@@ -372,7 +372,7 @@ impl Pool {
             let server = &resolver.servers[job.index];
             let direct =
                 job.force_local || server.local_dial || server.transport == Transport::Local;
-            // Resolve a routed UDP hostname before the asset read guard, so a slow resolver cannot hold a refresh out. Through the installed resolver (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a routed server's name must not leak to the LAN stub resolver or be redirected by its answer before the tunnel exists.
+            // Resolve a routed datagram hostname before the asset read guard, so a slow resolver cannot hold a refresh out. Through the installed resolver (`resolve_edge_addrs`: installed-first, hijack-gated, pinned), never the bare system stub: a routed server's name must not leak to the LAN stub resolver or be redirected by its answer before the tunnel exists.
             let target: Result<Option<SocketAddr>, ()> = if !direct
                 && matches!(server.transport, Transport::Udp | Transport::Auto)
                 && !resolver.cached(job.index, &job.name, job.v4, job.v6)
@@ -3396,17 +3396,7 @@ mod resolver_tests {
     fn a_truncated_udp_reply_retries_over_tcp() {
         use std::io::{Read as _, Write as _};
 
-        // Windows runners intermittently reserve ephemeral ranges, so a same-port TCP bind can be denied; retry on a fresh port.
-        let mut bound = None;
-        for _ in 0..16 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-            let candidate = udp.local_addr().expect("addr").port();
-            if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
-                bound = Some((udp, tcp, candidate));
-                break;
-            }
-        }
-        let (udp, tcp, port) = bound.expect("tcp on the same port as udp");
+        let (udp, tcp, port) = same_port();
         udp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let udp_thread = std::thread::spawn(move || {
@@ -4638,6 +4628,7 @@ mod resolver_tests {
         )
     }
 
+    /// Windows runners intermittently reserve ephemeral ranges, so a same-port TCP bind can be denied; retry on a fresh port.
     fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
         for _ in 0..16 {
             let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
@@ -4712,7 +4703,11 @@ mod resolver_tests {
         let resolver = auto_resolver(port, None);
         let (ips, _) = resolver.lookup("example.com").expect("udp answers");
         assert_eq!(ips, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
-        assert!(hits.load(Ordering::SeqCst) >= 1, "the first carrier is UDP");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the first carrier is UDP and a whole answer asks once"
+        );
         assert!(
             tcp.accept().is_err(),
             "a whole UDP answer never escalates to TCP"
