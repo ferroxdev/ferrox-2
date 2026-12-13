@@ -6164,7 +6164,6 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Psiphon(_)
         | Outbound::Freedom(_)
         | Outbound::Masque(_)
-        | Outbound::Soar(_)
         | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
         | Outbound::Snell(_)
@@ -35773,11 +35772,12 @@ fn dial_socks_outbound(
                 budgets::PSIPHON_DIAL,
             );
         }
-        Outbound::Soar(soar) => {
-            if let Some(server) = resolve_outbound(&soar.address, soar.port) {
+        Outbound::Soar(soar) => match resolve_outbound(&soar.address, soar.port) {
+            Some(server) => {
                 dial_soar(client, soar, target, &server);
             }
-        }
+            None => eprintln!("soar: cannot resolve {}:{}", soar.address, soar.port),
+        },
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
         | Outbound::Freedom(_)
