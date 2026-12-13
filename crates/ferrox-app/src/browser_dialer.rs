@@ -532,23 +532,39 @@ fn url_safe_host(host: &str) -> bool {
     if host.is_empty() {
         return true;
     }
-    if host.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+    // Validate the whole string: delimiters anywhere (including after a colon) would let the browser reinterpret the authority.
+    if host
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == 0x7f || byte == b'\\')
+    {
         return false;
     }
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once("]:") {
-            Some((ip, _)) => ip,
-            None => rest.strip_suffix(']').unwrap_or(rest),
-        }
-    } else if host.matches(':').count() == 1 {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    } else {
-        host
-    };
-    if bare.contains(':') {
-        return bare.parse::<std::net::Ipv6Addr>().is_ok();
+    if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed: `[ip]` or `[ip]:port` and nothing else.
+        let (ip, tail) = match rest.split_once(']') {
+            Some(pair) => pair,
+            None => return false,
+        };
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        return port_ok && ip.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    !bare.contains(['@', '/', '?', '#', '[', ']', '\\'])
+    if host.contains(['@', '/', '?', '#', '[', ']', '\\']) {
+        return false;
+    }
+    match host.split_once(':') {
+        None => true,
+        Some((name, port)) => {
+            // One colon: the suffix must be a port. Several: the whole host must be an IPv6 literal.
+            if host.matches(':').count() == 1 {
+                !name.is_empty() && port.parse::<u16>().is_ok()
+            } else {
+                host.parse::<std::net::Ipv6Addr>().is_ok()
+            }
+        }
+    }
 }
 
 fn url_safe_path(path: &str) -> bool {
@@ -587,6 +603,9 @@ fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connec
         "{scheme}://{}{path}",
         authority(target.host, target.port, target.tls)
     );
+    if !url_dialable(&url) {
+        return None;
+    }
     let early = !target.first.is_empty()
         && target.first.len() as u64 <= u64::from(target.ed)
         && early_fits(&url, target.first);
@@ -808,9 +827,13 @@ fn request_host(head: &[u8]) -> Option<&str> {
 
 /// Whether an `Origin` header names this bridge: a loopback authority (either IP or `localhost` spelling) on the bridge's own port.
 fn origin_matches_bridge(origin: &str, addr: std::net::SocketAddr) -> bool {
-    let authority = origin
-        .split_once("://")
-        .map_or(origin, |(_, authority)| authority);
+    // Serialized origins are canonical: scheme://authority with nothing after the host[:port] authority.
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if authority.contains('/') {
+        return false;
+    }
     let Some(port) = authority
         .rsplit(':')
         .next()
@@ -947,6 +970,10 @@ mod tests {
             "http://localhost:9",
             "http://evil.example:48152",
             "http://127.0.0.1",
+            "127.0.0.1:48152",
+            "evil://127.0.0.1:48152",
+            "http://[::1]garbage:48152",
+            "http://127.0.0.1:48152/path",
         ] {
             assert!(!origin_matches_bridge(origin, addr), "{origin}");
         }
@@ -958,6 +985,12 @@ mod tests {
     #[test]
     fn authority_keeps_the_reference_shape() {
         assert_eq!(authority("example.com", 443, true), "example.com");
+            "good:123@evil.example",
+            "good:443#x",
+            "good:443/x",
+            "[::1]:443@evil.example",
+            "[::1]garbage:443",
+            "good:notaport",
         assert_eq!(authority("example.com", 8443, true), "example.com:8443");
         assert_eq!(authority("2001:db8::1", 443, true), "[2001:db8::1]:443");
         assert_eq!(authority("[::1]", 80, false), "[::1]");
