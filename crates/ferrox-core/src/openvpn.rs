@@ -1220,6 +1220,8 @@ pub fn peer_info_mtu(peer_info: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn material() -> [u8; 256] {
@@ -1326,7 +1328,7 @@ mod tests {
 
         let mut hex = String::new();
         for byte in raw {
-            hex.push_str(&format!("{byte:02x}"));
+            write!(&mut hex, "{byte:02x}").unwrap();
         }
         let text = format!(
             "-----BEGIN OpenVPN Static key V1-----\n{hex}\n-----END OpenVPN Static key V1-----"
