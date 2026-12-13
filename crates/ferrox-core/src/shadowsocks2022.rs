@@ -581,8 +581,6 @@ mod tests {
                 let mut wire = Vec::new();
                 sender.seal_into(&plain, &mut wire).expect("seals");
                 assert_eq!(wire.len(), plain.len() + TAG_LEN, "{method} len {len}");
-                let opened = receiver.open_in_place(&mut wire).expect("opens");
-                assert_eq!(&wire[..opened], &plain[..], "{method} len {len}");
                 let mut forged = wire.clone();
                 forged[0] ^= 1;
                 let as_sent = forged.clone();
@@ -594,6 +592,8 @@ mod tests {
                     forged, as_sent,
                     "{method} len {len}: refused input stays sealed"
                 );
+                let opened = receiver.open_in_place(&mut wire).expect("opens");
+                assert_eq!(&wire[..opened], &plain[..], "{method} len {len}");
             }
         }
     }
