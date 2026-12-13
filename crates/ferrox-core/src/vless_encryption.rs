@@ -1428,10 +1428,15 @@ impl ReadSide {
                 let at = match self.take_wire(inner, 16) {
                     Ok(at) => at,
                     Err(error) => {
-                        // The server closed before answering: a ticket it refused here is dead.
-                        if self.eof
-                            && let Some(refusal) = self.expire_zero_rtt()
-                        {
+                        // The peer stopped before answering: a ticket it refused here is dead, but
+                        // a retryable read must resume rather than spend it.
+                        let retryable = matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        );
+                        if !retryable && let Some(refusal) = self.expire_zero_rtt() {
                             return Err(refusal);
                         }
                         return Err(error);
