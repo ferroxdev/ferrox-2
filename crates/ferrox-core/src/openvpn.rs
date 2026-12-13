@@ -676,6 +676,49 @@ fn ctr_aes256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn aes192_gcm_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    src: &[u8],
+    dst: &mut [u8],
+) -> [u8; 16] {
+    use aes_gcm::KeyInit as _;
+    use aes_gcm::aead::AeadInOut as _;
+    type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
+    let cipher = Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192");
+    cipher
+        .encrypt_inout_detached(
+            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+            aad,
+            aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                .expect("one ciphertext for one plaintext"),
+        )
+        .expect("the length limits above are the crate's own refusal conditions")
+        .into()
+}
+
+fn aes192_gcm_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8; 16],
+) -> Option<()> {
+    use aes_gcm::KeyInit as _;
+    use aes_gcm::aead::AeadInOut as _;
+    type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
+    let cipher = Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192");
+    cipher
+        .decrypt_inout_detached(
+            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+            aad,
+            (&mut buf[..]).into(),
+            &aes_gcm::Tag::try_from(&tag[..]).expect("length"),
+        )
+        .ok()
+}
+
 /// One direction of a `tls-crypt` key: the AES-256-CTR key and the
 /// HMAC-SHA256 key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -824,16 +867,18 @@ pub fn unwrap_tls_crypt_v2_client_key(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataCipher {
     Aes128Gcm,
+    Aes192Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
 }
 
 impl DataCipher {
-    /// The reference spelling; AES-192-GCM is not carried.
+    /// The reference spelling.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "AES-128-GCM" => Some(Self::Aes128Gcm),
+            "AES-192-GCM" => Some(Self::Aes192Gcm),
             "AES-256-GCM" => Some(Self::Aes256Gcm),
             "CHACHA20-POLY1305" => Some(Self::ChaCha20Poly1305),
             _ => None,
@@ -845,6 +890,7 @@ impl DataCipher {
     pub const fn key_length(self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
+            Self::Aes192Gcm => 24,
             Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
         }
     }
@@ -931,6 +977,9 @@ impl DataCodec {
                     &mut ciphertext,
                 )
             }
+            DataCipher::Aes192Gcm => {
+                aes192_gcm_seal(&self.send.key, &nonce, &additional, payload, &mut ciphertext)
+            }
             DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.send.key).seal_from(
                 &nonce,
                 &additional,
@@ -975,6 +1024,10 @@ impl DataCodec {
                     &mut plaintext,
                     &tag,
                 )
+            }
+            DataCipher::Aes192Gcm => {
+                aes192_gcm_open(&self.receive.key, &nonce, &additional, &mut plaintext, &tag)
+                    .map(|()| plaintext.len())
             }
             DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.receive.key)
                 .open_in_place(&nonce, &additional, &mut plaintext, &tag),
@@ -1465,8 +1518,14 @@ mod tests {
 
     #[test]
     fn the_aead_data_channel_round_trips_both_directions() {
+        assert_eq!(
+            DataCipher::from_name("AES-192-GCM"),
+            Some(DataCipher::Aes192Gcm)
+        );
+        assert_eq!(DataCipher::Aes192Gcm.key_length(), 24);
         for cipher in [
             DataCipher::Aes128Gcm,
+            DataCipher::Aes192Gcm,
             DataCipher::Aes256Gcm,
             DataCipher::ChaCha20Poly1305,
         ] {
