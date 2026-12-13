@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Speed
@@ -195,6 +196,7 @@ fun HomeScreen(
                 laneKind = lane.kind,
                 usingLane = usingLane,
                 selectedName = selected?.name ?: t("select"),
+                selectedProfile = selected,
                 wantsTun = wantsTun,
                 busy = busy,
                 profileMenu = profileMenu,
@@ -431,6 +433,7 @@ private fun RouteCard(
     laneKind: LaneKind,
     usingLane: Boolean,
     selectedName: String,
+    selectedProfile: dev.ferrox.client.model.Profile?,
     wantsTun: Boolean,
     busy: Boolean,
     profileMenu: Boolean,
@@ -492,16 +495,55 @@ private fun RouteCard(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.small,
                     ) {
-                        Text(
-                            if (usingLane) t("automatic") else selectedName,
-                            modifier = Modifier.weight(1f),
-                            textAlign = TextAlign.Start,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (usingLane) t("automatic") else selectedName,
+                                textAlign = TextAlign.Start,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                if (usingLane) {
+                                    laneKind.label
+                                } else {
+                                    selectedProfile?.let { "${it.protocol.label} · ${it.endpoint()}" } ?: t("select")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = profileMenu, onDismissRequest = { onProfileMenu(false) }) {
+                        profiles
+                            .filter { (it.latencyMs ?: 0) > 0 }
+                            .minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+                            ?.let { fastest ->
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Filled.Speed, contentDescription = null) },
+                                    text = {
+                                        Column {
+                                            Text(t("fastest"), maxLines = 1)
+                                            Text(
+                                                "${fastest.name} · ${fastest.latencyMs} ms",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        onProfileMenu(false)
+                                        onSelectProfile(fastest.id)
+                                    },
+                                )
+                                androidx.compose.material3.HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                )
+                            }
                         if (profiles.isEmpty()) {
                             DropdownMenuItem(
                                 text = { Text(t("no_profiles")) },
