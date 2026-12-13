@@ -841,7 +841,7 @@ impl Masked {
         chain.read(&mut ReadySource(&self.stream), buf)
     }
 
-    /// Look ahead through the codec's pending plaintext without consuming it.
+    /// Look ahead through the codec's pending plaintext without consuming it. A pending header handshake answers `WouldBlock` (the blocking path owns it, as in `recv_ready`): peeking must never run the handshake or consume its bytes on a poll.
     fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         if self.xmc.is_some() {
             return Err(io::Error::new(
@@ -849,14 +849,29 @@ impl Masked {
                 "an xmc stream cannot be peeked",
             ));
         }
-        self.ensure_header()?;
+        if let Some(header) = &self.header {
+            let Ok(run) = header.lock() else {
+                return Err(io::Error::other("the header handshake is gone"));
+            };
+            if !run.is_done() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
         let Some(chain) = &self.read_chain else {
             return self.stream.peek(buf);
         };
         let Ok(mut chain) = chain.lock() else {
             return Err(io::Error::other("the mask chain is gone"));
         };
-        let mut source = &self.stream;
+        // The read deadline bounds the fill loop too: each fill re-arms only the time remaining.
+        let until = *self
+            .read_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut source = BoundedRead {
+            stream: &self.stream,
+            until,
+        };
         chain.peek(&mut source, buf)
     }
 }
@@ -1391,9 +1406,11 @@ impl Connection {
                     }
                     Err(error) => Err(error),
                 },
-                Connection::Proxied { inner, .. }
-                | Connection::Policied { inner, .. }
-                | Connection::Codec { inner, .. } => inner.read_ready(buf),
+                Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                    inner.read_ready(buf)
+                }
+                // A codec's readiness is undecidable without decoding a record: raw framed bytes must never be served as plaintext, so the lane parks and the blocking codec read owns this stream.
+                Connection::Codec { .. } => Err(io::ErrorKind::WouldBlock.into()),
                 Connection::Unix(stream) => recv_ready(stream, buf),
             };
             if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1467,9 +1484,11 @@ impl Connection {
                 }
                 Err(error) => Err(error),
             },
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => inner.write_ready(parts),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
+                inner.write_ready(parts)
+            }
+            // Same reasoning as `read_ready`: plaintext offered here would bypass framing entirely.
+            Connection::Codec { .. } => Err(io::ErrorKind::WouldBlock.into()),
             Connection::Unix(stream) => sendmsg_ready(stream, parts),
         };
         if result.as_ref().is_err_and(crate::proxy::is_descriptor_wait) {
@@ -1529,10 +1548,11 @@ impl Connection {
                 }
                 return outcome;
             }
-            Connection::Proxied { inner, .. }
-            | Connection::Policied { inner, .. }
-            | Connection::Codec { inner, .. } => {
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
                 return inner.write_ready(parts);
+            }
+            Connection::Codec { .. } => {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             _ => {}
         }
@@ -5618,6 +5638,76 @@ mod tests {
     /// A readiness read never runs the header handshake, so a pending header is left whole for the
     /// blocking path instead of being read part way and failed on the readiness lane.
     #[cfg(unix)]
+    /// A peek on a masked connection whose header handshake is pending answers `WouldBlock` and sends nothing: peeking never runs (or consumes) the handshake.
+    #[test]
+    fn a_peek_leaves_a_pending_header_handshake_to_the_blocking_path() {
+        use ferrox_core::finalmask::{Chain, HeaderCustom, Item, MaskRole, Sequence};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (mut server, _) = listener.accept().expect("accepts");
+        let header = Item {
+            packet: Some(vec![7]),
+            save: "tx".to_owned(),
+            ..Item::default()
+        };
+        let answer = Item {
+            reuse: "tx".to_owned(),
+            ..Item::default()
+        };
+        let mask = HeaderCustom::new(
+            vec![Sequence {
+                items: vec![header],
+            }],
+            vec![Sequence {
+                items: vec![answer],
+            }],
+            Vec::new(),
+        )
+        .expect("config is valid");
+        let mut chain = Chain::default();
+        chain.push_header_custom(mask);
+        let client = Connection::Tcp(client).with_mask_role(Some(&chain), MaskRole::Client);
+
+        server.set_nonblocking(true).expect("nonblocking");
+        let mut probe = [0u8; 8];
+        let error = client.peek(&mut probe).expect_err("the header is pending");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let unseen = server.peek(&mut probe).expect_err("nothing was sent");
+        assert_eq!(
+            unseen.kind(),
+            io::ErrorKind::WouldBlock,
+            "the peek did not start the handshake"
+        );
+    }
+
+    /// A codec connection's readiness arms answer `WouldBlock` instead of offering raw framed bytes as plaintext or writing plaintext raw onto the tunnel socket.
+    #[test]
+    fn a_codec_connection_reports_no_readiness() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (_server, _) = listener.accept().expect("accepts");
+        let mut codec =
+            crate::shadowtls::v2_codec_for_test(Connection::Tcp(client)).expect("codec");
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            codec
+                .read_ready(&mut buf)
+                .expect_err("no raw readiness")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            codec
+                .write_ready(&[b"hi"])
+                .expect_err("no raw readiness")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn a_readiness_read_leaves_a_pending_header_to_the_blocking_path() {
         use ferrox_core::finalmask::{Chain, HeaderCustom, Item, MaskRole, Sequence};
