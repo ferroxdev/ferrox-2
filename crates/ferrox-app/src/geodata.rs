@@ -934,9 +934,7 @@ fn download_all(assets: &[Asset], outbound: &Outbound) -> Result<Vec<Stage>, Str
                 // Aggregate staging budget: the per-asset cap alone lets a hundred assets stage unbounded disk before any swap.
                 if staged_bytes(&staged) > MAX_DOWNLOAD {
                     clean(&staged);
-                    return Err(
-                        "staged geodata assets exceed the aggregate size budget".to_owned(),
-                    );
+                    return Err("staged geodata assets exceed the aggregate size budget".to_owned());
                 }
             }
             Err(reason) => {
