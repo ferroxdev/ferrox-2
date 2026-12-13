@@ -502,7 +502,12 @@ impl Session {
         (pn, wire)
     }
 
-    pub(super) fn receive(&mut self, wire: &[u8], up_pn: u64, head: usize) -> Option<u64> {
+    pub(super) fn receive(
+        &mut self,
+        wire: &[u8],
+        up_pn: u64,
+        head: usize,
+    ) -> Option<(u64, bool, u8)> {
         let opened = if self.client {
             packet::open_down(&self.recv, wire, up_pn, self.peer_largest)
         } else {
@@ -517,7 +522,7 @@ impl Session {
                 .peer_largest
                 .is_some_and(|largest| pn + REPLAY < largest)
         {
-            return Some(pn);
+            return Some((pn, true, plain[0]));
         }
         frames::add(&mut self.peer_seen, pn, pn + 1);
         if self.peer_largest.is_none_or(|largest| pn > largest) {
@@ -595,6 +600,21 @@ impl Session {
                 self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
             }
         }
-        Some(pn)
+        Some((pn, eliciting, plain[0]))
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        !self.spending.is_empty() && self.spending[0].0 >= self.smax
+    }
+
+    pub(super) fn eliciting_out(&self) -> bool {
+        !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
+    }
+
+    pub(super) fn has_outgoing(&self) -> bool {
+        !self.ctrl_q.is_empty()
+            || !self.lost_q.is_empty()
+            || !self.to_ack.is_empty()
+            || self.wants_send()
     }
 }

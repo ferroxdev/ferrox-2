@@ -1,6 +1,6 @@
 //! The server role: answers queries under the zone and dials each stream's destination.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -25,10 +25,30 @@ struct Entry {
     dest: Dest,
     write_closed: bool,
     hello_key: [u8; 32],
+    sid: u16,
+    held: VecDeque<Held>,
     last_seen: Instant,
 }
 
+struct Held {
+    sid: u16,
+    q: Query,
+    addr: SocketAddr,
+    up: u64,
+    limit: usize,
+    at: Instant,
+    due: Instant,
+}
+
+enum Reply {
+    Sent,
+    Hold(Held),
+}
+
 const MAX_SESSIONS: usize = 8192;
+const MAX_INFLIGHT: usize = 32;
+const MAX_HOLD: Duration = Duration::from_millis(1500);
+const TICK: Duration = Duration::from_millis(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PREFIXES: usize = 1 << 16;
 const ANSWER_RATE: f64 = 8.0 * (1 << 20) as f64;
@@ -141,6 +161,7 @@ pub(crate) struct SoarServer {
     hellos: HashMap<[u8; 32], (u16, Vec<u8>)>,
     dial: SoarDial,
     limit: Limiter,
+    ticks: u64,
 }
 
 impl SoarServer {
@@ -155,6 +176,7 @@ impl SoarServer {
             hellos: HashMap::new(),
             dial,
             limit: Limiter::new(),
+            ticks: 0,
         })
     }
 
@@ -163,12 +185,22 @@ impl SoarServer {
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
+        self.socket
+            .set_read_timeout(Some(TICK))
+            .map_err(io_string)?;
         let mut buf = [0u8; 4096];
         let mut ticks = 0usize;
         loop {
             let (n, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        || error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    self.tick();
+                    continue;
+                }
                 Err(error) => return Err(io_string(error)),
             };
             let message = buf[..n].to_vec();
@@ -225,7 +257,7 @@ impl SoarServer {
             no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
-        Self::data(
+        let answer = Self::data(
             &self.socket,
             &mut self.limit,
             &self.dial,
@@ -234,6 +266,25 @@ impl SoarServer {
             &payload,
             entry,
         );
+        let Reply::Hold(mut held) = answer else {
+            return;
+        };
+        held.q.payload = None;
+        let overflow = {
+            let Some(entry) = self.sessions.get_mut(&held.sid) else {
+                return;
+            };
+            let overflow = if entry.held.len() >= MAX_INFLIGHT {
+                entry.held.pop_front()
+            } else {
+                None
+            };
+            entry.held.push_back(held);
+            overflow
+        };
+        if let Some(old) = overflow {
+            self.answer(old);
+        }
     }
 
     fn hello(&mut self, q: &Query, addr: SocketAddr, eph: &[u8]) {
@@ -290,6 +341,8 @@ impl SoarServer {
                         dest: Dest::Idle,
                         write_closed: false,
                         hello_key: client_eph,
+                        sid,
+                        held: VecDeque::new(),
                         last_seen: Instant::now(),
                     },
                 );
@@ -321,8 +374,8 @@ impl SoarServer {
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(up) = session.receive(payload, 0, 1) else {
-            return;
+        let Some((up, eliciting, head)) = session.receive(payload, 0, 1) else {
+            return Reply::Sent;
         };
         if !session.has_dest()
             && let Some(dest) = session.take_dest()
@@ -369,7 +422,26 @@ impl SoarServer {
             entry.write_closed = true;
         }
         session.expire(Instant::now(), Duration::from_millis(800));
-        let limit_opt = if q.has_opt { q.edns.max(512) } else { 512 };
+        let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
+        let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
+        if !eliciting
+            && !hold.is_zero()
+            && !matches!(&entry.dest, Dest::Pending(_))
+            && !session.has_outgoing()
+            && !session.blocked()
+            && session.reset.is_none()
+        {
+            let now = Instant::now();
+            return Reply::Hold(Held {
+                sid: entry.sid,
+                q,
+                addr,
+                up,
+                limit: limit_opt,
+                at: now,
+                due: now + hold,
+            });
+        }
         let capacity = dns::capacity(&q, limit_opt);
         let frames = capacity.saturating_sub(2 + super::TAG + 2);
         let backlog = if capacity > 2 + super::TAG {
@@ -388,6 +460,7 @@ impl SoarServer {
             }
         }
         reply(socket, limit, &q, addr, 0, Some(&wire));
+        Reply::Sent
     }
 
     fn drop_session(&mut self, sid: u16) {
@@ -395,6 +468,86 @@ impl SoarServer {
             self.hellos.remove(&entry.hello_key);
             retire(entry);
         }
+    }
+
+    fn tick(&mut self) {
+        self.ticks += 1;
+        if self.ticks % 100 == 0 {
+            self.sweep();
+        }
+        let sids: Vec<u16> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| !entry.held.is_empty())
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in sids {
+            self.flush_session(sid);
+        }
+    }
+
+    fn flush_session(&mut self, sid: u16) {
+        loop {
+            let (due, shared) = {
+                let Some(entry) = self.sessions.get(&sid) else {
+                    return;
+                };
+                let Some(front) = entry.held.front() else {
+                    return;
+                };
+                (front.due <= Instant::now(), Arc::clone(&entry.session))
+            };
+            let outgoing = if due {
+                false
+            } else {
+                let mut session = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                session.expire(Instant::now(), Duration::from_millis(800));
+                session.has_outgoing()
+            };
+            if !due && !outgoing {
+                return;
+            }
+            let held = self
+                .sessions
+                .get_mut(&sid)
+                .and_then(|entry| entry.held.pop_front());
+            let Some(held) = held else {
+                return;
+            };
+            self.answer(held);
+        }
+    }
+
+    fn answer(&mut self, held: Held) {
+        let shared = match self.sessions.get(&held.sid) {
+            Some(entry) => Arc::clone(&entry.session),
+            None => return,
+        };
+        let mut session = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.expire(Instant::now(), Duration::from_millis(800));
+        let capacity = dns::capacity(&held.q, held.limit);
+        let frames = capacity.saturating_sub(2 + super::TAG + 2);
+        let backlog = if capacity > 2 + super::TAG {
+            (session.pending_bytes() / (capacity - 2 - super::TAG)).min(255) as u8
+        } else {
+            0
+        };
+        let age = held.at.elapsed().as_millis() / 10;
+        let head = [u8::try_from(age).unwrap_or(255), backlog];
+        let (_, wire) = session.build(&head, frames, Instant::now(), held.up);
+        drop(session);
+        reply(
+            &self.socket,
+            &mut self.limit,
+            &held.q,
+            held.addr,
+            0,
+            Some(&wire),
+        );
     }
 
     fn sweep(&mut self) {

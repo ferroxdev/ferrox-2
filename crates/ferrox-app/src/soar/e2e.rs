@@ -23,6 +23,47 @@ fn a_stream_crosses_the_tunnel_past_the_window() {
     round_trip(&payload);
 }
 
+#[test]
+fn a_held_poll_carries_spontaneous_downstream_data() {
+    let sender = TcpListener::bind("127.0.0.1:0").expect("sender");
+    let sender_addr = sender.local_addr().expect("sender addr");
+    let payload: Vec<u8> = (0..3000u32).map(|i| (i % 253) as u8).collect();
+    let greeting = payload.clone();
+    thread::spawn(move || {
+        for mut stream in sender.incoming().flatten() {
+            let _ = stream.write_all(&greeting);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut sink = [0u8; 256];
+            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+        }
+    });
+
+    let seed = [9u8; 32];
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+    let mut server_key = [0u8; 32];
+    server_key.copy_from_slice(pair.public_key().as_ref());
+    let zone = "h.example.com";
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    let resolver = server.local_addr().expect("resolver");
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client =
+        SoarClient::connect(zone, server_key, resolver, &sender_addr.to_string()).expect("connect");
+    let mut got = vec![0u8; payload.len()];
+    let mut filled = 0;
+    while filled < payload.len() {
+        let n = client.read(&mut got[filled..]).expect("read");
+        assert!(n > 0, "the tunnel closed before the greeting arrived");
+        filled += n;
+    }
+    assert_eq!(got, payload);
+    assert_eq!(client.read(&mut got).expect("eof"), 0);
+    client.close();
+}
+
 fn round_trip(payload: &[u8]) {
     let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
     let echo_addr = echo.local_addr().expect("echo addr");

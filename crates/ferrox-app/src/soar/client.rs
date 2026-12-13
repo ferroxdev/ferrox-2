@@ -19,13 +19,15 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const SEND_CAP: usize = 256 << 10;
 const MAX_INFLIGHT: usize = 32;
 const FLOW_QUOTA: usize = 64;
+const POLL_TIMEOUT: Duration = Duration::from_millis(2500);
+const HEAD: u8 = (5 << 4) | 15;
 
 pub(crate) struct SoarClient {
     zone: Zone,
     resolver: SocketAddr,
     socket: UdpSocket,
     txn: u16,
-    inflight: HashMap<u16, (u64, Instant)>,
+    inflight: HashMap<u16, (u64, Instant, bool)>,
     session: Session,
     recv: Vec<u8>,
     last_data: Instant,
@@ -176,13 +178,14 @@ impl SoarClient {
     }
 
     fn send(&mut self, budget: usize) -> Res<()> {
-        let (pn, wire) = self.session.build(&[0], budget, Instant::now(), 0);
+        let poll = !self.session.eliciting_out();
+        let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
         let txn = self.next_txn();
         let message = dns::append_query(txn, &wire, &self.zone, dns::TYPE_TXT, 1232);
         self.socket
             .send_to(&message, self.resolver)
             .map_err(io_string)?;
-        self.inflight.insert(txn, (pn, Instant::now()));
+        self.inflight.insert(txn, (pn, Instant::now(), poll));
         Ok(())
     }
 
@@ -196,8 +199,10 @@ impl SoarClient {
         let mut built = 0usize;
         loop {
             let now = Instant::now();
-            self.inflight
-                .retain(|_, (_, at)| now.duration_since(*at) < TIMEOUT);
+            self.inflight.retain(|_, (_, at, poll)| {
+                let timeout = if *poll { POLL_TIMEOUT } else { TIMEOUT };
+                now.duration_since(*at) < timeout
+            });
             self.session.expire(now, TIMEOUT);
             let flowing = self.session.pending_data()
                 || !self.recv.is_empty()
@@ -237,7 +242,7 @@ impl SoarClient {
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };
-                    let Some((pn, _)) = self.inflight.remove(&answer.txn) else {
+                    let Some((pn, _, _)) = self.inflight.remove(&answer.txn) else {
                         continue;
                     };
                     if answer.truncated || !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
