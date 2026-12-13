@@ -886,6 +886,7 @@ impl MasqueOut {
                     },
                     None => None,
                 };
+                let claimed_port = preclaimed.is_some().then_some(port);
                 let routed = wg_stack::client_udp_forward(
                     &socket,
                     &inner.config,
@@ -896,6 +897,7 @@ impl MasqueOut {
                     crate::wg_stack::ForwardControl {
                         stop: Arc::clone(&thread_stop),
                         ready: None,
+                        port: claimed_port,
                         preclaimed,
                     },
                 );
