@@ -2083,7 +2083,7 @@ impl Connection {
                     xmc: masked.xmc.as_ref().map(std::sync::Arc::clone),
                     sni: masked.sni.as_ref().map(std::sync::Arc::clone),
                     mark: masked.mark.as_ref().map(std::sync::Arc::clone),
-                    read_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    read_until: std::sync::Arc::clone(&masked.read_until),
                     ready_until: std::sync::Arc::clone(&masked.ready_until),
                     #[cfg(windows)]
                     ready_mode: std::sync::Arc::clone(&masked.ready_mode),
