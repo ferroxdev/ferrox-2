@@ -208,6 +208,7 @@ impl SoarServer {
             .map_err(io_string)?;
         let mut buf = [0u8; 4096];
         let mut ticks = 0usize;
+        let mut last_tick = Instant::now();
         loop {
             let (n, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
@@ -217,12 +218,16 @@ impl SoarServer {
                         || error.kind() == io::ErrorKind::TimedOut =>
                 {
                     self.tick();
+                    last_tick = Instant::now();
                     continue;
                 }
                 Err(error) => return Err(io_string(error)),
             };
-            let message = buf[..n].to_vec();
-            self.handle(&message, addr);
+            self.handle(&buf[..n], addr);
+            if last_tick.elapsed() >= TICK {
+                self.tick();
+                last_tick = Instant::now();
+            }
             ticks += 1;
             if ticks.is_multiple_of(1024) {
                 self.sweep();
@@ -231,7 +236,7 @@ impl SoarServer {
     }
 
     fn handle(&mut self, message: &[u8], addr: SocketAddr) {
-        let Ok(q) = dns::parse_query(message, &self.zone) else {
+        let Ok(mut q) = dns::parse_query(message, &self.zone) else {
             return;
         };
         if !q.in_zone {
@@ -242,7 +247,7 @@ impl SoarServer {
             no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         }
-        let Some(payload) = q.payload.clone() else {
+        let Some(payload) = q.payload.take() else {
             no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
             return;
         };
@@ -285,8 +290,7 @@ impl SoarServer {
             entry,
         );
         match answer {
-            Reply::Hold(mut held) => {
-                held.q.payload = None;
+            Reply::Hold(held) => {
                 let sid = held.sid;
                 let overflow = {
                     let Some(entry) = self.sessions.get_mut(&sid) else {

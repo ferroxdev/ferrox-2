@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use x25519_dalek::StaticSecret;
 
 use super::Res;
-use super::crypto::{client_finish, public};
+use super::crypto::{Keys, client_finish, public};
 use super::dns::{self, Zone};
 use super::session::Session;
 
@@ -50,10 +50,8 @@ impl SoarClient {
         let secret = StaticSecret::from(crate::psiphon_ssh::random::<32>());
         let mut hello = vec![0u8, 0];
         hello.extend_from_slice(public(&secret).as_bytes());
-        let mut txn = 0u16;
-        let reply = exchange(&socket, &zone, resolver, &mut txn, &hello, dns::TYPE_TXT)?
-            .ok_or_else(|| "soar: no hello reply".to_owned())?;
-        let (sid, keys) = client_finish(&server_key, &secret, &reply)?;
+        let txn = 1u16;
+        let (sid, keys) = handshake(&socket, &zone, resolver, txn, &hello, &server_key, &secret)?;
         let mut session = Session::client(sid, keys);
         session.begin(dest)?;
         socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
@@ -274,22 +272,23 @@ impl SoarClient {
     }
 }
 
-fn exchange(
+fn handshake(
     socket: &UdpSocket,
     zone: &Zone,
     resolver: SocketAddr,
-    txn: &mut u16,
+    txn: u16,
     payload: &[u8],
-    qtype: u16,
-) -> Res<Option<Vec<u8>>> {
-    *txn = txn.wrapping_add(1);
-    let message = dns::append_query(*txn, payload, zone, qtype, 1232);
-    for _ in 0..3 {
+    server_key: &[u8; 32],
+    secret: &StaticSecret,
+) -> Res<(u16, Keys)> {
+    let message = dns::append_query(txn, payload, zone, dns::TYPE_TXT, 1232);
+    let deadline = Instant::now() + 3 * TIMEOUT;
+    loop {
         socket.send_to(&message, resolver).map_err(io_string)?;
-        let deadline = Instant::now() + TIMEOUT;
+        let attempt = Instant::now() + TIMEOUT;
         let mut buf = [0u8; 4096];
         loop {
-            if Instant::now() > deadline {
+            if Instant::now() > attempt {
                 break;
             }
             match socket.recv_from(&mut buf) {
@@ -300,17 +299,12 @@ fn exchange(
                     let Ok(answer) = dns::parse_answer(&buf[..n]) else {
                         continue;
                     };
-                    if answer.txn != *txn {
+                    if answer.txn != txn || answer.truncated || !answer.has_txt {
                         continue;
                     }
-                    if answer.truncated {
-                        return Ok(None);
+                    if let Ok(finished) = client_finish(server_key, secret, &answer.txt) {
+                        return Ok(finished);
                     }
-                    return Ok(if answer.has_txt {
-                        Some(answer.txt)
-                    } else {
-                        None
-                    });
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -321,8 +315,10 @@ fn exchange(
                 Err(error) => return Err(io_string(error)),
             }
         }
+        if Instant::now() > deadline {
+            return Err("soar: no hello reply".to_owned());
+        }
     }
-    Ok(None)
 }
 
 fn io_string(error: io::Error) -> String {
