@@ -911,6 +911,10 @@ pub(crate) struct Pacer {
 impl Pacer {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn new(rate_bps: u64) -> Self {
+        debug_assert!(
+            rate_bps > 0,
+            "a zero-rate pacer is never attached in production"
+        );
         Self {
             rate: rate_bps as f64,
             tokens: (262_144.0f64).min(rate_bps as f64),
@@ -975,8 +979,32 @@ impl Pacer {
         take
     }
 
+    /// Admit one whole datagram against the bucket: affordable charges reserve atomically; a charge larger than one burst can never be afforded whole, so it is admitted once carrying the deficit (tokens go negative) instead of being shed forever. Unaffordable ordinary charges refund and refuse.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn admit_charged(&mut self, charged: usize) -> bool {
+        let taken = self.try_reserve_partial(charged);
+        if taken >= charged {
+            return true;
+        }
+        if (charged as f64) > self.burst_cap() {
+            self.tokens -= (charged - taken) as f64;
+            return true;
+        }
+        self.refund(taken);
+        false
+    }
+
+    /// Deduct bytes immediately, carrying any shortfall as deficit (tokens may go negative; later paced sends wait for refill). For small per-fragment overhead charged under the connection lock, where sleeping to pace would stall the driver.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn charge_deficit(&mut self, n: usize) {
+        self.tokens -= n as f64;
+    }
+
     /// A write quantum sized to the rate (~0.1 s of tokens, clamped), so a low advertised rate still makes progress per slice instead of gating a whole 64 KiB chunk for hours.
     fn quantum(&self) -> usize {
+        if self.rate <= 0.0 {
+            return 65_536;
+        }
         let tenth = (self.rate / 10.0).clamp(1.0, 65_536.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let quantum = tenth as usize;
@@ -1067,8 +1095,8 @@ impl Flow {
         drive: bool,
         peer_fin: bool,
     ) -> Self {
-        // The handed-over backlog was already charged by the reads that produced it.
-        let backlog_paid = backlog.len();
+        // The handed-over backlog was read raw by the serving loop before this flow existed: nothing charged it (the header charge happens in `read_request`/`read_tcp_response`, the payload charge in `read_step`).
+        let backlog_paid = 0;
         Self {
             session: Session {
                 shared,
@@ -1431,6 +1459,9 @@ pub(crate) fn read_request(flow: &mut Flow, deadline: Instant) -> Option<String>
                 let address = address.to_owned();
                 flow.backlog = head;
                 flow.at = prefix + used;
+                // Charge the header portion the initial raw read never paid for (appended bytes were already reserved by `read_step`).
+                let uncharged = (prefix + used).saturating_sub(appended_paid);
+                flow.reserve_paced(uncharged);
                 // The restored remainder's prepaid bytes: what the header reads charged for the payload now sitting behind `at`, minus what the request itself consumed.
                 flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
                 flow.backlog_paid = flow.backlog_paid.min(flow.backlog.len() - flow.at);
@@ -1468,6 +1499,8 @@ pub(crate) fn read_tcp_response(flow: &mut Flow, deadline: Instant) -> Option<(b
                 let message = message.to_owned();
                 flow.backlog = head;
                 flow.at = used;
+                let uncharged = used.saturating_sub(appended_paid);
+                flow.reserve_paced(uncharged);
                 flow.backlog_paid = (paid_at_take + appended_paid).saturating_sub(used);
                 flow.backlog_paid = flow.backlog_paid.min(flow.backlog.len() - flow.at);
                 return Some((ok, message));
@@ -2961,10 +2994,16 @@ fn udp_reader(
             }
             break;
         };
-        // Attempted sends keep their charge even when some fragments fail (see the client writer): refunding failed sends makes failure-mode floods free.
+        // Attempted sends keep their charge even when some fragments fail (see the client writer): refunding failed sends makes failure-mode floods free. Fragment headers are charged by deficit here (immediate deduction, no sleep under the connection lock).
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
+            if let Some(pacer) = &pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .charge_deficit(wire.len() - frag.payload.len());
+            }
             let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, sock);
@@ -3148,10 +3187,16 @@ pub(crate) fn serve_udp(
             }
             continue;
         };
-        // Attempted sends keep their charge even when some fragments fail: refunding failed sends makes failure-mode floods free (the fragment-build failure above refunds, as no send was attempted).
+        // Attempted sends keep their charge even when some fragments fail: refunding failed sends makes failure-mode floods free (the fragment-build failure above refunds, as no send was attempted). Fragment headers charge by deficit at encode time.
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
+            if let Some(tx_pacer) = &session.tx_pacer {
+                tx_pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .charge_deficit(wire.len() - frag.payload.len());
+            }
             let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
@@ -3455,22 +3500,14 @@ fn process_wire_datagram(
 ) {
     // Charge the negotiated peer rate per wire datagram before decoding, without sleeping under the connection lock: an unaffordable datagram is shed whole, garbage keeps its charge like the client reader's, and header bytes count — a fragment's address field is peer-chosen work the payload-only charge never priced.
     let charged = data.len().max(1);
-    if !already_charged && let Some(pacer) = &inbound.rx_pacer {
-        let taken = {
-            let mut bucket = pacer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            bucket.try_reserve_partial(charged)
-        };
-        if taken < charged {
-            if taken > 0 {
-                pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refund(taken);
-            }
-            return;
-        }
+    if !already_charged
+        && let Some(pacer) = &inbound.rx_pacer
+        && !pacer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_charged(charged)
+    {
+        return;
     }
     let Ok(message) = hysteria::decode_udp_allow_empty(&data) else {
         return;
@@ -4467,6 +4504,25 @@ mod tests {
         assert_eq!(effective_cc_rx(1_000_000, 250_000), 250_000);
         assert_eq!(effective_cc_rx(250_000, 1_000_000), 250_000);
         assert_eq!(effective_cc_rx(1_000_000, u64::MAX), 1_000_000);
+    }
+
+    /// An oversize datagram larger than one burst is admitted once carrying the deficit instead of being shed forever; ordinary unaffordable charges still refuse.
+    #[test]
+    fn an_oversize_datagram_is_admitted_once_carrying_the_deficit() {
+        let mut bucket = Pacer::new(65_536);
+        assert!(
+            bucket.admit_charged(70_000),
+            "larger than the 65,536 burst: admitted once with deficit"
+        );
+        assert!(
+            bucket.tokens < 0.0,
+            "the deficit is carried: {}",
+            bucket.tokens
+        );
+        assert!(
+            !bucket.admit_charged(1_000),
+            "ordinary datagrams wait for refill while in deficit"
+        );
     }
 
     /// Reserves are atomic: a second writer cannot spend tokens the first already took, and a refund returns unaccepted bytes.
@@ -6489,6 +6545,7 @@ mod tests {
 
     /// A response header and its payload arriving coalesced are charged once: the header reads that restored the payload prepaid it, so backlog delivery must not charge it again.
     #[test]
+    #[allow(clippy::cast_precision_loss)]
     fn a_coalesced_header_and_payload_are_charged_once() {
         let session = idle_session();
         let pacer = Arc::new(Mutex::new(Pacer::new(1_000_000)));
@@ -6507,10 +6564,17 @@ mod tests {
             false,
         );
         flow.pacer = Some(Arc::clone(&pacer));
+        // Freeze refill so the token arithmetic below is exact.
+        pacer.lock().expect("bucket").rate = 1.0;
         let deadline = Instant::now() + Duration::from_secs(1);
         let (ok, _message) = read_tcp_response(&mut flow, deadline).expect("response parses");
         assert!(ok);
         assert_eq!(flow.at, header_len);
+        let after_header = pacer.lock().expect("bucket").tokens;
+        assert!(
+            (after_header - (1000.0 - header_len as f64)).abs() < 1.0,
+            "the header bytes are charged exactly once (tokens {after_header} after header of {header_len})"
+        );
         let mut buf = [0u8; 64];
         let n = flow
             .read_step(&mut buf)
@@ -6519,8 +6583,8 @@ mod tests {
         assert_eq!(&buf[..n], b"hello-payload");
         let tokens = pacer.lock().expect("bucket").tokens;
         assert!(
-            tokens >= 990.0,
-            "the prepaid payload delivered without a second charge (tokens {tokens})"
+            (after_header - tokens - 13.0).abs() < 1.0,
+            "the payload is charged exactly once at delivery (header {after_header} -> {tokens})"
         );
         assert_eq!(flow.backlog_paid, 0, "the prepaid credit is spent");
     }

@@ -300,14 +300,21 @@ fn lane_deliver(
 struct RouteReclaim {
     routes: crate::wg_stack::UdpRoutes,
     port: u16,
+    sender: std::sync::Arc<std::sync::mpsc::Sender<crate::wg_stack::LanePacket>>,
 }
 
 impl Drop for RouteReclaim {
     fn drop(&mut self) {
-        self.routes
+        let mut table = self
+            .routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.port);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table
+            .get(&self.port)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.sender))
+        {
+            table.remove(&self.port);
+        }
     }
 }
 
@@ -340,7 +347,7 @@ fn lane_bridge(
                 continue;
             }
         };
-        let Ok((_reply_tx, reply_rx)) = wg_stack::claim_udp_route(&inner.routes, port) else {
+        let Ok((claimed_tx, reply_rx)) = wg_stack::claim_udp_route(&inner.routes, port) else {
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Err(
                     "the datagram lane port is already registered".to_owned()
@@ -351,6 +358,7 @@ fn lane_bridge(
         let _reclaim = RouteReclaim {
             routes: Arc::clone(&inner.routes),
             port,
+            sender: claimed_tx,
         };
         if let Some(ready) = ready.take() {
             let _ = ready.send(Ok(()));
@@ -2995,7 +3003,7 @@ fn io(
 }
 
 enum Delivery {
-    Udp(Sender<wg_stack::LanePacket>),
+    Udp(std::sync::Arc<Sender<wg_stack::LanePacket>>),
     Stack,
 }
 
@@ -6147,7 +6155,7 @@ mod tests {
         let (to_stack, _stack_rx) = mpsc::sync_channel(QUEUE);
         let (lane, lanes) = mpsc::channel();
         let mut table = HashMap::new();
-        table.insert(4321, lane);
+        table.insert(4321, Arc::new(lane));
         let routes = Arc::new(Mutex::new(table));
         let payload = b"ping";
         let mut packet = Vec::new();

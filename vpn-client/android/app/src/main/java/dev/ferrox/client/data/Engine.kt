@@ -356,18 +356,28 @@ class Engine(
     fun stop() {
         startGeneration.incrementAndGet()
         logPumpLive?.set(false)
-        val launch = current ?: return
+        val launch = current
         current = null
-        val process = launch.process
-        if (process != null) {
-            stopProcess(process, launch.stopFile)
-        } else {
-            bestEffort { launch.stopFile.writeText("stop") }
-            if (spawnLoaded) bestEffort { nativeStop(launch.pidValue) }
-            launch.stopFile.delete()
+        if (launch != null) {
+            val process = launch.process
+            if (process != null) {
+                stopProcess(process, launch.stopFile)
+            } else {
+                bestEffort { launch.stopFile.writeText("stop") }
+                if (spawnLoaded) bestEffort { nativeStop(launch.pidValue) }
+                launch.stopFile.delete()
+            }
+            launch.configFile.delete()
         }
-        launch.configFile.delete()
-        logPump?.let { pump -> runCatching { pump.join(1_000) } }
+        logPump?.let { pump ->
+            if (pump !== Thread.currentThread()) {
+                try {
+                    pump.join(1_000)
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
         logPump = null
         logPumpLive = null
     }
@@ -397,12 +407,14 @@ class Engine(
             bestEffort { nativeStop(pid) }
             return
         }
+        val live = AtomicBoolean(true)
+        logPumpLive = live
         val thread = Thread {
             runCatching {
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
-                        onLog(line)
+                        if (live.get()) onLog(line)
                     }
                 }
             }.onFailure {
@@ -412,6 +424,7 @@ class Engine(
         }
         thread.name = "ferrox-engine-log"
         thread.isDaemon = true
+        logPump = thread
         val started = runCatching { thread.start() }
         if (started.isFailure) {
             bestEffort { descriptor.close() }

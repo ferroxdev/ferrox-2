@@ -13937,6 +13937,7 @@ fn handle_mux_control_new(
     });
     let flow = Arc::new(MuxFlow { control, pending });
     let refused = match table.lock() {
+        Ok(table) if table.flows.len() >= 1024 => true,
         Ok(mut table) => match table.flows.entry(frame.id) {
             std::collections::hash_map::Entry::Occupied(_) => true,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -13986,6 +13987,7 @@ fn handle_mux_tcp_new(
         pending,
     });
     let refused = match table.lock() {
+        Ok(table) if table.flows.len() >= 1024 => true,
         Ok(mut table) => match table.flows.entry(frame.id) {
             std::collections::hash_map::Entry::Occupied(_) => true,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -14019,17 +14021,24 @@ fn handle_mux_tcp_new(
         lane_pool::submit_mux(Box::new(move || lane.step()), complete);
     } else {
         // The pool could not start a worker: run the lane on its own thread rather than inline on the session.
-        thread::spawn(move || {
-            let mut lane = lane;
-            loop {
-                match lane.step() {
-                    Next::Done => break,
-                    Next::Idle => thread::sleep(RELAY_POLL),
-                    Next::More | Next::Retry => {}
+        let err_tx = done_tx.clone();
+        if thread::Builder::new()
+            .name("ferrox-bridge-lane".to_owned())
+            .spawn(move || {
+                let mut lane = lane;
+                loop {
+                    match lane.step() {
+                        Next::Done => break,
+                        Next::Idle => thread::sleep(RELAY_POLL),
+                        Next::More | Next::Retry => {}
+                    }
                 }
-            }
-            let _ = done_tx.send(Ok(()));
-        });
+                let _ = done_tx.send(Ok(()));
+            })
+            .is_err()
+        {
+            let _ = err_tx.send(Err(()));
+        }
     }
     out.handles.retain(|done| done.try_recv().is_err());
 }
@@ -34401,22 +34410,29 @@ fn serve_reverse_tcp(client: &Connection, portal: &crate::reverse::Portal, asked
         return;
     };
     let sender = Arc::clone(&session);
-    let reader = thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match up.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if !sender.send(id, &chunk[..n]) {
-                        break;
+    let reader = thread::Builder::new()
+        .name("ferrox-reverse-tcp".to_owned())
+        .spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match up.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !sender.send(id, &chunk[..n]) {
+                            break;
+                        }
                     }
+                    Err(error) if is_timeout(&error) => {}
+                    Err(_) => break,
                 }
-                Err(error) if is_timeout(&error) => {}
-                Err(_) => break,
             }
-        }
-        sender.end(id);
-    });
+            // Upload EOF half-closes: late replies still reach the client (the bridge ends its side when done).
+            sender.half_close(id);
+        });
+    let Ok(reader) = reader else {
+        session.end(id);
+        return;
+    };
     while let Ok((data, _)) = flow.down.recv() {
         if down.write_all(&data).is_err() {
             break;
@@ -35144,7 +35160,10 @@ fn serve_connect_at(
     // The rules dropped this flow: the front has granted it, so the sink answers and ends it.
     if let Outbound::Api(api) = out {
         // The management surface is for the local operator (the dokodemo door), never for a remote authenticated front user a rule happened to route here.
-        if client.peer_addr().is_ok_and(|addr| addr.ip().is_loopback()) {
+        if client
+            .socket_peer()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
             api.serve_routed(client);
         }
         return;
@@ -36900,6 +36919,8 @@ pub(crate) fn relay_leg_armed(
 
 /// One association per source; the bound keeps distinct sources from pinning threads and sockets for the door's life.
 const MAX_DOKODEMO_LEGS: usize = 1024;
+/// Portal UDP lanes per association, matching the dokodemo door cap: destinations churned by one client cannot accumulate pumps without bound.
+const MAX_PORTAL_UDP_LANES: usize = 1024;
 
 /// A removed door wakes at least this often to see the stop flag; an idle door keeps its normal wait.
 fn door_idle(stop: Option<&Arc<Stop>>) -> std::time::Duration {
@@ -37592,6 +37613,15 @@ fn serve_socks_udp_portal(
                     last = Instant::now();
                     continue;
                 }
+                // Prune lanes whose pump already exited (session ended the flow) so the map cannot accumulate dead lanes.
+                lanes.retain(|_dest, lane| {
+                    let finished = lane.pump.is_finished();
+                    if finished {
+                        lane.session.end(lane.id);
+                    }
+                    !finished
+                });
+                order.retain(|dest| lanes.contains_key(dest));
                 if last.elapsed() >= idle {
                     break;
                 }
@@ -37613,6 +37643,9 @@ fn serve_socks_udp_portal(
         seen = activity.load(Ordering::Relaxed);
         last = Instant::now();
         pin_source(&mut pinned, &source, src);
+        if !lanes.contains_key(&dest) && lanes.len() >= MAX_PORTAL_UDP_LANES {
+            continue;
+        }
         let sent = {
             let lane = match lanes.entry(dest) {
                 std::collections::hash_map::Entry::Occupied(lane) => lane.into_mut(),
@@ -37641,19 +37674,25 @@ fn serve_socks_udp_portal(
                     let replies = session.clone();
                     let client_addr = src;
                     let activity = Arc::clone(&activity);
-                    let pump = thread::spawn(move || {
-                        let mut frame = Vec::with_capacity(HEAD + UDP_BUF);
-                        while let Ok((data, from)) = flow.down.recv() {
-                            // The header names the sender the bridge saw, so the datagram reads as coming from the address that answered.
-                            let sender = from.unwrap_or(dest);
-                            let frame = socks_udp_frame(&mut frame, &sender, &data);
-                            if output.send_to(frame, client_addr).is_err() {
-                                break;
+                    let Ok(pump) = thread::Builder::new()
+                        .name("ferrox-portal-udp-pump".to_owned())
+                        .spawn(move || {
+                            let mut frame = Vec::with_capacity(HEAD + UDP_BUF);
+                            while let Ok((data, from)) = flow.down.recv() {
+                                // The header names the sender the bridge saw, so the datagram reads as coming from the address that answered.
+                                let sender = from.unwrap_or(dest);
+                                let frame = socks_udp_frame(&mut frame, &sender, &data);
+                                if output.send_to(frame, client_addr).is_err() {
+                                    break;
+                                }
+                                activity.fetch_add(1, Ordering::Relaxed);
                             }
-                            activity.fetch_add(1, Ordering::Relaxed);
-                        }
-                        replies.end(id);
-                    });
+                            replies.end(id);
+                        })
+                    else {
+                        session.end(id);
+                        continue;
+                    };
                     order.push(dest);
                     lane.insert(Lane { session, id, pump })
                 }
@@ -54380,6 +54419,20 @@ mod tests {
                     .to_owned()
             ),
             "the rule that sends the dynamic inbound to a proxied outbound is refused"
+        );
+    }
+
+    /// The routed management gate reads the socket peer: a PROXY-reported loopback source over a non-loopback (or unix) socket never passes. (Unix only: the pair is the probe socket.)
+    #[cfg(unix)]
+    #[test]
+    fn a_proxy_reported_loopback_does_not_pass_the_api_gate() {
+        let (client_side, _server_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let reported: std::net::SocketAddr = "127.0.0.1:4444".parse().expect("address");
+        let proxied = Connection::from(client_side).with_peer(reported);
+        assert_eq!(proxied.peer_addr().expect("reported"), reported);
+        assert!(
+            proxied.socket_peer().is_err(),
+            "the socket peer is not the reported loopback address"
         );
     }
 
@@ -102112,6 +102165,57 @@ mod reverse_tests {
     #[test]
     fn a_portal_flow_reaches_the_bridge_and_comes_back() {
         portal_echo(b"hello");
+    }
+
+    /// A client that half-closes after its request still receives the reply: the portal's upload EOF half-closes the flow instead of ending it.
+    #[test]
+    fn a_portal_flow_survives_a_client_half_close() {
+        let echo = crate::conn::Listener::bind(&crate::conn::Target::Ip(
+            "127.0.0.1:0".parse().expect("address"),
+        ))
+        .expect("echo listener");
+        let echo_addr = echo.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buf = Vec::new();
+                if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    let _ = stream.write_all(&buf);
+                }
+            }
+        });
+        let (mut bridge_side, mut portal_side) = crate::reverse::loopback_pair().expect("pair");
+        portal_side.write_all(&[0, 0]).expect("portal reply");
+        let mut reply = [0u8; 2];
+        bridge_side.read_exact(&mut reply).expect("portal reply");
+        let portal_tunnel = crate::reverse::Tunnel::from_connection(&portal_side).expect("tunnel");
+        let state = crate::reverse::WorkerState::new();
+        let worker = Arc::clone(&state);
+        let wire =
+            MuxWire::Tunnel(crate::reverse::Tunnel::from_connection(&bridge_side).expect("tunnel"));
+        let dial: MuxDial = Arc::new(|target| {
+            target
+                .destination()
+                .socket()
+                .and_then(|address| Connection::connect(address).ok())
+        });
+        let udp: MuxUdpOk = Arc::new(|_| true);
+        thread::spawn(move || serve_mux_wire(&wire, &dial, &udp, Some(&worker), &[], None, false));
+        let portal = crate::reverse::Portal::new("portal");
+        portal.attach(portal_tunnel).expect("session");
+        let (mut user, server) = crate::reverse::loopback_pair().expect("pair");
+        let portal_for_flow = Arc::clone(&portal);
+        thread::spawn(move || {
+            serve_reverse_tcp(&server, &portal_for_flow, &Destination::Address(echo_addr));
+        });
+        user.write_all(b"hello").expect("writes");
+        user.shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
+        user.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let mut echoed = [0u8; 5];
+        user.read_exact(&mut echoed)
+            .expect("the reply survives the half-close");
+        assert_eq!(&echoed, b"hello");
     }
 
     #[test]
