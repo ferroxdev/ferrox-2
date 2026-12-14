@@ -540,7 +540,7 @@ impl Masked {
         let cut = name.start + name.len() / 2;
         let mut hello = buf[..cut].to_vec();
         let mut draw = [0u8; 1];
-        let letter = getrandom::fill(&mut draw).map_or(b'a', |()| b'a' + draw[0] % 26);
+        let letter = crate::entropy::fill(&mut draw).map_or(b'a', |()| b'a' + draw[0] % 26);
         hello.push(letter);
         match self.urgent_send(&hello) {
             Ok(true) => Ok(Some(cut)),

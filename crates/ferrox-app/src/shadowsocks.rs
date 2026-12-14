@@ -160,7 +160,7 @@ pub(crate) fn serve(mut stream: Connection, users: &[SsUser], freedom: bool) {
     drop(head);
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    if getrandom::fill(&mut salt[..salt_len]).is_err() {
+    if crate::entropy::fill(&mut salt[..salt_len]).is_none() {
         return;
     }
     let Some(send) = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len]) else {
@@ -313,7 +313,7 @@ fn serve_stream(mut stream: Connection, user: &SsUser) {
         return;
     }
     let mut iv = [0u8; IV_LEN];
-    if getrandom::fill(&mut iv).is_err() {
+    if crate::entropy::fill(&mut iv).is_none() {
         return;
     }
     let Some(key) = rc4_md5_key(master.as_bytes(), &iv) else {
@@ -611,7 +611,7 @@ fn accept_stream(
     };
     crate::accesslog::record_current(&target);
     let mut iv = [0u8; IV_LEN];
-    getrandom::fill(&mut iv).ok()?;
+    crate::entropy::fill(&mut iv)?;
     let key = rc4_md5_key(master.as_bytes(), &iv)?;
     let send = Rc4::new(&key)?;
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
@@ -687,7 +687,7 @@ fn accept_on_inner(
     let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).ok()?;
+    crate::entropy::fill(&mut salt[..salt_len])?;
     let send = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len])?;
     writer.write_all(&salt[..salt_len]).ok()?;
     Some((
@@ -755,7 +755,7 @@ fn mux_after_handshake(
 ) -> Option<Accepted> {
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).ok()?;
+    crate::entropy::fill(&mut salt[..salt_len])?;
     let send = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len])?;
     writer.write_all(&salt[..salt_len]).ok()?;
     Some(Accepted::Mux {
@@ -793,7 +793,7 @@ fn stream_mux(
     carried: &[u8],
 ) -> Option<Accepted> {
     let mut iv = [0u8; IV_LEN];
-    getrandom::fill(&mut iv).ok()?;
+    crate::entropy::fill(&mut iv)?;
     let key = rc4_md5_key(master.as_bytes(), &iv)?;
     let send = Rc4::new(&key)?;
     writer.write_all(&iv).ok()?;
@@ -1276,7 +1276,7 @@ pub(crate) fn client_send_handshake(
     let master = MasterKey::new(password, method.key_len());
     if method.is_stream() {
         let mut iv = [0u8; IV_LEN];
-        getrandom::fill(&mut iv).map_err(|_| Kind::Local)?;
+        crate::entropy::fill(&mut iv).ok_or(Kind::Local)?;
         uplink.write_all(&iv).map_err(|error| Kind::of(&error))?;
         let key = rc4_md5_key(master.as_bytes(), &iv).ok_or(Kind::Local)?;
         let mut send = Rc4::new(&key).ok_or(Kind::Local)?;
@@ -1289,7 +1289,7 @@ pub(crate) fn client_send_handshake(
     }
     let salt_len = method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).map_err(|_| Kind::Local)?;
+    crate::entropy::fill(&mut salt[..salt_len]).ok_or(Kind::Local)?;
     uplink
         .write_all(&salt[..salt_len])
         .map_err(|error| Kind::of(&error))?;

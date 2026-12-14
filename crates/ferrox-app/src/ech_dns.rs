@@ -248,7 +248,7 @@ fn question(name: &str, id: u16, edns: bool) -> Result<Vec<u8>, String> {
 
 fn random_id() -> Result<u16, String> {
     let mut raw = [0u8; 2];
-    getrandom::fill(&mut raw).map_err(|_| "ech: no randomness")?;
+    crate::entropy::fill(&mut raw).ok_or_else(|| "ech: no randomness".to_owned())?;
     Ok(u16::from_be_bytes(raw))
 }
 
@@ -591,6 +591,20 @@ fn take_u32(packet: &[u8], at: &mut usize) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_id_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..1024 {
+            let _ = random_id().expect("draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "2048 id bytes ride one fill"
+        );
+    }
 
     fn response(packet: &mut Vec<u8>, name: &str, ech: &[u8], id: u16) {
         packet.extend_from_slice(&id.to_be_bytes());

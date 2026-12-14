@@ -61,7 +61,7 @@ fn psks(password: &str, method: Method) -> Option<Vec<Vec<u8>>> {
 
 fn fresh_salt(key_len: usize) -> Option<Vec<u8>> {
     let mut salt = vec![0u8; key_len];
-    getrandom::fill(&mut salt).ok()?;
+    crate::entropy::fill(&mut salt)?;
     Some(salt)
 }
 
@@ -1758,7 +1758,7 @@ impl Datagrams {
 
     pub(crate) fn new() -> Self {
         let mut session = [0u8; 8];
-        let usable = getrandom::fill(&mut session).is_ok();
+        let usable = crate::entropy::fill(&mut session).is_some();
         let mut datagrams = Self::with_client_session(u64::from_be_bytes(session));
         datagrams.usable = usable;
         datagrams
@@ -2156,7 +2156,7 @@ impl Datagrams {
         };
         if fresh {
             let mut sid = [0u8; 8];
-            getrandom::fill(&mut sid).ok()?;
+            crate::entropy::fill(&mut sid)?;
             let sid = u64::from_be_bytes(sid);
             if sid == 0 {
                 return None;
@@ -2910,6 +2910,20 @@ fn answer_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_salt_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..200 {
+            assert!(fresh_salt(32).is_some(), "draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            4,
+            "6400 salt bytes ride four fills"
+        );
+    }
 
     /// Bytes one wire chunk can never exceed: what a single-chunk open is given room for.
     const WIRE_MAX: usize = MAX_CHUNK + TAG_LEN;

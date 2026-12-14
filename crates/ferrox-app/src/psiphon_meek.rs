@@ -189,8 +189,8 @@ impl PaddingSender {
                 Some(size) => {
                     // Fill before touching the keystream: an entropy failure here must leave the cipher position untouched so the snapshot restore stays exact.
                     self.filler.resize(size, 0);
-                    getrandom::fill(&mut self.filler)
-                        .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+                    crate::entropy::fill(&mut self.filler)
+                        .ok_or_else(|| "psiphon meek padding entropy: no entropy".to_owned())?;
                     let mut header = [1u8, (size >> 8) as u8, size as u8];
                     self.cipher.apply_keystream(&mut header);
                     self.consumed += 3;
@@ -3996,8 +3996,8 @@ mod pad_cost {
             let mut out = Vec::with_capacity(header.len() + size);
             out.extend_from_slice(&header);
             out.resize(header.len() + size, 0);
-            getrandom::fill(&mut out[header.len()..])
-                .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+            crate::entropy::fill(&mut out[header.len()..])
+                .ok_or_else(|| "psiphon meek padding entropy: no entropy".to_owned())?;
             return Ok(out);
         }
         let mut prefix = [0u8];

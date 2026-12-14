@@ -127,8 +127,8 @@ impl Obfuscator {
         preamble.extend_from_slice(&MAGIC.to_be_bytes());
         preamble.extend_from_slice(&u32::try_from(padding_len).unwrap_or(0).to_be_bytes());
         let mut padding = vec![0u8; padding_len];
-        getrandom::fill(&mut padding)
-            .map_err(|error| format!("psiphon tactics entropy: {error}"))?;
+        crate::entropy::fill(&mut padding)
+            .ok_or_else(|| "psiphon tactics entropy: no entropy".to_owned())?;
         preamble.extend_from_slice(&padding);
         client.apply(&mut preamble[SEED_LENGTH..]);
         Ok(Self { preamble, client })

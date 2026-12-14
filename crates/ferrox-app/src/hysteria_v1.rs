@@ -2059,7 +2059,8 @@ impl Router<'_> {
             return;
         }
         let mut scid = [0u8; SCID_LEN];
-        if getrandom::fill(&mut scid).is_err() || !crate::hysteria::mint_reset_token(template, true)
+        if crate::entropy::fill(&mut scid).is_none()
+            || !crate::hysteria::mint_reset_token(template, true)
         {
             return;
         }

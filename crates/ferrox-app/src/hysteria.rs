@@ -3647,7 +3647,7 @@ pub(crate) fn mint_reset_token(template: &mut quiche::Config, enabled: bool) -> 
         return true;
     }
     let mut token = [0u8; 16];
-    if getrandom::fill(&mut token).is_err() {
+    if crate::entropy::fill(&mut token).is_none() {
         return false;
     }
     template.set_stateless_reset_token(Some(u128::from_le_bytes(token)));
@@ -3806,7 +3806,8 @@ impl Router<'_> {
             return;
         }
         let mut scid = [0u8; SCID_LEN];
-        if getrandom::fill(&mut scid).is_err() || !mint_reset_token(template, self.stateless_reset)
+        if crate::entropy::fill(&mut scid).is_none()
+            || !mint_reset_token(template, self.stateless_reset)
         {
             return;
         }

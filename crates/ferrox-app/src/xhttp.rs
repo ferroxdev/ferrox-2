@@ -1453,7 +1453,7 @@ impl XhttpSettings {
             return uuid_v4();
         }
         let mut raw = vec![0u8; length];
-        getrandom::fill(&mut raw).unwrap_or_default();
+        crate::entropy::fill(&mut raw).unwrap_or_default();
         raw.iter()
             .map(|byte| table.as_bytes()[usize::from(*byte) % table.len()] as char)
             .collect()
@@ -1833,7 +1833,7 @@ fn generate_tokenish(target_huffman_bytes: usize) -> String {
     let n = (target_huffman_bytes * 10).div_ceil(8);
     // The draw fills every byte, so the room stays uninitialised until the draw lands; a draw that fails still leaves the pad it always did.
     let mut raw = crate::proxy::uninit_room(n.max(1));
-    if getrandom::fill(crate::proxy::room_as_mut_bytes(&mut raw)).is_err() {
+    if crate::entropy::fill(crate::proxy::room_as_mut_bytes(&mut raw)).is_none() {
         for slot in &mut raw {
             slot.write(0);
         }
@@ -1886,7 +1886,7 @@ fn pad_target_len(settings: &XhttpSettings) -> usize {
         return from as usize;
     }
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).unwrap_or_default();
+    crate::entropy::fill(&mut raw).unwrap_or_default();
     from as usize + (u32::from_le_bytes(raw) as usize % (to as usize - from as usize + 1))
 }
 
@@ -4078,7 +4078,7 @@ pub(crate) fn packet_head<'a>(
 
 fn pad_raw() -> [u8; 4] {
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).unwrap_or_default();
+    crate::entropy::fill(&mut raw).unwrap_or_default();
     raw
 }
 
@@ -4092,7 +4092,7 @@ fn random_between(from: usize, to: usize) -> usize {
 /// The reference mints a UUID when no length or table is written (`GenerateSessionID`, config.go:511).
 fn uuid_v4() -> String {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).unwrap_or_default();
+    crate::entropy::fill(&mut bytes).unwrap_or_default();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid_text(&bytes)
@@ -4307,6 +4307,30 @@ impl crate::proxy::CarrierSink for XhttpWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_draws_ride_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..512 {
+            let _ = pad_raw();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "2048 pad bytes ride one fill"
+        );
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..128 {
+            let _ = uuid_v4();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "2048 uuid bytes ride one fill"
+        );
+    }
     use std::thread;
     use std::time::Duration;
 
