@@ -1050,11 +1050,6 @@ mod tests {
             io::ErrorKind::InvalidData
         );
     }
-}
-
-#[cfg(test)]
-mod math_order18_entropy {
-    use super::*;
 
     #[test]
     fn the_stream_salts_ride_one_entropy_fill() {
