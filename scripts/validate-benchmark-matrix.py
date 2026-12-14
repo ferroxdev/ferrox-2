@@ -51,6 +51,7 @@ THROUGHPUT_ENGINES = [
     "sing-box",
     "xray-rust",
     "clash-rs",
+    "mihomo",
     "corduit",
 ]
 MEDIAN_METRICS = (

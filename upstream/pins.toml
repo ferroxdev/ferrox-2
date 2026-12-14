@@ -165,6 +165,15 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "Memory-safe Rust network-routing proxy core; a reading reference for the routing, rule and DNS rows, not a conformance pin"
 
+[sources.mihomo]
+repo          = "https://github.com/MetaCubeX/mihomo"
+rev           = "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0"
+topics        = "clash, mihomo, routing, rules, dns, tun2socks, mixed, proxy group"
+default_branch = "Meta"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the Clash-format kernel on the Meta branch (main holds an unrelated Python package); a default client comparator for the routing, rule, DNS, mixed-inbound and proxy-group rows, driven by the shared Clash adapter"
+
 [sources.lxbox]
 repo          = "https://github.com/Leadaxe/LxBox"
 rev           = "ab45c9a0d384f1af14d7f9ce1a46bb37bf4741d3"
