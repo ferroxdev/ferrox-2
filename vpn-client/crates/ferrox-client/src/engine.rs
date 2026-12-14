@@ -368,6 +368,33 @@ fn engine_command(
             .into_iter()
             .map(PathBuf::from)
             .find(|path| path.is_file());
+        if !use_askpass && pkexec.is_none() {
+            // The sudo below could only prompt on a terminal this GUI child does not have (its stdin is null): fail now naming the exact command instead of burning the ready timeout on a silent sudo.
+            let mut pairs: Vec<String> = Vec::new();
+            for key in [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "FERROX_HOME",
+                "FERROX_CLIENT_DIR",
+                "FERROX_ASSET_DIR",
+                "FERROX_CONF_DIR",
+                "AETHER_PSIPHON_SERVER_ENTRIES",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    pairs.push(format!("{}={}", key, value.to_string_lossy()));
+                }
+            }
+            pairs.push(format!("FERROX_STOP_FILE={}", stop_path.display()));
+            return Err(format!(
+                "TUN mode needs administrator rights and no graphical password prompt is available; start it from a terminal with: sudo env {} {} run -c {}",
+                pairs.join(" "),
+                binary.display(),
+                config_path.display()
+            ));
+        }
         let mut command = match (use_askpass, &pkexec) {
             (true, _) => {
                 let mut command = Command::new(&sudo);
@@ -406,7 +433,11 @@ fn engine_command(
     }
     #[cfg(not(unix))]
     {
-        Err("TUN mode needs administrator rights; restart Ferrox as administrator".to_owned())
+        Err(format!(
+            "TUN mode needs administrator rights; restart Ferrox as administrator, or run an elevated terminal: {} run -c {}",
+            binary.display(),
+            config_path.display()
+        ))
     }
 }
 
@@ -559,7 +590,17 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
     }
 }
 
-/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
+/// Whether one engine log line is terminal for a TUN start: the device could not open, the routes could not install, the handler ended, the inbound was refused by config, or the generic `tun inbound: failed:` line. Everything else under `tun inbound:` is a warning that precedes a healthy up (a direct lane, an ignored queue count, a stack fallback) and must not fail the start while the device is still opening.
+fn tun_line_terminal(text: &str) -> bool {
+    text.contains("could not open the device")
+        || text.contains("could not install the routes")
+        || text.contains("tun handler ended")
+        || text.contains("tun inbound: failed:")
+        || text.contains("system tun stack is Linux-only")
+        || (text.starts_with("bad config") && text.contains("tun inbound"))
+}
+
+/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; a terminal line sets failed.
 fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Arc<AtomicBool>>) {
     if text.starts_with("tun inbound: interface ")
         && text.contains(" up (stack ")
@@ -571,8 +612,7 @@ fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Ar
             flag.store(false, Ordering::Relaxed);
         }
     }
-    if text.starts_with("tun inbound:")
-        && !text.contains(" up (stack ")
+    if tun_line_terminal(text)
         && let Some(flag) = failed
     {
         flag.store(true, Ordering::Relaxed);
@@ -981,11 +1021,11 @@ mod tests {
             failed.as_ref(),
         );
         assert!(
-            failed
+            !failed
                 .as_ref()
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
-            "the warning latches failure on its own"
+            "a pre-up warning does not latch failure"
         );
         note_tun_line(
             "tun inbound: interface ferrox0 up (stack loopback)",
@@ -1002,6 +1042,36 @@ mod tests {
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
             "the up line clears the earlier warning latch"
+        );
+    }
+
+    #[test]
+    fn a_terminal_tun_line_latches_failure_and_a_direct_lane_warning_does_not() {
+        let ready = Some(Arc::new(AtomicBool::new(false)));
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        note_tun_line(
+            "tun inbound: `auto_route` captured the default route and this outbound dials destinations directly; bind its interface or exclude the servers it reaches",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            !failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "the always-on direct-lane warning does not fail a starting tunnel"
+        );
+        note_tun_line(
+            "tun inbound: could not open the device: permission denied",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "a terminal line latches failure"
         );
     }
 }

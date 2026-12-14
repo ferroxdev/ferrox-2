@@ -319,6 +319,12 @@ pub(crate) fn build(
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let builder = builder;
     let device = builder.build_sync()?;
+    #[cfg(windows)]
+    if !spec.dns_servers().is_empty() {
+        if let Err(error) = device.set_dns_servers(spec.dns_servers()) {
+            eprintln!("tun inbound: could not set the interface DNS: {error}");
+        }
+    }
     #[cfg(target_os = "macos")]
     if spec.tap() {
         // The feth peer carries the I/O half and stays down until the host brings it up; `peer: "feth"` may allocate a free `fethN`, so the created device names the peer it actually paired with.

@@ -788,7 +788,7 @@ fn serve_inbounds_counted(
         }
     }
     if let Err(error) = tun_fd_single_owner(root) {
-        eprintln!("tun inbound: {error}");
+        eprintln!("tun inbound: failed: {error}");
         return (0, 0);
     }
     let routed =
@@ -1160,7 +1160,7 @@ fn serve_inbounds_counted(
                         let spec = match tun_spec(inbound) {
                             Ok(spec) => spec,
                             Err(error) => {
-                                eprintln!("tun inbound: {error}");
+                                eprintln!("tun inbound: failed: {error}");
                                 if fallible {
                                     bind_failed();
                                     bind_failure = true;
@@ -4113,6 +4113,13 @@ impl Outbound {
                 }
             }
             Self::Psiphon(lane) => lane.edges(&mut edges),
+            Self::Veepn(veepn) => {
+                for edge in veepn.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
             Self::Foxy(foxy) => {
                 for address in foxy
                     .account_edges
@@ -5292,6 +5299,13 @@ impl RoutePlan {
                 }
             }
             Outbound::Psiphon(lane) => lane.edges(edges),
+            Outbound::Veepn(veepn) => {
+                for edge in veepn.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
             Outbound::Foxy(foxy) => {
                 for address in foxy
                     .account_edges
@@ -24340,7 +24354,7 @@ fn tun_dns_hijack(
             || !tun_addresses(inbound, "dns")?.is_empty();
         if interface_dns {
             eprintln!(
-                "tun inbound: `dns` is xray's interface resolver on Windows; port-53 queries follow the routing rules"
+                "tun inbound: `dns` names the interface resolver (applied on Windows); port-53 queries follow the routing rules elsewhere"
             );
         }
         if tun_bool(inbound, "auto_system_dns_to_gateway")?.unwrap_or(false) {
@@ -24446,6 +24460,17 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     spec = spec.with_routes(auto_route, routes, exclude);
     let (hijack_v4, hijack_v6) = tun_dns_hijack(inbound)?;
     spec = spec.with_dns_hijacks(hijack_v4, hijack_v6);
+    let mut interface_dns = tun_addresses(inbound, "DNS")?;
+    interface_dns.extend(tun_addresses(inbound, "dns")?);
+    let mut dns_servers: Vec<std::net::IpAddr> = Vec::new();
+    for text in &interface_dns {
+        if let Ok(address) = text.parse::<std::net::IpAddr>()
+            && !dns_servers.contains(&address)
+        {
+            dns_servers.push(address);
+        }
+    }
+    spec = spec.with_dns_servers(dns_servers);
     spec = spec.with_fd(tun_fd(inbound)?);
     let tap = tun_bool(inbound, "tap")?.unwrap_or(false);
     if tap && !cfg!(target_os = "macos") {
@@ -24479,7 +24504,7 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
 
 /// The stack a config names: the reference's `gvisor` and `mixed` spellings map onto the userspace and hybrid engines.
 fn tun_mode(stack: &str) -> crate::tun_stack::Mode {
-    match stack {
+    match stack.to_ascii_lowercase().as_str() {
         "system" => crate::tun_stack::Mode::System,
         "hybrid" | "mixed" => crate::tun_stack::Mode::Hybrid,
         "smoltcp" | "userspace" | "gvisor" => crate::tun_stack::Mode::Userspace,
@@ -24511,7 +24536,10 @@ fn tun_routes(
 ) -> Result<Option<Arc<crate::tun_route::Guard>>, std::io::Error> {
     if !spec.auto_route() {
         if !spec.route_address().is_empty() || !spec.route_exclude().is_empty() {
-            eprintln!("tun inbound: `route_address` and `route_exclude_address` need `auto_route`");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`route_address` and `route_exclude_address` need `auto_route`",
+            ));
         }
         return Ok(None);
     }
@@ -24605,6 +24633,11 @@ fn serve_tun_inbound(
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("tun inbound: could not install the routes: {error}");
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!(
+                    "tun inbound: installing routes needs root (Unix) or Administrator (Windows)"
+                );
+            }
             return None;
         }
     };
@@ -24650,48 +24683,65 @@ fn serve_tun_inbound(
         let close_legs = close_legs.clone();
         let close_workers = std::sync::Arc::clone(&close_workers);
         let released = std::sync::Arc::clone(&released);
-        thread::spawn(move || {
-            if let Err(e) = handler.serve() {
-                eprintln!("tun handler ended: {e}");
-                // One queue's terminal error must stop the others too, or the capture stays installed with no reader left on it.
-                stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(stop) = &closed {
-                    stop.stop();
+        let mut handler_failed = false;
+        let spawn = std::thread::Builder::new()
+            .name("ferrox-tun-queue".to_owned())
+            .spawn(move || {
+                if let Err(e) = handler.serve() {
+                    eprintln!("tun handler ended: {e}");
+                    // One queue's terminal error must stop the others too, or the capture stays installed with no reader left on it.
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(stop) = &closed {
+                        stop.stop();
+                    }
+                    handler_failed = true;
                 }
-            }
-            drop(handler);
-            if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                // The last queue keeps its guard until every response worker has exited, so route cleanup cannot run under a live socket.
-                close_flows.cancel();
-                close_legs.wake();
-                close_workers.join();
-                let (lock, wake) = &*released;
-                let mut count = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while *count < queue_count.saturating_sub(1) {
-                    count = wake
-                        .wait(count)
+                drop(handler);
+                if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    // The last queue keeps its guard until every response worker has exited, so route cleanup cannot run under a live socket.
+                    close_flows.cancel();
+                    close_legs.wake();
+                    close_workers.join();
+                    let (lock, wake) = &*released;
+                    let mut count = lock
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while *count < queue_count.saturating_sub(1) {
+                        count = wake
+                            .wait(count)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    drop(count);
+                    drop(route_guard);
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let handler_failed = handler_failed;
+                    let no_stop = closed.is_none();
+                    if let Some(stop) = closed {
+                        stop.stop();
+                        stop.mark_closed();
+                    }
+                    // Run mode has no `Stop` to signal: without this the process parks with capture gone and routes dropped while socks inbounds keep serving a tunnel that no longer exists.
+                    if handler_failed && no_stop {
+                        std::process::exit(1);
+                    }
+                } else {
+                    // Release this queue's reference before the final queue publishes closure, so route cleanup cannot overlap a replacement.
+                    drop(route_guard);
+                    let (lock, wake) = &*released;
+                    let mut count = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *count += 1;
+                    wake.notify_all();
                 }
-                drop(count);
-                drop(route_guard);
-                stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(stop) = closed {
-                    stop.stop();
-                    stop.mark_closed();
-                }
-            } else {
-                // Release this queue's reference before the final queue publishes closure, so route cleanup cannot overlap a replacement.
-                drop(route_guard);
-                let (lock, wake) = &*released;
-                let mut count = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *count += 1;
-                wake.notify_all();
+            });
+        if let Err(error) = spawn {
+            eprintln!("tun inbound: failed: cannot start the tun queue thread: {error}");
+            stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(stop) = stop {
+                stop.stop();
             }
-        });
+        }
     }
     tun_ready(&interface, stack);
     drop(route_guard);
@@ -24727,6 +24777,11 @@ fn serve_tun_non_native(
                     Ok(guard) => guard,
                     Err(error) => {
                         eprintln!("tun inbound: could not install the routes: {error}");
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            eprintln!(
+                                "tun inbound: installing routes needs root (Unix) or Administrator (Windows)"
+                            );
+                        }
                         stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                         if let Some(stop) = stop {
                             stop.stop();
@@ -24765,7 +24820,7 @@ fn serve_tun_non_native(
             Some(stoppable)
         }
         Err(error) => {
-            eprintln!("tun inbound: {error}");
+            eprintln!("tun inbound: failed: {error}");
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 eprintln!(
                     "tun inbound: opening a TUN and installing routes needs root (Unix) or Administrator (Windows)"
@@ -49432,6 +49487,7 @@ fn canonical_protocol(protocol: &str) -> &str {
         "direct" => "freedom",
         "block" => "blackhole",
         "tunnel" => "dokodemo-door",
+        "utun" | "wintun" | "tun2socks" => "tun",
         other => other,
     }
 }
@@ -63045,7 +63101,7 @@ mod tests {
         );
     }
 
-    /// Checked, not claimed: `tun` is served while the device names with no native open behind it are still refused; every served front still starts.
+    /// Checked, not claimed: `tun` and its platform spellings serve through the same native open; every served front still starts.
     #[test]
     fn a_device_inbound_is_refused_by_name_rather_than_served() {
         assert!(
@@ -63054,8 +63110,8 @@ mod tests {
         );
         for name in ["utun", "wintun", "tun2socks"] {
             assert!(
-                !inbound_served(name),
-                "the device inbound `{name}` is refused by name"
+                inbound_served(name),
+                "the device inbound `{name}` serves as `tun`"
             );
         }
         for name in SERVED_INBOUNDS {

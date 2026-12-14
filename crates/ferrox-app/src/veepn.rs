@@ -123,6 +123,49 @@ thread_local! {
 }
 
 impl VeepnOut {
+    /// Every cached upstream address a TUN pin must keep off the device it captured: the dial's own connect address when it carries one, else its host resolved now. A cold plane (no list fetched yet) names none, and dial-time underlay binding still covers the first flow.
+    pub(crate) fn edges(&self) -> Vec<std::net::SocketAddr> {
+        use std::net::ToSocketAddrs as _;
+        let mut lists: Vec<Arc<Servers>> = Vec::new();
+        {
+            let plane = self
+                .plane
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.region.is_empty() {
+                if let Some((name, _)) = &plane.region
+                    && let Some(found) = plane.lists.get(name.as_str())
+                {
+                    lists.push(Arc::clone(&found.0));
+                }
+                if lists.is_empty() {
+                    lists.extend(plane.lists.values().map(|(servers, _)| Arc::clone(servers)));
+                }
+            } else if let Some(found) = plane.lists.get(self.region.as_str()) {
+                lists.push(Arc::clone(&found.0));
+            }
+        }
+        let mut edges = Vec::new();
+        for servers in lists {
+            for dial in &servers.dials {
+                if let Some(address) = dial.address {
+                    if !edges.contains(&address) {
+                        edges.push(address);
+                    }
+                    continue;
+                }
+                if let Ok(resolved) = (dial.host.as_ref(), dial.port).to_socket_addrs() {
+                    for address in resolved {
+                        if !edges.contains(&address) {
+                            edges.push(address);
+                        }
+                    }
+                }
+            }
+        }
+        edges
+    }
+
     /// The lane from a region name and the origins it may ask. A domain that does not parse is a refusal, not a skip: a typo in the config should say so at boot.
     pub(crate) fn new(
         region: String,
@@ -993,6 +1036,30 @@ mod tests {
             },
             fragment: None,
         }
+    }
+
+    /// A TUN pin must reach a Veepn lane's cached upstreams: the dial's connect address when it carries one, else its host resolved.
+    #[test]
+    fn a_veepn_lane_names_its_cached_edges_for_tun_pins() {
+        let out = lane(&["https://antpeak.com"]).expect("lane");
+        let mut pinned = listed("edge.invalid", 443, "dG9rZW4=");
+        pinned.address = Some("198.51.100.7:8443".parse().expect("address"));
+        let dials = vec![listed("192.0.2.12", 443, "dG9rZW4="), pinned];
+        let silence: Vec<AtomicU64> = (0..dials.len()).map(|_| AtomicU64::new(0)).collect();
+        out.plane
+            .lock()
+            .expect("locks")
+            .lists
+            .insert("DE".to_owned(), (Arc::new(Servers { dials, silence }), 1));
+        let edges = out.edges();
+        assert!(
+            edges.contains(&"192.0.2.12:443".parse().expect("address")),
+            "{edges:?}"
+        );
+        assert!(
+            edges.contains(&"198.51.100.7:8443".parse().expect("address")),
+            "{edges:?}"
+        );
     }
 
     /// The dial a flow uses is the one the list built: every pick, including the ones that wrap past the end, is the cached entry itself, the run the record gathers is the cached pair's own bytes.
