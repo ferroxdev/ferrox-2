@@ -37,6 +37,7 @@ enum Dest {
 struct Entry {
     session: Arc<Mutex<Session>>,
     dest: Dest,
+    dest_name: Option<String>,
     write_closed: bool,
     hello_key: [u8; 32],
     sid: u16,
@@ -67,6 +68,10 @@ const TICK: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LOSS_TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_BUFFER: usize = 1 << 20;
+const RECORD_FRESH: Duration = Duration::from_secs(1);
+const RECORD_WAIT: Duration = Duration::from_secs(60);
+const MAX_TLS_RECORD: usize = 1 << 14;
+const TLS_PORT: u16 = 443;
 const WRITE_CAP: usize = 256 << 10;
 const MAX_PREFIXES: usize = 1 << 16;
 const ANSWER_RATE: f64 = 8.0 * (1 << 20) as f64;
@@ -180,6 +185,8 @@ pub(crate) struct SoarServer {
     dial: SoarDial,
     limit: Limiter,
     ticks: u64,
+    pub(crate) tls_port: u16,
+    pub(crate) record_wait: Duration,
 }
 
 impl SoarServer {
@@ -195,6 +202,8 @@ impl SoarServer {
             dial,
             limit: Limiter::new(),
             ticks: 0,
+            tls_port: TLS_PORT,
+            record_wait: RECORD_WAIT,
         })
     }
 
@@ -284,6 +293,8 @@ impl SoarServer {
             &self.socket,
             &mut self.limit,
             &self.dial,
+            self.tls_port,
+            self.record_wait,
             q,
             addr,
             &payload,
@@ -366,6 +377,7 @@ impl SoarServer {
                     Entry {
                         session: Arc::new(Mutex::new(Session::server(sid, keys))),
                         dest: Dest::Idle,
+                        dest_name: None,
                         write_closed: false,
                         hello_key: client_eph,
                         sid,
@@ -391,6 +403,8 @@ impl SoarServer {
         socket: &UdpSocket,
         limit: &mut Limiter,
         dial: &SoarDial,
+        tls_port: u16,
+        record_wait: Duration,
         q: Query,
         addr: SocketAddr,
         payload: &[u8],
@@ -410,6 +424,7 @@ impl SoarServer {
         {
             let (tx, rx) = mpsc::channel();
             let dial = Arc::clone(dial);
+            entry.dest_name = Some(dest.clone());
             thread::spawn(move || {
                 let _ = tx.send(dial(&dest));
             });
@@ -427,16 +442,25 @@ impl SoarServer {
         match dialed {
             Some(Ok(stream)) => {
                 session.opened_frame(0);
-                if let Ok(reader) = stream.try_clone() {
-                    let shared = Arc::clone(&shared);
-                    thread::spawn(move || pump_read(shared, reader));
-                }
+                let holds = entry
+                    .dest_name
+                    .as_deref()
+                    .is_some_and(|dest| holds_first_record(dest, tls_port));
                 let control = stream.try_clone().ok();
                 let (tx, rx) = mpsc::channel();
                 let queued = Arc::new(AtomicUsize::new(0));
                 let writer = Arc::clone(&shared);
                 let count = Arc::clone(&queued);
-                thread::spawn(move || relay(writer, stream, rx, count));
+                let first = holds.then(|| First {
+                    record: FirstRecord {
+                        dialed: Instant::now(),
+                        wait: record_wait,
+                        buf: Vec::new(),
+                    },
+                    dial: Arc::clone(dial),
+                    target: entry.dest_name.clone().unwrap_or_default(),
+                });
+                thread::spawn(move || relay(writer, stream, rx, count, first));
                 entry.dest = Dest::Ready(Out {
                     tx,
                     queued,
@@ -648,12 +672,117 @@ fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
     }
 }
 
+struct FirstRecord {
+    dialed: Instant,
+    wait: Duration,
+    buf: Vec<u8>,
+}
+
+struct First {
+    record: FirstRecord,
+    dial: SoarDial,
+    target: String,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    More,
+    Relay,
+    Whole,
+}
+
+fn holds_first_record(dest: &str, port: u16) -> bool {
+    dest.rsplit_once(':')
+        .is_some_and(|(_, tail)| tail.parse::<u16>().is_ok_and(|found| found == port))
+}
+
+fn record_step(buf: &[u8]) -> Step {
+    let Some(&kind) = buf.first() else {
+        return Step::More;
+    };
+    if kind != 0x16 {
+        return Step::Relay;
+    }
+    if buf.len() < 2 {
+        return Step::More;
+    }
+    if buf[1] != 3 {
+        return Step::Relay;
+    }
+    if buf.len() < 5 {
+        return Step::More;
+    }
+    let size = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    if size > MAX_TLS_RECORD {
+        return Step::Relay;
+    }
+    if buf.len() < 5 + size {
+        return Step::More;
+    }
+    Step::Whole
+}
+
 fn relay(
     shared: Arc<Mutex<Session>>,
     mut dest: Connection,
     cmds: Receiver<WriteCmd>,
     queued: Arc<AtomicUsize>,
+    mut first: Option<First>,
 ) {
+    let mut fin = false;
+    if let Some(first) = first.as_mut() {
+        loop {
+            let left = first
+                .record
+                .wait
+                .saturating_sub(first.record.dialed.elapsed());
+            let Ok(cmd) = cmds.recv_timeout(left) else {
+                if let Ok(mut session) = shared.lock() {
+                    session.finish();
+                }
+                let _ = dest.shutdown(Shutdown::Both);
+                return;
+            };
+            let (data, done) = match cmd {
+                WriteCmd::Data(data) => (data, false),
+                WriteCmd::Fin => (Vec::new(), true),
+                WriteCmd::Close => {
+                    let _ = dest.shutdown(Shutdown::Both);
+                    return;
+                }
+            };
+            first.record.buf.extend_from_slice(&data);
+            let step = record_step(&first.record.buf);
+            if !done && matches!(step, Step::More) {
+                continue;
+            }
+            if matches!(step, Step::Whole)
+                && first.record.dialed.elapsed() > RECORD_FRESH
+                && let Some(fresh) = (first.dial)(&first.target)
+            {
+                let _ = dest.shutdown(Shutdown::Both);
+                dest = fresh;
+            }
+            let held = std::mem::take(&mut first.record.buf);
+            if dest.write_all(&held).is_err() {
+                if let Ok(mut session) = shared.lock() {
+                    session.reset_stream(2);
+                }
+                let _ = dest.shutdown(Shutdown::Both);
+                return;
+            }
+            queued.fetch_sub(held.len(), Ordering::Relaxed);
+            fin = done;
+            break;
+        }
+    }
+    if let Ok(reader) = dest.try_clone() {
+        let shared = Arc::clone(&shared);
+        thread::spawn(move || pump_read(shared, reader));
+    }
+    if fin {
+        let _ = dest.shutdown(Shutdown::Write);
+    }
     while let Ok(cmd) = cmds.recv() {
         match cmd {
             WriteCmd::Data(data) => {

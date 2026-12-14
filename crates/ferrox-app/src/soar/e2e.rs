@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use ring::signature::KeyPair as _;
 
@@ -348,4 +349,190 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
     client.close();
     assert!(truncated.load(Ordering::Relaxed) >= 1);
     assert!(tunnelled.load(Ordering::Relaxed) >= 1);
+}
+
+fn tls_record(body: usize) -> Vec<u8> {
+    let mut record = vec![0x16, 0x03, 0x01, 0, 0];
+    record.resize(5 + body, 0x42);
+    let len = u16::try_from(body).expect("body");
+    record[3..5].copy_from_slice(&len.to_be_bytes());
+    record
+}
+
+fn tls_server(
+    zone: &str,
+    seed: [u8; 32],
+    tls_port: u16,
+    record_wait: Duration,
+) -> (SoarServer, SocketAddr, [u8; 32]) {
+    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+    let mut server_key = [0u8; 32];
+    server_key.copy_from_slice(signer.public_key().as_ref());
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    server.tls_port = tls_port;
+    server.record_wait = record_wait;
+    let resolver = server.local_addr().expect("resolver");
+    (server, resolver, server_key)
+}
+
+fn recording_destination(
+    listener: TcpListener,
+    greeting: Option<&'static [u8]>,
+) -> Arc<Mutex<Vec<(usize, Vec<u8>)>>> {
+    let firsts: Arc<Mutex<Vec<(usize, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&firsts);
+    thread::spawn(move || {
+        for (index, stream) in listener.incoming().flatten().enumerate() {
+            let recorded = Arc::clone(&recorded);
+            let mut stream = stream;
+            thread::spawn(move || {
+                if let Some(greeting) = greeting
+                    && stream.write_all(greeting).is_err()
+                {
+                    return;
+                }
+                let mut buf = [0u8; 2048];
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => {}
+                    Ok(n) => {
+                        recorded
+                            .lock()
+                            .expect("firsts")
+                            .push((index, buf[..n].to_vec()));
+                        if stream.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                    }
+                }
+                echo_one(stream);
+            });
+        }
+    });
+    firsts
+}
+
+#[test]
+fn a_prompt_hello_keeps_the_dialed_connection() {
+    let destination = TcpListener::bind("127.0.0.1:0").expect("destination");
+    let destination_addr = destination.local_addr().expect("destination addr");
+    let firsts = recording_destination(destination, None);
+    let (mut server, resolver, server_key) = tls_server(
+        "p.example.com",
+        [9u8; 32],
+        destination_addr.port(),
+        Duration::from_secs(1),
+    );
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client = SoarClient::connect(
+        "p.example.com",
+        server_key,
+        resolver,
+        &destination_addr.to_string(),
+    )
+    .expect("connect");
+    let record = tls_record(64);
+    client.flush(&record).expect("write");
+    let mut got = vec![0u8; record.len()];
+    let mut filled = 0;
+    while filled < record.len() {
+        let n = client.read(&mut got[filled..]).expect("read");
+        assert!(n > 0, "the destination closed before the echo");
+        filled += n;
+    }
+    assert_eq!(got, record);
+    client.close();
+    let firsts = firsts.lock().expect("firsts");
+    assert_eq!(
+        firsts.len(),
+        1,
+        "the record should ride the first connection"
+    );
+    assert_eq!(firsts[0].0, 0);
+    assert_eq!(firsts[0].1, record);
+}
+
+#[test]
+fn a_late_hello_gets_a_fresh_connection() {
+    let destination = TcpListener::bind("127.0.0.1:0").expect("destination");
+    let destination_addr = destination.local_addr().expect("destination addr");
+    let firsts = recording_destination(destination, None);
+    let (mut server, resolver, server_key) = tls_server(
+        "q.example.com",
+        [7u8; 32],
+        destination_addr.port(),
+        Duration::from_secs(5),
+    );
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client = SoarClient::connect(
+        "q.example.com",
+        server_key,
+        resolver,
+        &destination_addr.to_string(),
+    )
+    .expect("connect");
+    thread::sleep(Duration::from_millis(1200));
+    let record = tls_record(64);
+    client.flush(&record).expect("write");
+    let mut got = vec![0u8; record.len()];
+    let mut filled = 0;
+    while filled < record.len() {
+        let n = client.read(&mut got[filled..]).expect("read");
+        assert!(n > 0, "the fresh connection closed before the echo");
+        filled += n;
+    }
+    assert_eq!(got, record);
+    client.close();
+    let firsts = firsts.lock().expect("firsts");
+    assert_eq!(firsts.len(), 1, "the first connection carried nothing");
+    assert_eq!(firsts[0].0, 1, "the record should ride a fresh connection");
+    assert_eq!(firsts[0].1, record);
+}
+
+#[test]
+fn a_hello_that_never_comes_closes_the_stream() {
+    let destination = TcpListener::bind("127.0.0.1:0").expect("destination");
+    let destination_addr = destination.local_addr().expect("destination addr");
+    let firsts = recording_destination(destination, Some(b"speaking first"));
+    let (mut server, resolver, server_key) = tls_server(
+        "s.example.com",
+        [5u8; 32],
+        destination_addr.port(),
+        Duration::from_millis(400),
+    );
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client = SoarClient::connect(
+        "s.example.com",
+        server_key,
+        resolver,
+        &destination_addr.to_string(),
+    )
+    .expect("connect");
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        client
+            .read_timeout(&mut buf, Duration::from_millis(150))
+            .expect("held"),
+        0,
+        "the greeting should be held for the first record"
+    );
+    assert!(!client.eof());
+    assert_eq!(
+        client
+            .read_timeout(&mut buf, Duration::from_millis(1500))
+            .expect("closed"),
+        0,
+        "the stream should close without a first record"
+    );
+    assert!(client.eof());
+    assert!(firsts.lock().expect("firsts").is_empty());
 }
