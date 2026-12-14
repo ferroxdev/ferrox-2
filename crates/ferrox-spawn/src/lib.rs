@@ -185,23 +185,29 @@ pub(crate) mod android {
         if len < 0 || len as usize > pure::MAX_STRINGS {
             return Err(());
         }
-        let mut out = Vec::with_capacity(len as usize);
-        for index in 0..len {
-            let object = env.get_object_array_element(array, index).map_err(|_| {
-                fail(env);
-                ()
-            })?;
-            if object.as_raw().is_null() {
-                let _ = env.delete_local_ref(object);
-                fail(env);
-                return Err(());
+        // One local frame for the whole conversion: per-element `get_string` creates class refs that jni 0.21 never deletes itself, so hundreds of elements would accumulate local refs until the frame pops at return.
+        env.with_local_frame(pure::MAX_STRINGS as i32 + 8, |env| {
+            let mut out = Vec::with_capacity(len as usize);
+            for index in 0..len {
+                let object = env.get_object_array_element(array, index)?;
+                if object.as_raw().is_null() {
+                    let _ = env.delete_local_ref(object);
+                    fail(env);
+                    return Err(jni::errors::Error::InvalidArguments);
+                }
+                // Transfer ownership to the JString wrapper instead of double-wrapping the live ref.
+                let text = unsafe { JString::from_raw(object.into_raw()) };
+                let converted =
+                    string(env, &text).map_err(|_| jni::errors::Error::InvalidArguments)?;
+                let _ = env.delete_local_ref(text);
+                out.push(converted);
             }
-            let text = unsafe { JString::from_raw(object.as_raw()) };
-            let converted = string(env, &text);
-            let _ = env.delete_local_ref(object);
-            out.push(converted?);
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .map_err(|_| {
+            fail(env);
+            ()
+        })
     }
 
     fn make_pipe() -> Option<(i32, i32)> {
