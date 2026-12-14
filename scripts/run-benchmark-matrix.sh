@@ -158,7 +158,7 @@ matrix_graceful_stop() {
 }
 
 selftest_gaps() {
-  local base ids unfiled filed unreached=0 failed=0 stubborn started
+  local base ids unfiled filed unreached=0 failed=0 stubborn started port
   load_gap_bases
   ((${#gap_bases[@]})) || { echo "selftest: scripts/leg-gaps.txt files no scenario bases" >&2; return 1; }
   ids="$(scenarios full | awk '{print $1}')"
@@ -412,6 +412,10 @@ selftest_gaps() {
   [[ "$(cell_iterations 2048)" == 512 && "$(cell_iterations 8)" == 2 \
     && "$(cell_iterations 1)" == 1 ]] \
     || { echo "selftest: the A/B byte divisor is not a quarter with a floor of one" >&2; failed=1; }
+  for port in "$(matrix_srvport)" "$(matrix_udp_srvport)" "$(matrix_tcp_udp_srvport)"; do
+    [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 20000 && port <= 45000)) \
+      || { echo "selftest: a server port left the 20000-45000 band ($port)" >&2; failed=1; }
+  done
   if ! matrix_gate_fatal Linux; then
     echo "selftest: the Linux gate is not fatal" >&2; failed=1
   fi
