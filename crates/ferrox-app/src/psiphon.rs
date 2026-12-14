@@ -7256,7 +7256,8 @@ pub(crate) fn broker_offer(
     for broker in &brokers {
         let fronts = broker_fronts(broker);
         if fronts.is_empty() {
-            why = "psiphon broker: no fronting host".to_owned();
+            why.clear();
+            why.push_str("psiphon broker: no fronting host");
             continue;
         }
         for front in &fronts {
@@ -10754,7 +10755,8 @@ fn meek_entry(
         .map(String::as_str)
         .or_else(|| entry.get("meekFrontingDomain").and_then(Json::as_str))
         .or_else(|| regex.as_deref())
-        .map_or_else(|| host.clone(), str::to_owned);
+        .unwrap_or(&host)
+        .to_owned();
     let (dial, port) = split_fronting_address_with(&raw, default_port);
     // A regex-sourced dial is a generated edge host, never the pattern itself.
     let dial = if regex.as_deref() == Some(raw.as_str()) {

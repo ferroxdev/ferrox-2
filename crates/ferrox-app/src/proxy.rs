@@ -1652,7 +1652,7 @@ const SERVED_INBOUNDS: [&str; 21] = [
 
 /// Whether this protocol is an inbound this binary serves.
 fn inbound_served(protocol: &str) -> bool {
-    SERVED_INBOUNDS.contains(&protocol)
+    SERVED_INBOUNDS.contains(&canonical_protocol(protocol))
 }
 
 thread_local! {
@@ -24683,7 +24683,7 @@ fn serve_tun_inbound(
         let datagram_out = out.clone();
         // The device's association is the protocol's own: the front reads the greeting and the `UDP ASSOCIATE` request and answers with the relay's address.
         let associate: crate::tun::Associate = std::sync::Arc::new(move |conn| {
-            serve_socks(conn, &datagram_out, &no_accounts(), &no_accounts(), true)
+            serve_socks(conn, &datagram_out, &no_accounts(), &no_accounts(), true);
         });
         let mut handler = crate::tun::Handler::on(
             device,
@@ -79848,7 +79848,7 @@ mod tests {
                 let Ok(stream) = stream else { continue };
                 let out = out.clone();
                 thread::spawn(move || {
-                    serve_socks(stream, &out, &no_accounts(), &no_accounts(), true)
+                    serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
                 });
             }
         });
@@ -88735,7 +88735,7 @@ mod tests {
             }
         });
         let association = udp_association(|conn| {
-            serve_socks(conn, &freedom(), &no_accounts(), &no_accounts(), true)
+            serve_socks(conn, &freedom(), &no_accounts(), &no_accounts(), true);
         })
         .expect("the association answers with the relay");
         let relay = association.relay;
@@ -88913,7 +88913,7 @@ mod tests {
         thread::spawn(move || {
             while let Ok((stream, _)) = server.accept() {
                 thread::spawn(move || {
-                    serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true)
+                    serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
                 });
             }
         });
@@ -90645,7 +90645,7 @@ mod tests {
             for stream in front.incoming().take(2) {
                 let Ok(stream) = stream else { continue };
                 thread::spawn(|| {
-                    serve_mixed(stream, &freedom(), &no_accounts(), &no_accounts(), true)
+                    serve_mixed(stream, &freedom(), &no_accounts(), &no_accounts(), true);
                 });
             }
         });

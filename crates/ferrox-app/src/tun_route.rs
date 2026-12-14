@@ -594,20 +594,17 @@ impl Guard {
                         Some(route) => {
                             // A stale pin from a dead predecessor (its gateway is gone after a network change): replace it once, as the runtime pin path does, instead of refusing every restart until the user deletes routes by hand.
                             let _ = manager.delete(route);
-                            match manager.add(&pin) {
-                                Ok(()) => {
-                                    added.push(pin.clone());
-                                    pinned.insert((*destination, *prefix), pin);
-                                }
-                                Err(_) => {
-                                    retire(&mut manager, &mut added, &mut pinned, &adopted);
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::AlreadyExists,
-                                        format!(
-                                            "the server edge {destination}/{prefix} is already routed elsewhere"
-                                        ),
-                                    ));
-                                }
+                            if manager.add(&pin).is_ok() {
+                                added.push(pin.clone());
+                                pinned.insert((*destination, *prefix), pin);
+                            } else {
+                                retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    format!(
+                                        "the server edge {destination}/{prefix} is already routed elsewhere"
+                                    ),
+                                ));
                             }
                         }
                         None => {

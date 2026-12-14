@@ -3214,9 +3214,9 @@ mod tests {
         server.join().expect("server");
     }
 
-    /// A non-retryable front failure (404) must not leave the taken sender advanced: the next request pads from a fresh stream the origin can strip.
+    /// A front rejection (404) is retried on a fresh connection from the restored sender snapshot: the resend pads from the same stream position, so the origin strips it cleanly.
     #[test]
-    fn a_failed_padded_attempt_does_not_desync_the_next_request() {
+    fn a_404_front_failure_retries_without_desyncing_the_request() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
         let port = listener.local_addr().expect("front address").port();
         let (sent, received) = std::sync::mpsc::channel();
@@ -3257,19 +3257,14 @@ mod tests {
         assert!(http.request_padding.is_some(), "padding selected");
         let (_, cookie) = http.cookie.clone().expect("cookie");
         let mut reply = Vec::new();
-        assert!(
-            http.round_trip_to(b"hello", &mut reply).is_err(),
-            "a 404 front failure is not retried"
-        );
+        http.round_trip_to(b"hello", &mut reply)
+            .expect("a 404 front rejection is retried on a fresh connection");
         let _first_wire = received
             .recv_timeout(Duration::from_secs(2))
             .expect("first body");
-        http.stream = None;
-        http.round_trip_to(b"second", &mut reply)
-            .expect("the next request goes through");
         let second_wire = received
             .recv_timeout(Duration::from_secs(2))
-            .expect("second body");
+            .expect("retried body");
         server.join().expect("server");
         let mut stripper = PaddingReceiver::new(
             &http.meek.obfuscated_key,
@@ -3280,7 +3275,10 @@ mod tests {
         let mut sink = Vec::new();
         stripper.feed(&second_wire, &mut sink).expect("strips");
         stripper.finish().expect("clean");
-        assert_eq!(sink, b"second", "the next request pads from a fresh stream");
+        assert_eq!(
+            sink, b"hello",
+            "the retried request pads from the restored stream"
+        );
     }
 
     #[test]

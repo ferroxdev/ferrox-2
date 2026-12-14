@@ -1506,7 +1506,6 @@ pub(crate) struct ScanState {
     shuffle_seed: String,
     key: String,
     path: Option<PathBuf>,
-    last_save: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -1560,7 +1559,6 @@ impl ScanState {
             shuffle_seed,
             key: String::new(),
             path: None,
-            last_save: None,
         }
     }
 
@@ -1642,32 +1640,31 @@ impl ScanState {
         }
     }
 
-    fn save(&self) {
+    /// Append one outcome line: recording during a scan must not rewrite the whole state file per failed candidate. Later lines win on load.
+    fn append(&self, entry: &ScanEntry) {
         let Some(path) = &self.path else {
             return;
         };
-        let mut text = String::new();
-        for entry in self.entries.values() {
-            let stamp = |unix: Option<u64>| unix.map_or_else(String::new, |at| at.to_string());
-            text.push_str(&entry.candidate.ip);
-            text.push('\t');
-            text.push_str(&entry.candidate.sni);
-            text.push('\t');
-            text.push_str(&stamp(entry.last_success_unix));
-            text.push('\t');
-            text.push_str(&stamp(entry.last_failure_unix));
-            text.push('\t');
-            text.push_str(&entry.success_count.to_string());
-            text.push('\t');
-            text.push_str(&entry.failure_count.to_string());
-            text.push('\n');
-        }
+        let stamp = |unix: Option<u64>| unix.map_or_else(String::new, |at| at.to_string());
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            entry.candidate.ip,
+            entry.candidate.sni,
+            stamp(entry.last_success_unix),
+            stamp(entry.last_failure_unix),
+            entry.success_count,
+            entry.failure_count,
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let temp = path.with_extension("tsv.tmp");
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, path);
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(line.as_bytes());
         }
     }
 
@@ -1764,13 +1761,8 @@ impl ScanState {
                 entry.failure_count += 1;
             }
         }
-        // Every failed candidate during a scan would otherwise rewrite the whole state file synchronously on a dial thread; outcomes older than the debounce window are the only ones a crash can lose, and hints tolerate that.
-        let due = self
-            .last_save
-            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(5));
-        if due {
-            self.last_save = Some(now);
-            self.save();
+        if let Some(entry) = self.entries.get(self.key.as_str()) {
+            self.append(entry);
         }
     }
 }

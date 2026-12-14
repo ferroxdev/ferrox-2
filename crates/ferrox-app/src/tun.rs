@@ -344,6 +344,7 @@ impl Spec {
         self
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
     }
@@ -4447,7 +4448,7 @@ fn spawn_leg_reader(
     let expected = expected.map(|(ip, port)| SocketAddr::new(ip, port));
     let stop = Arc::clone(stop);
     let err_ended = ended.clone();
-    let err_key = key.clone();
+    let err_key = key;
     let worker = match std::thread::Builder::new()
         .name("ferrox-tun-leg".to_owned())
         .spawn(move || {
@@ -4605,15 +4606,20 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(0)).queues(),
+            default_queues(),
+            "a zero queue count reads as the default"
+        );
         assert!(
             Spec::with(None, None, None, None, Some(0))
                 .validate()
-                .is_err()
+                .is_ok()
         );
-        assert!(
-            Spec::with(None, None, None, None, Some(5))
-                .validate()
-                .is_err()
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(5)).queues(),
+            if cfg!(target_os = "linux") { 4 } else { 1 },
+            "an over platform queue count clamps instead of refusing the inbound"
         );
         assert!(
             Spec::with(None, None, None, Some(0), None)

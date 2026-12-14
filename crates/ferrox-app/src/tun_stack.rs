@@ -237,6 +237,7 @@ fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize, Vec<IpAddr>)> {
     target_os = "visionos",
 )))]
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build(
     spec: &Spec,
     multi: bool,

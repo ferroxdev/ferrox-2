@@ -1224,16 +1224,15 @@ fn prepare_document(
         && let Some(chosen) = outbounds.get_mut(index)
         && let Some(fields) = chosen.as_object_mut()
     {
-        let tag = match fields
+        let tag = if let Some(existing) = fields
             .get("tag")
             .and_then(Value::as_str)
             .filter(|tag| !tag.is_empty())
         {
-            Some(existing) => existing.to_owned(),
-            None => {
-                fields.insert("tag".to_owned(), Value::String("ferrox-proxy".to_owned()));
-                "ferrox-proxy".to_owned()
-            }
+            existing.to_owned()
+        } else {
+            fields.insert("tag".to_owned(), Value::String("ferrox-proxy".to_owned()));
+            "ferrox-proxy".to_owned()
         };
         let front_rule =
             json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag});
