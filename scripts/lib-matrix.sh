@@ -1502,6 +1502,9 @@ protocol_scenario() {
     shadowsocks2022) srv="$(shadowsocks2022_server)"; cli="$(shadowsocks2022_client "$port")" ;;
     *) echo "::error::unknown protocol $proto" >&2; return 1 ;;
   esac
+  case "$carrier" in
+    kcp | hysteria) srv="${srv/\"network\": \"tcp,udp\"/\"network\": \"tcp\"}" ;;
+  esac
   if [[ "$mux" == mux ]]; then cli="$cli, $(mux_json)"; fi
   if [[ "$carrier" == reality-raw ]]; then
     srv_stream="$(reality_server_settings tcp "")"
