@@ -3537,16 +3537,33 @@ fn http_accounts(inbound: &Json) -> SocksAccounts {
     }
 }
 
+/// Whether a SOCKS front honors UDP associate: xray's `settings.udp`, defaulting on when the config does not name it.
+fn socks_udp(inbound: &Json) -> bool {
+    inbound
+        .get("settings")
+        .and_then(|s| s.get("udp"))
+        .and_then(Json::as_bool)
+        .unwrap_or(true)
+}
+
 fn socks_http_role(protocol: &str, out: Outbound, inbound: &Json) -> Role {
-    let accounts = Arc::new(if protocol == "http" {
-        http_accounts(inbound)
-    } else {
-        socks_accounts(inbound)
-    });
+    let udp = socks_udp(inbound);
     match protocol {
-        "http" => Role::Http { out, accounts },
-        "socks" => Role::Socks { out, accounts },
-        _ => Role::Mixed { out, accounts },
+        "http" => Role::Http {
+            out,
+            accounts: Arc::new(http_accounts(inbound)),
+        },
+        "socks" => Role::Socks {
+            out,
+            accounts: Arc::new(socks_accounts(inbound)),
+            udp,
+        },
+        _ => Role::Mixed {
+            out,
+            accounts: Arc::new(socks_accounts(inbound)),
+            http_accounts: Arc::new(http_accounts(inbound)),
+            udp,
+        },
     }
 }
 
@@ -3626,6 +3643,7 @@ enum Role {
     Socks {
         out: Outbound,
         accounts: Arc<SocksAccounts>,
+        udp: bool,
     },
     Http {
         out: Outbound,
@@ -3634,6 +3652,8 @@ enum Role {
     Mixed {
         out: Outbound,
         accounts: Arc<SocksAccounts>,
+        http_accounts: Arc<SocksAccounts>,
+        udp: bool,
     },
     /// dokodemo-door: a raw stream to the address its config rewrites every flow to,
     /// where a `portMap` entry for the flow's own port replaces the address. A
@@ -24662,8 +24682,9 @@ fn serve_tun_inbound(
         });
         let datagram_out = out.clone();
         // The device's association is the protocol's own: the front reads the greeting and the `UDP ASSOCIATE` request and answers with the relay's address.
-        let associate: crate::tun::Associate =
-            std::sync::Arc::new(move |conn| serve_socks(conn, &datagram_out, &no_accounts()));
+        let associate: crate::tun::Associate = std::sync::Arc::new(move |conn| {
+            serve_socks(conn, &datagram_out, &no_accounts(), &no_accounts(), true)
+        });
         let mut handler = crate::tun::Handler::on(
             device,
             relay,
@@ -34045,7 +34066,13 @@ fn serve_vmess_kcp_tls(
 
 /// The `socks` front is also an HTTP proxy: a first byte that is not SOCKS4/5 goes to the
 /// HTTP front, as the reference hands it to its own HTTP server.
-fn serve_socks(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) {
+fn serve_socks(
+    mut client: Connection,
+    out: &Outbound,
+    accounts: &SocksAccounts,
+    http_accounts: &SocksAccounts,
+    udp: bool,
+) {
     let budget = budgets::handshake();
     let _ = client.set_read_timeout(Some(budget));
     let until = Instant::now() + budget;
@@ -34060,7 +34087,7 @@ fn serve_socks(mut client: Connection, out: &Outbound, accounts: &SocksAccounts)
     }
     if first[0] != 5 && first[0] != ferrox_core::socks::VERSION4 {
         let _ = client.set_read_timeout(None);
-        serve_http(client, out, accounts);
+        serve_http(client, out, http_accounts);
         return;
     }
     let handshake = socks_request(&mut client, false, until, accounts);
@@ -34069,7 +34096,7 @@ fn serve_socks(mut client: Connection, out: &Outbound, accounts: &SocksAccounts)
         reject_socks(&client);
         return;
     };
-    serve_socks_connected(client, out, &handshake);
+    serve_socks_connected(client, out, &handshake, udp);
 }
 
 fn reject_socks(client: &Connection) {
@@ -34083,7 +34110,12 @@ fn reject_socks(client: &Connection) {
     );
 }
 
-fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Handshake<'_>) {
+fn serve_socks_connected(
+    mut client: Connection,
+    out: &Outbound,
+    handshake: &Handshake<'_>,
+    udp: bool,
+) {
     let email = handshake
         .account
         .as_ref()
@@ -34096,6 +34128,14 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             .with_policy(Some(crate::policy::flow(account.level)));
     }
     if handshake.cmd == 3 {
+        if !udp {
+            let refusal = match handshake.version {
+                crate::socks::Version::V5 => Front::Socks.refusal(7),
+                crate::socks::Version::V4 => ferrox_core::socks::refuse4().to_vec(),
+            };
+            let _ = client.write_all(&refusal);
+            return;
+        }
         return serve_socks_udp(client, out, user, level);
     }
     // The rules decide the lane first; a blocked flow is granted before it closes, so the front's reply is read.
@@ -36877,8 +36917,14 @@ fn serve_http(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) 
 }
 
 /// The `mixed` front answers the same two shapes as the `socks` front on one listener.
-fn serve_mixed(client: Connection, out: &Outbound, accounts: &SocksAccounts) {
-    serve_socks(client, out, accounts);
+fn serve_mixed(
+    client: Connection,
+    out: &Outbound,
+    accounts: &SocksAccounts,
+    http_accounts: &SocksAccounts,
+    udp: bool,
+) {
+    serve_socks(client, out, accounts, http_accounts, udp);
 }
 
 fn now_secs() -> u64 {
@@ -37114,7 +37160,7 @@ fn dokodemo_udp_door(
                 let Some(association) = udp_association(move |conn| {
                     crate::sniff::install_current(sniffing);
                     install_door_source(Some(src));
-                    serve_socks(conn, &outbound, &no_accounts());
+                    serve_socks(conn, &outbound, &no_accounts(), &no_accounts(), true);
                 }) else {
                     eprintln!("dokodemo-door udp: the outbound refused the association");
                     continue;
@@ -37237,7 +37283,7 @@ fn dokodemo_transparent_udp_door(
                     crate::sniff::install_current(sniffing);
                     install_door_source(Some(client));
                     install_door_local(Some(original));
-                    serve_socks(conn, &outbound, &no_accounts());
+                    serve_socks(conn, &outbound, &no_accounts(), &no_accounts(), true);
                 }) else {
                     eprintln!("dokodemo-door udp: the outbound refused the association");
                     continue;
@@ -64529,7 +64575,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
             let _ = done_tx.send(());
         });
         let _peer = Connection::connect(addr).expect("connects");
@@ -64551,7 +64597,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
             let _ = done_tx.send(());
         });
         // The peer stays open and says nothing more, so the request read expires rather than seeing a close.
@@ -73323,7 +73369,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -73505,7 +73551,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -74762,7 +74808,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -74852,7 +74898,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -74897,7 +74943,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -75077,7 +75123,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -75131,7 +75177,7 @@ mod tests {
         thread::spawn(move || {
             crate::sniff::install_current(sniffing);
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -75328,7 +75374,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -75678,7 +75724,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -76843,7 +76889,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -76935,7 +76981,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -77850,7 +77896,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -77950,7 +77996,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -79801,7 +79847,9 @@ mod tests {
             for stream in front.incoming().take(SESSIONS) {
                 let Ok(stream) = stream else { continue };
                 let out = out.clone();
-                thread::spawn(move || serve_socks(stream, &out, &no_accounts()));
+                thread::spawn(move || {
+                    serve_socks(stream, &out, &no_accounts(), &no_accounts(), true)
+                });
             }
         });
         // Each session holds a leg before any carries a byte, so a parked idle wait leaves no lane for the reply.
@@ -79892,7 +79940,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -79965,7 +80013,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -80040,7 +80088,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -80123,7 +80171,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -80197,7 +80245,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -80517,6 +80565,7 @@ mod tests {
             Role::Socks {
                 out: freedom(),
                 accounts: Arc::new(SocksAccounts::default()),
+                udp: true,
             }
             .tcp_mask()
             .is_none(),
@@ -81138,7 +81187,13 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &Outbound::Vmess(out), &no_accounts());
+            serve_socks(
+                stream,
+                &Outbound::Vmess(out),
+                &no_accounts(),
+                &no_accounts(),
+                true,
+            );
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82538,7 +82593,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82594,7 +82649,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82699,7 +82754,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82806,7 +82861,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82872,7 +82927,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -82927,7 +82982,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -83039,7 +83094,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -83094,7 +83149,7 @@ mod tests {
         let (handed_back, done) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
             let _ = handed_back.send(());
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
@@ -85069,7 +85124,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -85293,7 +85348,13 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &Outbound::Vmess(out), &no_accounts());
+            serve_socks(
+                stream,
+                &Outbound::Vmess(out),
+                &no_accounts(),
+                &no_accounts(),
+                true,
+            );
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -86482,7 +86543,7 @@ mod tests {
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -87918,7 +87979,7 @@ mod tests {
         let port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &accounts);
+            serve_socks(stream, &out, &accounts, &accounts, true);
         });
         port
     }
@@ -88673,8 +88734,10 @@ mod tests {
                 }
             }
         });
-        let association = udp_association(|conn| serve_socks(conn, &freedom(), &no_accounts()))
-            .expect("the association answers with the relay");
+        let association = udp_association(|conn| {
+            serve_socks(conn, &freedom(), &no_accounts(), &no_accounts(), true)
+        })
+        .expect("the association answers with the relay");
         let relay = association.relay;
         let mut frame = vec![0, 0, 0];
         push_socks_addr(&mut frame, &target_addr);
@@ -88849,7 +88912,9 @@ mod tests {
         let server_addr = server.local_addr().expect("addr");
         thread::spawn(move || {
             while let Ok((stream, _)) = server.accept() {
-                thread::spawn(move || serve_socks(stream, &freedom(), &no_accounts()));
+                thread::spawn(move || {
+                    serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true)
+                });
             }
         });
         let out = Outbound::Socks(SocksOut::new(
@@ -89152,6 +89217,7 @@ mod tests {
         let role = Role::Socks {
             out: freedom(),
             accounts: Arc::new(SocksAccounts::default()),
+            udp: true,
         };
         let serving = {
             let stop = Arc::clone(&stop);
@@ -91603,7 +91669,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -91665,7 +91731,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -91849,7 +91915,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -91930,7 +91996,7 @@ mod tests {
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
         client
@@ -94247,7 +94313,7 @@ end
         let server_port = server.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = server.accept().expect("accepts");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
         });
         let out = route_outbound(
             &format!(
@@ -94292,7 +94358,7 @@ end
             peer_tx
                 .send(stream.peer_addr().expect("peer"))
                 .expect("reports");
-            serve_socks(stream, &freedom(), &no_accounts());
+            serve_socks(stream, &freedom(), &no_accounts(), &no_accounts(), true);
         });
         // Linux owns 127/8, so only there does binding 127.0.0.2 witness this source.
         let dial_source = if cfg!(target_os = "linux") {
@@ -94847,7 +94913,7 @@ end
         thread::spawn(move || {
             crate::sniff::install_current(sniffing);
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut blocked = socks_ask(port, SocketAddr::from(([127, 0, 0, 1], echo)));
         blocked
@@ -94870,7 +94936,7 @@ end
         thread::spawn(move || {
             crate::sniff::install_current(sniffing);
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let mut allowed = socks_ask(port, SocketAddr::from(([127, 0, 0, 1], echo)));
         let head = format!("GET /blocked HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\n");
@@ -94951,7 +95017,7 @@ end
         let (done, finished) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
             let _ = done.send(());
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -94989,7 +95055,7 @@ end
         let (done, finished) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
             let _ = done.send(());
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -95055,7 +95121,7 @@ end
         let out = route_outbound(config, Some("in"), true);
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         let Ok(mut client) = Connection::connect(("127.0.0.2", port)) else {
             return;
@@ -95115,7 +95181,7 @@ end
         let serving = crate::budgets::spawn(move || {
             crate::sniff::install_current(sniffing);
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
             let _ = done.send(());
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -95155,7 +95221,7 @@ end
         thread::spawn(move || {
             crate::sniff::install_current(sniffing);
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
             let _ = done.send(());
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -101459,9 +101525,14 @@ fn dispatch(stream: Connection, role: Role, account: Option<&InboundAccount>) {
             freedom,
             tls,
         } => serve_shadowsocks(stream, &accounts, &carrier, freedom, tls.as_deref()),
-        Role::Socks { out, accounts } => serve_socks(stream, &out, &accounts),
+        Role::Socks { out, accounts, udp } => serve_socks(stream, &out, &accounts, &accounts, udp),
         Role::Http { out, accounts } => serve_http(stream, &out, &accounts),
-        Role::Mixed { out, accounts } => serve_mixed(stream, &out, &accounts),
+        Role::Mixed {
+            out,
+            accounts,
+            http_accounts,
+            udp,
+        } => serve_mixed(stream, &out, &accounts, &http_accounts, udp),
         Role::Dokodemo {
             out,
             dest,
@@ -103035,7 +103106,7 @@ mod webhook_route_tests {
         let port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_socks(stream, &out, &no_accounts());
+            serve_socks(stream, &out, &no_accounts(), &no_accounts(), true);
         });
         port
     }

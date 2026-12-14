@@ -127,7 +127,15 @@ pub fn build_lane(
     outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {}}));
     outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
     rules.extend(routing_rules(&settings.routing));
-    let dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
+    let mut dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
+    if settings.tun && dns.is_none() {
+        // Cleared/migrated DNS settings must not leave a TUN with no resolver at all: port-53 traffic would otherwise follow the LAN stub through the exit.
+        dns = Some(json!({
+            "servers": [{"address": "1.1.1.1"}],
+            "queryStrategy": "UseIP",
+            "disableCache": true
+        }));
+    }
     if settings.tun && dns.is_some() {
         route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
@@ -1096,6 +1104,33 @@ fn prepare_document(
                 fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
             }
         }
+    } else {
+        let (user, pass) = (
+            settings.proxy_username.clone(),
+            settings.proxy_password.clone(),
+        );
+        for inbound in &mut inbounds {
+            if is_tun_inbound(inbound) {
+                continue;
+            }
+            let protocol = inbound
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !matches!(protocol, "socks" | "http" | "mixed") {
+                continue;
+            }
+            let Some(fields) = inbound.as_object_mut() else {
+                continue;
+            };
+            let inner = fields
+                .entry("settings".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(inner) = inner.as_object_mut() {
+                inner.insert("auth".to_owned(), Value::String("password".to_owned()));
+                inner.insert("accounts".to_owned(), json!([{"user": user, "pass": pass}]));
+            }
+        }
     }
     let mut kept_tun = false;
     inbounds.retain(|inbound| {
@@ -1152,8 +1187,14 @@ fn prepare_document(
                         .and_then(Value::as_bool);
                     if auto_route == Some(false) {
                         eprintln!(
-                            "ferrox-client: the imported TUN inbound sets auto_route=false; app TUN capture will not route through it"
+                            "ferrox-client: the imported TUN inbound sets auto_route=false; forcing true so the app capture routes"
                         );
+                        fields.insert("auto_route".to_owned(), Value::Bool(true));
+                        if let Some(inner) =
+                            fields.get_mut("settings").and_then(Value::as_object_mut)
+                        {
+                            inner.insert("auto_route".to_owned(), Value::Bool(true));
+                        }
                     }
                 } else {
                     fields.insert("auto_route".to_owned(), Value::Bool(true));
@@ -1184,23 +1225,30 @@ fn prepare_document(
         && let Some(fields) = chosen.as_object_mut()
     {
         let tag = fields
-            .entry("tag".to_owned())
-            .or_insert_with(|| Value::String("ferrox-proxy".to_owned()))
-            .as_str()
-            .unwrap_or("ferrox-proxy")
-            .to_owned();
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                fields.insert("tag".to_owned(), Value::String("ferrox-proxy".to_owned()));
+                "ferrox-proxy".to_owned()
+            });
+        let front_rule =
+            json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag});
         let routing = object
             .entry("routing".to_owned())
             .or_insert_with(|| json!({"rules": []}));
-        if let Some(rules) = routing
-            .as_object_mut()
-            .and_then(|fields| fields.get_mut("rules"))
-            .and_then(Value::as_array_mut)
-        {
-            rules.insert(
-                0,
-                json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag}),
-            );
+        if !routing.is_object() {
+            *routing = json!({"rules": [front_rule]});
+        } else if let Some(rfields) = routing.as_object_mut() {
+            let rules = rfields
+                .entry("rules".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(rules) = rules.as_array_mut() {
+                rules.insert(0, front_rule);
+            } else {
+                rfields.insert("rules".to_owned(), json!([front_rule]));
+            }
         }
     }
     if settings.tun && matches!(object.get("dns"), Some(dns) if !dns.is_null()) {
@@ -1470,7 +1518,7 @@ fn apply_fake_sniffing(inbounds: &mut [Value], dns: &DnsSettings) {
 }
 
 fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> Value {
-    let mut outbounds = vec![outbound.clone()];
+    let mut outbounds = vec![tagged(outbound.clone(), "proxy")];
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
     outbounds.push(json!({"type": "block", "tag": "block"}));
     let rules: Vec<Value> = settings
@@ -2446,6 +2494,38 @@ mod tests {
         assert_eq!(inbound["listen"], "127.0.0.1");
     }
 
+    /// LAN mode keeps an imported listener's listen address, but must not leave it unauthenticated: the Front credentials are injected.
+    #[test]
+    fn a_lan_imported_listener_carries_the_front_credentials() {
+        let mut settings = settings();
+        settings.allow_lan = true;
+        settings.proxy_username = "lan-user".to_owned();
+        settings.proxy_password = "lan-pass".to_owned();
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert!(
+            inbound.get("listen").is_none(),
+            "listen untouched in LAN mode"
+        );
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["accounts"][0]["user"], "lan-user");
+        assert_eq!(inbound["settings"]["accounts"][0]["pass"], "lan-pass");
+    }
+
     /// String and range spellings of a front port collide the same as the numeric spelling.
     #[test]
     fn a_string_or_range_front_port_still_collides() {
@@ -2491,6 +2571,26 @@ mod tests {
         assert_eq!(value["outbounds"][1]["tag"], "ferrox-proxy");
     }
 
+    /// A routing object without a `rules` array (a common template shape) still gains the front rule, and an empty chosen tag is generated, never emitted empty.
+    #[test]
+    fn the_front_rule_survives_routing_without_rules_and_an_empty_tag() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"domainStrategy":"IPOnDemand"}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            chosen_outbound: Some(1),
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        assert_eq!(rules[0]["inboundTag"], json!(["ferrox-client-in"]));
+        assert_eq!(rules[0]["outboundTag"], "ferrox-proxy");
+        assert_eq!(value["outbounds"][1]["tag"], "ferrox-proxy");
+    }
+
     /// An imported TUN descriptor number is stripped: the engine's TUN fd only ever arrives via the guarded handoff.
     #[test]
     fn an_imported_tun_fd_is_stripped() {
@@ -2516,6 +2616,54 @@ mod tests {
         assert!(
             tun["settings"].get("file_descriptor").is_none(),
             "settings fd stripped"
+        );
+    }
+
+    /// A stated `auto_route=false` in TUN mode is forced true: reporting connected while capturing nothing is the failure this prevents.
+    #[test]
+    fn a_stated_false_auto_route_is_forced_true_in_tun_mode() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"auto_route":false}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["settings"]["auto_route"], true);
+    }
+
+    /// Cleared DNS settings in TUN mode still produce a resolver block and the dns-out route, never a tunnel with no DNS path.
+    #[test]
+    fn a_tun_document_with_cleared_dns_settings_still_resolves() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.dns = crate::model::DnsSettings::default();
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "1.1.1.1");
+        let outbounds = value["outbounds"].as_array().expect("outbounds");
+        assert!(
+            outbounds.iter().any(|o| o["tag"] == "dns-out"),
+            "the dns-out route exists"
         );
     }
 
@@ -3073,6 +3221,16 @@ mod tests {
             singbox_document(&outbound, &settings, 1000)["inbounds"][1]["mtu"].as_u64(),
             Some(MAX_TUN_MTU.into())
         );
+    }
+
+    #[test]
+    fn the_singbox_document_tags_its_proxy_outbound() {
+        let settings = settings();
+        let outbound =
+            serde_json::json!({"type": "socks", "server": "192.0.2.1", "server_port": 1080});
+        let document = singbox_document(&outbound, &settings, 1000);
+        assert_eq!(document["outbounds"][0]["tag"], "proxy");
+        assert_eq!(document["route"]["final"], "proxy");
     }
 
     #[test]
