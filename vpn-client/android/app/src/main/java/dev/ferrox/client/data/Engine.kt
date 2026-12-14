@@ -367,19 +367,13 @@ class Engine(
             }
             stopProcess(process, stopFile)
         }
-        val started = running
-        if (started == null) {
-            configFile.delete()
-            stopFile.delete()
-            val base = lastError?.message ?: "cannot start ferrox-app"
-            val detail = engineFailureDetail()
-            throw EngineException(
-                if (detail != null && !base.contains(detail)) "$base: $detail" else base,
-            )
-        }
-        val launch = EngineLaunch(started, processPid(started), socksPort, configFile, stopFile, metricsPort)
-        onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
-        return launch
+        configFile.delete()
+        stopFile.delete()
+        val base = lastError?.message ?: "cannot start ferrox-app"
+        val detail = engineFailureDetail()
+        throw EngineException(
+            if (detail != null && !base.contains(detail)) "$base: $detail" else base,
+        )
     }
 
     fun stop() {
