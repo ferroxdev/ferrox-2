@@ -1503,7 +1503,7 @@ protocol_scenario() {
     *) echo "::error::unknown protocol $proto" >&2; return 1 ;;
   esac
   case "$carrier" in
-    kcp | hysteria) srv="${srv/\"network\": \"tcp,udp\"/\"network\": \"tcp\"}" ;;
+    kcp | hysteria | tls-xhttp-h3 | quic) srv="${srv/\"network\": \"tcp,udp\"/\"network\": \"tcp\"}" ;;
   esac
   if [[ "$mux" == mux ]]; then cli="$cli, $(mux_json)"; fi
   if [[ "$carrier" == reality-raw ]]; then
