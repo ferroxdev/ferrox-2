@@ -193,12 +193,11 @@ pub(crate) mod android {
                 if object.as_raw().is_null() {
                     let _ = env.delete_local_ref(object);
                     fail(env);
-                    return Err(jni::errors::Error::InvalidArguments);
+                    return Err(jni::errors::Error::NullPtr);
                 }
                 // Transfer ownership to the JString wrapper instead of double-wrapping the live ref.
                 let text = unsafe { JString::from_raw(object.into_raw()) };
-                let converted =
-                    string(env, &text).map_err(|_| jni::errors::Error::InvalidArguments)?;
+                let converted = string(env, &text).map_err(|_| jni::errors::Error::NullPtr)?;
                 let _ = env.delete_local_ref(text);
                 out.push(converted);
             }
