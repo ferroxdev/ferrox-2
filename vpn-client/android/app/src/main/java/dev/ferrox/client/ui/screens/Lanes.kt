@@ -111,12 +111,12 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 OutlinedTextField(
                     value = draft.psiphonProtocol,
                     onValueChange = { persist(draft.copy(psiphonProtocol = it)) },
-                    label = { Text("Psiphon protocol") },
+                    label = { Text(t("lane_psiphon_protocol")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    "Blank keeps the lane default; direct or cdn_fronting selects the Psiphon tunnel protocol.",
+                    t("lane_psiphon_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

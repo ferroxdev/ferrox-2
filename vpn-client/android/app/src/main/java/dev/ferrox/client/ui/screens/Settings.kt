@@ -143,12 +143,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         val text = client.exportBackup()
                         context.contentResolver.openOutputStream(uri)?.use {
                             it.write(text.toByteArray())
-                        } ?: error("Cannot open the destination")
+                        } ?: error(t("destination_error"))
                     }
                 }
                 Toast.makeText(
                     context,
-                    result.exceptionOrNull()?.message ?: "Backup exported",
+                    result.exceptionOrNull()?.message ?: t("backup_exported"),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -162,12 +162,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 val text = withContext(Dispatchers.IO) {
                     runCatching {
                         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
-                            readLimited(it, MAX_BACKUP_BYTES)
+                            readLimited(it, MAX_BACKUP_BYTES, t)
                         }
                     }.getOrNull()
                 }
                 if (text.isNullOrBlank()) {
-                    Toast.makeText(context, "Could not read the backup", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, t("backup_unreadable"), Toast.LENGTH_SHORT).show()
                 } else {
                     pendingRestore = text
                 }
@@ -211,12 +211,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         val text = client.exportProfiles()
                         context.contentResolver.openOutputStream(uri)?.use {
                             it.write(text.toByteArray())
-                        } ?: error("Cannot open the destination")
+                        } ?: error(t("destination_error"))
                     }
                 }
                 Toast.makeText(
                     context,
-                    result.exceptionOrNull()?.message ?: "Profiles exported",
+                    result.exceptionOrNull()?.message ?: t("profiles_exported"),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -481,7 +481,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             DropdownField(
                 label = t("mode"),
                 value = draft.perAppMode,
-                options = listOf("Exclude apps" to "exclude", "Include apps" to "include"),
+                options = listOf(t("exclude_apps") to "exclude", t("include_apps") to "include"),
                 onSelect = { persist(draft.copy(perAppMode = it)) },
                 enabled = draft.perApp && !connected,
             )
@@ -612,7 +612,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 OutlinedButton(onClick = {
                     val text = readClipboard(context)
                     if (text.isBlank()) {
-                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, t("clipboard_empty"), Toast.LENGTH_SHORT).show()
                     } else {
                         pendingRestore = text
                     }
@@ -683,14 +683,14 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     when (kind) {
                         BackupExport.CLIPBOARD -> {
                             copySensitive(context, "Ferrox backup", client.exportBackup())
-                            Toast.makeText(context, "Backup copied", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, t("backup_copied"), Toast.LENGTH_SHORT).show()
                         }
                         BackupExport.SHARE -> {
                             val send = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_TEXT, client.exportBackup())
                             }
-                            context.startActivity(Intent.createChooser(send, "Share backup"))
+                            context.startActivity(Intent.createChooser(send, t("share_backup")))
                         }
                         BackupExport.FILE -> exportBackupFile.launch("ferrox-backup.json")
                     }
@@ -851,7 +851,7 @@ private fun AppPickerDialog(
         title = { Text(t("split_tunneling_apps")) },
         text = {
             Column(Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SearchField(query, { query = it }, "Search apps")
+                SearchField(query, { query = it }, t("search_apps"))
                 LazyColumn(Modifier.weight(1f)) {
                     items(filtered, key = { it.packageName }) { app ->
                         val checked = app.packageName in picked
@@ -978,13 +978,13 @@ private fun diagnostics(state: AppState, version: String): String = buildString 
 private fun splitList(value: String): List<String> =
     value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
-private fun readLimited(reader: java.io.Reader, limit: Int): String {
+private fun readLimited(reader: java.io.Reader, limit: Int, t: (String) -> String): String {
     val output = StringBuilder()
     val buffer = CharArray(8192)
     while (true) {
         val read = reader.read(buffer)
         if (read < 0) break
-        if (output.length + read > limit) error("The backup is too large")
+        if (output.length + read > limit) error(t("backup_too_large"))
         output.append(buffer, 0, read)
     }
     return output.toString()

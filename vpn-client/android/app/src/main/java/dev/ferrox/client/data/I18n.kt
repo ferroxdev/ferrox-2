@@ -317,6 +317,16 @@ object I18n {
         "lane_psiphon_hint" to listOf("Blank keeps the lane default; direct or cdn_fronting selects the Psiphon tunnel protocol.", "خالی گذاشتن پیش‌فرض مسیر را نگه می‌دارد؛ direct یا cdn_fronting پروتکل تونل Psiphon را انتخاب می‌کند.", "留空使用默认值；direct 或 cdn_fronting 选择 Psiphon 隧道协议。", "Пусто — по умолчанию; direct или cdn_fronting выбирают протокол туннеля Psiphon.", "Vacío usa el valor por defecto; direct o cdn_fronting eligen el protocolo del túnel.", "الفراغ يبقي الافتراضي؛ direct أو cdn_fronting يحددان بروتوكول نفق Psiphon."),
         "home_empty_hint" to listOf("Add a share link, import a subscription, or pick a built-in lane.", "لینک اشتراک بیفزایید، اشتراک درون‌ریزی کنید یا یک مسیر داخلی برگزینید.", "添加分享链接、导入订阅或选择内置线路。", "Добавьте ссылку, импортируйте подписку или выберите встроенный маршрут.", "Añade un enlace, importa una suscripción o elige una ruta integrada.", "أضف رابط مشاركة أو استورد اشتراكاً أو اختر مساراً مدمجاً."),
         "subs_empty_hint" to listOf("Add a subscription URL to refresh profiles automatically.", "برای به‌روزرسانی خودکار پروفایل‌ها یک URL اشتراک بیفزایید.", "添加订阅 URL 以自动刷新配置。", "Добавьте URL подписки для автообновления профилей.", "Añade una URL de suscripción para actualizar perfiles.", "أضف رابط اشتراك لتحديث الملفات تلقائياً."),
+        "backup_exported" to listOf("Backup exported", "پشتیبان صادر شد", "备份已导出", "Резервная копия сохранена", "Copia exportada", "تم تصدير النسخة الاحتياطية"),
+        "backup_unreadable" to listOf("Could not read the backup", "خواندن پشتیبان ممکن نشد", "无法读取备份", "Не удалось прочитать резервную копию", "No se pudo leer la copia", "تعذرت قراءة النسخة الاحتياطية"),
+        "profiles_exported" to listOf("Profiles exported", "پروفایل‌ها صادر شد", "配置已导出", "Профили экспортированы", "Perfiles exportados", "تم تصدير الملفات"),
+        "exclude_apps" to listOf("Exclude apps", "به‌جز برنامه‌ها", "排除应用", "Исключить приложения", "Excluir apps", "استبعاد التطبيقات"),
+        "include_apps" to listOf("Include apps", "فقط برنامه‌ها", "仅包含应用", "Только приложения", "Incluir apps", "تضمين التطبيقات"),
+        "clipboard_empty" to listOf("Clipboard is empty", "کلیپ‌بورد خالی است", "剪贴板为空", "Буфер обмена пуст", "El portapapeles está vacío", "الحافظة فارغة"),
+        "backup_copied" to listOf("Backup copied", "پشتیبان کپی شد", "备份已复制", "Копия скопирована", "Copia copiada", "تم نسخ النسخة الاحتياطية"),
+        "backup_too_large" to listOf("The backup is too large", "پشتیبان بیش از حد بزرگ است", "备份过大", "Резервная копия слишком велика", "La copia es demasiado grande", "النسخة الاحتياطية كبيرة جداً"),
+        "search_apps" to listOf("Search apps", "جست‌وجوی برنامه‌ها", "搜索应用", "Поиск приложений", "Buscar apps", "البحث عن التطبيقات"),
+        "destination_error" to listOf("Cannot open the destination", "گشودن مقصد ممکن نیست", "无法打开目标", "Не удалось открыть назначение", "No se puede abrir el destino", "تعذر فتح الوجهة"),
     )
 
     fun t(language: Language, key: String): String {
