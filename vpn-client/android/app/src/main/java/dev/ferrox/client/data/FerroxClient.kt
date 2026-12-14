@@ -164,7 +164,12 @@ class FerroxClient(context: Context) {
             migrated = migrated.copy(mode = ProxyMode.SYSTEM)
         }
         if (!migrated.vpnDefaultMigrated && !migrated.tun && migrated.mode == ProxyMode.SYSTEM) {
-            migrated = migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
+            // Only a fresh install defaults to TUN: an existing store that chose the local proxy keeps that choice instead of being flipped to a mode that demands VPN permission.
+            migrated = if (repository.hasSavedStore) {
+                migrated.copy(vpnDefaultMigrated = true)
+            } else {
+                migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
+            }
         }
         val store = if (migrated != loaded.settings) {
             loaded.copy(settings = migrated).also { repository.save(it) }
@@ -202,6 +207,15 @@ class FerroxClient(context: Context) {
         }
         if (snapshot.connection.isConnected || snapshot.connection.isBusy) return
         connect()
+    }
+
+    private fun startProxyService() {
+        bestEffort {
+            androidx.core.content.ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, dev.ferrox.client.vpn.ProxyService::class.java),
+            )
+        }
     }
 
     fun autoConnectTun() {
@@ -245,6 +259,9 @@ class FerroxClient(context: Context) {
 
     fun connect(tun: ParcelFileDescriptor? = null) {
         setUserDisconnected(false)
+        if (tun == null && !wantsTun(_state.value.settings)) {
+            startProxyService()
+        }
         val generation = connectionGeneration.incrementAndGet()
         scope.launch {
             try {
@@ -276,8 +293,9 @@ class FerroxClient(context: Context) {
             connectMutex.withLock {
                 if (connectionGeneration.get() == generation) {
                     disconnectNow(notify = true)
-                } else if (requested != null) {
-                    if (ownedTun === requested) ownedTun = null
+                } else if (requested != null && ownedTun === requested) {
+                    // Only the still-owned descriptor may be closed here: a reconnect that already replaced it owns the close for the superseded one, and closing the replacement would kill the new tunnel.
+                    ownedTun = null
                     closeTunnel(requested)
                 }
             }
@@ -379,8 +397,30 @@ class FerroxClient(context: Context) {
                     onError = { message -> log(LogLevel.WARN, "front", message) },
                 )
             } catch (error: Exception) {
-                engine.stop()
-                throw error
+                if (settings.localSocksPort == 0 && settings.localHttpPort == 0) {
+                    engine.stop()
+                    throw error
+                }
+                // A squatted or colliding local port must not kill an otherwise healthy engine (in TUN mode the front is not even the tunnel path): retry on ephemeral ports; state below reports the actually bound ports.
+                log(
+                    LogLevel.WARN,
+                    "front",
+                    "local proxy ports unavailable (${error.message}); using ephemeral ports",
+                )
+                try {
+                    Front.start(
+                        0,
+                        0,
+                        settings.allowLan,
+                        launch.socksPort,
+                        settings.proxyUsername,
+                        settings.proxyPassword,
+                        onError = { message -> log(LogLevel.WARN, "front", message) },
+                    )
+                } catch (retryError: Exception) {
+                    engine.stop()
+                    throw retryError
+                }
             }
             currentFront = front
             lastTun = tun
@@ -646,6 +686,7 @@ class FerroxClient(context: Context) {
                 }
                 continue
             }
+            engine.stop()
             currentFront?.stop()
             currentFront = null
             connectedAt = 0L
@@ -804,9 +845,11 @@ class FerroxClient(context: Context) {
     fun saveProfile(profile: Profile) {
         scope.launch {
             var existing = false
+            var wasEffective = false
             val savedId = mutateStore { store ->
                 existing = profile.id != 0L && store.profiles.any { it.id == profile.id }
                 val id = if (existing) profile.id else newId()
+                wasEffective = selectedProfile(store)?.id == id
                 val saved = profile.copy(id = id)
                 val profiles = if (existing) {
                     store.profiles.map { if (it.id == id) saved else it }
@@ -820,7 +863,7 @@ class FerroxClient(context: Context) {
                     settings = store.settings.copy(selectedProfile = currentSelected ?: id),
                 )
             }
-            if (_state.value.connection.isConnected && _state.value.settings.selectedProfile == savedId) {
+            if (_state.value.connection.isConnected && wasEffective) {
                 restartIfConnected()
             }
             toast(ToastLevel.SUCCESS, if (existing) "Profile saved" else "Profile added")
@@ -941,6 +984,12 @@ class FerroxClient(context: Context) {
         )
         if (next.allowLan && (next.proxyUsername.isBlank() || next.proxyPassword.isEmpty())) {
             toast(ToastLevel.WARNING, "LAN mode requires both a proxy username and password")
+            return
+        }
+        val localPorts = listOf(next.localSocksPort, next.localHttpPort, next.engineSocksPort)
+            .filter { it != 0 }
+        if (localPorts.any { it !in 1..65535 } || localPorts.size != localPorts.toSet().size) {
+            toast(ToastLevel.WARNING, "Local proxy ports must be distinct and within 1..65535 (0 = automatic)")
             return
         }
         scope.launch {

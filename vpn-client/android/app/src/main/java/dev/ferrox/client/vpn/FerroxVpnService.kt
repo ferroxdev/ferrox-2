@@ -225,31 +225,41 @@ class FerroxVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Ferrox")
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
+            if (Build.VERSION.SDK_INT >= 29) {
+                builder.setMetered(false)
+                builder.setBlocking(false)
+            }
                 .addAddress("10.0.0.2", 32)
             val ipv6 =
                 settings.tunIpv6 && runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
             applyDns(builder, settings, ipv6)?.let { message ->
+                Log.w("ferrox-vpn", message)
                 updateNotification(message)
                 stopVpn()
                 return
             }
             if (!applySplitTunnel(builder, settings)) {
+                Log.w("ferrox-vpn", "Select at least one app for include mode")
                 updateNotification("Select at least one app for include mode")
                 stopVpn()
                 return
             }
             if (!applyRoutes(builder, settings, ipv6)) {
+                Log.w("ferrox-vpn", "Cannot install the tunnel routes")
                 updateNotification("Cannot install the tunnel routes")
                 stopVpn()
                 return
             }
+            var establishError: Exception? = null
             val descriptor = try {
                 builder.establish()
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                establishError = error
+                Log.w("ferrox-vpn", "tunnel establish failed", error)
                 null
             }
             if (descriptor == null) {
-                updateNotification("VPN permission is not granted")
+                updateNotification("VPN permission is not granted or the tunnel could not be established: ${establishError?.message ?: "unknown error"}")
                 stopVpn()
                 return
             }
@@ -318,8 +328,8 @@ class FerroxVpnService : VpnService() {
     }
 
     private fun applyRoutes(builder: Builder, settings: Settings, ipv6: Boolean): Boolean {
-        // An IPv6 route without an address is a best-effort blackhole, not a fatal route.
-        val plan = RoutePlan.included(settings.tunExclude)
+        // With IPv6 off the route plan carries no IPv6 default at all: a best-effort v6 route into an address-less tunnel stalls rather than blackholes, so v6 stays direct.
+        val plan = RoutePlan.included(settings.tunExclude, ipv6)
         var required = 0
         var added = 0
         for (route in plan) {
