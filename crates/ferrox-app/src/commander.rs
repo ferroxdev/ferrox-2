@@ -1082,8 +1082,8 @@ impl Api {
             ("GetStatsOnlineIpList", _, true) if self.config.stats => {
                 Self::get_stats_online_ip_list(request)
             }
-            ("GetAllOnlineUsers", _, true) if self.config.stats => Ok(Self::get_all_online_users()),
-            ("GetUsersStats", _, true) if self.config.stats => Ok(Self::get_users_stats(request)),
+            ("GetAllOnlineUsers", _, true) if self.config.stats => Self::get_all_online_users(),
+            ("GetUsersStats", _, true) if self.config.stats => Self::get_users_stats(request),
             _ => Err((12, format!("{path} is not a method this server carries"))),
         }
     }
@@ -1251,20 +1251,26 @@ impl Api {
             let mut entry = Vec::new();
             field_str(&mut entry, 1, &ip);
             field_varint(&mut entry, 2, last_seen.cast_unsigned());
+            if out.len() + entry.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_bytes(&mut out, 2, &entry);
         }
         Ok(out)
     }
 
-    fn get_all_online_users() -> Vec<u8> {
+    fn get_all_online_users() -> Result<Vec<u8>, (u32, String)> {
         let mut out = Vec::new();
         for user in crate::stats::online_users() {
+            if out.len() + user.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_str(&mut out, 1, &user);
         }
-        out
+        Ok(out)
     }
 
-    fn get_users_stats(request: &[u8]) -> Vec<u8> {
+    fn get_users_stats(request: &[u8]) -> Result<Vec<u8>, (u32, String)> {
         let include_traffic = request_varint(request, 1).unwrap_or(0) != 0;
         let reset = request_varint(request, 2).unwrap_or(0) != 0;
         let mut out = Vec::new();
@@ -1291,9 +1297,12 @@ impl Api {
                 field_varint(&mut traffic, 2, downlink.cast_unsigned());
                 field_bytes(&mut row, 3, &traffic);
             }
+            if out.len() + row.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_bytes(&mut out, 1, &row);
         }
-        out
+        Ok(out)
     }
 
     fn query_stats(request: &[u8]) -> Result<Vec<u8>, (u32, String)> {
@@ -1639,7 +1648,11 @@ impl Api {
             .iter()
             .filter(|user| email.is_empty() || user.email == email)
         {
-            field_bytes(&mut out, 1, &vmess_user(user));
+            let entry = vmess_user(user);
+            if out.len() + entry.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
+            field_bytes(&mut out, 1, &entry);
         }
         Ok(out)
     }
