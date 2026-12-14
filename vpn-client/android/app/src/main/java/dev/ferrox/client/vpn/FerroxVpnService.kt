@@ -67,6 +67,8 @@ class FerroxVpnService : VpnService() {
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (stopping || starting || tunnel == null) return
+            // A wake after an explicit disconnect must not resurrect the tunnel the user just stopped.
+            if (client.userDisconnected()) return
             val connection = client.state.value.connection
             if (connection is ConnectionState.Failed || connection is ConnectionState.Disconnected) {
                 startVpn(replace = true)
@@ -224,6 +226,7 @@ class FerroxVpnService : VpnService() {
             }
             val builder = Builder()
                 .setSession("Ferrox")
+                .setBlocking(true)
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
                 .addAddress("10.0.0.2", 32)
             val ipv6 =
@@ -409,7 +412,9 @@ class FerroxVpnService : VpnService() {
                     retryJob = null
                 }
                 if (state.connection is ConnectionState.Failed && !state.restarting) {
-                    if ((state.settings.autoReconnect || !sawConnected) &&
+                    // A VPN-mode tunnel is the whole feature: an engine that drops after the first success still earns its retry budget.
+                    val vpnMode = state.settings.tun || state.settings.mode == ProxyMode.TUN
+                    if ((state.settings.autoReconnect || !sawConnected || vpnMode) &&
                         retryAttempts < MAX_RESTARTS && tunnel != null
                     ) {
                         retryAttempts++

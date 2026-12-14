@@ -478,14 +478,29 @@ class Engine(
         val response = runCatching { readMetrics(port) }.getOrNull() ?: return null
         val body = response.substringAfter("\r\n\r\n", response)
         val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
-        val inbound = (root["stats"] as? JsonObject)?.get("inbound") as? JsonObject ?: return null
+        val stats = root["stats"] as? JsonObject ?: return null
         var up = 0L
         var down = 0L
-        for ((tag, value) in inbound) {
-            if (tag != "ferrox-client-in" && tag != "tun-in") continue
-            val row = value as? JsonObject ?: continue
-            up += counter(row["uplink"])
-            down += counter(row["downlink"])
+        val inbound = stats["inbound"] as? JsonObject
+        if (inbound != null) {
+            for ((tag, value) in inbound) {
+                if (tag != "ferrox-client-in" && tag != "tun-in") continue
+                val row = value as? JsonObject ?: continue
+                up += counter(row["uplink"])
+                down += counter(row["downlink"])
+            }
+        }
+        // A TUN inbound registers no row of its own, so the lane's outbound counters are the tunnel's traffic.
+        if (up == 0L && down == 0L) {
+            val outbound = stats["outbound"] as? JsonObject
+            if (outbound != null) {
+                for ((tag, value) in outbound) {
+                    if (tag != "proxy" && tag != "direct") continue
+                    val row = value as? JsonObject ?: continue
+                    up += counter(row["uplink"])
+                    down += counter(row["downlink"])
+                }
+            }
         }
         return EngineTraffic(up, down)
     }

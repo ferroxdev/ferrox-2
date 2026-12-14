@@ -24437,6 +24437,14 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     if spec.tap() && spec.fd().is_some() {
         return Err("`tap` and an inherited fd cannot share one inbound".to_owned());
     }
+    // On a desktop the userspace stack opens its own device and would drop an explicit `fd`; a mobile host has no device to open by name, so every stack adopts the host's descriptor there.
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+    )))]
     if spec.fd().is_some() && !(tun_native(stack) || spec.tap()) {
         return Err(format!(
             "an inherited fd needs the native engine; the `{stack}` stack opens its own device"

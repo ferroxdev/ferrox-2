@@ -521,6 +521,9 @@ class FerroxClient(context: Context) {
         var lastWidget = 0L
         var pollCount = 0L
         var idlePolls = 0L
+        var tunUp = 0L
+        var tunDown = 0L
+        var tunAt = 0L
         while (scope.isActive) {
             delay(500)
             pollCount++
@@ -539,8 +542,38 @@ class FerroxClient(context: Context) {
                 lastUp = 0
                 lastDown = 0
                 lastAt = nowMs()
+                // TUN mode has no loopback meter: the engine's own counters are the only traffic source, so an absent front must not zero a live tunnel.
+                val connection = _state.value.connection
+                if (connection.isConnected && wantsTun(_state.value.settings) && pollCount % 4L == 0L) {
+                    val traffic = engine.traffic()
+                    val now = nowMs()
+                    if (traffic != null && tunAt > 0L) {
+                        val elapsed = (now - tunAt).coerceAtLeast(1)
+                        val speedUp = (traffic.up - tunUp).coerceAtLeast(0) * 1000 / elapsed
+                        val speedDown = (traffic.down - tunDown).coerceAtLeast(0) * 1000 / elapsed
+                        _state.update {
+                            it.copy(
+                                stats = it.stats.copy(
+                                    upBytes = traffic.up,
+                                    downBytes = traffic.down,
+                                    upSpeed = speedUp,
+                                    downSpeed = speedDown,
+                                    startedMs = if (connectedAt > 0) connectedAt else it.stats.startedMs,
+                                ),
+                            )
+                        }
+                    }
+                    if (traffic != null) {
+                        tunUp = traffic.up
+                        tunDown = traffic.down
+                        tunAt = now
+                    }
+                } else if (!connection.isConnected) {
+                    tunAt = 0L
+                }
                 continue
             }
+            tunAt = 0L
             if (front !== frontRef) {
                 frontRef = front
                 lastUp = 0
@@ -640,12 +673,13 @@ class FerroxClient(context: Context) {
                 if (total != stallTotal) {
                     stallTotal = total
                     stallSince = now
-                } else if (snapshot.stats.activeConnections > 0 && connectedAt > 0L &&
-                    now - stallSince >= 180_000L && now - connectedAt >= 180_000L
+                } else if ((snapshot.stats.activeConnections > 0 || wantsTun(snapshot.settings)) &&
+                    connectedAt > 0L && now - stallSince >= 180_000L && now - connectedAt >= 180_000L
                 ) {
                     stallSince = now
+                    // TUN mode has no front counter, so the SOCKS control path is the only honest liveness check.
                     val port = snapshot.socksPort
-                    val alive = port > 0 && runCatching { fetchExit(port) }.isSuccess
+                    val alive = port > 0 && runCatching { probeTunnel(port) }.getOrDefault(false)
                     if (!alive) {
                         log(LogLevel.WARN, "client", "connection stalled; restarting")
                         toast(ToastLevel.WARNING, "Connection stalled; restarting")
@@ -1551,9 +1585,23 @@ class FerroxClient(context: Context) {
 
     fun refreshStats() {
         scope.launch {
-            val front = currentFront ?: return@launch
-            val snapshot = front.meter.snapshot(0, 0, _state.value.statsDetail)
             val traffic = engine.traffic()
+            val front = currentFront
+            if (front == null) {
+                // TUN mode reads the engine's counters directly; there is no front meter to snapshot.
+                if (!_state.value.connection.isConnected || traffic == null) return@launch
+                _state.update {
+                    it.copy(
+                        stats = it.stats.copy(
+                            upBytes = traffic.up,
+                            downBytes = traffic.down,
+                            startedMs = if (connectedAt > 0) connectedAt else it.stats.startedMs,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val snapshot = front.meter.snapshot(0, 0, _state.value.statsDetail)
             val started = if (connectedAt > 0) connectedAt else snapshot.startedMs
             val stats = if (traffic != null) {
                 snapshot.copy(
@@ -1684,6 +1732,26 @@ class FerroxClient(context: Context) {
                 .onFailure {
                     log(LogLevel.WARN, "client", "exit check failed: ${it.message}")
                 }
+        }
+    }
+
+    // One SOCKS5 CONNECT to a well-known address, closed at once: a fast liveness check of the whole relay without a full trace fetch.
+    private fun probeTunnel(port: Int): Boolean {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 4_000)
+            socket.soTimeout = 6_000
+            val out = socket.getOutputStream()
+            val input = DataInputStream(socket.getInputStream())
+            out.write(byteArrayOf(5, 1, 0))
+            out.flush()
+            val method = ByteArray(2)
+            input.readFully(method)
+            if (method[1].toInt() != 0) return false
+            out.write(byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1, 0x01, 0xBB.toByte()))
+            out.flush()
+            val head = ByteArray(4)
+            input.readFully(head)
+            return head[1].toInt() == 0
         }
     }
 
