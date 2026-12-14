@@ -1821,7 +1821,7 @@ mod tests {
             round_trip(&mut io, &evil, "GET", true).is_err(),
             "a space in the path refuses"
         );
-        assert!(io.written.is_empty());
+        assert_eq!(io.written.len(), 0);
     }
 
     #[test]
