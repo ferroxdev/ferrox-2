@@ -114,6 +114,10 @@ impl Stream {
         self.rfin && self.rread == self.rfin_off && self.rbuf.is_empty()
     }
 
+    fn finished(&self) -> bool {
+        self.sabort || (self.eof() && self.sfin_acked)
+    }
+
     fn on_lost(&mut self, lo: u64, hi: u64, fin: bool) {
         if self.sabort {
             return;
@@ -382,6 +386,15 @@ impl Session {
         self.streams.keys().copied().collect()
     }
 
+    /// Both directions are done, or the peer reset: the slot can carry a later stream again.
+    pub(super) fn finished(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Stream::finished)
+    }
+
+    pub(super) fn remove(&mut self, id: u64) {
+        self.streams.remove(&id);
+    }
+
     pub(super) fn ack_upstream(&mut self, pn: u64) {
         if let Some(Sent { ranges, .. }) = self.sent.remove(&pn) {
             for range in ranges {
@@ -440,12 +453,16 @@ impl Session {
         Some(dest)
     }
 
-    pub(super) fn pending_send(&self) -> bool {
-        self.streams.values().any(Stream::pending_send)
-    }
-
     pub(super) fn pending_data(&self) -> bool {
         self.streams.values().any(Stream::pending_data)
+    }
+
+    pub(super) fn pending_send_of(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Stream::pending_send)
+    }
+
+    pub(super) fn pending_data_of(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Stream::pending_data)
     }
 
     pub(super) fn pending_bytes(&self) -> usize {
@@ -759,9 +776,13 @@ impl Session {
                         stream.opened = Some(code);
                     }
                 }
-                Frame::Reset { id, .. } => {
+                Frame::Reset { id, code } => {
                     if let Some(stream) = self.streams.get_mut(&id) {
-                        stream.reset = Some("soar: stream reset by peer".to_owned());
+                        stream.reset = Some(if code == 1 {
+                            "soar: destination dial failed".to_owned()
+                        } else {
+                            "soar: stream reset by peer".to_owned()
+                        });
                         stream.sabort = true;
                     }
                 }

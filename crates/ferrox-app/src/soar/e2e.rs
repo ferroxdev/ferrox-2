@@ -11,6 +11,7 @@ use std::time::Duration;
 use ring::signature::KeyPair as _;
 
 use super::SoarDial;
+use super::SoarLink;
 use super::client::SoarClient;
 use super::dns::{self, Zone};
 use super::server::SoarServer;
@@ -123,6 +124,97 @@ fn two_streams_share_one_session() {
     assert_eq!(first, b"first stream".to_vec());
     assert_eq!(other, b"second stream".to_vec());
     client.close();
+}
+
+#[test]
+fn one_handshake_carries_two_flows_and_skips_a_silent_resolver() {
+    let first_echo = TcpListener::bind("127.0.0.1:0").expect("first echo");
+    let first_addr = first_echo.local_addr().expect("first addr");
+    let second_echo = TcpListener::bind("127.0.0.1:0").expect("second echo");
+    let second_addr = second_echo.local_addr().expect("second addr");
+    for listener in [first_echo, second_echo] {
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                thread::spawn(move || echo_one(stream));
+            }
+        });
+    }
+
+    let seed = [12u8; 32];
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+    let mut server_key = [0u8; 32];
+    server_key.copy_from_slice(pair.public_key().as_ref());
+    let zone = "k.example.com";
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    let resolver = server.local_addr().expect("resolver");
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let silent = UdpSocket::bind("127.0.0.1:0").expect("silent resolver");
+    let silent_addr = silent.local_addr().expect("silent addr");
+    let link = SoarLink::new(
+        zone,
+        server_key,
+        vec![silent_addr.to_string(), resolver.to_string()],
+    );
+
+    let (tunnel, first) = link.open(&first_addr.to_string()).expect("first stream");
+    assert_eq!(first, 0, "the first stream takes the first id");
+    let mut guard = tunnel.lock().expect("lock");
+    guard.flush(first, b"first").expect("first write");
+    let mut got = vec![0u8; 5];
+    let n = guard.read(first, &mut got).expect("first read");
+    assert_eq!(&got[..n], b"first");
+    drop(guard);
+
+    let (same, second) = link.open(&second_addr.to_string()).expect("second stream");
+    assert!(
+        Arc::ptr_eq(&tunnel, &same),
+        "the second flow rides the session"
+    );
+    assert_eq!(second, first + 1, "the second stream takes the next id");
+    let mut guard = same.lock().expect("lock");
+    guard.flush(second, b"second!").expect("second write");
+    let mut other = vec![0u8; 7];
+    let n = guard.read(second, &mut other).expect("second read");
+    assert_eq!(&other[..n], b"second!");
+    drop(guard);
+
+    let gone = TcpListener::bind("127.0.0.1:0").expect("closed port");
+    let closed = gone.local_addr().expect("closed addr");
+    drop(gone);
+    let error = match link.open(&closed.to_string()) {
+        Ok(_) => panic!("a destination the server cannot reach is reported"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with("soar: destination dial failed"),
+        "{error}"
+    );
+
+    let mut guard = tunnel.lock().expect("lock");
+    guard
+        .flush(first, b"again")
+        .expect("first write after refusal");
+    let mut more = vec![0u8; 5];
+    let n = guard
+        .read(first, &mut more)
+        .expect("first read after refusal");
+    assert_eq!(&more[..n], b"again");
+    guard.close_write(first).expect("close first");
+    drop(guard);
+    same.lock()
+        .expect("lock")
+        .close_write(second)
+        .expect("close second");
+
+    assert_eq!(
+        link.connects(),
+        1,
+        "one authenticated handshake carried both flows and outlived a refusal"
+    );
 }
 
 fn round_trip(payload: &[u8]) {

@@ -45,12 +45,7 @@ pub(crate) struct SoarClient {
 }
 
 impl SoarClient {
-    pub(crate) fn connect(
-        zone: &str,
-        server_key: [u8; 32],
-        resolver: SocketAddr,
-        dest: &str,
-    ) -> Res<Self> {
+    pub(crate) fn session(zone: &str, server_key: [u8; 32], resolver: SocketAddr) -> Res<Self> {
         let zone = Zone::parse(zone)?;
         let socket = UdpSocket::bind(("0.0.0.0", 0)).map_err(io_string)?;
         socket.set_read_timeout(Some(TIMEOUT)).map_err(io_string)?;
@@ -69,7 +64,7 @@ impl SoarClient {
         )?;
         let session = Session::client(sid, keys);
         socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
-        let mut client = SoarClient {
+        Ok(SoarClient {
             zone,
             resolver,
             socket,
@@ -84,16 +79,29 @@ impl SoarClient {
             recv: HashMap::new(),
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
-        };
-        let id = client.session.open(dest)?;
-        client.await_open(id)?;
+        })
+    }
+
+    pub(crate) fn connect(
+        zone: &str,
+        server_key: [u8; 32],
+        resolver: SocketAddr,
+        dest: &str,
+    ) -> Res<Self> {
+        let mut client = Self::session(zone, server_key, resolver)?;
+        client.open(dest)?;
         Ok(client)
     }
 
     pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
         let id = self.session.open(dest)?;
-        self.await_open(id)?;
-        Ok(id)
+        match self.await_open(id) {
+            Ok(()) => Ok(id),
+            Err(error) => {
+                self.session.remove(id);
+                Err(error)
+            }
+        }
     }
 
     fn await_open(&mut self, id: u64) -> Res<()> {
@@ -121,7 +129,7 @@ impl SoarClient {
     pub(crate) fn flush(&mut self, id: u64, data: &[u8]) -> Res<()> {
         self.session.write(id, data);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.session.pending_send() || self.session.buffered(id) > SEND_CAP {
+        while self.session.pending_send_of(id) || self.session.buffered(id) > SEND_CAP {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
@@ -193,7 +201,7 @@ impl SoarClient {
     pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
         self.session.finish(id);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while self.session.pending_data() {
+        while self.session.pending_data_of(id) {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
@@ -203,6 +211,11 @@ impl SoarClient {
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn reset(&mut self, id: u64) {
+        self.session.reset_stream(id, 0);
+        let _ = self.pump(Instant::now() + POLL);
     }
 
     pub(crate) fn close(&mut self) {
@@ -389,6 +402,19 @@ impl SoarClient {
                 self.session.declare_lost(pn);
             }
             self.session.expire(now, polled);
+            let finished: Vec<u64> = self
+                .session
+                .ids()
+                .into_iter()
+                .filter(|&id| {
+                    self.session.finished(id)
+                        && self.recv.get(&id).is_none_or(|pending| pending.is_empty())
+                })
+                .collect();
+            for id in finished {
+                self.session.remove(id);
+                self.recv.remove(&id);
+            }
             for message in self.take_tcp_messages() {
                 progress |= self.answer(&message);
             }

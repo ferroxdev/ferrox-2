@@ -16,6 +16,7 @@ mod dns;
 #[cfg(test)]
 mod e2e;
 mod frames;
+mod link;
 mod packet;
 mod server;
 mod session;
@@ -24,6 +25,7 @@ mod varint;
 mod vectors;
 
 pub(crate) use client::SoarClient;
+pub(crate) use link::SoarLink;
 pub(crate) use server::SoarServer;
 
 pub(crate) type Res<T> = std::result::Result<T, String>;
@@ -40,6 +42,7 @@ pub(crate) struct SoarOut {
     pub(crate) key: [u8; 32],
     pub(crate) address: String,
     pub(crate) port: u16,
+    pub(crate) link: std::sync::Arc<SoarLink>,
 }
 
 pub(crate) const TAG: usize = 8;

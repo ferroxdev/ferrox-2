@@ -573,6 +573,18 @@ impl SoarServer {
                 }
             }
         }
+        let mut retired = Vec::new();
+        if let Ok(mut session) = shared.lock() {
+            for &id in &ids {
+                if session.finished(id) {
+                    session.remove(id);
+                    retired.push(id);
+                }
+            }
+        }
+        for id in retired {
+            entry.lanes.remove(&id);
+        }
         reply(socket, limit, &q, addr, 0, Some(&wire));
         Reply::Sent
     }
