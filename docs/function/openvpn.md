@@ -1,12 +1,13 @@
 # OpenVPN
 
 An OpenVPN endpoint is not carried yet. What is carried is the wire half both
-roles share, in `crates/ferrox-core/src/openvpn.rs`: the packet framing, the
+roles share, in `crates/ferrox-core/src/openvpn/mod.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
-`tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2 and
-the OpenVPN PRF. A config that names `protocol: openvpn` is recognised and
-refused by name with the open half stated; it is no longer an unknown outbound
-protocol.
+`tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
+OpenVPN PRF, the compression framing, the four-byte fragment header with its
+reassembler, and the keepalive ping and OCC payloads. A config that names
+`protocol: openvpn` is recognised and refused by name with the open half stated;
+it is no longer an unknown outbound protocol.
 
 The packet framing keeps the reference's five-bit opcode and three-bit key id,
 the eight-byte session ids, the acknowledgement list and the `P_DATA_V2` peer
@@ -47,6 +48,19 @@ channel reads. A `PUSH_REPLY` or a `PUSH_UPDATE` is split into its
 comma-separated options and can be read by name. A control frame's trailing
 `tls-crypt-v2` client key is measured by its two-byte length and unwrapped
 against the 128-byte server key.
+
+The compression framing is the reference's: `0xfa` plain, `0xfb` plain with the
+head and tail swapped, `0x66` LZO, `0x69` LZ4, and the `0x50` v2 indicator with
+its `0x00` none and `0x01` LZ4 subtypes, resolved and swapped the same way. The
+LZO outbound path always writes the no-compress marker because no LZO codec is
+carried, and an inbound compressed marker is refused rather than guessed. The
+fragment header is big-endian: two type bits, an eight-bit sequence, a five-bit
+id and a fifteen-bit size in four-byte words. A payload splits at a four-byte
+multiple into at most 32 parts, and reassembly runs inside a 25-entry window
+with the 4 MiB and 65,535-byte caps, dropping the oldest sequence and expiring
+on the caller's timeout. A keepalive ping is the reference's sixteen bytes, and
+an OCC payload is the sixteen-byte magic, an opcode of request, reply or exit
+and, for a reply, the options plus a trailing NUL.
 
 ## Data path
 
@@ -93,7 +107,8 @@ third cipher library; AES-CBC rides the same `aes` block cipher.
 What was not removed, and is not carried: the TLS control channel itself
 (`control_channel.go`), both endpoints (`protocol/openvpn/`), generating a
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers (BF/CAST/DES/
-ARIA/CAMELLIA/SEED/SM4), the compression settings, and the userspace IP stack
+ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the compression framing
+(so an inbound LZO or LZ4 payload is refused), and the userspace IP stack
 wiring. `PUSH_REPLY` and
 `PUSH_UPDATE` are split into their comma-separated options and read by name;
 applying those options (routes, `ifconfig`, DNS) is the endpoint's. The
@@ -112,5 +127,5 @@ There is no `lib-matrix.sh` cell for an OpenVPN lane yet, because the endpoint
 that would dial it is the open half of this row.
 
 <!-- scope:begin -->
-- paths: crates/ferrox-core/src/openvpn.rs
+- paths: crates/ferrox-core/src/openvpn/mod.rs
 <!-- scope:end -->

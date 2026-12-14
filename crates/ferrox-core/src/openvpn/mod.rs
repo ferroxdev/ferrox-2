@@ -7,6 +7,23 @@
 //! these are the pieces a client or server lane shares, kept apart so each can
 //! be checked without a socket.
 
+mod compression;
+mod fragments;
+mod keepalive;
+
+pub use compression::{
+    AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
+    CompressionSettings, DataCompression, resolve_allow_compression,
+};
+pub use fragments::{
+    FragmentError, FragmentHeader, FragmentReassembler, fragment_payload,
+    fragment_sequence_difference,
+};
+pub use keepalive::{
+    DATA_CHANNEL_PING, OCC_EXIT, OCC_MAGIC, OCC_REPLY, OCC_REQUEST, occ_exit, occ_opcode,
+    occ_reply, occ_request,
+};
+
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use ctr::cipher::{KeyIvInit as _, StreamCipher as _};
