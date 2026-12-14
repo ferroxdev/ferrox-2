@@ -2852,7 +2852,6 @@ fn serve_inner(
         let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
-    let client_write = client;
     let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
@@ -2881,29 +2880,28 @@ fn serve_inner(
             reader.pump_to(&mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
         });
-    let spawned_read = std::thread::Builder::new()
-        .name("ferrox-shadowtls-inner-read".to_owned())
-        .spawn(move || {
-            let mut source = detour_read;
-            let mut writer = Writer {
-                io: client_write,
-                version,
-                write: write_hash,
-                v2_sum: None,
-                head: [0u8; 5 + V2_TAG],
-                head_len: 0,
-                head_at: 0,
-                body_len: 0,
-                scratch: Vec::new(),
-            };
-            pump(&mut source, &mut writer);
-            let _ = writer.flush();
-            let _ = writer.io.shutdown(std::net::Shutdown::Write);
-        });
-    if spawned.is_err() || spawned_read.is_err() {
+    if spawned.is_err() {
         eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
+        let _ = client.shutdown(std::net::Shutdown::Both);
         let _ = detour.shutdown(std::net::Shutdown::Both);
+        return Ok(());
     }
+    // The download leg runs on this flow thread, so a flow holds one relay thread, not two.
+    let mut source = detour_read;
+    let mut writer = Writer {
+        io: client,
+        version,
+        write: write_hash,
+        v2_sum: None,
+        head: [0u8; 5 + V2_TAG],
+        head_len: 0,
+        head_at: 0,
+        body_len: 0,
+        scratch: Vec::new(),
+    };
+    pump(&mut source, &mut writer);
+    let _ = writer.flush();
+    let _ = writer.io.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
