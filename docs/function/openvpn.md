@@ -68,7 +68,10 @@ an incoming packet, rotates the key id one through seven, and spends the
 monotonic control and data packet ids, refusing a control id at the maximum and
 a data id past it. It builds the packet-id-zero soft reset and server hard
 reset, the dedicated acknowledgment packet and the renegotiation session.
-A control frame's trailing `tls-crypt-v2` client key is
+`crates/ferrox-core/src/openvpn/control.rs` strips the NUL padding and
+whitespace a control record carries, then classifies it as one of the nine
+commands, checking `INFO_PRE` before `INFO` and treating any `PUSH_` prefix as
+a pushed reply. A control frame's trailing `tls-crypt-v2` client key is
 measured by its two-byte length and unwrapped against the 128-byte server key.
 
 The compression framing is the reference's: `0xfa` plain, `0xfb` plain with the
@@ -149,6 +152,7 @@ that would dial it is the open half of this row.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/openvpn/mod.rs
+- paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
 - paths: crates/ferrox-core/src/openvpn/reliable.rs
 - paths: crates/ferrox-core/src/openvpn/session.rs

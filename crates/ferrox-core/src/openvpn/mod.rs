@@ -10,6 +10,7 @@
 //! shares, kept apart so each can be checked without a socket.
 
 mod compression;
+mod control;
 mod fragments;
 mod keepalive;
 mod pushed;
@@ -20,6 +21,7 @@ pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
     CompressionSettings, DataCompression, resolve_allow_compression,
 };
+pub use control::{ControlDirective, classify_control_directive, normalize_control_payload};
 pub use fragments::{
     FragmentError, FragmentHeader, FragmentReassembler, fragment_payload,
     fragment_sequence_difference,
