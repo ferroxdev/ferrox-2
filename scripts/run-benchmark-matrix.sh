@@ -873,11 +873,40 @@ sys.exit(1)
 PY
 }
 
+# taskkill asks Windows to terminate the server; the UDP socket can outlive the
+# request, so wait for the port itself before the next server reuses it.
+matrix_wait_udp_free() {
+  python3 - "$1" "$2" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+deadline = time.time() + 10
+while time.time() < deadline:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((host, port))
+        sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+    finally:
+        probe.close()
+sys.exit(1)
+PY
+}
+
 server_pid=""
+matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
   matrix_graceful_stop "$server_pid"
   wait "$server_pid" 2>/dev/null || true
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      if [[ -n "$matrix_stop_udp_port" ]]; then
+        matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
+      fi
+      ;;
+  esac
+  matrix_stop_udp_port=""
   server_pid=""
 }
 trap 'matrix_stop_server' EXIT
@@ -1168,6 +1197,7 @@ PY
       continue
     fi
     if [[ "$server" == sshd ]]; then
+      matrix_stop_udp_port=""
       matrix_start_sshd "$celldir" "$srvport"
       if ! matrix_wait_tcp 127.0.0.1 "$srvport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (sshd never listened on $srvport)")
@@ -1181,6 +1211,8 @@ PY
       fi
     else
       server_bin="$(engine_path "$server")"
+      matrix_stop_udp_port=""
+      matrix_udp_carrier "$id" && matrix_stop_udp_port="$srvport"
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
       if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")
