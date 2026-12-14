@@ -99,6 +99,7 @@ impl SoarClient {
             Ok(()) => Ok(id),
             Err(error) => {
                 self.session.remove(id);
+                self.recv.remove(&id);
                 Err(error)
             }
         }
@@ -113,7 +114,7 @@ impl SoarClient {
                 }
                 return Err(format!("soar: destination dial failed (code {code})"));
             }
-            if let Some(error) = self.session.reset_of(id) {
+            if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
             if self.session.closed() {
@@ -133,7 +134,7 @@ impl SoarClient {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            if let Some(error) = self.session.reset_of(id) {
+            if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
@@ -155,7 +156,7 @@ impl SoarClient {
             if self.session.eof(id) {
                 return Ok(0);
             }
-            if let Some(error) = self.session.reset_of(id) {
+            if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
             if Instant::now() > deadline {
@@ -184,7 +185,7 @@ impl SoarClient {
             if self.session.eof(id) {
                 return Ok(0);
             }
-            if let Some(error) = self.session.reset_of(id) {
+            if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
             if Instant::now() >= deadline {
@@ -205,7 +206,7 @@ impl SoarClient {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            if let Some(error) = self.session.reset_of(id) {
+            if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
@@ -222,6 +223,13 @@ impl SoarClient {
         for id in self.session.ids() {
             let _ = self.close_write(id);
         }
+    }
+
+    fn take_reset(&mut self, id: u64) -> Option<String> {
+        let error = self.session.reset_of(id)?;
+        self.session.remove(id);
+        self.recv.remove(&id);
+        Some(error)
     }
 
     fn next_txn(&mut self) -> u16 {
@@ -408,6 +416,7 @@ impl SoarClient {
                 .into_iter()
                 .filter(|&id| {
                     self.session.finished(id)
+                        && self.session.reset_of(id).is_none()
                         && self.recv.get(&id).is_none_or(|pending| pending.is_empty())
                 })
                 .collect();
