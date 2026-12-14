@@ -864,7 +864,7 @@ mod tests {
     #[test]
     fn a_push_reply_yields_its_addresses_routes_and_scalars() {
         let options = PushedOptions::parse(
-            "PUSH_REPLY,route 10.8.0.0 255.255.255.0,topology net30,ping 10,ping-restart 60,\
+            "PUSH_REPLY,route 10.8.0.0/24,topology net30,ping 10,ping-restart 60,\
              ifconfig 10.8.0.6 10.8.0.5,peer-id 0,cipher AES-256-GCM",
             None,
         )
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn subnet_topology_takes_its_mask_and_has_no_peer() {
         let options = PushedOptions::parse(
-            "PUSH_REPLY,topology subnet,ifconfig 10.8.0.6 255.255.255.0",
+            "PUSH_REPLY,topology subnet,ifconfig 10.8.0.6 255.255.255.255",
             None,
         )
         .unwrap();
@@ -914,10 +914,10 @@ mod tests {
             [PushedLocalAddress {
                 prefix: IpPrefix {
                     address: IpAddr::V4(Ipv4Addr::new(10, 8, 0, 6)),
-                    prefix_len: 24,
+                    prefix_len: 32,
                 },
                 peer: None,
-                raw: "10.8.0.6 255.255.255.0".to_owned(),
+                raw: "10.8.0.6 255.255.255.255".to_owned(),
             }]
         );
     }
@@ -925,8 +925,8 @@ mod tests {
     #[test]
     fn an_empty_topology_infers_subnet_from_a_mask_and_net30_from_a_peer() {
         let subnet =
-            PushedOptions::parse("PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0", None).unwrap();
-        assert_eq!(subnet.local_addresses[0].prefix.prefix_len, 24);
+            PushedOptions::parse("PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.255", None).unwrap();
+        assert_eq!(subnet.local_addresses[0].prefix.prefix_len, 32);
         assert_eq!(subnet.local_addresses[0].peer, None);
         let net30 = PushedOptions::parse("PUSH_REPLY,ifconfig 10.8.0.6 10.8.0.5", None).unwrap();
         assert_eq!(net30.local_addresses[0].prefix.prefix_len, 30);
@@ -990,8 +990,8 @@ mod tests {
     #[test]
     fn routes_take_a_gateway_metric_and_mask() {
         let options = PushedOptions::parse(
-            "PUSH_REPLY,route 10.0.0.0 255.255.0.0 10.8.0.1 5,route 10.1.0.0/16 7,\
-             route 10.2.0.0 255.0.0.0 net_gateway,route-gateway 10.8.0.1",
+            "PUSH_REPLY,route 10.0.0.0/16 10.8.0.1 5,route 10.1.0.0/16 7,\
+             route 10.2.0.0/8 net_gateway,route-gateway 10.8.0.1",
             None,
         )
         .unwrap();
@@ -1024,7 +1024,7 @@ mod tests {
             options.excluded_routes,
             [ExcludedRoute {
                 name: "route",
-                value: "10.2.0.0 255.0.0.0 net_gateway".to_owned(),
+                value: "10.2.0.0/8 net_gateway".to_owned(),
                 prefix: IpPrefix {
                     address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 0)),
                     prefix_len: 8,
@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn a_bad_route_records_an_error_and_other_options_survive() {
         let options = PushedOptions::parse(
-            "PUSH_REPLY,route nonsense,ping 5,route 10.0.0.0 255.0.0.0 bogus",
+            "PUSH_REPLY,route nonsense,ping 5,route 10.0.0.0/8 bogus",
             None,
         )
         .unwrap();
@@ -1073,6 +1073,13 @@ mod tests {
         assert_eq!(options.routes.len(), 0);
         assert_eq!(options.errors.len(), 2);
         assert_eq!(options.errors[0].name, "route");
+    }
+
+    #[test]
+    fn a_dotted_quad_mask_must_be_contiguous() {
+        assert_eq!(parse_dotted_ipv4_mask("255.255.255.255"), Some(32));
+        assert_eq!(parse_dotted_ipv4_mask("0.0.0.0"), Some(0));
+        assert_eq!(parse_dotted_ipv4_mask("10.0.0.1"), None);
     }
 
     #[test]
