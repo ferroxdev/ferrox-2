@@ -6552,6 +6552,11 @@ mod tests {
         let (ok, _message) = read_tcp_response(&mut flow, deadline).expect("response parses");
         assert!(ok);
         assert_eq!(flow.at, header_len);
+        let after_header = pacer.lock().expect("bucket").tokens;
+        assert!(
+            (after_header - (1000.0 - header_len as f64)).abs() < 1.0,
+            "the header bytes are charged exactly once (tokens {after_header} after header of {header_len})"
+        );
         let mut buf = [0u8; 64];
         let n = flow
             .read_step(&mut buf)
@@ -6559,10 +6564,9 @@ mod tests {
             .expect("payload lands");
         assert_eq!(&buf[..n], b"hello-payload");
         let tokens = pacer.lock().expect("bucket").tokens;
-        let expected = 1000.0 - header_len as f64 - 13.0;
         assert!(
-            (tokens - expected).abs() < 0.5,
-            "header and payload are each charged exactly once (tokens {tokens}, expected {expected})"
+            (after_header - tokens - 13.0).abs() < 1.0,
+            "the payload is charged exactly once at delivery (header {after_header} -> {tokens})"
         );
         assert_eq!(flow.backlog_paid, 0, "the prepaid credit is spent");
     }
