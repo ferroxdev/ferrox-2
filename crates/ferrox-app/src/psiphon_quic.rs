@@ -1192,7 +1192,8 @@ impl ObfuscatedUdp {
         }
         let mut framed = [0u8; MAX_PACKET_SIZE];
         loop {
-            getrandom::fill(&mut self.nonce).map_err(|_| io::Error::other("psiphon quic nonce"))?;
+            crate::entropy::fill(&mut self.nonce)
+                .ok_or_else(|| io::Error::other("psiphon quic nonce"))?;
             crate::psiphon_ssh::apply_seed_transform(
                 self.nonce_transform.as_deref().map(Vec::as_slice),
                 &mut self.nonce,
@@ -1209,8 +1210,8 @@ impl ObfuscatedUdp {
             framed[..12].copy_from_slice(&self.nonce);
             framed[12] = padding as u8;
             let padding_end = 13 + padding;
-            getrandom::fill(&mut framed[13..padding_end])
-                .map_err(|_| io::Error::other("psiphon quic padding"))?;
+            crate::entropy::fill(&mut framed[13..padding_end])
+                .ok_or_else(|| io::Error::other("psiphon quic padding"))?;
             framed[padding_end..padding_end + plain.len()].copy_from_slice(plain);
             let end = padding_end + plain.len();
             let mut cipher = ChaCha20::new(&self.key.into(), &self.nonce.into());
@@ -1244,8 +1245,8 @@ impl ObfuscatedUdp {
                 *left -= 1;
                 let length = decoy_length(self.limit, bounded_random(PADDING_LIMIT));
                 let mut decoy = [0u8; PADDING_LIMIT];
-                getrandom::fill(&mut decoy[..length])
-                    .map_err(|_| io::Error::other("psiphon quic decoy"))?;
+                crate::entropy::fill(&mut decoy[..length])
+                    .ok_or_else(|| io::Error::other("psiphon quic decoy"))?;
                 let _ = self.io.send(&decoy[..length]);
             }
             if count < OBFUSCATION_OVERHEAD {
@@ -1399,7 +1400,8 @@ impl Engine {
     ) -> Result<Self, String> {
         let config = client_config(randomized, dial_early, resume)?;
         let mut scid = vec![0u8; CID_LEN];
-        getrandom::fill(&mut scid).map_err(|error| format!("psiphon quic scid: {error}"))?;
+        crate::entropy::fill(&mut scid)
+            .ok_or_else(|| "psiphon quic scid: no entropy".to_owned())?;
         let params = transport_params(&scid, randomized);
         let server_name = ServerName::try_from(name.as_str())
             .map_err(|error| format!("psiphon quic server name: {error}"))?
@@ -1434,7 +1436,8 @@ impl Engine {
         };
         let early = zero_rtt.is_some() && remembered.is_some();
         let mut dcid = vec![0u8; CID_LEN];
-        getrandom::fill(&mut dcid).map_err(|error| format!("psiphon quic dcid: {error}"))?;
+        crate::entropy::fill(&mut dcid)
+            .ok_or_else(|| "psiphon quic dcid: no entropy".to_owned())?;
         let (data, stream, bidi) = if early {
             remembered.as_ref().map_or((0, 0, 0), |remembered| {
                 (remembered.data, remembered.stream, remembered.bidi)

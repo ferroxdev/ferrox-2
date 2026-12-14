@@ -331,7 +331,7 @@ pub(crate) fn hysteria_client_cid(
         return Some(quiche::ConnectionId::from_ref(&[]));
     }
     let mut scid = [0u8; SCID_LEN];
-    getrandom::fill(&mut scid).ok()?;
+    crate::entropy::fill(&mut scid)?;
     Some(quiche::ConnectionId::from_vec(scid.to_vec()))
 }
 
@@ -3067,7 +3067,7 @@ pub(crate) struct Hopper {
 /// rather than failing the dial outright.
 fn entropy() -> u64 {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+    crate::entropy::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
 }
 
 impl Hopper {
@@ -3548,7 +3548,7 @@ pub(crate) struct Gecko {
 /// Entropy-seeded start for the 1-byte fragment message id: two clients behind one NAT must not both begin at 0 and collide deterministically inside the reassembly TTL.
 fn gecko_seed() -> u64 {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+    crate::entropy::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
 }
 
 /// The next fragment message id from a Gecko's counter: the counter steps by the golden gamma and the id is the murmur-finalized top byte, so two seeds that agree in their low byte (the old sequential ids' lockstep collision: a guaranteed 256-message colliding run behind one NAT) decorrelate immediately and any remaining collision is a transient 1-in-256, not a run.
@@ -3675,7 +3675,7 @@ impl Gecko {
             ));
             if pad_len > 0 {
                 // Padding is the point of the lane; a failed draw leaves zeros, which salamander still masks to noise.
-                let _ = getrandom::fill(&mut pad[..pad_len]);
+                let _ = crate::entropy::fill(&mut pad[..pad_len]);
             }
             let written = ferrox_core::hysteria::encode_gecko_frame(
                 ferrox_core::hysteria::GeckoFrame {
@@ -4808,7 +4808,7 @@ pub(crate) fn handshake_within(
     resume: Option<&QuicServer>,
 ) -> Option<(QuicheConnection, bool)> {
     let mut scid = [0u8; SCID_LEN];
-    getrandom::fill(&mut scid).ok()?;
+    crate::entropy::fill(&mut scid)?;
     let cid = quiche::ConnectionId::from_ref(&scid);
     let mut conn = with_config(roots, default_cc, |config| {
         quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
@@ -5623,9 +5623,9 @@ pub(crate) fn build_version_bait() -> [u8; QUIC_V2_BAIT_LEN] {
     let mut dcid = [0u8; 8];
     let mut scid = [0u8; 8];
     let mut packet_number = [0u8; 4];
-    let _ = getrandom::fill(&mut dcid);
-    let _ = getrandom::fill(&mut scid);
-    let _ = getrandom::fill(&mut packet_number);
+    let _ = crate::entropy::fill(&mut dcid);
+    let _ = crate::entropy::fill(&mut scid);
+    let _ = crate::entropy::fill(&mut packet_number);
 
     let mut bait = [0u8; QUIC_V2_BAIT_LEN];
     let mut at = 0;
@@ -6530,7 +6530,7 @@ fn route(
     }
     // Server SCIDs are the parse length, so short-header DCIDs read exactly, not into payload.
     let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-    if getrandom::fill(&mut scid).is_err() {
+    if crate::entropy::fill(&mut scid).is_none() {
         return;
     }
     let cid = quiche::ConnectionId::from_ref(&scid);
@@ -6866,11 +6866,11 @@ fn issue_two_scids(conn: &mut QuicheConnection, len: usize) -> std::io::Result<(
             break;
         }
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-        getrandom::fill(&mut scid[..len])
-            .map_err(|error| std::io::Error::other(format!("quic scid: {error}")))?;
+        crate::entropy::fill(&mut scid[..len])
+            .ok_or_else(|| std::io::Error::other("quic scid: no entropy"))?;
         let mut token = [0u8; 16];
-        getrandom::fill(&mut token)
-            .map_err(|error| std::io::Error::other(format!("quic token: {error}")))?;
+        crate::entropy::fill(&mut token)
+            .ok_or_else(|| std::io::Error::other("quic token: no entropy"))?;
         conn.new_scid(
             &quiche::ConnectionId::from_ref(&scid[..len]),
             u128::from_le_bytes(token),
@@ -6901,6 +6901,21 @@ pub(crate) fn issue_spare_scids_len(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_dial_entropy_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let _ = entropy();
+            let _ = gecko_seed();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            2,
+            "4096 dial bytes ride two fills"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

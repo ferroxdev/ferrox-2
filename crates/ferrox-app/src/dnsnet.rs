@@ -381,7 +381,7 @@ pub(crate) fn doq(
     let socket = crate::quic::Datagram::plain(socket);
     let roots = crate::quic::system_roots();
     let mut scid = [0u8; 16];
-    getrandom::fill(&mut scid).map_err(|_| "dns doq: no randomness".to_owned())?;
+    crate::entropy::fill(&mut scid).ok_or_else(|| "dns doq: no randomness".to_owned())?;
     let cid = quiche::ConnectionId::from_ref(&scid);
     let mut config = crate::quic::quiche_config_alpn(&roots, None, &[b"doq"])
         .ok_or_else(|| "dns doq: no trust roots".to_owned())?;

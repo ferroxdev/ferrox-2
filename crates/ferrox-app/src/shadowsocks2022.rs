@@ -61,7 +61,7 @@ fn psks(password: &str, method: Method) -> Option<Vec<Vec<u8>>> {
 
 fn fresh_salt(key_len: usize) -> Option<Vec<u8>> {
     let mut salt = vec![0u8; key_len];
-    getrandom::fill(&mut salt).ok()?;
+    crate::entropy::fill(&mut salt)?;
     Some(salt)
 }
 
@@ -2910,6 +2910,20 @@ fn answer_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_salt_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..200 {
+            assert!(fresh_salt(32).is_some(), "draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            4,
+            "6400 salt bytes ride four fills"
+        );
+    }
 
     /// Bytes one wire chunk can never exceed: what a single-chunk open is given room for.
     const WIRE_MAX: usize = MAX_CHUNK + TAG_LEN;

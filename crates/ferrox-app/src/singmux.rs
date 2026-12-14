@@ -147,7 +147,8 @@ fn write_request(write: &mut dyn Write, protocol: Protocol, padding: bool) -> io
 
 fn random_u16() -> io::Result<usize> {
     let mut bytes = [0u8; 2];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    crate::entropy::fill(&mut bytes)
+        .ok_or_else(|| io::Error::other("singmux random_u16: no entropy"))?;
     Ok(usize::from(u16::from_be_bytes(bytes)))
 }
 
@@ -2463,6 +2464,20 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_u16_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..1024 {
+            random_u16().expect("draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "2048 id bytes ride one fill"
+        );
+    }
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc::{Sender, channel};
