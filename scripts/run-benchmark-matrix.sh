@@ -138,11 +138,13 @@ matrix_graceful_stop() {
   local pid="$1" i native
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
-      # MSYS kill does not reliably stop a native server; its reused port then fails
-      # the next cell's bind with EADDRINUSE or EACCES.
-      native="$(matrix_native_pid "$pid")"
-      [[ -n "$native" ]] || native="$pid"
-      taskkill.exe //PID "$native" //T //F >/dev/null 2>&1 || true
+      # Only an msys child has a winpid here; a native server has none, and killing
+      # the msys pid as a native pid would hit an unrelated image. matrix_stop_server
+      # reaps the server image and the udp owner instead.
+      native="$(cat "/proc/$pid/winpid" 2>/dev/null || true)"
+      if [[ -n "$native" ]]; then
+        taskkill.exe //PID "$native" //T //F >/dev/null 2>&1 || true
+      fi
       return 0
       ;;
   esac
@@ -901,44 +903,49 @@ server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
-  local image owners owner pwsh
+  local image owners owner pwsh list
+  local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
   matrix_graceful_stop "$server_pid"
   wait "$server_pid" 2>/dev/null || true
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
       pwsh="$(command -v powershell.exe || command -v powershell || true)"
-      # The msys pid is not the native pid, so a pid kill can miss the image; stop
-      # the server image and then the native pid that still owns the udp port.
-      if [[ -n "${server_bin:-}" ]]; then
-        image="$(basename "$server_bin")"
-        case "$image" in *.*) ;; *) image="$image.exe" ;; esac
-        if [[ -n "$pwsh" ]]; then
-          "$pwsh" -NoProfile -NonInteractive -Command \
-            "Get-Process -Name '${image%.exe}' -ErrorAction SilentlyContinue | Stop-Process -Force" \
-            >/dev/null 2>&1 || true
-        else
-          taskkill.exe //IM "$image" //F >/dev/null 2>&1 || true
-        fi
+      list="$(IFS=,; printf '%s' "${images[*]}")"
+      # The msys pid is not the native pid and the client image can outlive the
+      # server, so reap every engine image before the next cell reuses the port.
+      if [[ -n "$pwsh" ]]; then
+        "$pwsh" -NoProfile -NonInteractive -Command \
+          "Get-Process -Name $list -ErrorAction SilentlyContinue | Stop-Process -Force" \
+          >/dev/null 2>&1 || true
+      else
+        for image in "${images[@]}"; do
+          taskkill.exe //IM "$image.exe" //F >/dev/null 2>&1 || true
+        done
       fi
+      owners=""
       if [[ -n "$matrix_stop_udp_port" ]]; then
-        # netstat reports native pids; stop the socket owner even if the image name
-        # and the msys pid both missed it.
-        owners="$(netstat.exe -ano -p UDP 2>/dev/null \
-          | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
-        for owner in $owners; do
-          [[ "$owner" =~ ^[0-9]+$ ]] || continue
-          if [[ -n "$pwsh" ]]; then
+        if [[ -n "$pwsh" ]]; then
+          owners="$("$pwsh" -NoProfile -NonInteractive -Command \
+            "(Get-NetUDPEndpoint -LocalPort ${matrix_stop_udp_port} -ErrorAction SilentlyContinue).OwningProcess" \
+            2>/dev/null | tr -d '\r' | awk 'NF {print $1}' | sort -u)"
+          for owner in $owners; do
+            [[ "$owner" =~ ^[0-9]+$ ]] || continue
             "$pwsh" -NoProfile -NonInteractive -Command \
               "Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue" \
               >/dev/null 2>&1 || true
-          else
+          done
+        else
+          owners="$(netstat.exe -ano -p UDP 2>/dev/null \
+            | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
+          for owner in $owners; do
+            [[ "$owner" =~ ^[0-9]+$ ]] || continue
             taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
-          fi
-        done
+          done
+        fi
         matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
       fi
       {
-        echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} owners=${owners:-}"
+        echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} pwsh=${pwsh:-none} images=$list owners=${owners:-}"
       } >>"${celldir:-${out:-/tmp}}/stop.log" 2>/dev/null || true
       ;;
   esac
