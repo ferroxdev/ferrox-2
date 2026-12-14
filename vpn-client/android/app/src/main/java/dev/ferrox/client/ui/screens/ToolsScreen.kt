@@ -37,7 +37,7 @@ fun ToolsScreen(client: FerroxClient, state: AppState, onNavigate: (String) -> U
         SettingsGroup(title = I18n.t(language, "tools")) {
             SettingRow(
                 title = I18n.t(language, "routing"),
-                subtitle = "Rules, presets and domain strategy",
+                subtitle = I18n.t(language, "tools_routing_hint"),
                 icon = Icons.AutoMirrored.Filled.AltRoute,
                 showChevron = true,
                 divider = true,
@@ -45,7 +45,7 @@ fun ToolsScreen(client: FerroxClient, state: AppState, onNavigate: (String) -> U
             )
             SettingRow(
                 title = I18n.t(language, "dns"),
-                subtitle = "DoH, DoT, FakeDNS and bootstrap",
+                subtitle = I18n.t(language, "tools_dns_hint"),
                 icon = Icons.Filled.Dns,
                 showChevron = true,
                 divider = true,
@@ -53,13 +53,13 @@ fun ToolsScreen(client: FerroxClient, state: AppState, onNavigate: (String) -> U
             )
             SettingRow(
                 title = I18n.t(language, "logs"),
-                subtitle = "Live engine output and diagnostics",
+                subtitle = I18n.t(language, "tools_logs_hint"),
                 icon = Icons.AutoMirrored.Filled.Article,
                 showChevron = true,
                 onClick = { onNavigate("logs") },
             )
         }
-        SettingsGroup(title = "Generate") {
+        SettingsGroup(title = I18n.t(language, "tools_generate")) {
             SettingRow(
                 title = I18n.t(language, "new_uuid"),
                 icon = Icons.Filled.Key,
@@ -72,15 +72,15 @@ fun ToolsScreen(client: FerroxClient, state: AppState, onNavigate: (String) -> U
                 onClick = { client.generateWgKeys() },
             )
         }
-        SettingsGroup(title = "Maintenance") {
+        SettingsGroup(title = I18n.t(language, "tools_maintenance")) {
             SettingRow(
-                title = "Reset statistics",
+                title = I18n.t(language, "reset_stats"),
                 icon = Icons.Filled.RestartAlt,
                 divider = true,
                 onClick = { client.resetStats() },
             )
             SettingRow(
-                title = "Clear logs",
+                title = I18n.t(language, "clear_logs"),
                 icon = Icons.Filled.DeleteSweep,
                 onClick = { client.clearLogs() },
             )

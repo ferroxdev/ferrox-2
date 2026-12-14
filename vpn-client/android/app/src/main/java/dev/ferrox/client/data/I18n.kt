@@ -303,6 +303,20 @@ object I18n {
         "kind_network" to listOf("Network", "شبکه", "网络", "Сеть", "Red", "الشبكة"),
         "move_rule_up" to listOf("Move rule up", "انتقال قاعده به بالا", "上移规则", "Переместить правило выше", "Subir la regla", "تحريك القاعدة لأعلى"),
         "move_rule_down" to listOf("Move rule down", "انتقال قاعده به پایین", "下移规则", "Переместить правило ниже", "Bajar la regla", "تحريك القاعدة لأسفل"),
+        "tools_routing_hint" to listOf("Rules, presets and domain strategy", "قواعد، پیش‌تنظیم‌ها و راهبرد دامنه", "规则、预设与域名策略", "Правила, пресеты и стратегия доменов", "Reglas, presets y estrategia de dominios", "القواعد والإعدادات المسبقة واستراتيجية النطاقات"),
+        "tools_dns_hint" to listOf("DoH, DoT, FakeDNS and bootstrap", "DoH، DoT، FakeDNS و بوت‌استرپ", "DoH、DoT、FakeDNS 与引导解析", "DoH, DoT, FakeDNS и bootstrap", "DoH, DoT, FakeDNS y arranque", "DoH وDoT وFakeDNS والتمهيد"),
+        "tools_logs_hint" to listOf("Live engine output and diagnostics", "خروجی زندهٔ موتور و عیب‌یابی", "实时引擎输出与诊断", "Вывод движка и диагностика", "Salida del motor y diagnóstico", "إخراج المحرك والتشخيص"),
+        "tools_generate" to listOf("Generate", "تولید", "生成", "Создать", "Generar", "توليد"),
+        "tools_maintenance" to listOf("Maintenance", "نگهداری", "维护", "Обслуживание", "Mantenimiento", "صيانة"),
+        "reset_stats" to listOf("Reset statistics", "بازنشانی آمار", "重置统计", "Сбросить статистику", "Restablecer estadísticas", "إعادة تعيين الإحصاءات"),
+        "logs_exported" to listOf("Logs exported", "گزارش‌ها صادر شد", "日志已导出", "Журнал экспортирован", "Registros exportados", "تم تصدير السجلات"),
+        "export_failed" to listOf("Export failed", "صدور ناموفق بود", "导出失败", "Экспорт не удался", "Error al exportar", "فشل التصدير"),
+        "pause_scroll" to listOf("Pause live scrolling", "توقف پیمایش زنده", "暂停实时滚动", "Пауза автоскролла", "Pausar el desplazamiento", "إيقاف التمرير المباشر"),
+        "resume_scroll" to listOf("Resume live scrolling", "ادامهٔ پیمایش زنده", "恢复实时滚动", "Продолжить автоскролл", "Reanudar el desplazamiento", "استئناف التمرير المباشر"),
+        "lane_psiphon_protocol" to listOf("Psiphon protocol", "پروتکل Psiphon", "Psiphon 协议", "Протокол Psiphon", "Protocolo de Psiphon", "بروتوكول Psiphon"),
+        "lane_psiphon_hint" to listOf("Blank keeps the lane default; direct or cdn_fronting selects the Psiphon tunnel protocol.", "خالی گذاشتن پیش‌فرض مسیر را نگه می‌دارد؛ direct یا cdn_fronting پروتکل تونل Psiphon را انتخاب می‌کند.", "留空使用默认值；direct 或 cdn_fronting 选择 Psiphon 隧道协议。", "Пусто — по умолчанию; direct или cdn_fronting выбирают протокол туннеля Psiphon.", "Vacío usa el valor por defecto; direct o cdn_fronting eligen el protocolo del túnel.", "الفراغ يبقي الافتراضي؛ direct أو cdn_fronting يحددان بروتوكول نفق Psiphon."),
+        "home_empty_hint" to listOf("Add a share link, import a subscription, or pick a built-in lane.", "لینک اشتراک بیفزایید، اشتراک درون‌ریزی کنید یا یک مسیر داخلی برگزینید.", "添加分享链接、导入订阅或选择内置线路。", "Добавьте ссылку, импортируйте подписку или выберите встроенный маршрут.", "Añade un enlace, importa una suscripción o elige una ruta integrada.", "أضف رابط مشاركة أو استورد اشتراكاً أو اختر مساراً مدمجاً."),
+        "subs_empty_hint" to listOf("Add a subscription URL to refresh profiles automatically.", "برای به‌روزرسانی خودکار پروفایل‌ها یک URL اشتراک بیفزایید.", "添加订阅 URL 以自动刷新配置。", "Добавьте URL подписки для автообновления профилей.", "Añade una URL de suscripción para actualizar perfiles.", "أضف رابط اشتراك لتحديث الملفات تلقائياً."),
     )
 
     fun t(language: Language, key: String): String {

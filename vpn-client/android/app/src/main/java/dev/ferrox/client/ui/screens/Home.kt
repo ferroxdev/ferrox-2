@@ -329,7 +329,7 @@ fun HomeScreen(
                     ) {
                         CompactMetric(t("server"), if (usingLane) lane.region.ifBlank { "auto" } else selected?.address?.ifBlank { "—" } ?: "—")
                         CompactMetric(t("uptime"), if (state.stats.startedMs > 0) formatDuration(nowMs() - state.stats.startedMs) else "—")
-                        CompactMetric("Connections", state.stats.activeConnections.toString())
+                        CompactMetric(t("connections"), state.stats.activeConnections.toString())
                     }
                 }
             }
@@ -379,7 +379,7 @@ fun HomeScreen(
                     ) {
                         Text(t("no_profiles"), style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Add a share link, import a subscription, or pick a built-in lane.",
+                            t("home_empty_hint"),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
