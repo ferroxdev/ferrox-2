@@ -3013,7 +3013,9 @@ fn read_auth(client: &mut TcpStream, expected_user: &[u8], expected_pass: &[u8])
     let mut pass = [0u8; 255];
     let pass = &mut pass[..usize::from(plen[0])];
     client.read_exact(pass).ok()?;
-    if constant_time_eq(user, expected_user) && constant_time_eq(pass, expected_pass) {
+    if crate::proxy::constant_time_eq(user, expected_user)
+        && crate::proxy::constant_time_eq(pass, expected_pass)
+    {
         client.write_all(&[1, 0]).ok()?;
         Some(())
     } else {
@@ -3446,18 +3448,6 @@ fn serve_http(mut client: TcpStream, inner: &Arc<Inner>) {
     }
 }
 
-/// No early exit, so the compare's time follows the length and not the first differing byte.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 /// A `Proxy-Authorization: Basic` header carries the same `user:pass` the SOCKS front takes.
 fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
     let len =
@@ -3484,7 +3474,7 @@ fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
                 return false;
             };
             scheme.eq_ignore_ascii_case("basic")
-                && constant_time_eq(token.trim().as_bytes(), expected)
+                && crate::proxy::constant_time_eq(token.trim().as_bytes(), expected)
         })
     })
 }
@@ -20426,5 +20416,71 @@ mod affinity_cost {
             assert_eq!(server_matches(server, host, port), old(server, host, port));
             assert_eq!(fast(server, host, port, 8), slow(server, host, port, 8));
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 16];
+        let right = [0x5au8; 16];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 16];
+        let right = [0x5au8; 16];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_basic_credential_compare_is_the_same_verdict_for_every_length() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

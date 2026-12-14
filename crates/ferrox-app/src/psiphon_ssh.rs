@@ -5152,7 +5152,7 @@ impl PacketReader {
             cipher.apply_keystream(&mut buffer[self.block..total]);
         }
         if let Some(mac) = self.mac.as_ref()
-            && !constant_time_eq(
+            && !crate::proxy::constant_time_eq(
                 &mac.tag(self.sequence, &buffer[..total]),
                 &buffer[total..framed],
             )
@@ -5236,17 +5236,6 @@ fn write_vectored_all(
         IoSlice::advance_slices(&mut slices, written);
     }
     Ok(())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
-    }
-    difference == 0
 }
 
 fn padding_len(payload: usize, block: usize) -> usize {
@@ -9705,5 +9694,71 @@ mod math_order8_cost {
         }
         let text = "a%20b%2Fc%3Dd".repeat(64);
         assert_eq!(owned_fast(&text, 4), owned_old(&text, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            difference |= a ^ b;
+        }
+        difference == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 48];
+        let right = [0x5au8; 48];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 48];
+        let right = [0x5au8; 48];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_ssh_packet_mac_compare_is_the_same_verdict_for_every_width() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

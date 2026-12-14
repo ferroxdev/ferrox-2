@@ -517,9 +517,17 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
+    let mut difference = 0u64;
+    let mut at = 0;
+    while at + 8 <= left.len() {
+        let a = u64::from_le_bytes(left[at..at + 8].try_into().expect("eight bytes"));
+        let b = u64::from_le_bytes(right[at..at + 8].try_into().expect("eight bytes"));
+        difference |= a ^ b;
+        at += 8;
+    }
+    while at < left.len() {
+        difference |= u64::from(left[at] ^ right[at]);
+        at += 1;
     }
     difference == 0
 }
@@ -734,5 +742,72 @@ mod tests {
         )
         .expect_err("mismatched pair");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod math_order14_ct_cost {
+    use super::*;
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (left, right) in left.iter().zip(right) {
+            difference |= left ^ right;
+        }
+        difference == 0
+    }
+
+    #[inline(never)]
+    fn ct_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 40];
+        let right = [0x5au8; 40];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ct_old(rounds: usize) -> usize {
+        let left = [0x5au8; 40];
+        let right = [0x5au8; 40];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_password_compare_folds_by_word_with_the_same_verdict() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(ct_fast(64), ct_old(64));
     }
 }

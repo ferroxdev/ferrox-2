@@ -2609,7 +2609,7 @@ fn authenticate(conn: &mut QuicheConnection, inner: &mut Inner, users: &[User]) 
     let user = {
         let mut found = None;
         for candidate in users {
-            if constant_eq(&candidate.uuid, &uuid) {
+            if crate::proxy::constant_time_eq(&candidate.uuid, &uuid) {
                 found = Some(candidate);
             }
         }
@@ -2623,7 +2623,7 @@ fn authenticate(conn: &mut QuicheConnection, inner: &mut Inner, users: &[User]) 
         let _ = conn.close(false, 0, b"auth");
         return false;
     };
-    if user.is_none() || !constant_eq(&inner.auth[18..50], &token) {
+    if user.is_none() || !crate::proxy::constant_time_eq(&inner.auth[18..50], &token) {
         let _ = conn.close(false, 0, b"auth");
         return false;
     }
@@ -2667,17 +2667,6 @@ fn read_command(conn: &mut QuicheConnection, id: u64, data: &mut Vec<u8>) -> boo
         }
     }
     true
-}
-
-fn constant_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 fn serve_tcp(
@@ -4223,5 +4212,71 @@ mod math_order6_cost {
             assert_eq!(old, new);
             assert_eq!(header_fast(&target, 64), header_old(&target, 64));
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 24];
+        let right = [0x5au8; 24];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 24];
+        let right = [0x5au8; 24];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_shared_uuid_compare_is_the_same_verdict_for_every_length() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

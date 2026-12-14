@@ -2872,6 +2872,14 @@ struct FakePool {
 
 const MAX_PLACE_PROBES: u128 = 4096;
 
+fn pool_offset(rooms: u32, now: u128) -> u128 {
+    if rooms < 128 {
+        now & ((1u128 << rooms) - 1)
+    } else {
+        now % u128::MAX
+    }
+}
+
 impl FakePool {
     fn allocate(&mut self, name: &str) -> Option<IpAddr> {
         let lowered;
@@ -2896,7 +2904,7 @@ impl FakePool {
     /// The candidate walk from a given instant: the pool's own clock reads it, and the oracle beside this type is handed the same instant so the two search from one place.
     fn place(&mut self, name: &str, now: u128) -> Option<IpAddr> {
         let span = 1u128.checked_shl(self.rooms).unwrap_or(u128::MAX);
-        let mut offset = now % span;
+        let mut offset = pool_offset(self.rooms, now);
         for _ in 0..span.min(MAX_PLACE_PROBES) {
             let ip = self.ip(self.base.wrapping_add(offset));
             if !self.by_ip.contains_key(&ip) {
@@ -3949,7 +3957,7 @@ mod resolver_tests {
 
         fn place(&mut self, name: &str, now: u128) -> Option<IpAddr> {
             let span = 1u128.checked_shl(self.rooms).unwrap_or(u128::MAX);
-            let mut offset = now % span;
+            let mut offset = pool_offset(self.rooms, now);
             for _ in 0..span {
                 let ip = self.ip(self.base.wrapping_add(offset));
                 if !self.by_ip.contains_key(&ip) {
@@ -5039,5 +5047,57 @@ mod a_literal_name_never_asks_the_bootstrap_set {
         });
         assert!(asked.get(), "a public name still asks the bootstrap set");
         assert!(found.is_some());
+    }
+}
+
+#[cfg(test)]
+mod math_order13_pool_offset_cost {
+    use super::*;
+
+    fn pool_offset_old(rooms: u32, now: u128) -> u128 {
+        let span = 1u128.checked_shl(rooms).unwrap_or(u128::MAX);
+        now % span
+    }
+
+    #[inline(never)]
+    fn offset_fast(rooms: u32, now: u128, rounds: usize) -> u128 {
+        let mut total = 0u128;
+        for _ in 0..rounds {
+            total = total.wrapping_add(pool_offset(
+                std::hint::black_box(rooms),
+                std::hint::black_box(now),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn offset_old(rooms: u32, now: u128, rounds: usize) -> u128 {
+        let mut total = 0u128;
+        for _ in 0..rounds {
+            total = total.wrapping_add(pool_offset_old(
+                std::hint::black_box(rooms),
+                std::hint::black_box(now),
+            ));
+        }
+        total
+    }
+
+    #[test]
+    fn the_pool_offset_matches_the_division_for_every_span_and_clock() {
+        let clocks = [0, 1, 42, 0x0123_4567_89ab_cdef, u128::MAX];
+        for rooms in 0..=128 {
+            for now in clocks {
+                assert_eq!(
+                    pool_offset(rooms, now),
+                    pool_offset_old(rooms, now),
+                    "rooms {rooms}, now {now}"
+                );
+            }
+        }
+        assert_eq!(
+            offset_fast(32, 0x0123_4567_89ab_cdef, 32),
+            offset_old(32, 0x0123_4567_89ab_cdef, 32)
+        );
     }
 }

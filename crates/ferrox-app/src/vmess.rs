@@ -282,57 +282,8 @@ fn chacha_key(key: &[u8; 16]) -> [u8; 32] {
 }
 
 // Linear over GF(2): eight bytes decompose into eight table-folded contributions.
-const fn crc_tables() -> [[u32; 256]; 8] {
-    let mut tables = [[0u32; 256]; 8];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        tables[0][i] = crc;
-        i += 1;
-    }
-    let mut k = 1usize;
-    while k < 8 {
-        let mut i = 0usize;
-        while i < 256 {
-            let crc = tables[k - 1][i];
-            tables[k][i] = tables[0][(crc & 0xff) as usize] ^ (crc >> 8);
-            i += 1;
-        }
-        k += 1;
-    }
-    tables
-}
-
-const CRC_TABLES: [[u32; 256]; 8] = crc_tables();
-
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    let (groups, rest) = data.as_chunks::<8>();
-    for chunk in groups {
-        let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = CRC_TABLES[7][(low & 0xff) as usize]
-            ^ CRC_TABLES[6][((low >> 8) & 0xff) as usize]
-            ^ CRC_TABLES[5][((low >> 16) & 0xff) as usize]
-            ^ CRC_TABLES[4][(low >> 24) as usize]
-            ^ CRC_TABLES[3][(high & 0xff) as usize]
-            ^ CRC_TABLES[2][((high >> 8) & 0xff) as usize]
-            ^ CRC_TABLES[1][((high >> 16) & 0xff) as usize]
-            ^ CRC_TABLES[0][(high >> 24) as usize];
-    }
-    for &byte in rest {
-        crc = (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize];
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 fn fnv1a(data: &[u8]) -> u32 {
@@ -6518,5 +6469,85 @@ mod cipher_parse_cost {
         }
         let value = " CHACHA20-IETF-POLY1305 ";
         assert_eq!(parse_fast(value, 512), parse_lower(value, 512));
+    }
+}
+
+#[cfg(test)]
+mod math_order15_crc_cost {
+    use super::*;
+
+    const BODY: [u8; 4096] = [0x5a; 4096];
+
+    const fn slicing_tables() -> [[u32; 256]; 8] {
+        let mut tables = [[0u32; 256]; 8];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            tables[0][i] = crc;
+            i += 1;
+        }
+        let mut k = 1usize;
+        while k < 8 {
+            let mut i = 0usize;
+            while i < 256 {
+                let crc = tables[k - 1][i];
+                tables[k][i] = tables[0][(crc & 0xff) as usize] ^ (crc >> 8);
+                i += 1;
+            }
+            k += 1;
+        }
+        tables
+    }
+
+    const SLICING: [[u32; 256]; 8] = slicing_tables();
+
+    #[inline(never)]
+    fn crc_slicing(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        let (groups, rest) = data.as_chunks::<8>();
+        for chunk in groups {
+            let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+            let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            crc = SLICING[7][(low & 0xff) as usize]
+                ^ SLICING[6][((low >> 8) & 0xff) as usize]
+                ^ SLICING[5][((low >> 16) & 0xff) as usize]
+                ^ SLICING[4][(low >> 24) as usize]
+                ^ SLICING[3][(high & 0xff) as usize]
+                ^ SLICING[2][((high >> 8) & 0xff) as usize]
+                ^ SLICING[1][((high >> 16) & 0xff) as usize]
+                ^ SLICING[0][(high >> 24) as usize];
+        }
+        for &byte in rest {
+            crc = (crc >> 8) ^ SLICING[0][((crc ^ u32::from(byte)) & 0xff) as usize];
+        }
+        !crc
+    }
+
+    #[test]
+    fn the_checksum_is_the_same_on_every_octet() {
+        let mut data = [0u8; 4097];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        for len in (0..=33).chain([63, 64, 65, 4096, 4097]) {
+            assert_eq!(crc32(&data[..len]), crc_slicing(&data[..len]), "len {len}");
+        }
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let mut fast = 0u32;
+        let mut slicing = 0u32;
+        for _ in 0..512 {
+            fast = fast.wrapping_add(crc32(std::hint::black_box(&BODY)));
+            slicing = slicing.wrapping_add(crc_slicing(std::hint::black_box(&BODY)));
+        }
+        assert_eq!(fast, slicing);
     }
 }

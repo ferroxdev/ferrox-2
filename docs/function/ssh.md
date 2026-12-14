@@ -35,9 +35,12 @@ graph TD
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-channel-record | 0 | ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation |
 | nanoseconds-per-channel-record | UNBLESSED | .github/workflows/bench.yml |
+| packet-mac-compare-instructions | 3614 | ferrox-app-ssh::math_order14_eq_cost::eq_fast |
 <!-- counts:end -->
 
 ## What was removed
+
+The packet MAC compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `eq_fast`).
 
 SSH is new here, so there is no earlier SSH path to remove. Against sing-box's `protocol/ssh/` this is a rewrite, not a port: one transport type owns the packet reader, writer, sequence counters and channel map; the channel state machine and the relay's lane traits are the only seam between the session and a flow; and the cache is a single slot with a lazy idle check instead of the reference's `sync.Mutex`-guarded `*ssh.Client` and stream counter. The TLS library, the standard SSH package and its agent forwarding are not carried: this tree speaks the wire directly with `ring`, `aes`, `ctr`, `hmac`, `aes-gcm` and `curve25519-dalek`, and one AES-CTR/HMAC path plus one AES-GCM path serve the negotiated ciphers and MACs. The download lane adopts each queued `CHANNEL_DATA` record — the reader's own allocation, not a copy — and offers a batch of up to sixteen to the client in one vectored write, so the download path has neither a queue-to-relay copy nor a write per record. A drained lane waits on the channel's condition and adopts the next record rather than reading it through a copy. The session cache is one reused client per outbound, not a pool.
 

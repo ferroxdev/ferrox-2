@@ -317,6 +317,8 @@ carrier-xdrive status-instructions 8401 ferrox-app-xdrive::tests::status_fast
 carrier-xdrive chunk-length-instructions 10705 ferrox-app-xdrive::tests::chunk_fast
 carrier-xdrive header-word-instructions 35543 ferrox-app-xdrive::tests::contains_fast
 carrier-xdrive s3-escape-instructions 104679 ferrox-app-xdrive::tests::escape_fast
+carrier-xdrive slot-body-crc-instructions 968270 ferrox-app-xdrive::tests::crc32fast
+carrier-xdrive slot-body-crc-slice-walk-instructions 6063806 ferrox-app-xdrive::tests::crc_slicing
 
 carrier-httpheader ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-httpheader framing-bytes-added 0 ferrox-app-httpheader::tests::header_carries_an_echo_over_loopback
@@ -1183,6 +1185,8 @@ tls-client http-tls-kcp-echo-round-trips 1 ferrox-app-proxy::tests::http_tls_ove
 engine-api ops-retired-instructions UNBLESSED scripts/count-ops.sh
 engine-api syscalls-per-api-call UNBLESSED scripts/count-ops.sh
 engine-api seconds-per-api-call UNBLESSED CI bench.yml (no cell yet)
+engine-api newline-scan-first-instructions 185809 ferrox-app-accesslog::math_order16_scan_cost::scan_first_word
+engine-api newline-scan-last-instructions 14242 ferrox-app-accesslog::math_order16_scan_cost::scan_last_word
 
 # --- wireguard tunnel, both roles ---------------------------------------------
 wireguard ops-retired-instructions UNBLESSED scripts/count-ops.sh
@@ -1477,3 +1481,12 @@ shadowsocks entropy-fills-per-64-datagrams 1 ferrox-app-shadowsocks::tests::sixt
 shadowsocks-2022 entropy-fills-per-85-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_chacha_datagrams_cost_one_entropy_fill
 carrier-websocket entropy-fills-per-1000-dials 8 ferrox-app-ws::tests::a_thousand_dials_cost_eight_entropy_fills
 shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_client_chacha_datagrams_cost_one_entropy_fill
+naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
+tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
+ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast
+carrier-psiphon basic-credential-compare-instructions 2457 ferrox-app-psiphon::math_order14_eq_cost::eq_fast
+carrier-psiphon ssh-packet-mac-compare-instructions 3999 ferrox-app-psiphon-ssh::math_order14_eq_cost::eq_fast
+wireguard cookie-compare-instructions 3227 ferrox-core-wireguard-transport::math_order14_ct_cost::ct_fast
+wireguard mac1-compare-instructions 2844 ferrox-core-wireguard-handshake::math_order14_ct_cost::ct_fast
+wireguard shared-secret-zero-check-instructions 2256 ferrox-core-wireguard-handshake::math_order14_zero_cost::zero_fast
+finalmask password-compare-instructions 3614 ferrox-core-finalmask-xmc::math_order14_ct_cost::ct_fast

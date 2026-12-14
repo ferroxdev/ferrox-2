@@ -2316,35 +2316,33 @@ fn read_address_from(
     read(&mut kind)?;
     match kind[0] {
         1 => {
-            let mut octets = [0u8; 4];
-            read(&mut octets)?;
-            let mut port = [0u8; 2];
-            read(&mut port)?;
+            let mut tail = [0u8; 6];
+            read(&mut tail)?;
+            let octets: [u8; 4] = tail[..4].try_into().expect("four octets");
             Ok(Address::Address(SocketAddr::new(
                 std::net::IpAddr::V4(octets.into()),
-                u16::from_be_bytes(port),
+                u16::from_be_bytes([tail[4], tail[5]]),
             )))
         }
         4 => {
-            let mut octets = [0u8; 16];
-            read(&mut octets)?;
-            let mut port = [0u8; 2];
-            read(&mut port)?;
+            let mut tail = [0u8; 18];
+            read(&mut tail)?;
+            let octets: [u8; 16] = tail[..16].try_into().expect("sixteen octets");
             Ok(Address::Address(SocketAddr::new(
                 std::net::IpAddr::V6(octets.into()),
-                u16::from_be_bytes(port),
+                u16::from_be_bytes([tail[16], tail[17]]),
             )))
         }
         3 => {
             let mut len = [0u8; 1];
             read(&mut len)?;
-            let mut name = vec![0u8; usize::from(len[0])];
-            read(&mut name)?;
-            let host = String::from_utf8(name)
+            let mut tail = vec![0u8; usize::from(len[0]) + 2];
+            read(&mut tail)?;
+            let port = u16::from_be_bytes([tail[tail.len() - 2], tail[tail.len() - 1]]);
+            tail.truncate(tail.len() - 2);
+            let host = String::from_utf8(tail)
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-            let mut port = [0u8; 2];
-            read(&mut port)?;
-            Ok(Address::Name(host, u16::from_be_bytes(port)))
+            Ok(Address::Name(host, port))
         }
         _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
     }
@@ -4228,5 +4226,115 @@ mod math_order11_server_frame_cost {
         }
         assert_eq!(fast_frames, old_frames);
         assert_eq!(fast_probe(&data, 3, 64), old_probe(&data, 3, 64));
+    }
+}
+
+#[cfg(test)]
+mod math_order13_address_cost {
+    use super::*;
+
+    fn read_address_old(
+        mut read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<Address> {
+        let mut kind = [0u8; 1];
+        read(&mut kind)?;
+        match kind[0] {
+            1 => {
+                let mut octets = [0u8; 4];
+                read(&mut octets)?;
+                let mut port = [0u8; 2];
+                read(&mut port)?;
+                Ok(Address::Address(SocketAddr::new(
+                    std::net::IpAddr::V4(octets.into()),
+                    u16::from_be_bytes(port),
+                )))
+            }
+            4 => {
+                let mut octets = [0u8; 16];
+                read(&mut octets)?;
+                let mut port = [0u8; 2];
+                read(&mut port)?;
+                Ok(Address::Address(SocketAddr::new(
+                    std::net::IpAddr::V6(octets.into()),
+                    u16::from_be_bytes(port),
+                )))
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                read(&mut len)?;
+                let mut name = vec![0u8; usize::from(len[0])];
+                read(&mut name)?;
+                let host = String::from_utf8(name)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                let mut port = [0u8; 2];
+                read(&mut port)?;
+                Ok(Address::Name(host, u16::from_be_bytes(port)))
+            }
+            _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+        }
+    }
+
+    fn read_from(wire: &[u8], fast: bool) -> (Address, usize) {
+        let mut at = 0;
+        let mut calls = 0;
+        let read = |buf: &mut [u8]| -> std::io::Result<()> {
+            calls += 1;
+            let end = at + buf.len();
+            buf.copy_from_slice(&wire[at..end]);
+            at = end;
+            Ok(())
+        };
+        let address = if fast {
+            read_address_from(read)
+        } else {
+            read_address_old(read)
+        }
+        .expect("address");
+        (address, calls)
+    }
+
+    #[inline(never)]
+    fn address_fast(wire: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(read_from(std::hint::black_box(wire), true).1);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_old(wire: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(read_from(std::hint::black_box(wire), false).1);
+        }
+        total
+    }
+
+    #[test]
+    fn the_address_read_takes_the_same_bytes_in_one_fewer_call() {
+        let ipv4 = [1u8, 192, 0, 2, 1, 0x01, 0xbb];
+        let mut ipv6 = [0u8; 19];
+        ipv6[0] = 4;
+        ipv6[1..17].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        ipv6[17..].copy_from_slice(&0x01bbu16.to_be_bytes());
+        let name = [3u8, 4, b't', b'e', b's', b't', 0x01, 0xbb];
+        for wire in [&ipv4[..], &ipv6[..], &name[..]] {
+            let (fast, fast_calls) = read_from(wire, true);
+            let (old, old_calls) = read_from(wire, false);
+            match (fast, old) {
+                (Address::Address(left), Address::Address(right)) => assert_eq!(left, right),
+                (Address::Name(left, left_port), Address::Name(right, right_port)) => {
+                    assert_eq!((left, left_port), (right, right_port));
+                }
+                _ => panic!("the address family changed"),
+            }
+            assert_eq!(fast_calls + 1, old_calls, "one fewer read");
+        }
+        assert_eq!(
+            address_fast(&ipv4, 64) + 64,
+            address_old(&ipv4, 64),
+            "one fewer read per address"
+        );
     }
 }

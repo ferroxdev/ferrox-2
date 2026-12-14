@@ -1074,14 +1074,58 @@ fn find<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
         .map(|(_, value)| value.as_slice())
 }
 
+#[derive(Default)]
+struct AuthFields<'a> {
+    method: Option<&'a [u8]>,
+    authority: Option<&'a [u8]>,
+    path: Option<&'a [u8]>,
+    auth: Option<&'a [u8]>,
+    cc_rx: Option<&'a [u8]>,
+}
+
+fn auth_fields(fields: &[(Vec<u8>, Vec<u8>)]) -> AuthFields<'_> {
+    let mut out = AuthFields::default();
+    for (key, value) in fields {
+        let value = value.as_slice();
+        match key.as_slice() {
+            b":method" => {
+                out.method.get_or_insert(value);
+            }
+            b":authority" => {
+                out.authority.get_or_insert(value);
+            }
+            b":path" => {
+                out.path.get_or_insert(value);
+            }
+            key if key == AUTH_HEADER.as_bytes() => {
+                out.auth.get_or_insert(value);
+            }
+            key if key == CC_RX_HEADER.as_bytes() => {
+                out.cc_rx.get_or_insert(value);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
-        == 0
+    let mut diff = 0u64;
+    let mut at = 0;
+    while at + 8 <= left.len() {
+        let a = u64::from_le_bytes(left[at..at + 8].try_into().expect("eight bytes"));
+        let b = u64::from_le_bytes(right[at..at + 8].try_into().expect("eight bytes"));
+        diff |= a ^ b;
+        at += 8;
+    }
+    while at < left.len() {
+        diff |= u64::from(left[at] ^ right[at]);
+        at += 1;
+    }
+    diff == 0
 }
 
 #[must_use]
@@ -1098,13 +1142,14 @@ pub fn verify_auth_request_any(block: &[u8], expected_auths: &[&str]) -> bool {
 #[must_use]
 pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option<u64> {
     let fields = hpack::qpack_fields(block)?;
-    if !(find(&fields, ":method") == Some(b"POST".as_slice())
-        && find(&fields, ":authority") == Some(AUTH_AUTHORITY.as_bytes())
-        && find(&fields, ":path") == Some(AUTH_PATH.as_bytes()))
+    let found = auth_fields(&fields);
+    if !(found.method == Some(b"POST".as_slice())
+        && found.authority == Some(AUTH_AUTHORITY.as_bytes())
+        && found.path == Some(AUTH_PATH.as_bytes()))
     {
         return None;
     }
-    let value = find(&fields, AUTH_HEADER)?;
+    let value = found.auth?;
     let mut ok = false;
     for expected in expected_auths {
         if !expected.is_empty() {
@@ -1115,7 +1160,8 @@ pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option
         return None;
     }
     Some(
-        find(&fields, CC_RX_HEADER)
+        found
+            .cc_rx
             .and_then(|value| std::str::from_utf8(value).ok())
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
@@ -1128,9 +1174,10 @@ pub fn is_hysteria_auth_shape(block: &[u8]) -> bool {
     let Some(fields) = hpack::qpack_fields(block) else {
         return false;
     };
-    find(&fields, ":method") == Some(b"POST".as_slice())
-        && find(&fields, ":authority") == Some(AUTH_AUTHORITY.as_bytes())
-        && find(&fields, ":path") == Some(AUTH_PATH.as_bytes())
+    let found = auth_fields(&fields);
+    found.method == Some(b"POST".as_slice())
+        && found.authority == Some(AUTH_AUTHORITY.as_bytes())
+        && found.path == Some(AUTH_PATH.as_bytes())
 }
 
 #[must_use]
@@ -3544,5 +3591,120 @@ mod tests {
     fn a_chunk_size_cannot_overflow_the_bounds_check() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
         assert!(parse_origin_response(raw, "GET").is_none());
+    }
+}
+
+#[cfg(test)]
+mod math_order13_auth_cost {
+    use super::*;
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        left.iter()
+            .zip(right)
+            .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+            == 0
+    }
+
+    #[inline(never)]
+    fn auth_fast(fields: &[(Vec<u8>, Vec<u8>)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let found = auth_fields(std::hint::black_box(fields));
+            total = total.wrapping_add(
+                usize::from(found.method.is_some())
+                    + usize::from(found.authority.is_some())
+                    + usize::from(found.path.is_some())
+                    + usize::from(found.auth.is_some())
+                    + usize::from(found.cc_rx.is_some()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn auth_old(fields: &[(Vec<u8>, Vec<u8>)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let fields = std::hint::black_box(fields);
+            total = total.wrapping_add(
+                usize::from(find(fields, ":method").is_some())
+                    + usize::from(find(fields, ":authority").is_some())
+                    + usize::from(find(fields, ":path").is_some())
+                    + usize::from(find(fields, AUTH_HEADER).is_some())
+                    + usize::from(find(fields, CC_RX_HEADER).is_some()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_fast(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    fn fields() -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut fields = Vec::new();
+        for at in 0..16 {
+            fields.push((format!("x-decoy-{at}").into_bytes(), vec![b'v'; at]));
+        }
+        fields.push((b"cookie".to_vec(), Vec::new()));
+        fields.push((b":method".to_vec(), b"POST".to_vec()));
+        fields.push((b":authority".to_vec(), AUTH_AUTHORITY.as_bytes().to_vec()));
+        fields.push((b":path".to_vec(), AUTH_PATH.as_bytes().to_vec()));
+        fields.push((AUTH_HEADER.as_bytes().to_vec(), b"secret".to_vec()));
+        fields.push((CC_RX_HEADER.as_bytes().to_vec(), b"1310720".to_vec()));
+        fields.push((b":method".to_vec(), b"GET".to_vec()));
+        fields
+    }
+
+    #[test]
+    fn the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word() {
+        let fields = fields();
+        assert_eq!(auth_fast(&fields, 16), auth_old(&fields, 16));
+        let found = auth_fields(&fields);
+        assert_eq!(found.method, Some(b"POST".as_slice()));
+        assert_eq!(found.authority, Some(AUTH_AUTHORITY.as_bytes()));
+        assert_eq!(found.path, Some(AUTH_PATH.as_bytes()));
+        assert_eq!(found.auth, Some(b"secret".as_slice()));
+        assert_eq!(found.cc_rx, Some(b"1310720".as_slice()));
+        for len in 0..=65 {
+            let left = vec![0x5au8; len];
+            let mut right = left.clone();
+            assert_eq!(
+                eq_fast(&left, &right, 4),
+                eq_old(&left, &right, 4),
+                "len {len}"
+            );
+            if let Some(first) = right.first_mut() {
+                *first ^= 1;
+            }
+            assert_eq!(
+                eq_fast(&left, &right, 4),
+                eq_old(&left, &right, 4),
+                "forged len {len}"
+            );
+        }
     }
 }

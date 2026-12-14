@@ -309,7 +309,7 @@ impl Bridge {
         let Some(expected) = opener.as_deref() else {
             return false;
         };
-        if constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+        if crate::proxy::constant_time_eq(given.as_bytes(), expected.as_bytes()) {
             opener.take();
             true
         } else {
@@ -322,9 +322,9 @@ impl Bridge {
             return false;
         };
         cookie.split(';').any(|part| {
-            part.trim()
-                .strip_prefix("bd=")
-                .is_some_and(|value| constant_time_eq(value.as_bytes(), self.token.as_bytes()))
+            part.trim().strip_prefix("bd=").is_some_and(|value| {
+                crate::proxy::constant_time_eq(value.as_bytes(), self.token.as_bytes())
+            })
         })
     }
 
@@ -864,16 +864,6 @@ fn request_header<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
         let (field, value) = line.split_once(':')?;
         field.eq_ignore_ascii_case(name).then_some(value.trim())
     })
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
 }
 
 fn uuid_v4() -> Option<String> {

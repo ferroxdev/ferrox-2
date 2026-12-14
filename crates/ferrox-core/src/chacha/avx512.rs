@@ -65,11 +65,10 @@ impl Wide16 for Z16 {
     }
 
     #[inline]
-    fn xor_lo32(self, dst: &mut [u8; 32]) {
+    fn store_lo32(self, dst: &mut [u8; 32]) {
         unsafe {
             let p: *mut __m256i = dst.as_mut_ptr().cast();
-            let low = _mm512_castsi512_si256(self.0);
-            _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), low));
+            _mm256_storeu_si256(p, _mm512_castsi512_si256(self.0));
         }
     }
 
