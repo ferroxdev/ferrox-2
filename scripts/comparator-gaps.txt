@@ -74,3 +74,7 @@ vmess-tls-xhttp-h2-down-8--srv-ferrox|xray-rust|0.86|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.79|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-rust|0.79|359
 vmess-xhttp-down-8--srv-xray-core|xray-rust|0.73|359
+# zeronet restored from matrix #46 (docs/benchmarks/zeronet-losses.md): the three cells it still outran ferrox after the TUIC and Mux.Cool fixes.
+vless-grpc-bulk-down-1--srv-xray-core|zeronet|0.92|359
+vless-tls-httpupgrade-down-8--srv-ferrox|zeronet|0.88|359
+vless-tls-httpupgrade-ed-down-8--srv-ferrox|zeronet|0.87|359
