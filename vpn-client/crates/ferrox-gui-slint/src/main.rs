@@ -365,11 +365,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.run()?;
     if let Some(client) = client_slot.borrow_mut().take() {
         let window = ui.window();
-        let scale = window.scale_factor();
+        let scale = f64::from(window.scale_factor());
         let size = window.size();
         client.handle().post(Command::SetWindow {
-            width: size.width as f32 / scale,
-            height: size.height as f32 / scale,
+            width: (f64::from(size.width) / scale) as f32,
+            height: (f64::from(size.height) / scale) as f32,
             maximized: window.is_maximized(),
         });
         client.shutdown();

@@ -439,7 +439,7 @@ pub fn run() {
 }
 
 fn build_ui(app: &Application, state: &Shared) {
-    let geometry = state.borrow().settings.window.clone();
+    let geometry = state.borrow().settings.window;
     let width = if geometry.width >= 480.0 {
         geometry.width as i32
     } else {
@@ -463,8 +463,8 @@ fn build_ui(app: &Application, state: &Shared) {
         let state = Rc::clone(state);
         window.connect_close_request(move |window| {
             state.borrow().send(Command::SetWindow {
-                width: window.default_width() as f32,
-                height: window.default_height() as f32,
+                width: f64::from(window.default_width()) as f32,
+                height: f64::from(window.default_height()) as f32,
                 maximized: window.is_maximized(),
             });
             gtk4::glib::Propagation::Proceed
