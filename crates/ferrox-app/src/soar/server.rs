@@ -535,6 +535,7 @@ impl SoarServer {
             && finishing.is_empty()
             && !hold.is_zero()
             && !waiting
+            && !session.has_data()
             && !session.closed()
         {
             let now = Instant::now();

@@ -50674,7 +50674,10 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
             if resolver.is_empty() {
                 continue;
             }
-            if resolver.parse::<std::net::SocketAddr>().is_ok() {
+            let ported = resolver
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+            if ported || resolver.parse::<std::net::SocketAddr>().is_ok() {
                 candidates.push(resolver.to_owned());
             } else {
                 candidates.push(format!("{resolver}:53"));
@@ -55142,13 +55145,16 @@ mod tests {
         let root = crate::json::parse(
             r#"{"outbounds":[{"protocol":"soar","settings":{"zone":"z.example",
                 "publicKey":"0000000000000000000000000000000000000000000000000000000000000000",
-                "address":"1.1.1.1","port":53,
-                "resolvers":["9.9.9.9","dns.example:5353",""]}}]}"#,
+                "address":"192.0.2.1","port":53,
+                "resolvers":["192.0.2.9","dns.example:5353",""]}}]}"#,
         )
         .expect("parses");
         let soar = find_soar_outbound(&root).expect("parses").expect("some");
         let candidates: Vec<&str> = soar.link.candidates().iter().map(String::as_str).collect();
-        assert_eq!(candidates, ["1.1.1.1:53", "9.9.9.9:53", "dns.example:5353"]);
+        assert_eq!(
+            candidates,
+            ["192.0.2.1:53", "192.0.2.9:53", "dns.example:5353"]
+        );
     }
 
     /// A masque outbound the management API adds binds its retained options to the same table its

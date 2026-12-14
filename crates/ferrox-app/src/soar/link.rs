@@ -37,27 +37,23 @@ impl SoarLink {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = match state.as_ref() {
-            Some((index, _)) => index + 1,
-            None => 0,
+        let (start, reused) = match state.as_ref() {
+            Some((index, client)) => (index + 1, Some(Arc::clone(client))),
+            None => (0, None),
         };
-        for _ in 0..=self.candidates.len() {
-            if let Some((_, client)) = state.as_ref() {
-                let client = Arc::clone(client);
-                let opened = {
-                    let mut session = client
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    session.open(dest)
-                };
-                match opened {
-                    Ok(id) => return Ok((client, id)),
-                    Err(error) if error.starts_with(REFUSED) => return Err(error),
-                    Err(_) => *state = None,
-                }
+        if let Some(client) = reused {
+            let opened = client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .open(dest);
+            match opened {
+                Ok(id) => return Ok((client, id)),
+                Err(error) if error.starts_with(REFUSED) => return Err(error),
+                Err(_) => *state = None,
             }
-            let index = next % self.candidates.len();
-            next += 1;
+        }
+        let len = self.candidates.len();
+        for index in (0..len).map(|offset| (start + offset) % len) {
             let Some(address) = resolve(&self.candidates[index]) else {
                 continue;
             };
