@@ -330,7 +330,7 @@ fn read_secret(flag: &str, path: &str) -> String {
 
 /// A secret is named once, either inline or in a file; naming it twice is refused.
 /// A link/uuid secret loses surrounding whitespace and a BOM (an editor-written file must still parse); empty after trimming refuses.
-fn trimmed_link_secret(flag: &str, value: String) -> String {
+fn trimmed_link_secret(flag: &str, value: &str) -> String {
     let trimmed = value
         .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{feff}'))
         .to_owned();
@@ -359,7 +359,7 @@ fn secret_value(flag: &str, from_argv: bool, file: Option<String>) -> Option<Str
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
     let value = need(args, index, flag, hint);
     match value.parse::<u64>() {
-        Ok(number) if number >= minimum && number <= u64::from(u32::MAX) => value.to_owned(),
+        Ok(number) if number >= minimum && number <= 4_294_967_295 => value.to_owned(),
         _ => die(&format!(
             "--{flag} wants {hint}, got '{value}'; nothing was started."
         )),
@@ -806,7 +806,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "--psiphon-share-port" => {
                 options.psiphon.share_port = port(
                     "psiphon-share-port",
-                    &need(&args, index, "psiphon-share-port", "a port"),
+                    need(&args, index, "psiphon-share-port", "a port").as_str(),
                 )
                 .to_string();
                 options.psiphon.share = true;
@@ -815,7 +815,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "--psiphon-share-http" => {
                 options.psiphon.share_http = port(
                     "psiphon-share-http",
-                    &need(&args, index, "psiphon-share-http", "a port"),
+                    need(&args, index, "psiphon-share-http", "a port").as_str(),
                 )
                 .to_string();
                 options.psiphon.share = true;
@@ -1320,10 +1320,10 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         );
     }
     if let Some(value) = secret_value("vless", vless_arg, vless_file) {
-        options.vless = trimmed_link_secret("vless", value);
+        options.vless = trimmed_link_secret("vless", &value);
     }
     if let Some(value) = secret_value("uuid", uuid_arg, uuid_file) {
-        options.vmess_id = trimmed_link_secret("uuid", value);
+        options.vmess_id = trimmed_link_secret("uuid", &value);
     }
     if let Some(value) = secret_value("password", password_arg, password_file) {
         options.password = value;

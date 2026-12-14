@@ -1472,6 +1472,7 @@ pub(crate) fn serve_inbound(
         .name("ferrox-wg-inbound-io".to_owned())
         .spawn(move || {
             io(
+                io_config,
                 transport,
                 from_tunnel,
                 io_packets,

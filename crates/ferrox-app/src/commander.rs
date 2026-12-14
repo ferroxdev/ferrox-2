@@ -3335,12 +3335,12 @@ mod tests {
         assert_eq!(request_str(entry, 1), Some("192.0.2.10".to_owned()));
         assert!(request_varint(entry, 2).is_some_and(|seen| seen > 0));
 
-        let answer = Api::get_all_online_users();
+        let answer = Api::get_all_online_users().expect("online users");
         assert_eq!(request_strs(&answer, 1), vec![name.to_owned()]);
 
         let mut request = Vec::new();
         field_varint(&mut request, 1, 1);
-        let answer = Api::get_users_stats(&request);
+        let answer = Api::get_users_stats(&request).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         assert_eq!(request_str(row, 1), Some("alice@example".to_owned()));
         let ip = request_bytes(row, 2).expect("one source");
@@ -3352,7 +3352,7 @@ mod tests {
         let mut request = Vec::new();
         field_varint(&mut request, 1, 1);
         field_varint(&mut request, 2, 1);
-        let answer = Api::get_users_stats(&request);
+        let answer = Api::get_users_stats(&request).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         let traffic = request_bytes(row, 3).expect("the traffic block");
         assert_eq!(
@@ -3361,7 +3361,7 @@ mod tests {
             "the reference returns the value it reset"
         );
         assert_eq!(request_varint(traffic, 2), Some(7));
-        let answer = Api::get_users_stats(&[0x08, 0x01]);
+        let answer = Api::get_users_stats(&[0x08, 0x01]).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         let traffic = request_bytes(row, 3).expect("the traffic block");
         assert_eq!(request_varint(traffic, 1), Some(0));
