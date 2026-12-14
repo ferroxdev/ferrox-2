@@ -250,20 +250,6 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
             let _ = w.flush();
         }
         return false;
-        }
-        while batch.len() > 64 * 1024 {
-            if let Some(pos) = batch.iter().position(|byte| *byte == b'\n') {
-                batch.drain(..=pos);
-            } else {
-                batch.clear();
-                break;
-            }
-        }
-        batch.shrink_to_fit();
-        if let Some(w) = writer.as_mut() {
-            let _ = w.flush();
-        }
-        return false;
     }
     batch.is_empty()
 }
