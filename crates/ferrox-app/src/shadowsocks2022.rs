@@ -1758,7 +1758,7 @@ impl Datagrams {
 
     pub(crate) fn new() -> Self {
         let mut session = [0u8; 8];
-        let usable = crate::entropy::fill(&mut session).is_some();
+        let usable = getrandom::fill(&mut session).is_ok();
         let mut datagrams = Self::with_client_session(u64::from_be_bytes(session));
         datagrams.usable = usable;
         datagrams
@@ -2156,7 +2156,7 @@ impl Datagrams {
         };
         if fresh {
             let mut sid = [0u8; 8];
-            crate::entropy::fill(&mut sid)?;
+            getrandom::fill(&mut sid).ok()?;
             let sid = u64::from_be_bytes(sid);
             if sid == 0 {
                 return None;
