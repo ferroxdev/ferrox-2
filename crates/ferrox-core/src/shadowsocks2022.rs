@@ -110,6 +110,63 @@ pub fn user_hash(psk: &[u8]) -> [u8; BLOCK_LEN] {
     out
 }
 
+/// One block key schedule, built once and reused: a relay loop blocks many datagrams under the
+/// same relay and destination keys, and `block_encrypt`/`block_decrypt` rebuilt the schedule on
+/// every call — three schedules per forwarded datagram. The one-shot helpers keep their direct
+/// form (routing them through this type measured +98 Ir per seal in the ops artefact); this type
+/// is the form a caller that blocks repeatedly holds onto.
+pub struct BlockCipher {
+    engine: BlockEngine,
+}
+
+enum BlockEngine {
+    Aes128(aes::Aes128),
+    Aes256(aes::Aes256),
+}
+
+impl std::fmt::Debug for BlockCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCipher")
+            .field("engine", &"<redacted schedule>")
+            .finish()
+    }
+}
+
+impl BlockCipher {
+    #[must_use]
+    pub fn new(key: &[u8]) -> Option<Self> {
+        use aes::cipher::KeyInit;
+        let engine = match key.len() {
+            16 => BlockEngine::Aes128(aes::Aes128::new_from_slice(key).ok()?),
+            32 => BlockEngine::Aes256(aes::Aes256::new_from_slice(key).ok()?),
+            _ => return None,
+        };
+        Some(Self { engine })
+    }
+
+    #[must_use]
+    pub fn encrypt(&self, block: &[u8; BLOCK_LEN]) -> [u8; BLOCK_LEN] {
+        use aes::cipher::BlockCipherEncrypt;
+        let mut out = (*block).into();
+        match &self.engine {
+            BlockEngine::Aes128(cipher) => cipher.encrypt_block(&mut out),
+            BlockEngine::Aes256(cipher) => cipher.encrypt_block(&mut out),
+        }
+        out.into()
+    }
+
+    #[must_use]
+    pub fn decrypt(&self, block: &[u8; BLOCK_LEN]) -> [u8; BLOCK_LEN] {
+        use aes::cipher::BlockCipherDecrypt;
+        let mut out = (*block).into();
+        match &self.engine {
+            BlockEngine::Aes128(cipher) => cipher.decrypt_block(&mut out),
+            BlockEngine::Aes256(cipher) => cipher.decrypt_block(&mut out),
+        }
+        out.into()
+    }
+}
+
 #[must_use]
 pub fn block_encrypt(key: &[u8], block: &[u8; BLOCK_LEN]) -> Option<[u8; BLOCK_LEN]> {
     use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -181,6 +238,18 @@ pub fn encrypt_udp_eih(
     block_encrypt(master, &plain)
 }
 
+/// `encrypt_udp_eih` under a schedule the caller already built.
+#[must_use]
+pub fn encrypt_udp_eih_with(
+    cipher: &BlockCipher,
+    raw: &[u8; BLOCK_LEN],
+    hash: &[u8; BLOCK_LEN],
+) -> Option<[u8; BLOCK_LEN]> {
+    // The whole block is one 128-bit register: one exclusive-or weighs all sixteen octets.
+    let plain = (u128::from_le_bytes(*hash) ^ u128::from_le_bytes(*raw)).to_le_bytes();
+    Some(cipher.encrypt(&plain))
+}
+
 #[must_use]
 pub fn decrypt_udp_eih(
     master: &[u8],
@@ -188,6 +257,17 @@ pub fn decrypt_udp_eih(
     eih: &[u8; BLOCK_LEN],
 ) -> Option<[u8; BLOCK_LEN]> {
     let plain = block_decrypt(master, eih)?;
+    Some((u128::from_le_bytes(plain) ^ u128::from_le_bytes(*raw)).to_le_bytes())
+}
+
+/// `decrypt_udp_eih` under a schedule the caller already built.
+#[must_use]
+pub fn decrypt_udp_eih_with(
+    cipher: &BlockCipher,
+    raw: &[u8; BLOCK_LEN],
+    eih: &[u8; BLOCK_LEN],
+) -> Option<[u8; BLOCK_LEN]> {
+    let plain = cipher.decrypt(eih);
     Some((u128::from_le_bytes(plain) ^ u128::from_le_bytes(*raw)).to_le_bytes())
 }
 
@@ -785,6 +865,52 @@ mod tests {
         assert!(window.check_and_add(9000));
         assert!(!window.check(0));
         assert!(!window.check_and_add(9000));
+    }
+
+    /// A built schedule encrypts and decrypts exactly what the one-shot helpers do, for both
+    /// key widths, and the `with` EIH arms match the keyed ones byte for byte.
+    #[test]
+    fn a_built_block_schedule_matches_the_one_shot_helpers() {
+        let block = [0x5au8; BLOCK_LEN];
+        let hash = [0xa5u8; BLOCK_LEN];
+        for key in [&[0x11u8; 16][..], &[0x22u8; 32][..]] {
+            let cipher = BlockCipher::new(key).expect("a schedule");
+            assert_eq!(
+                cipher.encrypt(&block),
+                block_encrypt(key, &block).expect("encrypts"),
+                "width {} encrypts as the helper",
+                key.len()
+            );
+            assert_eq!(
+                cipher.decrypt(&block),
+                block_decrypt(key, &block).expect("decrypts"),
+                "width {} decrypts as the helper",
+                key.len()
+            );
+            assert_eq!(
+                encrypt_udp_eih_with(&cipher, &block, &hash),
+                encrypt_udp_eih(key, &block, &hash),
+                "width {} seals the EIH as the helper",
+                key.len()
+            );
+            let sealed = encrypt_udp_eih_with(&cipher, &block, &hash).expect("seals");
+            assert_eq!(
+                decrypt_udp_eih_with(&cipher, &block, &sealed),
+                Some(hash),
+                "width {} opens its own EIH",
+                key.len()
+            );
+            assert_eq!(
+                decrypt_udp_eih_with(&cipher, &block, &sealed),
+                decrypt_udp_eih(key, &block, &sealed),
+                "width {} opens the EIH as the helper",
+                key.len()
+            );
+        }
+        assert!(
+            BlockCipher::new(&[0u8; 24]).is_none(),
+            "no width, no schedule"
+        );
     }
 
     #[test]

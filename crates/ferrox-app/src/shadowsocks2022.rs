@@ -6,7 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::failure::Kind;
-use ferrox_core::shadowsocks2022::{self, BLOCK_LEN, Cipher, MAX_CHUNK, Method, TAG_LEN};
+use ferrox_core::shadowsocks2022::{
+    self, BLOCK_LEN, BlockCipher, Cipher, MAX_CHUNK, Method, TAG_LEN,
+};
 
 use crate::budgets::RELAY_POLL;
 use crate::conn::Connection;
@@ -2402,24 +2404,99 @@ fn parse_addr_header(buf: &[u8]) -> Option<(SocketAddr, usize)> {
     Some((target, used))
 }
 
+/// The relay loop's key material, built once per key and reused across datagrams: each slot
+/// compares the psk it was built under (16 or 32 bytes) before rebuilding, so a missed slot
+/// costs one schedule and a hit costs one comparison. The return body key is keyed by dest psk
+/// and session salt together — the two inputs its derivation takes.
+#[derive(Default)]
+pub(crate) struct RelayKeys {
+    relay_psk: Vec<u8>,
+    relay: Option<BlockCipher>,
+    dest_psk: Vec<u8>,
+    dest: Option<BlockCipher>,
+    body_psk: Vec<u8>,
+    body_session: [u8; 8],
+    body: Option<Cipher>,
+    #[allow(
+        dead_code,
+        reason = "counted on builds (rare) and read only by test witnesses"
+    )]
+    block_builds: usize,
+    #[allow(
+        dead_code,
+        reason = "counted on builds (rare) and read only by test witnesses"
+    )]
+    body_builds: usize,
+}
+
+impl RelayKeys {
+    fn relay_cipher(&mut self, psk: &[u8]) -> Option<&BlockCipher> {
+        if self.relay.is_none() || self.relay_psk != psk {
+            self.relay = Some(BlockCipher::new(psk)?);
+            self.relay_psk.clear();
+            self.relay_psk.extend_from_slice(psk);
+            self.block_builds += 1;
+        }
+        self.relay.as_ref()
+    }
+
+    fn dest_cipher(&mut self, psk: &[u8]) -> Option<&BlockCipher> {
+        if self.dest.is_none() || self.dest_psk != psk {
+            self.dest = Some(BlockCipher::new(psk)?);
+            self.dest_psk.clear();
+            self.dest_psk.extend_from_slice(psk);
+            self.block_builds += 1;
+        }
+        self.dest.as_ref()
+    }
+
+    fn body_cipher(&mut self, dest_psk: &[u8], session: [u8; 8]) -> Option<&Cipher> {
+        if self.body.is_none() || self.body_psk != dest_psk || self.body_session != session {
+            let sub = shadowsocks2022::session_subkey(dest_psk, &session)?;
+            let method = if dest_psk.len() == 16 {
+                Method::Aes128Gcm
+            } else {
+                Method::Aes256Gcm
+            };
+            self.body = Some(Cipher::from_subkey(method, &sub[..dest_psk.len()])?);
+            self.body_psk.clear();
+            self.body_psk.extend_from_slice(dest_psk);
+            self.body_session = session;
+            self.body_builds += 1;
+        }
+        self.body.as_ref()
+    }
+
+    #[cfg(test)]
+    fn block_builds(&self) -> usize {
+        self.block_builds
+    }
+
+    #[cfg(test)]
+    fn body_builds(&self) -> usize {
+        self.body_builds
+    }
+}
+
 pub(crate) fn relay_udp_forward(
     relay_psk: &[u8],
     dests: &RelayDests<'_>,
     packet: &[u8],
     out: &mut Vec<u8>,
+    keys: &mut RelayKeys,
 ) -> Option<(SocketAddr, u64)> {
     if packet.len() < 32 + TAG_LEN {
         return None;
     }
     let mut enc = [0u8; BLOCK_LEN];
     enc.copy_from_slice(&packet[..16]);
-    let raw = shadowsocks2022::block_decrypt(relay_psk, &enc)?;
+    let raw = keys.relay_cipher(relay_psk)?.decrypt(&enc);
     let session = u64::from_be_bytes(raw[..8].try_into().ok()?);
     let mut eih = [0u8; BLOCK_LEN];
     eih.copy_from_slice(&packet[16..32]);
-    let hash = shadowsocks2022::decrypt_udp_eih(relay_psk, &raw, &eih)?;
+    let hash = shadowsocks2022::decrypt_udp_eih_with(keys.relay_cipher(relay_psk)?, &raw, &eih)?;
     let dest = dests.get(hash)?;
-    let re_enc = shadowsocks2022::block_encrypt(dest.psk, &raw)?;
+    let re_enc = keys.dest_cipher(dest.psk)?.encrypt(&raw);
     out.clear();
     out.reserve(16 + packet.len() - 32);
     out.extend_from_slice(&re_enc);
@@ -2460,27 +2537,22 @@ pub(crate) fn relay_udp_client_of(
     dest_psk: &[u8],
     body: &mut Vec<u8>,
     packet: &[u8],
+    keys: &mut RelayKeys,
 ) -> Option<u64> {
     if packet.len() < 16 + 19 + TAG_LEN {
         return None;
     }
     let mut enc = [0u8; BLOCK_LEN];
     enc.copy_from_slice(&packet[..16]);
-    let raw = shadowsocks2022::block_decrypt(dest_psk, &enc)?;
-    let sub = shadowsocks2022::session_subkey(dest_psk, &raw[..8])?;
-    let cipher = Cipher::from_subkey(
-        if dest_psk.len() == 16 {
-            Method::Aes128Gcm
-        } else {
-            Method::Aes256Gcm
-        },
-        &sub[..dest_psk.len()],
-    )?;
+    let raw = keys.dest_cipher(dest_psk)?.decrypt(&enc);
+    let session: [u8; 8] = raw[..8].try_into().ok()?;
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&raw[4..16]);
     body.clear();
     body.extend_from_slice(&packet[16..]);
-    let len = cipher.open_with_nonce(&nonce, body)?;
+    let len = keys
+        .body_cipher(dest_psk, session)?
+        .open_with_nonce(&nonce, body)?;
     body.truncate(len);
     if body.len() < 19 || body[0] != 1 {
         return None;
@@ -2547,6 +2619,7 @@ pub(crate) fn serve_udp_relay(
     let hashed = relay_dests(dests);
     let mut client_of: HashMap<u64, SocketAddr> = HashMap::new();
     let mut forwarded: Vec<u8> = Vec::new();
+    let mut keys = RelayKeys::default();
     let mut body: Vec<u8> = Vec::new();
     let mut buf = crate::proxy::udp_buffer();
     let mut rotate = 0usize;
@@ -2557,7 +2630,7 @@ pub(crate) fn serve_udp_relay(
         match clients.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if let Some((dest, session)) =
-                    relay_udp_forward(relay_psk, &hashed, &buf[..n], &mut forwarded)
+                    relay_udp_forward(relay_psk, &hashed, &buf[..n], &mut forwarded, &mut keys)
                     && note_source(&mut client_of, relay_psk, &buf[..BLOCK_LEN], session, src)
                 {
                     let socket = if dest.is_ipv6() {
@@ -2597,7 +2670,8 @@ pub(crate) fn serve_udp_relay(
                 let Some((dest_psk, _)) = dests.get(idx) else {
                     continue;
                 };
-                if let Some(session) = relay_udp_client_of(dest_psk, &mut body, &buf[..n])
+                if let Some(session) =
+                    relay_udp_client_of(dest_psk, &mut body, &buf[..n], &mut keys)
                     && let Some(client) = client_of.get(&session)
                 {
                     let _ = clients.send_to(&buf[..n], client);
@@ -4211,9 +4285,16 @@ mod tests {
             .expect("seals")
             .to_vec();
         let mut out: Vec<u8> = Vec::new();
+        let mut keys = RelayKeys::default();
         let dests = [(dest_psk.clone(), dest)];
-        let (got, session) =
-            relay_udp_forward(&relay_psk, &relay_dests(&dests), &packet, &mut out).expect("relays");
+        let (got, session) = relay_udp_forward(
+            &relay_psk,
+            &relay_dests(&dests),
+            &packet,
+            &mut out,
+            &mut keys,
+        )
+        .expect("relays");
         assert_eq!(got, dest);
         assert_eq!(out.len(), packet.len() - BLOCK_LEN);
         let forwarded = out.clone();
@@ -4224,7 +4305,14 @@ mod tests {
         assert_eq!(payload, b"relay-payload");
         assert_eq!(session, 0x1a1b_1c1d_1e1f_2021);
         assert!(
-            relay_udp_forward(&relay_psk, &relay_dests(&dests), &forwarded, &mut out).is_none(),
+            relay_udp_forward(
+                &relay_psk,
+                &relay_dests(&dests),
+                &forwarded,
+                &mut out,
+                &mut keys,
+            )
+            .is_none(),
             "a header already stripped is not a client packet"
         );
         let reply = server
@@ -4232,7 +4320,7 @@ mod tests {
             .expect("seals")
             .to_vec();
         assert_eq!(
-            relay_udp_client_of(&dest_psk, &mut Vec::new(), &reply),
+            relay_udp_client_of(&dest_psk, &mut Vec::new(), &reply, &mut keys),
             Some(session),
             "the relay reads the client session out of the response"
         );
@@ -4256,14 +4344,15 @@ mod tests {
             .expect("seals")
             .to_vec();
         let mut body: Vec<u8> = Vec::new();
+        let mut keys = RelayKeys::default();
         assert_eq!(
-            relay_udp_client_of(&dest_psk, &mut body, &reply),
+            relay_udp_client_of(&dest_psk, &mut body, &reply, &mut keys),
             Some(0x1111_2222_3333_4444)
         );
         let pointer = body.as_ptr();
         let room = body.capacity();
         assert_eq!(
-            relay_udp_client_of(&dest_psk, &mut body, &reply),
+            relay_udp_client_of(&dest_psk, &mut body, &reply, &mut keys),
             Some(0x1111_2222_3333_4444),
             "the same reply opens again on the reused buffer"
         );
@@ -4296,8 +4385,9 @@ mod tests {
             .expect("seals")
             .to_vec();
         let mut out: Vec<u8> = Vec::new();
+        let mut keys = RelayKeys::default();
         let (got, session) =
-            relay_udp_forward(&relay_psk, &hashed, &packet, &mut out).expect("relays");
+            relay_udp_forward(&relay_psk, &hashed, &packet, &mut out, &mut keys).expect("relays");
         assert_eq!(got, dest);
         assert_eq!(session, 0x2b2b_2b2b_2b2b_2b2b);
         assert_eq!(out.len(), packet.len() - BLOCK_LEN);
@@ -4305,7 +4395,7 @@ mod tests {
         let pointer = out.as_ptr();
         let room = out.capacity();
         // The same size again: the write lands where the last one did, and the bytes are the ones a fresh buffer would have held.
-        relay_udp_forward(&relay_psk, &hashed, &packet, &mut out).expect("relays");
+        relay_udp_forward(&relay_psk, &hashed, &packet, &mut out, &mut keys).expect("relays");
         assert_eq!(
             out, written,
             "the reused buffer holds what a fresh one held"
@@ -4334,14 +4424,137 @@ mod tests {
             .expect("seals")
             .to_vec();
         let mut out = Vec::new();
+        let mut keys = RelayKeys::default();
         let dests = [(vec![0x99u8; 32], second), (dest_psk.clone(), first)];
-        let (got, _) =
-            relay_udp_forward(&relay_psk, &relay_dests(&dests), &packet, &mut out).expect("relays");
+        let (got, _) = relay_udp_forward(
+            &relay_psk,
+            &relay_dests(&dests),
+            &packet,
+            &mut out,
+            &mut keys,
+        )
+        .expect("relays");
         assert_eq!(got, first, "the hash names the entry, not its seat");
         let dests = [(dest_psk.clone(), first), (dest_psk.clone(), second)];
-        let (got, _) =
-            relay_udp_forward(&relay_psk, &relay_dests(&dests), &packet, &mut out).expect("relays");
+        let (got, _) = relay_udp_forward(
+            &relay_psk,
+            &relay_dests(&dests),
+            &packet,
+            &mut out,
+            &mut keys,
+        )
+        .expect("relays");
         assert_eq!(got, first, "a repeated hash keeps the first entry");
+    }
+
+    /// Eighty-five forwarded datagrams under one relay key and one destination key build two
+    /// block schedules total — the relay's and the destination's — not three per datagram.
+    #[test]
+    fn eighty_five_forwarded_datagrams_build_two_block_keys() {
+        let method = Method::Aes256Gcm;
+        let relay_psk = vec![0x44u8; 32];
+        let dest_psk = vec![0x55u8; 32];
+        let dest: SocketAddr = "127.0.0.1:8388".parse().expect("addr");
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let list = vec![relay_psk.clone(), dest_psk.clone()];
+        let dests = [(dest_psk.clone(), dest)];
+        let hashed = relay_dests(&dests);
+        let mut client = Datagrams::new();
+        client.session = 0x2b2b_2b2b_2b2b_2b2b;
+        let mut keys = RelayKeys::default();
+        let mut out = Vec::new();
+        for _ in 0..85 {
+            let packet = client
+                .seal_list(method, &list, &target, b"a-relayed-datagram")
+                .expect("seals")
+                .to_vec();
+            let (got, session) =
+                relay_udp_forward(&relay_psk, &hashed, &packet, &mut out, &mut keys)
+                    .expect("relays");
+            assert_eq!(got, dest);
+            assert_eq!(session, client.session);
+        }
+        assert_eq!(
+            keys.block_builds(),
+            2,
+            "relay and dest schedules are built once each"
+        );
+        assert_eq!(
+            keys.body_builds(),
+            0,
+            "forwarding builds no return body key"
+        );
+    }
+
+    /// Eighty-five replies of one session derive one body key (and one dest block schedule);
+    /// a forged reply on the same session builds nothing and opens nothing, and a new session
+    /// derives its own.
+    #[test]
+    fn eighty_five_relayed_replies_build_one_body_key() {
+        let method = Method::Aes256Gcm;
+        let dest_psk = vec![0x55u8; 32];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut server = Datagrams::new();
+        let mut keys = RelayKeys::default();
+        let mut body = Vec::new();
+        for _ in 0..85 {
+            let reply = server
+                .seal_server(
+                    method,
+                    &dest_psk,
+                    0x1111_2222_3333_4444,
+                    &target,
+                    b"relay-reply",
+                )
+                .expect("seals")
+                .to_vec();
+            assert_eq!(
+                relay_udp_client_of(&dest_psk, &mut body, &reply, &mut keys),
+                Some(0x1111_2222_3333_4444)
+            );
+        }
+        assert_eq!(keys.body_builds(), 1, "one session derives one body key");
+        assert_eq!(
+            keys.block_builds(),
+            1,
+            "the dest block schedule is built once"
+        );
+        let mut forged = server
+            .seal_server(
+                method,
+                &dest_psk,
+                0x1111_2222_3333_4444,
+                &target,
+                b"relay-reply",
+            )
+            .expect("seals")
+            .to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(
+            relay_udp_client_of(&dest_psk, &mut body, &forged, &mut keys).is_none(),
+            "a forged tag opens nothing"
+        );
+        assert_eq!(keys.body_builds(), 1, "a forged reply builds nothing");
+        let other = server
+            .seal_server(
+                method,
+                &dest_psk,
+                0x5555_6666_7777_8888,
+                &target,
+                b"relay-reply",
+            )
+            .expect("seals")
+            .to_vec();
+        assert_eq!(
+            relay_udp_client_of(&dest_psk, &mut body, &other, &mut keys),
+            Some(0x5555_6666_7777_8888)
+        );
+        assert_eq!(
+            keys.body_builds(),
+            2,
+            "a new session derives its own body key"
+        );
     }
 
     #[test]
