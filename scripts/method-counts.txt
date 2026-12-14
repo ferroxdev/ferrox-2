@@ -1490,3 +1490,5 @@ wireguard cookie-compare-instructions 3227 ferrox-core-wireguard-transport::math
 wireguard mac1-compare-instructions 2844 ferrox-core-wireguard-handshake::math_order14_ct_cost::ct_fast
 wireguard shared-secret-zero-check-instructions 2256 ferrox-core-wireguard-handshake::math_order14_zero_cost::zero_fast
 finalmask password-compare-instructions 3614 ferrox-core-finalmask-xmc::math_order14_ct_cost::ct_fast
+shadowsocks-2022 udp-relay-forward-block-builds-per-85-datagrams 2 ferrox-app-shadowsocks2022::tests::eighty_five_forwarded_datagrams_build_two_block_keys
+shadowsocks-2022 udp-relay-return-body-builds-per-session 1 ferrox-app-shadowsocks2022::tests::eighty_five_relayed_replies_build_one_body_key
