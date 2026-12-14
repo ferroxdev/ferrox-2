@@ -13,8 +13,9 @@ SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
-# Server ports live below Windows' 49152 ephemeral floor; a port-0 bind is closed
-# and can stay reserved, so an exclusive listener then fails to bind it.
+# A base port whose `$1` successors are all free at once, for a lane that opens one
+# inbound per shard on consecutive ports. The plain allocator returns a single port and
+# its neighbours may be taken, so a sharded lane asks for the whole run in one bind.
 matrix_srvport_range() {
   python3 -c 'import random, socket, sys
 n = int(sys.argv[1])
@@ -42,35 +43,20 @@ matrix_srvport() {
   matrix_srvport_range 1 tcp
 }
 
+# The windows UDP socket keeps a closed allocator bind reserved, so the server gets
+# the first UDP bind: pick the port in the non-ephemeral band without binding it.
 matrix_udp_srvport() {
-  matrix_srvport_range 1 udp
+  python3 -c 'import random; print(random.randint(20000, 45000))'
 }
 
 matrix_udp_srvport_range() {
-  matrix_srvport_range "$1" udp
+  python3 -c 'import random, sys; n = int(sys.argv[1]); print(random.randint(20000, 45000 - n))' "$1"
 }
 
-# Shadowsocks listens on TCP and UDP under one port; a port free for only one
-# protocol fails the cell at bind time.
+# Shadowsocks listens on TCP and UDP under one port; the server binds both, so pick a
+# single non-ephemeral port without binding it here.
 matrix_tcp_udp_srvport() {
-  python3 -c 'import random, socket, sys
-for _ in range(200):
-    port = random.randint(20000, 45000)
-    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        tcp.bind(("127.0.0.1", port))
-        udp.bind(("127.0.0.1", port))
-    except OSError:
-        udp.close()
-        tcp.close()
-        continue
-    print(port)
-    tcp.close()
-    udp.close()
-    break
-else:
-    sys.exit(1)'
+  python3 -c 'import random; print(random.randint(20000, 45000))'
 }
 
 matrix_udp_carrier() {
