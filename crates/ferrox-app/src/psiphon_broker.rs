@@ -115,7 +115,7 @@ pub(crate) fn cbor_to_json(bytes: &[u8]) -> Option<Json> {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::match_same_arms)] // tactics counts stay below 2^52
-fn value_to_json(value: &Value) -> Json {
+pub(crate) fn value_to_json(value: &Value) -> Json {
     match value {
         Value::UInt(number) => Json::Num(*number as f64),
         Value::Int(number) => Json::Num(*number as f64),
@@ -179,7 +179,7 @@ pub(crate) fn cbor_tactics_to_json(bytes: &[u8]) -> Option<Json> {
 }
 
 /// Decode the inner tactics bytes, inflating them first when the compression field says zlib.
-fn tactics_bytes(bytes: &[u8], compression: Option<&Value>) -> Option<Json> {
+pub(crate) fn tactics_bytes(bytes: &[u8], compression: Option<&Value>) -> Option<Json> {
     // The uncompressed inner payload obeys the same ceiling as the decompressed one: an 8 MiB outer reply must not parse into an unbounded tactics tree.
     if bytes.len() > MAX_TACTICS_BYTES {
         return None;
@@ -506,6 +506,11 @@ pub(crate) struct Client {
     nat_type: u64,
 }
 
+/// Whether a `receive_packet` failure proves the broker discarded this session (a mismatched session id, or a reset we could not verify over the bytes we sent): the retained session must go, or the next request seals into a dead session. Decrypt/corruption failures keep it, so the receiver nonce can resync from the next authenticated header.
+fn session_discarded(error: &str) -> bool {
+    error.contains("session mismatch") || error.contains("unverified session reset")
+}
+
 impl Client {
     /// Build a client from a broker spec and a transport.
     pub(crate) fn new(
@@ -754,7 +759,16 @@ impl Client {
                     return Err(error);
                 }
             };
-            match self.receive_packet(&reply, &payload)? {
+            let received = match self.receive_packet(&reply, &payload) {
+                Ok(received) => received,
+                Err(error) => {
+                    if session_discarded(&error) {
+                        self.session = None;
+                    }
+                    return Err(error);
+                }
+            };
+            match received {
                 ReceivedPacket::Plain(plain) => plain,
                 ReceivedPacket::Reset => {
                     self.session = None;
@@ -851,7 +865,16 @@ impl Client {
                 receive,
                 noise: transport,
             });
-            match self.receive_packet(&reply, &third)? {
+            let received = match self.receive_packet(&reply, &third) {
+                Ok(received) => received,
+                Err(error) => {
+                    if session_discarded(&error) {
+                        self.session = None;
+                    }
+                    return Err(error);
+                }
+            };
+            match received {
                 ReceivedPacket::Plain(plain) => return Ok(plain),
                 ReceivedPacket::Reset if attempt == 0 => {
                     self.session = None;
@@ -2651,6 +2674,17 @@ mod tests {
             handshakes.load(Ordering::SeqCst),
             1,
             "a forged reset must not trigger a retry handshake"
+        );
+        assert_eq!(
+            offer(&mut client)
+                .expect("next offer re-handshakes")
+                .answer_sdp,
+            "answer"
+        );
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            2,
+            "the discarded session is not reused"
         );
     }
 

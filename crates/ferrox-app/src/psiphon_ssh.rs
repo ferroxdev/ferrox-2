@@ -5000,6 +5000,7 @@ impl PacketWriter {
 
     fn clear_deadline(&mut self) -> io::Result<()> {
         self.deadline = None;
+        self.io.set_write_deadline(None);
         self.io.set_write_timeout(None)
     }
 
@@ -5078,6 +5079,7 @@ impl PacketReader {
 
     fn clear_deadline(&mut self) -> io::Result<()> {
         self.deadline = None;
+        self.io.set_write_deadline(None);
         self.io.set_timeout(None)
     }
 
@@ -6072,6 +6074,9 @@ fn cbor_handshake_json(body: &[u8]) -> Option<crate::json::Json> {
     }
     let mut pairs = Vec::new();
     if let crate::psiphon_broker::Value::Map(entries) = value {
+        let compression_value = entries.iter().find_map(|(key, value)| {
+            matches!(key, crate::psiphon_broker::Value::UInt(11)).then(|| value.clone())
+        });
         for (key, value) in entries {
             let crate::psiphon_broker::Value::UInt(key) = key else {
                 continue;
@@ -6079,8 +6084,40 @@ fn cbor_handshake_json(body: &[u8]) -> Option<crate::json::Json> {
             let Some(name) = handshake_key_name(key) else {
                 continue;
             };
-            let Some(json) = cbor_value_json(&value) else {
-                continue;
+            let json = if key == 10 {
+                match &value {
+                    // The default encoding compresses the payload (zlib bytes under key 11): decode it by the compression the same reply names instead of dropping non-UTF8 bytes.
+                    crate::psiphon_broker::Value::Bytes(bytes) => {
+                        match crate::psiphon_broker::tactics_bytes(
+                            bytes,
+                            compression_value.as_ref(),
+                        ) {
+                            Some(json) => json,
+                            None => continue,
+                        }
+                    }
+                    crate::psiphon_broker::Value::Text(text) => {
+                        match crate::psiphon_broker::tactics_bytes(
+                            text.as_bytes(),
+                            compression_value.as_ref(),
+                        ) {
+                            Some(json) => json,
+                            None => continue,
+                        }
+                    }
+                    crate::psiphon_broker::Value::Map(_) => {
+                        crate::psiphon_broker::value_to_json(&value)
+                    }
+                    _ => match cbor_value_json(&value) {
+                        Some(json) => json,
+                        None => continue,
+                    },
+                }
+            } else {
+                match cbor_value_json(&value) {
+                    Some(json) => json,
+                    None => continue,
+                }
             };
             pairs.push((name.to_owned(), json));
         }

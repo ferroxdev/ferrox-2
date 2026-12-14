@@ -1188,19 +1188,32 @@ fn http_transform(meek: &Meek) -> Option<std::sync::Arc<Vec<crate::psiphon_dns::
 struct DeadlineStream<'a> {
     stream: &'a mut MeekStream,
     deadline: Instant,
+    armed_at: Option<Instant>,
 }
 
 impl DeadlineStream<'_> {
     /// The request budget left, armed on the stream before the next syscall.
     fn arm(&mut self) -> std::io::Result<()> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
         if left.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "psiphon meek request deadline",
             ));
         }
-        self.stream.set_timeout(left).map_err(std::io::Error::other)
+        // Segment reads land microseconds apart under one deadline; skip the sockopts until a millisecond has passed. A trickling peer spaces reads past that window and still re-arms against the same expiry above.
+        if self
+            .armed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
+        {
+            return Ok(());
+        }
+        self.stream
+            .set_timeout(left)
+            .map_err(std::io::Error::other)?;
+        self.armed_at = Some(now);
+        Ok(())
     }
 
     fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
@@ -1319,6 +1332,7 @@ pub(crate) struct MeekHttp {
 struct MeekFailure {
     message: String,
     rejected: bool,
+    server_error: bool,
     retry_after: Option<Duration>,
     /// The origin answered with an accepted status: it consumed our request payload (and part of its reply may already be delivered), so a retry resumes with `Range` instead of resending.
     responded: bool,
@@ -1328,8 +1342,9 @@ impl MeekFailure {
     fn rejected(status: u16) -> Self {
         Self {
             message: format!("psiphon meek status {status}"),
-            // Only front rejections prove the body never reached the origin's padding cipher; a 5xx may have been forwarded (origin advanced), so its identical resend would desync.
-            rejected: matches!(status, 400 | 403 | 407 | 429),
+            // Edge-generated statuses (auth, routing, misdirection, throttling, oversized head) prove the body never reached the origin's padding cipher. A 5xx may have been forwarded (origin advanced), so its identical resend would desync; it is retryable only unpadded with nothing delivered, per the retry predicate.
+            rejected: matches!(status, 400 | 403 | 404 | 405 | 407 | 408 | 421 | 429 | 431),
+            server_error: (500..=599).contains(&status),
             retry_after: None,
             responded: false,
         }
@@ -1351,6 +1366,7 @@ impl From<String> for MeekFailure {
         Self {
             message,
             rejected: false,
+            server_error: false,
             retry_after: None,
             responded: false,
         }
@@ -1588,9 +1604,17 @@ impl MeekHttp {
         body: &[u8],
         max_body: usize,
     ) -> Result<Vec<u8>, String> {
-        let mut reply = Vec::new();
-        self.round_trip_into(body, &mut reply, Some(max_body))?;
-        Ok(reply)
+        // One-shot callers get one absolute deadline for the whole logical request: without it each retry re-budgets the full timeout and a stubborn front multiplies the caller's bound by the retry count.
+        let prior = self.deadline;
+        let call_deadline = Instant::now() + self.timeout;
+        self.deadline = Some(prior.map_or(call_deadline, |deadline| deadline.min(call_deadline)));
+        let result = (|client: &mut Self| {
+            let mut reply = Vec::new();
+            client.round_trip_into(body, &mut reply, Some(max_body))?;
+            Ok(reply)
+        })(self);
+        self.deadline = prior;
+        result
     }
 
     /// Send one request body and stream the response body into `sink`.
@@ -1682,6 +1706,7 @@ impl MeekHttp {
                             && (resume
                                 || (sink.written == 0
                                     && (failure.rejected
+                                        || (failure.server_error && !padded_on)
                                         || (!padded_on && (poll || self.stream.is_none())))));
                         self.stream = None;
                         if !retry {
@@ -1724,6 +1749,10 @@ impl MeekHttp {
                         // An expired absolute budget waits zero: sleeping the parsed Retry-After anyway would park the relay past the deadline it must enforce, holding the client lock for up to a minute.
                         let wait = self.budget().map_or(Duration::ZERO, |left| wait.min(left));
                         std::thread::sleep(wait);
+                        if !resume {
+                            // The front rejected this attempt: rotate like a dead front instead of redialing the pinned one.
+                            self.pinned = false;
+                        }
                         self.open()?;
                         if resume {
                             attempt_body = &[];
@@ -2021,9 +2050,9 @@ impl MeekHttp {
 
     /// Both socket timeouts on the TCP stream under any meek wrapper.
     fn set_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), String> {
+        // TCP_NODELAY is set once at connect; repeating it on every deadline arm would be a third sockopt per syscall for no state change.
         stream
-            .set_nodelay(true)
-            .and_then(|()| stream.set_read_timeout(Some(timeout)))
+            .set_read_timeout(Some(timeout))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
             .map_err(|error| format!("psiphon meek socket: {error}"))
     }
@@ -2063,7 +2092,10 @@ impl MeekHttp {
 
     /// Whether a status carries the body slice this attempt asked for: a plain 200 only when nothing was already written, a resume only as 206. A mismatched 200/206 carries the wrong slice and must be discarded, never appended.
     fn meek_accepted(status: u16, range_from: Option<u64>) -> bool {
-        matches!((status, range_from), (200, None | Some(0)) | (206, Some(_)))
+        matches!(
+            (status, range_from),
+            (200 | 201 | 204, None | Some(0)) | (206, Some(_))
+        )
     }
 
     /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
@@ -2218,7 +2250,11 @@ impl MeekHttp {
                 .stream
                 .as_mut()
                 .ok_or_else(|| "psiphon meek has no connection".to_owned())?;
-            let mut stream = DeadlineStream { stream, deadline };
+            let mut stream = DeadlineStream {
+                stream,
+                deadline,
+                armed_at: None,
+            };
             if let Err(error) = stream
                 .write_parts(&[head.as_ref(), prefix, filler, body])
                 .and_then(|()| stream.flush())
@@ -3669,6 +3705,7 @@ mod tests {
         let mut io = DeadlineStream {
             stream: &mut meek,
             deadline: Instant::now() + Duration::from_millis(40),
+            armed_at: None,
         };
         let mut got = 0usize;
         let mut buf = [0u8; 8];

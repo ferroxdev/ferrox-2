@@ -243,7 +243,7 @@ struct Inner {
     endpoint: SocketAddr,
     http_endpoint: Option<SocketAddr>,
     udpgw: Mutex<Option<Arc<UdpGateway>>>,
-    conduit: Mutex<Option<(ConduitMode, Arc<crate::psiphon_webrtc::Conduit>)>>,
+    conduit: Mutex<Option<(ConduitMode, Instant, Arc<crate::psiphon_webrtc::Conduit>)>>,
     conduit_started: OnceLock<Instant>,
     conduit_fallback: AtomicBool,
     conduit_connected: AtomicBool,
@@ -2125,15 +2125,42 @@ impl Inner {
         ConduitMode::Auto
     }
 
-    /// Build the broker conduit once from the tactics payload and selected compartments.
-    #[allow(clippy::too_many_lines)]
+    /// The broker conduit, rebuilt when the tactics payload expires: broker fronts rotate server-side under the payload TTL, and a process-lifetime cache would keep dialing dead fronts forever after the first fetch.
     fn conduit(&self, until: Instant) -> Result<Arc<crate::psiphon_webrtc::Conduit>, String> {
         let mode = self.conduit_mode();
-        if let Some((cached, conduit)) = lock(&self.conduit).clone()
-            && cached == mode
+        let cached = lock(&self.conduit).clone();
+        if let Some((cached_mode, expiry, conduit)) = &cached
+            && *cached_mode == mode
+            && Instant::now() < *expiry
         {
-            return Ok(conduit);
+            return Ok(Arc::clone(conduit));
         }
+        match self.conduit_fresh(until) {
+            Ok((conduit, ttl)) => {
+                *lock(&self.conduit) = Some((mode, Instant::now() + ttl, Arc::clone(&conduit)));
+                Ok(conduit)
+            }
+            Err(error) => {
+                if let Some((cached_mode, _, conduit)) = &cached
+                    && *cached_mode == mode
+                {
+                    eprintln!(
+                        "psiphon: conduit refresh failed ({error}); keeping the previous conduit"
+                    );
+                    return Ok(Arc::clone(conduit));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Build the broker conduit once from the tactics payload and selected compartments.
+    #[allow(clippy::too_many_lines)]
+    fn conduit_fresh(
+        &self,
+        until: Instant,
+    ) -> Result<(Arc<crate::psiphon_webrtc::Conduit>, Duration), String> {
+        let mode = self.conduit_mode();
         let geoip = if self.settings.reject_countries.is_empty() {
             None
         } else if let Some(path) = self.settings.geoip_path.as_deref() {
@@ -2238,8 +2265,14 @@ impl Inner {
             &self.settings.reject_cidrs,
             geoip,
         ));
-        *lock(&self.conduit) = Some((mode, Arc::clone(&conduit)));
-        Ok(conduit)
+        let ttl = if tactics.ttl.is_empty() {
+            Duration::from_secs(3600)
+        } else {
+            go_duration(&tactics.ttl)
+                .unwrap_or(Duration::from_secs(3600))
+                .max(Duration::from_secs(60))
+        };
+        Ok((conduit, ttl))
     }
 
     fn udp(&self) -> Result<Arc<UdpGateway>, String> {
@@ -3824,8 +3857,15 @@ impl Settings {
         );
         let meek_limit = |key: &str| {
             let max = crate::psiphon_meek::MAX_REQUEST_PAYLOAD as u64;
-            let raw = number(settings, key).unwrap_or(max);
-            let value = raw.clamp(1, max) as usize;
+            // Host apps serialize unset numeric fields as 0: read that as the maximum, never as a 1-byte request limit.
+            let raw = match number(settings, key) {
+                Some(0) | None => max,
+                Some(value) => value,
+            };
+            let mut value = raw.clamp(1, max) as usize;
+            if key == "MeekMinLimitRequestPayloadLength" {
+                value = value.max(1024);
+            }
             if raw != value as u64 {
                 eprintln!("psiphon: {key} clamped to {value}");
             }
@@ -7190,9 +7230,9 @@ pub(crate) fn broker_offer(
     } else {
         shuffle_brokers(&mut brokers);
     }
-    let broker = brokers
-        .first()
-        .ok_or_else(|| "psiphon broker: no broker".to_owned())?;
+    if brokers.is_empty() {
+        return Err("psiphon broker: no broker".to_owned());
+    }
     let identity = Identity {
         session_id: &session_id,
         authorizations: &settings.authorizations,
@@ -7212,114 +7252,118 @@ pub(crate) fn broker_offer(
         disable_api: settings.disable_api,
         ssh_algorithms: settings.ssh_algorithms.as_ref(),
     };
-    let fronts = broker_fronts(broker);
-    if fronts.is_empty() {
-        return Err("psiphon broker: no fronting host".to_owned());
-    }
     let mut why = String::new();
-    for front in &fronts {
-        let timeout = settings.ready.max(std::time::Duration::from_secs(20));
-        let provider = front.provider_id.as_deref().unwrap_or("");
-        let max_request = settings
-            .inproxy_front_timeouts
-            .iter()
-            .find(|(known, _)| known == provider)
-            .map(|(_, timeout)| *timeout)
-            .filter(|timeout| !timeout.is_zero());
-        let offer_timeout = max_request.map_or(settings.inproxy_offer_timeout, |max| {
-            settings.inproxy_offer_timeout.min(max)
-        });
-        let offer_personal_timeout = max_request
-            .map_or(settings.inproxy_offer_personal_timeout, |max| {
-                settings.inproxy_offer_personal_timeout.min(max)
+    for broker in &brokers {
+        let fronts = broker_fronts(broker);
+        if fronts.is_empty() {
+            why = "psiphon broker: no fronting host".to_owned();
+            continue;
+        }
+        for front in &fronts {
+            let timeout = settings.ready.max(std::time::Duration::from_secs(20));
+            let provider = front.provider_id.as_deref().unwrap_or("");
+            let max_request = settings
+                .inproxy_front_timeouts
+                .iter()
+                .find(|(known, _)| known == provider)
+                .map(|(_, timeout)| *timeout)
+                .filter(|timeout| !timeout.is_zero());
+            let offer_timeout = max_request.map_or(settings.inproxy_offer_timeout, |max| {
+                settings.inproxy_offer_timeout.min(max)
             });
-        let mut client = match crate::psiphon_broker::Client::connect(
-            crate::psiphon_broker::Broker {
-                public_key: broker.public_key.clone(),
-                root_secret: broker.root_secret.clone(),
-            },
-            front,
-            settings.ready,
-            settings.proxy.as_ref(),
-            &settings.meek_headers,
-            &settings.dns,
-            offer_timeout,
-            offer_personal_timeout,
-            settings.inproxy_relay_timeout,
-        ) {
-            Ok(client) => client,
-            Err(error) => {
-                why = error;
-                continue;
-            }
-        };
-        let offer_secret = crate::psiphon_ssh::random::<32>();
-        let media_secret = coin(settings.inproxy_media_streams).then_some(offer_secret);
-        let (mut webrtc, generated) = webrtc_offer(
-            server.address,
-            &inproxy_stun_servers(&settings, &tactics),
-            settings.inproxy_disable_stun,
-            settings.inproxy_disable_ipv6_ice,
-            settings.inproxy_disable_inbound_mobile && settings.inproxy_network_type == "MOBILE",
-            settings.inproxy_debug,
-            sdp,
-            timeout,
-            &settings.dns,
-            server.inproxy.as_ref().is_some_and(inproxy_uses_quic),
-            media_secret,
-        )?;
-        let nat_deadline = Instant::now()
-            + settings
-                .inproxy_discover_nat_timeout
-                .mul_f64(settings.latency.multiplier())
-                .min(Duration::from_secs(600))
-                .min(timeout);
-        if coin(settings.inproxy_discover_nat)
-            && let Some(nat) = crate::psiphon_webrtc::discover_nat_type(
-                &inproxy_stun_servers_rfc5780(&settings, &tactics),
-                server.address,
-                nat_deadline,
+            let offer_personal_timeout = max_request
+                .map_or(settings.inproxy_offer_personal_timeout, |max| {
+                    settings.inproxy_offer_personal_timeout.min(max)
+                });
+            let mut client = match crate::psiphon_broker::Client::connect(
+                crate::psiphon_broker::Broker {
+                    public_key: broker.public_key.clone(),
+                    root_secret: broker.root_secret.clone(),
+                },
+                front,
+                settings.ready,
+                settings.proxy.as_ref(),
+                &settings.meek_headers,
                 &settings.dns,
-            )
-        {
-            client.set_nat_type(nat);
-        }
-        let shaping = if media_secret.is_some() {
-            coin(settings.inproxy_media_traffic_shaping)
-                .then(|| settings.inproxy_media_traffic_shaping_parameters.clone())
-        } else {
-            coin(settings.inproxy_traffic_shaping)
-                .then(|| settings.inproxy_traffic_shaping_parameters.clone())
-        };
-        if let Some(parameters) = shaping.as_ref()
-            && let Some(webrtc) = webrtc.as_mut()
-        {
-            webrtc.set_traffic_shaping(parameters.clone(), offer_secret);
-        }
-        let offer_settings = crate::psiphon_broker::OfferSettings {
-            secret: offer_secret,
-            traffic_shaping: shaping,
-            use_media_streams: crate::psiphon_webrtc::offers_media(&generated),
-        };
-        match client.client_offer(
-            destination,
-            &compartments,
-            &personal,
-            &generated,
-            &crate::psiphon_broker::Metrics::from_identity(&identity),
-            &offer_settings,
-        ) {
-            Ok(offer) => {
-                if let Some(webrtc) = webrtc.as_mut()
-                    && let Err(error) =
-                        webrtc_conduit(webrtc, &offer, settings.inproxy_await_ready_timeout)
-                {
+                offer_timeout,
+                offer_personal_timeout,
+                settings.inproxy_relay_timeout,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
                     why = error;
                     continue;
                 }
-                return Ok(offer);
+            };
+            let offer_secret = crate::psiphon_ssh::random::<32>();
+            let media_secret = coin(settings.inproxy_media_streams).then_some(offer_secret);
+            let (mut webrtc, generated) = webrtc_offer(
+                server.address,
+                &inproxy_stun_servers(&settings, &tactics),
+                settings.inproxy_disable_stun,
+                settings.inproxy_disable_ipv6_ice,
+                settings.inproxy_disable_inbound_mobile
+                    && settings.inproxy_network_type == "MOBILE",
+                settings.inproxy_debug,
+                sdp,
+                timeout,
+                &settings.dns,
+                server.inproxy.as_ref().is_some_and(inproxy_uses_quic),
+                media_secret,
+            )?;
+            let nat_deadline = Instant::now()
+                + settings
+                    .inproxy_discover_nat_timeout
+                    .mul_f64(settings.latency.multiplier())
+                    .min(Duration::from_secs(600))
+                    .min(timeout);
+            if coin(settings.inproxy_discover_nat)
+                && let Some(nat) = crate::psiphon_webrtc::discover_nat_type(
+                    &inproxy_stun_servers_rfc5780(&settings, &tactics),
+                    server.address,
+                    nat_deadline,
+                    &settings.dns,
+                )
+            {
+                client.set_nat_type(nat);
             }
-            Err(error) => why = error,
+            let shaping = if media_secret.is_some() {
+                coin(settings.inproxy_media_traffic_shaping)
+                    .then(|| settings.inproxy_media_traffic_shaping_parameters.clone())
+            } else {
+                coin(settings.inproxy_traffic_shaping)
+                    .then(|| settings.inproxy_traffic_shaping_parameters.clone())
+            };
+            if let Some(parameters) = shaping.as_ref()
+                && let Some(webrtc) = webrtc.as_mut()
+            {
+                webrtc.set_traffic_shaping(parameters.clone(), offer_secret);
+            }
+            let offer_settings = crate::psiphon_broker::OfferSettings {
+                secret: offer_secret,
+                traffic_shaping: shaping,
+                use_media_streams: crate::psiphon_webrtc::offers_media(&generated),
+            };
+            match client.client_offer(
+                destination,
+                &compartments,
+                &personal,
+                &generated,
+                &crate::psiphon_broker::Metrics::from_identity(&identity),
+                &offer_settings,
+            ) {
+                Ok(offer) => {
+                    if let Some(webrtc) = webrtc.as_mut()
+                        && let Err(error) =
+                            webrtc_conduit(webrtc, &offer, settings.inproxy_await_ready_timeout)
+                    {
+                        why = error;
+                        continue;
+                    }
+                    return Ok(offer);
+                }
+                Err(error) => why = error,
+            }
         }
     }
     Err(why)
@@ -7611,12 +7655,23 @@ fn fetch_tactics_from(
     }
 }
 
-/// Decode every tactics compartment without echoing a value.
+/// Decode every tactics compartment without echoing a value: one malformed entry is skipped with one line, and only an all-invalid list fails the build.
 fn decode_compartments(compartments: &[String]) -> Result<Vec<[u8; 32]>, String> {
-    compartments
-        .iter()
-        .map(|compartment| decode_compartment(compartment))
-        .collect()
+    let mut decoded = Vec::with_capacity(compartments.len());
+    let mut skipped = 0usize;
+    for compartment in compartments {
+        match decode_compartment(compartment) {
+            Ok(bytes) => decoded.push(bytes),
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        eprintln!("psiphon: {skipped} tactics compartment(s) cannot be decoded; skipping them");
+    }
+    if decoded.is_empty() && !compartments.is_empty() {
+        return Err("psiphon: no tactics compartment decodes".to_owned());
+    }
+    Ok(decoded)
 }
 
 /// Decode one compartment without echoing a value.
@@ -7628,6 +7683,8 @@ fn decode_compartment(compartment: &str) -> Result<[u8; 32], String> {
 
 fn broker_fronts(broker: &crate::psiphon_tactics::Broker) -> Vec<crate::psiphon_broker::Front> {
     let mut fronts = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, u16, bool, String)> =
+        std::collections::HashSet::new();
     for front in &broker.fronts {
         let addresses = if front.addresses.is_empty() {
             vec![front.host.clone()]
@@ -7635,27 +7692,34 @@ fn broker_fronts(broker: &crate::psiphon_tactics::Broker) -> Vec<crate::psiphon_
             front.addresses.clone()
         };
         for address in addresses {
-            let Some((dial, port)) = split_dial(&address) else {
-                eprintln!("psiphon broker: cannot dial {address}");
+            // Patterned addresses (the reference's fronting specs are patterns) generate a dial host the way the transfer path does; an unparseable address is skipped without echoing it.
+            let Some((dial, port)) = split_dial(&address).or_else(|| {
+                let (pattern, port) = split_fronting_address_with(&address, 443);
+                crate::psiphon_ssh::random_hostname(&pattern).map(|host| (host, port))
+            }) else {
+                eprintln!("psiphon broker: an address cannot be dialed; skipping it");
                 continue;
             };
             let candidate = crate::psiphon_broker::Front {
-                host: front.host.clone(),
+                // An empty Host would emit an empty `Host:` header; the dial string is the host the front actually reaches.
+                host: if front.host.is_empty() {
+                    dial.clone()
+                } else {
+                    front.host.clone()
+                },
                 dial,
                 port,
                 disable_sni: front.disable_sni,
                 provider_id: front.provider_id.clone(),
             };
-            if !fronts
-                .iter()
-                .any(|existing: &crate::psiphon_broker::Front| {
-                    existing.host == candidate.host
-                        && existing.dial == candidate.dial
-                        && existing.port == candidate.port
-                        && existing.disable_sni == candidate.disable_sni
-                        && existing.provider_id == candidate.provider_id
-                })
-            {
+            let key = (
+                candidate.host.clone(),
+                candidate.dial.clone(),
+                candidate.port,
+                candidate.disable_sni,
+                candidate.provider_id.clone().unwrap_or_default(),
+            );
+            if seen.insert(key) {
                 fronts.push(candidate);
             }
         }
@@ -8655,6 +8719,58 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                 scan_start,
                 &mut scan_seen,
             );
+            if !settings.cdn_ips.is_empty() || !settings.cdn_snis.is_empty() {
+                let dials: Vec<(String, u16)> = if settings.cdn_ips.is_empty() {
+                    vec![(meek.dial.clone(), meek.port)]
+                } else {
+                    settings
+                        .cdn_ips
+                        .iter()
+                        .map(|raw| split_fronting_address_with(raw, meek.port))
+                        .collect()
+                };
+                let reserve = if settings.cdn_snis.is_empty() || meek.disable_sni {
+                    0
+                } else {
+                    dials.len().min(FRONTED_VARIANTS - 1)
+                };
+                add_fronted_variants(
+                    &server,
+                    &dials,
+                    &settings.cdn_snis,
+                    meek.disable_sni,
+                    &[],
+                    settings.cdn_ips.is_empty(),
+                    &[],
+                    &[],
+                    None,
+                    false,
+                    front,
+                    false,
+                    &mut builtin,
+                    &mut builtin_variants,
+                    reserve,
+                );
+                if !settings.cdn_snis.is_empty() && !meek.disable_sni {
+                    add_fronted_variants(
+                        &server,
+                        &dials,
+                        &[],
+                        true,
+                        &[],
+                        settings.cdn_ips.is_empty(),
+                        &[],
+                        &[],
+                        None,
+                        false,
+                        front,
+                        false,
+                        &mut builtin,
+                        &mut builtin_variants,
+                        0,
+                    );
+                }
+            }
             overrides.truncate(override_take);
             interleave_fronted(&mut group, builtin, overrides);
             group.truncate(candidate_cap);
@@ -9171,6 +9287,11 @@ fn push_fronted_variant(
     // The reference applies an override's ALPN to a TLS front; QUIC keeps its own h3 ALPN.
     if !alpn.is_empty() && meek.https && !meek.quic {
         meek.alpn = alpn.to_vec();
+    }
+    if meek.quic && (!verify_server_names.is_empty() || !verify_pins.is_empty()) {
+        eprintln!(
+            "psiphon: verify material cannot apply to a QUIC front; ignoring it for this variant"
+        );
     }
     meek.verify_server_names = if skip_cert_verify || meek.quic || !meek.https {
         Vec::new()
@@ -10459,6 +10580,15 @@ fn meek_keys(entry: &Json) -> Option<(String, String)> {
 }
 
 /// The Host header candidates and the first dial host for a meek entry.
+/// The regex front source a DSL entry may carry instead of literal addresses.
+fn regex_front(entry: &Json) -> Option<&str> {
+    entry
+        .get("meekFrontingAddressesRegex")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+}
+
 fn meek_hosts(entry: &Json, fallback: &str) -> (String, Vec<String>) {
     let hosts: Vec<String> = entry
         .get("meekFrontingHosts")
@@ -10575,7 +10705,8 @@ fn meek_entry(
                     .iter()
                     .filter_map(Json::as_str)
                     .any(|host| !host.trim().is_empty())
-            });
+            })
+        || regex_front(entry).is_some();
     if !has_front {
         // A fronted entry with no front would dial the origin; let another try.
         return None;
@@ -10610,18 +10741,27 @@ fn meek_entry(
                     .iter()
                     .filter_map(Json::as_str)
                     .any(|host| !host.trim().is_empty())
-            });
+            })
+        || regex_front(entry).is_some();
     if !has_front {
         // A fronted entry with no front would dial the origin; let another entry try.
         return None;
     }
     let default_port = if https { 443 } else { 80 };
+    let regex = regex_front(entry).map(str::to_owned);
     let raw = addresses
         .first()
         .map(String::as_str)
         .or_else(|| entry.get("meekFrontingDomain").and_then(Json::as_str))
+        .or_else(|| regex.as_deref())
         .map_or_else(|| host.clone(), str::to_owned);
     let (dial, port) = split_fronting_address_with(&raw, default_port);
+    // A regex-sourced dial is a generated edge host, never the pattern itself.
+    let dial = if regex.as_deref() == Some(raw.as_str()) {
+        crate::psiphon_ssh::random_hostname(&raw).unwrap_or_else(|| host.clone())
+    } else {
+        dial
+    };
     let mut fronts: Vec<(String, u16)> = addresses
         .iter()
         .map(|address| split_fronting_address_with(address, default_port))
@@ -18759,10 +18899,10 @@ mod tests {
         let settings = Settings::from_json(Some(
             &json::parse(
                 r#"{
-                    "InproxyBrokerSpecs":[{"BrokerPublicKey":"generic","BrokerRootObfuscationSecret":"g","BrokerFrontingSpecs":[{"Host":"generic.example"}]}],
-                    "InproxyClientBrokerSpecs":[{"BrokerPublicKey":"client","BrokerRootObfuscationSecret":"c","BrokerFrontingSpecs":[{"Host":"client.example"}]}],
-                    "InproxyPersonalPairingBrokerSpecs":[{"BrokerPublicKey":"personal","BrokerRootObfuscationSecret":"p","BrokerFrontingSpecs":[{"Host":"personal.example"}]}],
-                    "InproxyClientPersonalPairingBrokerSpecs":[{"BrokerPublicKey":"personal-client","BrokerRootObfuscationSecret":"pc","BrokerFrontingSpecs":[{"Host":"personal-client.example"}]}],
+                    "InproxyBrokerSpecs":[{"BrokerPublicKey":"generic","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"generic.example"}]}],
+                    "InproxyClientBrokerSpecs":[{"BrokerPublicKey":"client","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"client.example"}]}],
+                    "InproxyPersonalPairingBrokerSpecs":[{"BrokerPublicKey":"personal","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"personal.example"}]}],
+                    "InproxyClientPersonalPairingBrokerSpecs":[{"BrokerPublicKey":"personal-client","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"personal-client.example"}]}],
                     "InproxyCommonCompartmentIDs":["common-1"]
                 }"#,
             )
@@ -18800,7 +18940,7 @@ mod tests {
 
         let frontless = Settings::from_json(Some(
             &json::parse(
-                r#"{"InproxyBrokerSpecs":[{"BrokerPublicKey":"generic","BrokerRootObfuscationSecret":"g","BrokerFrontingSpecs":[]}]}"#,
+                r#"{"InproxyBrokerSpecs":[{"BrokerPublicKey":"generic","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[]}]}"#,
             )
             .expect("settings"),
         ))

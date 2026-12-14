@@ -1506,6 +1506,7 @@ pub(crate) struct ScanState {
     shuffle_seed: String,
     key: String,
     path: Option<PathBuf>,
+    last_save: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -1559,6 +1560,7 @@ impl ScanState {
             shuffle_seed,
             key: String::new(),
             path: None,
+            last_save: None,
         }
     }
 
@@ -1762,7 +1764,14 @@ impl ScanState {
                 entry.failure_count += 1;
             }
         }
-        self.save();
+        // Every failed candidate during a scan would otherwise rewrite the whole state file synchronously on a dial thread; outcomes older than the debounce window are the only ones a crash can lose, and hints tolerate that.
+        let due = self
+            .last_save
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(5));
+        if due {
+            self.last_save = Some(now);
+            self.save();
+        }
     }
 }
 

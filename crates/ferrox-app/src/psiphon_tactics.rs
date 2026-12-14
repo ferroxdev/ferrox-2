@@ -262,6 +262,27 @@ fn api_params(identity: &Identity<'_>, compress_tactics: bool) -> String {
         body.push_str(&json_escape(region));
         body.push('"');
     }
+    if let Some(location) = identity.device_location {
+        body.push_str(r#","device_location":"#);
+        body.push('"');
+        body.push_str(&json_escape(location));
+        body.push('"');
+    }
+    if identity.split_tunnel {
+        body.push_str(r#","split_tunnel":"1""#);
+    }
+    if !identity.split_tunnel_regions.is_empty() {
+        body.push_str(r#","split_tunnel_regions":["#);
+        for (index, region) in identity.split_tunnel_regions.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            body.push_str(&json_escape(region));
+            body.push('"');
+        }
+        body.push(']');
+    }
     if compress_tactics {
         body.push_str(r#","psiphon_api_response_version":"1""#);
     }
@@ -346,6 +367,7 @@ fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<Stri
         };
         let addresses: Vec<String> = addresses
             .iter()
+            .take(MAX_TACTICS_LIST)
             .filter_map(Json::as_str)
             .map(str::to_owned)
             .collect();
@@ -356,17 +378,34 @@ fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<Stri
     Vec::new()
 }
 
+/// Generous bound for every remote tactics list: a 1 MiB payload must not expand into tens of thousands of fronts the dialer then walks.
+const MAX_TACTICS_LIST: usize = 64;
+
 /// Parse a configured `InproxyBrokerSpecs` value, with the same validation as tactics.
 pub(crate) fn brokers_from(specs: Option<&Json>) -> Vec<Broker> {
-    specs
-        .and_then(Json::as_arr)
-        .map_or_default(|specs| specs.iter().filter_map(broker).collect())
+    let specs = specs.and_then(Json::as_arr);
+    if let Some(specs) = specs
+        && specs.len() > MAX_TACTICS_LIST
+    {
+        eprintln!(
+            "psiphon tactics: {} broker specs; keeping the first {MAX_TACTICS_LIST}",
+            specs.len()
+        );
+    }
+    specs.map_or_default(|specs| {
+        specs
+            .iter()
+            .take(MAX_TACTICS_LIST)
+            .filter_map(broker)
+            .collect()
+    })
 }
 
 /// Parse a configured `InproxyCommonCompartmentIDs` value, with the same validation as tactics.
 pub(crate) fn compartments_from(ids: Option<&Json>) -> Vec<String> {
     ids.and_then(Json::as_arr).map_or_default(|ids| {
         ids.iter()
+            .take(MAX_TACTICS_LIST)
             .filter_map(Json::as_str)
             .map(str::to_owned)
             .collect()
@@ -384,10 +423,22 @@ fn broker(spec: &Json) -> Option<Broker> {
         .and_then(Json::as_str)
         .filter(|secret| !secret.is_empty())?
         .to_owned();
+    // A root secret that does not decode to the 32-byte key the broker client needs can never complete a handshake; drop the broker here rather than per dial.
+    let root_ok =
+        ferrox_core::b64::decode(root_secret.as_bytes()).is_some_and(|decoded| decoded.len() == 32);
+    if !root_ok {
+        return None;
+    }
     let fronts: Vec<Fronting> = spec
         .get("BrokerFrontingSpecs")
         .and_then(Json::as_arr)
-        .map_or_default(|specs| specs.iter().filter_map(fronting).collect());
+        .map_or_default(|specs| {
+            specs
+                .iter()
+                .take(MAX_TACTICS_LIST)
+                .filter_map(fronting)
+                .collect()
+        });
     if fronts.is_empty() {
         return None;
     }
@@ -406,6 +457,7 @@ fn fronting(spec: &Json) -> Option<Fronting> {
         .map_or_default(|addresses| {
             addresses
                 .iter()
+                .take(MAX_TACTICS_LIST)
                 .filter_map(Json::as_str)
                 .map(str::to_owned)
                 .collect()
@@ -639,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_payload_names_the_brokers_and_compartments() {
-        let text = br#"{"Tag":"tag","Tactics":{"TTL":"1h","Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[{"Host":"broker.example"}]}],"InproxyCommonCompartmentIDs":["c1","c2"],"InproxyClientSTUNServerAddresses":["192.0.2.10"]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"TTL":"1h","Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example"}]}],"InproxyCommonCompartmentIDs":["c1","c2"],"InproxyClientSTUNServerAddresses":["192.0.2.10"]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(tactics.tag, "tag");
         assert_eq!(tactics.ttl, "1h");
@@ -647,7 +699,7 @@ mod tests {
             tactics.brokers,
             vec![Broker {
                 public_key: "pk".to_owned(),
-                root_secret: "rs".to_owned(),
+                root_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                 fronts: vec![Fronting {
                     host: "broker.example".to_owned(),
                     addresses: Vec::new(),
@@ -668,7 +720,7 @@ mod tests {
 
     #[test]
     fn a_broker_without_a_fronting_entry_is_skipped() {
-        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[]},{"BrokerPublicKey":"ok","BrokerRootObfuscationSecret":"rs2","BrokerFrontingSpecs":[{"Host":"broker.example"}]}]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[]},{"BrokerPublicKey":"ok","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example"}]}]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(tactics.brokers.len(), 1);
         assert_eq!(tactics.brokers[0].public_key, "ok");
@@ -776,7 +828,7 @@ mod tests {
 
     #[test]
     fn a_fronting_spec_keeps_its_provider_id() {
-        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[{"Host":"broker.example","FrontingProviderID":"provider"}]}]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example","FrontingProviderID":"provider"}]}]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(
             tactics.brokers[0].fronts[0].provider_id.as_deref(),

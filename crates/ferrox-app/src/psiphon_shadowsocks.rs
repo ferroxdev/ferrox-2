@@ -80,6 +80,7 @@ struct Reader {
     opened: bool,
     done: bool,
     deadline: Option<Instant>,
+    armed_at: Option<Instant>,
 }
 
 impl Reader {
@@ -98,22 +99,33 @@ impl Reader {
             opened: false,
             done: false,
             deadline: None,
+            armed_at: None,
         }
     }
 
     /// Re-arm the transport timeout from the establishment deadline before one socket read.
-    fn arm(&self, io: &mut impl ArmDeadline) -> io::Result<()> {
+    fn arm(&mut self, io: &mut impl ArmDeadline) -> io::Result<()> {
         let Some(deadline) = self.deadline else {
             return Ok(());
         };
-        let left = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "shadowsocks establishment deadline expired",
             ));
         }
-        io.arm_read_timeout(left)
+        // Reads land microseconds apart inside one exchange; re-arming the sockopt on each would only repeat the same budget. A drip peer spaces reads past this window and re-arms, so the expiry check above still bounds the whole fill.
+        if self
+            .armed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
+        {
+            return Ok(());
+        }
+        io.arm_read_timeout(left)?;
+        self.armed_at = Some(now);
+        Ok(())
     }
 
     fn read(&mut self, io: &mut impl ArmDeadline, out: &mut [u8]) -> io::Result<usize> {
