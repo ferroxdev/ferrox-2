@@ -204,7 +204,7 @@ matrix_engine_skip_reason() {
     esac
   fi
   if [[ "$id" == shadowtls-* ]]; then
-    if [[ "$engine" != ferrox && "$engine" != sing-box ]]; then
+    if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
       if [[ "$role" == server ]]; then
         printf '%s\n' "$engine cannot serve ShadowTLS at this pin"
       else
@@ -213,7 +213,7 @@ matrix_engine_skip_reason() {
       return 0
     fi
   fi
-  if [[ "$engine" == clash-rs || "$engine" == corduit ]]; then
+  if [[ "$engine" == clash-rs || "$engine" == corduit || "$engine" == mihomo ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "$engine is a client-only comparator"
       return 0
@@ -326,6 +326,52 @@ matrix_engine_skip_reason() {
     case "$id" in
       vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
         printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
+    esac
+    return 1
+  fi
+  if [[ "$engine" == mihomo ]]; then
+    case "$id" in
+      *-mux-*)
+        printf '%s\n' "mihomo expresses no Mux.Cool"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "mihomo has no QUIC transport for this protocol"; return 0 ;;
+      hysteria-*|hysteria2-*|*-hysteria-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's Hysteria outbound yet"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's KCP transport yet"; return 0 ;;
+      *-httpupgrade-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's HTTPUpgrade transport yet"; return 0 ;;
+      *-xhttp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's xhttp transport yet"; return 0 ;;
+      *-grpc-multi-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's gRPC multi-mode yet"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's VLESS encryption field yet"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's MASQUE or WARP carrier yet"; return 0 ;;
+      shadowtls-*|snell-*|tuic-*|ssh-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's ShadowTLS, Snell, TUIC or SSH outbound yet"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "mihomo's WireGuard needs the per-engine identity the matrix does not mint for it yet"; return 0 ;;
+      http-raw-*|socks-raw-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's HTTP or SOCKS outbound yet"; return 0 ;;
+      trojan-raw-*|trojan-grpc-*|trojan-ws-*|trojan-xhttp-*|trojan-tls-xhttp-*|trojan-tls-httpupgrade-*)
+        printf '%s\n' "mihomo's Trojan is TLS-only and the shared Clash adapter does not wire its xhttp or HTTPUpgrade variants"; return 0 ;;
+      vless-reality-grpc-*)
+        printf '%s\n' "mihomo's REALITY-gRPC combination is not exercised by this matrix yet"; return 0 ;;
+      vless-grpc-*|vmess-grpc-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's cleartext gRPC yet"; return 0 ;;
+      *-ws-ed-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's WebSocket early data yet"; return 0 ;;
+      vless-*-down-*|vless-*-idle-*)
+        printf '%s\n' "mihomo's VLESS writes its request header on the first client write, and a download or held-open row never writes"; return 0 ;;
+      shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
+        printf '%s\n' "mihomo's Shadowsocks writes its target address on the first client write, and a download or held-open row never writes"; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *) printf '%s\n' "mihomo's Shadowsocks has no stream layer"; return 0 ;;
+        esac ;;
     esac
     return 1
   fi

@@ -202,7 +202,7 @@ jobs:
             exit 2
           fi
           optional="zeronet,xray-rs,rxray,ours,aerion,clash-rs,corduit,shar-core"
-          trees="xray-core,xray-core-rust,sing-box,xray-rust,aether"
+          trees="xray-core,xray-core-rust,sing-box,xray-rust,mihomo,aether"
           add_tree() {
             local have
             for have in ${trees//,/ }; do
@@ -233,7 +233,13 @@ jobs:
           if [[ -n "$WANT_ENGINES" ]]; then
             # A typed list is the caller's own, ferrox included or not.
             flags="$flags --engines $WANT_ENGINES"
-            for entry in ${WANT_ENGINES//,/ }; do add_optional_tree "${entry#*=}"; done
+            for entry in ${WANT_ENGINES//,/ }; do
+              label="${entry%%=*}"
+              case "$label" in
+                xray-core | xray-core-rust | sing-box | xray-rust | mihomo | aether) add_tree "$label" ;;
+              esac
+              add_optional_tree "$label"
+            done
           fi
           if [[ "${WANT_ALL_CLIENTS:-false}" == "true" ]]; then
             flags="$flags --all-clients"
