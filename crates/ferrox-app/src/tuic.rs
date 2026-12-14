@@ -505,7 +505,7 @@ impl TuicOut {
         let socket = socket.with_options(options).with_source(source);
         let mut config = self.client_config()?;
         let mut scid = [0u8; SCID_LEN];
-        getrandom::fill(&mut scid).ok()?;
+        crate::entropy::fill(&mut scid)?;
         let cid = quiche::ConnectionId::from_ref(&scid);
         let mut conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
             Some(&self.host),
@@ -2144,7 +2144,7 @@ impl Server {
 
     fn retry(&self, header: &quiche::Header, from: SocketAddr) {
         let mut scid = [0u8; SCID_LEN];
-        if getrandom::fill(&mut scid).is_err() {
+        if crate::entropy::fill(&mut scid).is_none() {
             return;
         }
         let token = retry_token(&self.retry_key, from, header.dcid.as_ref(), &scid);
@@ -2194,7 +2194,7 @@ impl Server {
         let odcid = quiche::ConnectionId::from_ref(&odcid);
         let retry_scid = quiche::ConnectionId::from_ref(&retry_scid);
         let mut scid = [0u8; SCID_LEN];
-        getrandom::fill(&mut scid).ok()?;
+        crate::entropy::fill(&mut scid)?;
         let cid = quiche::ConnectionId::from_ref(&scid);
         let conn: QuicheConnection = quiche::accept_with_retry::<crate::quic::BytesBufFactory>(
             &cid,

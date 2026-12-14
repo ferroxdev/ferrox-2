@@ -275,7 +275,7 @@ impl<R: Read + Write> Write for Prefixed<R> {
 
 fn send_alert(writer: &mut impl Write) {
     let mut body = [0u8; 26];
-    if getrandom::fill(&mut body).is_err() {
+    if crate::entropy::fill(&mut body).is_none() {
         return;
     }
     let _ = writer.write_all(&record(21, [3, 3], &body));

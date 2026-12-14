@@ -546,8 +546,27 @@ fn window_shift(options: &[u8]) -> Option<u8> {
 /// A server initial sequence no peer can predict. Without OS entropy there is no safe sequence: a clock-derived one is predictable from the client's own.
 fn initial_sequence(_client: u32) -> Option<u32> {
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).ok()?;
+    crate::entropy::fill(&mut raw)?;
     Some(u32::from_ne_bytes(raw))
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_initial_sequences_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..512 {
+            initial_sequence(0).expect("a sequence draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "512 four-byte draws ride one fill"
+        );
+    }
 }
 
 /// The MSS a SYN offers, or `None` when it carries none or a malformed one.

@@ -2335,7 +2335,7 @@ impl SendThrough {
         if FAIL_ENTROPY.with(std::cell::Cell::get) {
             return Err(std::io::Error::other("no entropy"));
         }
-        getrandom::fill(&mut raw).map_err(std::io::Error::other)?;
+        crate::entropy::fill(&mut raw).ok_or_else(|| std::io::Error::other("no entropy"))?;
         Ok(match base {
             IpAddr::V4(base) => {
                 let mask = if prefix == 0 {
@@ -2358,6 +2358,30 @@ impl SendThrough {
                 IpAddr::V6(std::net::Ipv6Addr::from(base | roll))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_source_hosts_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let send = SendThrough::Cidr {
+            base: IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)),
+            prefix: 8,
+        };
+        for _ in 0..128 {
+            let host = send.address().expect("a host draws");
+            assert!(matches!(host, IpAddr::V4(_)), "a v4 subnet rolls a v4 host");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "128 sixteen-byte draws ride one fill"
+        );
     }
 }
 
@@ -7442,7 +7466,7 @@ fn freedom_roll(bound: u64) -> u64 {
     let limit = u64::MAX - (u64::MAX % bound);
     loop {
         let mut raw = [0u8; 8];
-        if getrandom::fill(&mut raw).is_err() {
+        if crate::entropy::fill(&mut raw).is_none() {
             return 0;
         }
         let value = u64::from_le_bytes(raw);

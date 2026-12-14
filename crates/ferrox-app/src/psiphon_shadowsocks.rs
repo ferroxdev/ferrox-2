@@ -257,8 +257,7 @@ impl Writer {
         let mut salt = [0u8; SALT_LEN];
         let prefix = self.prefix.len().min(SALT_LEN - SALT_RANDOM);
         salt[..prefix].copy_from_slice(&self.prefix[..prefix]);
-        getrandom::fill(&mut salt[prefix..])
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        crate::entropy::fill(&mut salt[prefix..]).ok_or_else(|| io::Error::other("no entropy"))?;
         io.write_all(&salt)?;
         self.cipher = Some(
             Cipher::from_master_key(METHOD, &self.master, &salt)
@@ -1049,6 +1048,30 @@ mod tests {
         assert_eq!(
             reader.read_exact(&mut got).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn the_stream_salts_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        for _ in 0..64 {
+            let mut writer = Stream::new(
+                Wire {
+                    input: Vec::new(),
+                    at: 0,
+                    output: Vec::new(),
+                },
+                key,
+                &[],
+            );
+            writer.write_all(b"x").expect("starts the salt");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "64 thirty-two-byte salts ride one fill"
         );
     }
 }

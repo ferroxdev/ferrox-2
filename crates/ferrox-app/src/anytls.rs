@@ -151,10 +151,33 @@ fn a_size(low: usize, high: usize) -> usize {
         return low;
     }
     let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
+    if crate::entropy::fill(&mut bytes).is_none() {
         return low;
     }
     low + (u64::from_le_bytes(bytes) % (high - low) as u64) as usize
+}
+
+#[cfg(test)]
+mod math_order18_padding_entropy {
+    use super::*;
+
+    #[test]
+    fn the_padding_lengths_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let size = a_size(7, 2048);
+            assert!(
+                (7..2048).contains(&size),
+                "a range draw stays in range: {size}"
+            );
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "256 eight-byte draws ride one fill"
+        );
+    }
 }
 
 #[derive(Clone)]

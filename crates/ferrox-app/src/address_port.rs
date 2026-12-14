@@ -131,7 +131,7 @@ fn weighted(group: &[&(u16, u16, u16, String)]) -> Option<usize> {
         return Some(0);
     }
     let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).ok()?;
+    crate::entropy::fill(&mut raw)?;
     let mut at = u64::from_le_bytes(raw) % total;
     for (index, row) in group.iter().enumerate() {
         let weight = u64::from(row.1);
@@ -141,6 +141,27 @@ fn weighted(group: &[&(u16, u16, u16, String)]) -> Option<usize> {
         at -= weight;
     }
     Some(group.len() - 1)
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_weighted_picks_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let row = (0u16, 1u16, 1u16, String::from("example"));
+        let group = [&row];
+        for _ in 0..256 {
+            assert_eq!(weighted(&group), Some(0), "the one record is the answer");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "256 eight-byte draws ride one fill"
+        );
+    }
 }
 
 /// One uncompressed wire name from record data; a compression pointer or a
@@ -218,7 +239,7 @@ fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<V
         return resolver.query_records(name, qtype);
     }
     let mut id = [0u8; 2];
-    getrandom::fill(&mut id).ok()?;
+    crate::entropy::fill(&mut id)?;
     let id = u16::from_be_bytes(id);
     let query = ferrox_core::dns::build_query(id, name.as_bytes(), qtype, None)?;
     for server in servers {
