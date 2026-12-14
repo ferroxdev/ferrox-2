@@ -2638,6 +2638,153 @@ mod tests {
     }
 
     #[test]
+    fn a_tls_pin_survives_the_bespoke_builders() {
+        for (link, protocol) in [
+            (
+                "hysteria2://pw@example.com:443?pinnedPeerCertSha256=AB12#H",
+                Protocol::Hysteria2,
+            ),
+            (
+                "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12#T",
+                Protocol::Tuic,
+            ),
+            (
+                "anytls://pw@example.com:443?pinnedPeerCertSha256=AB12#A",
+                Protocol::AnyTls,
+            ),
+            (
+                "shadowtls://pw@example.com:443?pinnedPeerCertSha256=AB12#S",
+                Protocol::ShadowTls,
+            ),
+            (
+                "naive+https://user:pass@example.com:443?pinnedPeerCertSha256=AB12#N",
+                Protocol::Naive,
+            ),
+        ] {
+            let profile = Profile {
+                link: Some(link.to_owned()),
+                protocol,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings(), 1000).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            assert_eq!(
+                value["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+                "AB12",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_socks_link_keeps_its_tls_settings() {
+        let profile = Profile {
+            link: Some("socks://u:p@example.com:1080?security=tls&sni=edge.example#S".to_owned()),
+            protocol: Protocol::Socks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
+            "edge.example"
+        );
+    }
+
+    #[test]
+    fn a_vmess_base64_link_honors_uppercase_net_and_tls() {
+        let body = STANDARD.encode(
+            r#"{"add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"WS","path":"/ws","host":"cdn.example","tls":"TLS"}"#,
+        );
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "ws");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "cdn.example"
+        );
+    }
+
+    #[test]
+    fn a_url_style_vmess_link_becomes_a_vmess_outbound() {
+        let profile = Profile {
+            link: Some(
+                "vmess://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "example.com");
+        assert_eq!(server["port"], 443);
+    }
+
+    #[test]
+    fn a_vmess_link_without_a_port_is_refused() {
+        let body =
+            STANDARD.encode(r#"{"add":"example.com","id":"11111111-1111-1111-1111-111111111111"}"#);
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_methodless_shadowsocks_link_is_refused() {
+        let profile = Profile {
+            link: Some("ss://justpassword@example.com:8388#S".to_owned()),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_link_with_a_bad_reserved_entry_is_refused() {
+        let profile = Profile {
+            link: Some("wg://priv@example.com:51820?publickey=PK&reserved=1,x,3#W".to_owned()),
+            protocol: Protocol::Wireguard,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn camel_case_share_parameters_are_honored() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=TLS&type=GRPC&serviceName=svc&allowInsecure=1#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "grpc");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
+        );
+    }
+
+    #[test]
     fn a_snell_link_becomes_a_snell_outbound() {
         let profile = Profile {
             link: Some(

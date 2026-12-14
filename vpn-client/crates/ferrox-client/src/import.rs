@@ -869,6 +869,40 @@ mod tests {
     }
 
     #[test]
+    fn a_link_needs_a_host_and_credentials() {
+        assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@:443").is_err());
+        assert!(parse_link("trojan://@example.com:443").is_err());
+        assert!(parse_link("vless://@example.com:443").is_err());
+        assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@example.com:0").is_err());
+    }
+
+    #[test]
+    fn an_oversized_link_is_refused() {
+        let link = format!("vless://{}@example.com:443", "u".repeat(70_000));
+        assert!(parse_link(&link).is_err());
+    }
+
+    #[test]
+    fn a_bare_ipv6_host_keeps_the_scheme_default_port() {
+        let share = split_share("vless://11111111-1111-1111-1111-111111111111@2001:db8::1#V")
+            .expect("share");
+        assert_eq!(share.host, "2001:db8::1");
+        assert_eq!(share.port, 443);
+    }
+
+    #[test]
+    fn a_vmess_link_without_a_port_is_refused() {
+        let body = serde_json::json!({
+            "add": "example.com", "id": "11111111-1111-1111-1111-111111111111"
+        });
+        let link = format!(
+            "vmess://{}",
+            STANDARD.encode(serde_json::to_vec(&body).expect("json"))
+        );
+        assert!(parse_link(&link).is_err());
+    }
+
+    #[test]
     fn a_v2ray_subscription_decodes_links() {
         let links = "vless://11111111-1111-1111-1111-111111111111@a.example:443#A\n\
                      trojan://secret@b.example:443#B";

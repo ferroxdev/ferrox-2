@@ -4523,6 +4523,15 @@ mod tests {
             !bucket.admit_charged(1_000),
             "ordinary datagrams wait for refill while in deficit"
         );
+        assert!(
+            !bucket.admit_charged(70_000),
+            "a second oversize datagram sheds while the deficit stands"
+        );
+        bucket.refill(std::time::Instant::now() + Duration::from_secs(2));
+        assert!(
+            bucket.admit_charged(70_000),
+            "oversize admits again once the bucket refills to non-negative"
+        );
     }
 
     /// Reserves are atomic: a second writer cannot spend tokens the first already took, and a refund returns unaccepted bytes.

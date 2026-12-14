@@ -489,6 +489,24 @@ mod tests {
 
     /// An MTU the packet path cannot name must be refused, not truncated into a bogus ceiling.
     #[test]
+    fn wrong_typed_wireguard_fields_are_refused_not_defaulted() {
+        let base = |extra: &str| {
+            crate::json::parse(&format!(
+                r#"{{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peers":[{{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}]{extra}}}"#
+            ))
+            .expect("parses")
+        };
+        for (extra, needle) in [
+            (r#","address":[123]"#, "must be strings"),
+            (r#","mtu":"1420""#, "not a number"),
+            (r#","isClient":"true""#, "not a boolean"),
+        ] {
+            let error = DeviceConfig::from_json(&base(extra)).expect_err("refuses");
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
     fn an_mtu_past_the_packet_path_is_refused() {
         let base = r#""secretKey":"0000000000000000000000000000000000000000000000000000000000000001",
                 "peers":[{"publicKey":"0000000000000000000000000000000000000000000000000000000000000002"}]"#;
