@@ -26,7 +26,7 @@ use super::connection::{ConnMetadata, Connection};
 use super::mask::Encoder;
 use super::segment::{Command, Segment, read_segment};
 
-type Writer = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+type Writer = Box<dyn FnMut(&[&[u8]]) -> io::Result<()> + Send>;
 
 static NEXT_CONVERSATION: AtomicU16 = AtomicU16::new(1);
 
@@ -57,6 +57,76 @@ fn datagram_room() -> Vec<u8> {
     vec![0u8; DATAGRAM_MAX]
 }
 
+/// Hand one flush's datagrams to the socket: Linux takes the whole batch in one `sendmmsg`, every other platform keeps one send per datagram. Each datagram stays its own wire packet, so the bytes the peer reads do not move.
+#[cfg(target_os = "linux")]
+fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
+    send_many_linux(sock, remote, datagrams)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
+    for data in datagrams {
+        match remote {
+            Some(addr) => sock.send_to(data, addr).map(|_| ())?,
+            None => sock.send(data).map(|_| ())?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn send_many_linux(
+    sock: &UdpSocket,
+    remote: Option<SocketAddr>,
+    datagrams: &[&[u8]],
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let target = remote.map(socket2::SockAddr::from);
+    let mut done = 0usize;
+    let mut attempts = 0u32;
+    while done < datagrams.len() {
+        let rest = &datagrams[done..];
+        let count = rest.len().min(super::window::SEND_BATCH);
+        let mut msgs: [libc::mmsghdr; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+        let mut iovs: [libc::iovec; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+        for at in 0..count {
+            iovs[at] = libc::iovec {
+                iov_base: rest[at].as_ptr().cast_mut().cast(),
+                iov_len: rest[at].len(),
+            };
+            let msg = &mut msgs[at].msg_hdr;
+            msg.msg_iov = std::ptr::addr_of_mut!(iovs[at]);
+            msg.msg_iovlen = 1;
+            if let Some(target) = &target {
+                msg.msg_name = target.as_ptr().cast_mut().cast();
+                msg.msg_namelen = target.len();
+            }
+        }
+        // SAFETY: every `msghdr` points at a live iovec and a live datagram for the length the kernel reads, and the destination storage outlives the call.
+        let sent = unsafe {
+            libc::sendmmsg(
+                sock.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                count as libc::c_uint,
+                0,
+            )
+        };
+        if sent < 0 {
+            let error = io::Error::last_os_error();
+            if super::connection::transient(&error) && attempts < super::connection::WRITE_ATTEMPTS
+            {
+                attempts += 1;
+                continue;
+            }
+            return Err(error);
+        }
+        attempts = 0;
+        done += sent as usize;
+    }
+    Ok(())
+}
+
 /// The socket a client dial sends and reads through: one fixed flow, a
 /// `udphop` schedule that moves the source and/or destination, or the `xicmp`
 /// ICMP carrier.
@@ -68,12 +138,24 @@ enum ClientSock {
 }
 
 impl ClientSock {
-    fn send(&self, data: &[u8]) -> io::Result<()> {
+    fn send_one(&self, data: &[u8]) -> io::Result<()> {
         match self {
             Self::Plain(sock) => sock.send(data).map(|_| ()),
             Self::Hop(hop) => hop.send(data).map(|_| ()),
             Self::Icmp(icmp) => icmp.send(data),
             Self::Xdns(xdns) => xdns.send(data),
+        }
+    }
+
+    fn send_many(&self, datagrams: &[&[u8]]) -> io::Result<()> {
+        match self {
+            Self::Plain(sock) => send_many(sock, None, datagrams),
+            Self::Hop(_) | Self::Icmp(_) | Self::Xdns(_) => {
+                for data in datagrams {
+                    self.send_one(data)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -291,29 +373,34 @@ fn start(
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
     let noise = config.noise.as_ref().map(|noise| noise.fork());
     let writer: Writer = if config.mask.is_empty() && noise.is_none() {
-        Box::new(move |data: &[u8]| sock_w.send(data))
+        Box::new(move |datagrams: &[&[u8]]| sock_w.send_many(datagrams))
     } else if let Some(noise) = noise {
         let remote = addr.to_string();
-        Box::new(move |data: &[u8]| {
-            let mut error = None;
-            let written = noise.write(data, &remote, &mut |wire| {
-                error = sock_w.send(wire).err();
-            });
-            if written.is_none() {
-                return Err(io::Error::other("no entropy for the mask"));
-            }
-            if let Some(error) = error {
-                return Err(error);
+        Box::new(move |datagrams: &[&[u8]]| {
+            for data in datagrams {
+                let mut error = None;
+                let written = noise.write(data, &remote, &mut |wire| {
+                    error = sock_w.send_one(wire).err();
+                });
+                if written.is_none() {
+                    return Err(io::Error::other("no entropy for the mask"));
+                }
+                if let Some(error) = error {
+                    return Err(error);
+                }
             }
             Ok(())
         })
     } else {
         let mut enc = Encoder::new(&config.mask);
-        Box::new(move |data: &[u8]| {
-            let Some(wire) = enc.encode(data) else {
-                return Err(io::Error::other("no entropy for the mask"));
-            };
-            sock_w.send(wire)
+        Box::new(move |datagrams: &[&[u8]]| {
+            for data in datagrams {
+                let Some(wire) = enc.encode(data) else {
+                    return Err(io::Error::other("no entropy for the mask"));
+                };
+                sock_w.send_one(wire)?;
+            }
+            Ok(())
         })
     };
     let closer_client = Arc::clone(client);
@@ -705,29 +792,36 @@ impl Listener {
                         let sock_w = sock_r.clone();
                         let noise = inner.config.noise.clone();
                         let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
-                            Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
+                            Box::new(move |datagrams: &[&[u8]]| {
+                                send_many(&sock_w, Some(src), datagrams)
+                            })
                         } else if let Some(noise) = noise {
                             let remote = src.to_string();
-                            Box::new(move |data: &[u8]| {
-                                let mut error = None;
-                                let written = noise.write(data, &remote, &mut |wire| {
-                                    error = sock_w.send_to(wire, src).err();
-                                });
-                                if written.is_none() {
-                                    return Err(io::Error::other("no entropy for the mask"));
-                                }
-                                if let Some(error) = error {
-                                    return Err(error);
+                            Box::new(move |datagrams: &[&[u8]]| {
+                                for data in datagrams {
+                                    let mut error = None;
+                                    let written = noise.write(data, &remote, &mut |wire| {
+                                        error = sock_w.send_to(wire, src).err();
+                                    });
+                                    if written.is_none() {
+                                        return Err(io::Error::other("no entropy for the mask"));
+                                    }
+                                    if let Some(error) = error {
+                                        return Err(error);
+                                    }
                                 }
                                 Ok(())
                             })
                         } else {
                             let mut enc = Encoder::new(&inner.config.mask);
-                            Box::new(move |data: &[u8]| {
-                                let Some(wire) = enc.encode(data) else {
-                                    return Err(io::Error::other("no entropy for the mask"));
-                                };
-                                sock_w.send_to(wire, src).map(|_| ())
+                            Box::new(move |datagrams: &[&[u8]]| {
+                                for data in datagrams {
+                                    let Some(wire) = enc.encode(data) else {
+                                        return Err(io::Error::other("no entropy for the mask"));
+                                    };
+                                    sock_w.send_to(wire, src).map(|_| ())?;
+                                }
+                                Ok(())
                             })
                         };
                         let sessions_slot = Arc::downgrade(&inner);
@@ -932,6 +1026,33 @@ mod tests {
     use crate::kcp::connection::ConnMetadata;
     use crate::kcp::mask::{HeaderKind, Mask, Spec};
     use crate::kcp::noise::{Item, Items, NoiseStage};
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// One `sendmmsg` carries the batch without merging it: the receiver still sees one datagram per slice, in order.
+    #[test]
+    fn a_batched_send_keeps_each_datagram_its_own_packet() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let receiver = UdpSocket::bind(([127, 0, 0, 1], 0).into()).expect("bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(([127, 0, 0, 1], 0).into()).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let packets: [&[u8]; 3] = [b"one", b"two", b"three"];
+        send_many(&sender, Some(remote), &packets).expect("sends a batch");
+        let mut got = Vec::new();
+        for _ in 0..packets.len() {
+            let mut buf = [0u8; 16];
+            let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+            got.push(buf[..len].to_vec());
+        }
+        assert_eq!(
+            got,
+            vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+        );
+    }
 
     struct ReleaseOnDrop(Arc<AtomicBool>);
     impl Drop for ReleaseOnDrop {

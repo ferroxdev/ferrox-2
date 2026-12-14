@@ -9,10 +9,22 @@ use super::segment::{
 /// The data-segment header the arena keeps in front of every payload.
 const DATA_HEADER: usize = DATA_SEGMENT_OVERHEAD as usize;
 
+/// How many segments one flush hands the socket writer: a stack range table, then one batched send on a lane that takes one, or the same number of sends on a lane that does not.
+pub(crate) const SEND_BATCH: usize = 16;
+
 /// `a` is strictly after `b` in sequence-number order, so a comparison stays correct across the 2^32 wrap.
 pub(crate) fn wrapping_after(a: u32, b: u32) -> bool {
     let ahead = a.wrapping_sub(b);
     ahead != 0 && ahead < 0x8000_0000
+}
+
+/// Hand one flush's arena ranges to the writer as a batch: the slices are views into the arena, so the writer sees the payload where it already sits.
+fn write_ranges(write: &mut dyn FnMut(&[&[u8]]), arena: &[u8], ranges: &[(usize, usize)]) {
+    let mut slices: [&[u8]; SEND_BATCH] = [&[]; SEND_BATCH];
+    for (slot, (start, end)) in slices.iter_mut().zip(ranges) {
+        *slot = &arena[*start..*end];
+    }
+    write(&slices[..ranges.len()]);
 }
 
 /// One segment the sender still owes the wire. The payload is a half-open range
@@ -167,10 +179,12 @@ impl SendingWindow {
         sending_next: u32,
         remote_boundary: Option<u32>,
         option: SegmentOption,
-        write: &mut dyn FnMut(&[u8]),
+        write: &mut dyn FnMut(&[&[u8]]),
     ) -> Option<u32> {
         let mut lost = 0u32;
         let mut in_flight = 0u32;
+        let mut ranges = [(0usize, 0usize); SEND_BATCH];
+        let mut batched = 0usize;
         // `self.cache` and `self.arena` are disjoint fields, so a segment's header is written into the arena and the whole range handed out while the entry it came from is still borrowed from the cache.
         for seg in &mut self.cache {
             if remote_boundary.is_some_and(|boundary| !wrapping_after(boundary, seg.header.number))
@@ -201,11 +215,19 @@ impl SendingWindow {
                 (end - start - DATA_HEADER) as u16,
                 &mut self.arena[start..start + DATA_HEADER],
             );
-            write(&self.arena[start..end]);
+            ranges[batched] = (start, end);
+            batched += 1;
             in_flight += 1;
+            if batched == SEND_BATCH {
+                write_ranges(write, &self.arena, &ranges[..batched]);
+                batched = 0;
+            }
             if in_flight >= max_in_flight {
                 break;
             }
+        }
+        if batched > 0 {
+            write_ranges(write, &self.arena, &ranges[..batched]);
         }
         if in_flight > 0 && self.total_in_flight != 0 {
             Some(lost * 100 / self.total_in_flight)
@@ -465,18 +487,33 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"hello");
         let mut emitted = Vec::new();
-        w.flush(0, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
+        w.flush(0, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |batch| {
+            for s in batch {
+                emitted.push(s.to_vec());
+            }
         });
         assert_eq!(emitted.len(), 1);
         emitted.clear();
-        w.flush(50, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
+        w.flush(50, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |batch| {
+            for s in batch {
+                emitted.push(s.to_vec());
+            }
         });
         assert_eq!(emitted.len(), 0);
-        w.flush(100, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
-        });
+        w.flush(
+            100,
+            100,
+            16,
+            0,
+            0,
+            None,
+            SegmentOption::NONE,
+            &mut |batch| {
+                for s in batch {
+                    emitted.push(s.to_vec());
+                }
+            },
+        );
         assert_eq!(emitted.len(), 1);
     }
 
@@ -503,8 +540,10 @@ mod tests {
             0,
             Some(2),
             SegmentOption::NONE,
-            &mut |segment| {
-                sent.push(seg_number(segment));
+            &mut |batch| {
+                for segment in batch {
+                    sent.push(seg_number(segment));
+                }
             },
         );
         assert_eq!(sent, vec![0], "segment 2 is at the exclusive boundary");
@@ -517,18 +556,11 @@ mod tests {
         w.push(2, b"b");
         let before = {
             let mut out = Vec::new();
-            w.flush(
-                0,
-                300,
-                16,
-                0,
-                0,
-                None,
-                SegmentOption::NONE,
-                &mut |segment| {
+            w.flush(0, 300, 16, 0, 0, None, SegmentOption::NONE, &mut |batch| {
+                for segment in batch {
                     out.push(seg_number(segment));
-                },
-            );
+                }
+            });
             w.cache.front().unwrap().timeout
         };
         w.handle_fast_ack(2, 300);
@@ -619,8 +651,10 @@ mod tests {
                 0,
                 None,
                 SegmentOption::NONE,
-                &mut |segment| {
-                    live.push((seg_number(segment), seg_payload(segment).to_vec()));
+                &mut |batch| {
+                    for segment in batch {
+                        live.push((seg_number(segment), seg_payload(segment).to_vec()));
+                    }
                 },
             );
             assert_eq!(live.len(), (32 - trim) as usize, "trim {trim}");
@@ -654,8 +688,10 @@ mod tests {
             0,
             Some(1),
             SegmentOption::NONE,
-            &mut |segment| {
-                live.push((seg_number(segment), seg_payload(segment)[0]));
+            &mut |batch| {
+                for segment in batch {
+                    live.push((seg_number(segment), seg_payload(segment)[0]));
+                }
             },
         );
         assert_eq!(live, vec![(u32::MAX, 0xAA), (0, 0xBB)]);
@@ -709,8 +745,10 @@ mod tests {
             9,
             None,
             SegmentOption::NONE,
-            &mut |s| {
-                seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
+            &mut |batch| {
+                for s in batch {
+                    seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
+                }
             },
         );
         assert_eq!(seen.len(), 2);
@@ -730,6 +768,39 @@ mod tests {
         // The gap is filled before the range goes out, or a zero-padded header would reach the wire at the arena's own address and pass a bytes test.
         assert_eq!(&w.arena[live[0].0..live[0].0 + 2], &[0x01, 0x02]);
         assert_eq!(w.cache.len(), 2);
+    }
+
+    /// One flush reaches the socket writer as one batch, so a plain UDP lane pays one `sendmmsg` for the window instead of one send per segment; a window past the stack table is cut into full batches and a remainder, in order.
+    #[test]
+    fn a_flush_hands_every_due_segment_to_the_writer_as_one_batch() {
+        let mut w = SendingWindow::new();
+        for n in 0..3u32 {
+            w.push(n, &[n as u8; 40]);
+        }
+        let mut batches = Vec::new();
+        w.flush(0, 100, 64, 0, 0, None, SegmentOption::NONE, &mut |batch| {
+            batches.push(
+                batch
+                    .iter()
+                    .map(|segment| seg_number(segment))
+                    .collect::<Vec<_>>(),
+            );
+        });
+        assert_eq!(batches, vec![vec![0, 1, 2]]);
+
+        let mut w = SendingWindow::new();
+        for n in 0..20u32 {
+            w.push(n, &[n as u8; 40]);
+        }
+        let mut sizes = Vec::new();
+        w.flush(0, 100, 64, 0, 0, None, SegmentOption::NONE, &mut |batch| {
+            sizes.push(batch.len())
+        });
+        assert_eq!(
+            sizes,
+            vec![16, 4],
+            "one full stack batch, then the remainder"
+        );
     }
 
     #[test]

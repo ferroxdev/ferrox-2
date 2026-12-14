@@ -34,7 +34,7 @@ impl State {
     }
 }
 
-type Writer = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+type Writer = Box<dyn FnMut(&[&[u8]]) -> io::Result<()> + Send>;
 
 #[cfg(test)]
 type LockGate = dyn Fn(&'static str) + Send + Sync;
@@ -194,58 +194,52 @@ pub(crate) struct Ctx {
     output: Mutex<OutputSink>,
 }
 
-const WRITE_ATTEMPTS: u32 = 5;
+pub(crate) const WRITE_ATTEMPTS: u32 = 5;
 
 /// A send that failed because the socket was momentarily unavailable is worth another write; a
 /// refused or unreachable one is the peer's answer, and retrying it only holds the flush.
-fn transient(e: &io::Error) -> bool {
+pub(crate) fn transient(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
     )
 }
 
+fn write_with_retry(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut last = None;
+    for _ in 0..WRITE_ATTEMPTS {
+        match write() {
+            Ok(()) => return Ok(()),
+            Err(error) if transient(&error) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("segment write")))
+}
+
 impl Ctx {
     fn emit(&self, mut enc: impl FnMut(&mut Vec<u8>)) -> io::Result<()> {
-        let mut last = None;
-        for _ in 0..WRITE_ATTEMPTS {
-            let outcome = {
-                let mut sink = self
-                    .output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let OutputSink { buf, write } = &mut *sink;
-                buf.clear();
-                enc(buf);
-                write(buf)
-            };
-            match outcome {
-                Ok(()) => return Ok(()),
-                Err(e) if transient(&e) => last = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("segment write")))
+        write_with_retry(|| {
+            let mut sink = self
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let OutputSink { buf, write } = &mut *sink;
+            buf.clear();
+            enc(buf);
+            write(&[&buf[..]])
+        })
     }
 
-    /// Sender path: the segment is already contiguous in the sending window's arena (an 18-byte header gap and the payload), so the writer gets those bytes directly and the payload never enters a staging buffer.
-    pub(crate) fn emit_slice(&self, data: &[u8]) -> io::Result<()> {
-        let mut last = None;
-        for _ in 0..WRITE_ATTEMPTS {
-            let outcome = {
-                let mut sink = self
-                    .output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (sink.write)(data)
-            };
-            match outcome {
-                Ok(()) => return Ok(()),
-                Err(e) if transient(&e) => last = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("segment write")))
+    /// Sender path for a whole flush: the window hands every due segment in one batch, so a lane that takes a batched send pays one call where it paid one per segment.
+    pub(crate) fn emit_segments(&self, segments: &[&[u8]]) -> io::Result<()> {
+        write_with_retry(|| {
+            let mut sink = self
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (sink.write)(segments)
+        })
     }
 
     pub(crate) fn emit_ack(&self, a: &AckSegment) -> io::Result<()> {
@@ -1042,7 +1036,12 @@ mod tests {
                 remote: local,
                 conversation: 4,
             },
-            Box::new(move |data: &[u8]| sink.write(data)),
+            Box::new(move |batch: &[&[u8]]| {
+                for data in batch {
+                    sink.write(data)?;
+                }
+                Ok(())
+            }),
             Box::new(|| {}),
             Config::default(),
         );

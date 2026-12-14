@@ -21,10 +21,12 @@ graph TD
     W --> N["noise: items or Lua script,<br/>a burst per peer on reset"]
     N --> X["Encoder::encode: gap copy, then<br/>cascade, fake header or AES-GCM"]
     X --> U["udphop: move source and/or<br/>destination on stay_ms"]
-    U --> Y["sendto: the masked datagram"]
+    U --> Y["plain lane: one sendmmsg per 16-segment<br/>batch (Linux); masked lane: one sendto<br/>per datagram"]
     Y --> Z["decode_in_place on recv;<br/>None drops the datagram"]
     Z --> Q
 ```
+
+A flush hands the socket writer every due segment in batches of up to sixteen: on a plain UDP lane Linux writes each batch with one `sendmmsg`, while every other platform and every masked or noise-wrapped lane keeps one send per datagram because each one is encoded on its own. The wire is unchanged — `sendmmsg` writes each element as its own UDP datagram — so the oracle's bytes and the loopback echo stay put; only the call count moves. `a_flush_hands_every_due_segment_to_the_writer_as_one_batch` is the gate: three due segments reach the writer as one three-slice batch, and a window past the sixteen-entry stack table is cut into a full batch and its remainder in order. `a_batched_send_keeps_each_datagram_its_own_packet` checks on Linux that the receiver still gets one datagram per slice, in order.
 
 One datagram may carry several segments, and the walk over it stops only at a short one, so every parser has to hand back the bytes after its own frame. The command-only segment returned the tail of the twelve bytes it had just read (`&body[12..]`), which is always empty: a command followed by a data segment in the same datagram lost the data and made the peer retransmit it. `CmdOnlySegment::parse` now returns `&buf[12..]`, and `a_command_only_segment_leaves_the_segment_after_it` walks both segments out of one datagram.
 
@@ -70,6 +72,8 @@ Two inputs the reference accepts are refused at build time rather than half-impl
 | send-payload-buffers-per-window | 1 | ferrox-core-kcp::window::tests::the_arena_serves_every_segment_without_growing |
 | send-payload-reallocations-per-window | 0 | ferrox-core-kcp::window::tests::the_arena_serves_every_segment_without_growing |
 | send-payload-staging-copies-per-segment | 0 | ferrox-core-kcp::window::tests::the_writer_gets_the_arena_range_and_not_a_copy_of_it |
+| send-writer-calls-per-three-segment-flush | 1 | ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch |
+| send-segments-per-batch | 16 | ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch |
 | receive-payload-reallocations-per-window | 0 | ferrox-core-kcp::connection::tests::the_receive_pool_serves_every_segment_without_growing |
 | receive-window-reallocations-per-window | 0 | ferrox-core-kcp::window::tests::the_receive_window_indexes_a_fixed_ring |
 | receive-window-allocations-per-segment | 0 | ferrox-core-kcp::window::tests::the_receive_window_does_not_allocate_per_segment |

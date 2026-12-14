@@ -633,6 +633,8 @@ kcp app-rows-serving-over-kcp 4 ferrox-app-proxy::tests::kcp_carries_vless_echo_
 kcp send-payload-buffers-per-window 1 ferrox-core-kcp::window::tests::the_arena_serves_every_segment_without_growing
 kcp send-payload-reallocations-per-window 0 ferrox-core-kcp::window::tests::the_arena_serves_every_segment_without_growing
 kcp send-payload-staging-copies-per-segment 0 ferrox-core-kcp::window::tests::the_writer_gets_the_arena_range_and_not_a_copy_of_it
+kcp send-writer-calls-per-three-segment-flush 1 ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch
+kcp send-segments-per-batch 16 ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch
 kcp receive-payload-reallocations-per-window 0 ferrox-core-kcp::connection::tests::the_receive_pool_serves_every_segment_without_growing
 kcp receive-window-reallocations-per-window 0 ferrox-core-kcp::window::tests::the_receive_window_indexes_a_fixed_ring
 kcp receive-window-allocations-per-segment 0 ferrox-core-kcp::window::tests::the_receive_window_does_not_allocate_per_segment

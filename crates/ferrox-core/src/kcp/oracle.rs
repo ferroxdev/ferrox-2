@@ -126,8 +126,10 @@ fn the_scripted_core_matches_the_pinned_go() {
                     0,
                     None,
                     SegmentOption::default(),
-                    &mut |segment| {
-                        emit_data(&mut lines, segment);
+                    &mut |batch| {
+                        for segment in batch {
+                            emit_data(&mut lines, segment);
+                        }
                     },
                 );
                 if let Some(rate) = rate {
