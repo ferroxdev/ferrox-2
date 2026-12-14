@@ -3,17 +3,18 @@
 //! The bytes on an `OpenVPN` packet, the long-form replay window behind its
 //! packet ids, the two ways a static key protects the control channel
 //! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2, the
-//! `OpenVPN` PRF, the typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries and
-//! the reliable send and receive buffers under the control channel. The TLS
-//! control channel and the two endpoints are not here: these are the pieces a
-//! client or server lane shares, kept apart so each can be checked without a
-//! socket.
+//! `OpenVPN` PRF, the typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries, the
+//! reliable send and receive buffers under the control channel and the session
+//! ids and packet-id counters that channel spends. The TLS control channel and
+//! the two endpoints are not here: these are the pieces a client or server lane
+//! shares, kept apart so each can be checked without a socket.
 
 mod compression;
 mod fragments;
 mod keepalive;
 mod pushed;
 mod reliable;
+mod session;
 
 pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
@@ -37,6 +38,7 @@ pub use reliable::{
     RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET, RELIABLE_MAXIMUM_RETRANSMISSION_TIMEOUT,
     RELIABLE_RECEIVE_BUFFER_SIZE, RELIABLE_SEND_BUFFER_SIZE,
 };
+pub use session::{KEY_ID_MAX_VALUE, NegotiationState, SessionError, SessionManager, next_key_id};
 
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};

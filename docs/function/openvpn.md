@@ -6,8 +6,8 @@ long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
 reassembler, the keepalive ping and OCC payloads, the typed options a
-`PUSH_REPLY` or `PUSH_UPDATE` carries, and the reliable control-layer buffers.
-A config that names
+`PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, and
+the session manager behind them. A config that names
 `protocol: openvpn` is recognised and refused by name with the open half stated;
 it is no longer an unknown outbound protocol.
 
@@ -61,7 +61,14 @@ four acknowledgments in a control packet and eight held for a dedicated one,
 retransmission doubling from two seconds to a sixty-second ceiling, and a fast
 retransmission after three higher acknowledgments. A full send buffer takes no
 packet id and consumes no acknowledgment, and a callback failure returns the
-acknowledgments it took. A control frame's trailing `tls-crypt-v2` client key is
+acknowledgments it took. The session manager in
+`crates/ferrox-core/src/openvpn/session.rs` draws no entropy of its own: it is
+given the local session id, holds the remote one, validates both session ids on
+an incoming packet, rotates the key id one through seven, and spends the
+monotonic control and data packet ids, refusing a control id at the maximum and
+a data id past it. It builds the packet-id-zero soft reset and server hard
+reset, the dedicated acknowledgment packet and the renegotiation session.
+A control frame's trailing `tls-crypt-v2` client key is
 measured by its two-byte length and unwrapped against the 128-byte server key.
 
 The compression framing is the reference's: `0xfa` plain, `0xfb` plain with the
@@ -144,4 +151,5 @@ that would dial it is the open half of this row.
 - paths: crates/ferrox-core/src/openvpn/mod.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
 - paths: crates/ferrox-core/src/openvpn/reliable.rs
+- paths: crates/ferrox-core/src/openvpn/session.rs
 <!-- scope:end -->
