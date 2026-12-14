@@ -1004,62 +1004,6 @@ while read -r id traffic connections iterations payload duration_ms; do
   if [[ "$id" == warp-gool-* ]] && (( shard_count > 1 )); then
     gool_sharded=1
   fi
-  if (( gool_sharded )); then
-    srvport="$(matrix_udp_srvport_range "$shard_count")"
-  elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
-    srvport="$(matrix_tcp_udp_srvport)"
-  elif matrix_udp_carrier "$id"; then
-    srvport="$(matrix_udp_srvport)"
-  else
-    srvport="$(matrix_srvport)"
-  fi || {
-    cells_failed+=("$id (could not allocate a server port)")
-    status=1
-    continue
-  }
-  readyport="$(matrix_srvport)" || {
-    cells_failed+=("$id (could not allocate a readiness port)")
-    status=1
-    continue
-  }
-  coverport=""
-  if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
-    coverport="$(matrix_srvport)" || {
-      cells_failed+=("$id (could not allocate a cover port)")
-      status=1
-      continue
-    }
-    if [[ "$id" == *reality* ]]; then
-      export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
-    else
-      unset MATRIX_REALITY_DEST
-    fi
-  else
-    unset MATRIX_REALITY_DEST
-  fi
-  innerport=""
-  if [[ "$id" == shadowtls-* ]]; then
-    innerport="$(matrix_srvport)" || {
-      cells_failed+=("$id (could not allocate a ShadowTLS inner port)")
-      status=1
-      continue
-    }
-  elif matrix_nested_carrier "$id"; then
-    if (( gool_sharded )); then
-      innerport="$(matrix_udp_srvport_range "$shard_count")"
-    else
-      innerport="$(matrix_udp_srvport)"
-    fi || {
-      cells_failed+=("$id (could not allocate an inner server port)")
-      status=1
-      continue
-    }
-  fi
-  config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
-    cells_failed+=("$id (unknown scenario)")
-    status=1
-    continue
-  }
   cell_engines=(${engines[@]+"${engines[@]}"})
   if [[ "$id" == hysteria-v1-* ]]; then
     cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
@@ -1088,6 +1032,64 @@ while read -r id traffic connections iterations payload duration_ms; do
     celldir="$out/cells/$cell"
     rm -rf "$celldir"
     mkdir -p "$celldir"
+    # A fresh port per server keeps a lingering windows socket from failing the
+    # next variant's bind; the client is rebuilt against this variant's port.
+    if (( gool_sharded )); then
+      srvport="$(matrix_udp_srvport_range "$shard_count")"
+    elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
+      srvport="$(matrix_tcp_udp_srvport)"
+    elif matrix_udp_carrier "$id"; then
+      srvport="$(matrix_udp_srvport)"
+    else
+      srvport="$(matrix_srvport)"
+    fi || {
+      cells_failed+=("$cell (could not allocate a server port)")
+      status=1
+      continue
+    }
+    readyport="$(matrix_srvport)" || {
+      cells_failed+=("$cell (could not allocate a readiness port)")
+      status=1
+      continue
+    }
+    coverport=""
+    if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
+      coverport="$(matrix_srvport)" || {
+        cells_failed+=("$cell (could not allocate a cover port)")
+        status=1
+        continue
+      }
+      if [[ "$id" == *reality* ]]; then
+        export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
+      else
+        unset MATRIX_REALITY_DEST
+      fi
+    else
+      unset MATRIX_REALITY_DEST
+    fi
+    innerport=""
+    if [[ "$id" == shadowtls-* ]]; then
+      innerport="$(matrix_srvport)" || {
+        cells_failed+=("$cell (could not allocate a ShadowTLS inner port)")
+        status=1
+        continue
+      }
+    elif matrix_nested_carrier "$id"; then
+      if (( gool_sharded )); then
+        innerport="$(matrix_udp_srvport_range "$shard_count")"
+      else
+        innerport="$(matrix_udp_srvport)"
+      fi || {
+        cells_failed+=("$cell (could not allocate an inner server port)")
+        status=1
+        continue
+      }
+    fi
+    config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
+      cells_failed+=("$cell (unknown scenario)")
+      status=1
+      continue
+    }
     echo "$config" >"$celldir/engine-config.json"
     matrix_split_config "$celldir/engine-config.json" "$celldir/server.json" "$celldir/client.json" "$readyport" || {
       cells_failed+=("$cell (could not split the config)")
