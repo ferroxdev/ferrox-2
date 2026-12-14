@@ -3247,6 +3247,73 @@ mod tests {
         assert_eq!(sink, b"second", "the next request pads from a fresh stream");
     }
 
+    /// A front rejection (404) is retried on a fresh connection from the restored sender snapshot: the resend pads from the same stream position, so the origin strips it cleanly.
+    #[test]
+    fn a_404_front_failure_retries_without_desyncing_the_request() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let (_, body) = read_request(&mut first);
+            sent.send(body).expect("report the first body");
+            first
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("answer 404");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the second dial");
+            let (_, body) = read_request(&mut second);
+            sent.send(body).expect("report the second body");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("accept");
+            second.flush().expect("flush");
+        });
+        let mut meek = entry();
+        meek.dial = "127.0.0.1".to_owned();
+        meek.port = port;
+        meek.fronts = vec![(Ipv4Addr::LOCALHOST.to_string(), port)];
+        meek.hosts = vec!["cdn.example".to_owned()];
+        meek.https = false;
+        meek.quic = false;
+        {
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.meek_payload_padding = 1.0;
+            shape.meek_payload_padding_min = 8;
+            shape.meek_payload_padding_max = 16;
+            shape.meek_payload_padding_omit = 0.0;
+        }
+        let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
+        assert!(http.request_padding.is_some(), "padding selected");
+        let (_, cookie) = http.cookie.clone().expect("cookie");
+        let mut reply = Vec::new();
+        http.round_trip_to(b"hello", &mut reply)
+            .expect("a 404 front rejection is retried on a fresh connection");
+        let _first_wire = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first body");
+        let second_wire = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retried body");
+        server.join().expect("server");
+        let mut stripper = PaddingReceiver::new(
+            &http.meek.obfuscated_key,
+            &cookie,
+            b"meek-payload-padding-requests",
+        )
+        .expect("receiver");
+        let mut sink = Vec::new();
+        stripper.feed(&second_wire, &mut sink).expect("strips");
+        stripper.finish().expect("clean");
+        assert_eq!(
+            sink, b"hello",
+            "the retried request pads from the restored stream"
+        );
+    }
+
     #[test]
     fn the_limited_response_chunk_is_four_kib() {
         assert_eq!(

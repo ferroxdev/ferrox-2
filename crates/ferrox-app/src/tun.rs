@@ -4566,15 +4566,20 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(0)).queues(),
+            default_queues(),
+            "a zero queue count reads as the default"
+        );
         assert!(
             Spec::with(None, None, None, None, Some(0))
                 .validate()
-                .is_err()
+                .is_ok()
         );
-        assert!(
-            Spec::with(None, None, None, None, Some(5))
-                .validate()
-                .is_err()
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(5)).queues(),
+            if cfg!(target_os = "linux") { 4 } else { 1 },
+            "an over platform queue count clamps instead of refusing the inbound"
         );
         assert!(
             Spec::with(None, None, None, Some(0), None)

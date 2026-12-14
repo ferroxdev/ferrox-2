@@ -981,11 +981,11 @@ mod tests {
             failed.as_ref(),
         );
         assert!(
-            failed
+            !failed
                 .as_ref()
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
-            "the warning latches failure on its own"
+            "a pre-up warning does not latch failure"
         );
         note_tun_line(
             "tun inbound: interface ferrox0 up (stack loopback)",
@@ -1002,6 +1002,36 @@ mod tests {
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
             "the up line clears the earlier warning latch"
+        );
+    }
+
+    #[test]
+    fn a_terminal_tun_line_latches_failure_and_a_direct_lane_warning_does_not() {
+        let ready = Some(Arc::new(AtomicBool::new(false)));
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        note_tun_line(
+            "tun inbound: `auto_route` captured the default route and this outbound dials destinations directly; bind its interface or exclude the servers it reaches",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            !failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "the always-on direct-lane warning does not fail a starting tunnel"
+        );
+        note_tun_line(
+            "tun inbound: could not open the device: permission denied",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "a terminal line latches failure"
         );
     }
 }

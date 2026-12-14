@@ -2652,6 +2652,17 @@ mod tests {
             1,
             "a forged reset must not trigger a retry handshake"
         );
+        assert_eq!(
+            offer(&mut client)
+                .expect("next offer re-handshakes")
+                .answer_sdp,
+            "answer"
+        );
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            2,
+            "the discarded session is not reused"
+        );
     }
 
     /// A corrupted reply (front-flipped byte) fails that offer but must not drop the Noise session: the next offer resyncs the receiver nonce from the packet header and completes on the same handshake.

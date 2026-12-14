@@ -62993,7 +62993,7 @@ mod tests {
         );
     }
 
-    /// Checked, not claimed: `tun` is served while the device names with no native open behind it are still refused; every served front still starts.
+    /// Checked, not claimed: `tun` and its platform spellings serve through the same native open; every served front still starts.
     #[test]
     fn a_device_inbound_is_refused_by_name_rather_than_served() {
         assert!(
@@ -63002,8 +63002,8 @@ mod tests {
         );
         for name in ["utun", "wintun", "tun2socks"] {
             assert!(
-                !inbound_served(name),
-                "the device inbound `{name}` is refused by name"
+                inbound_served(name),
+                "the device inbound `{name}` serves as `tun`"
             );
         }
         for name in SERVED_INBOUNDS {
