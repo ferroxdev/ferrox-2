@@ -385,6 +385,7 @@ fn tls_server(
     (server, resolver, server_key)
 }
 
+#[allow(clippy::type_complexity)]
 fn recording_destination(
     listener: TcpListener,
     greeting: Option<&'static [u8]>,

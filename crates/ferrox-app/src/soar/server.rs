@@ -399,6 +399,7 @@ impl SoarServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn data(
         socket: &UdpSocket,
         limit: &mut Limiter,
