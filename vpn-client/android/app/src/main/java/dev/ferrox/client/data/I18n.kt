@@ -288,6 +288,21 @@ object I18n {
         "security_label" to listOf("Security (tls, reality, none)", "امنیت (tls, reality, none)", "安全 (tls, reality, none)", "Безопасность (tls, reality, none)", "Seguridad (tls, reality, none)", "الأمان (tls, reality, none)"),
         "source_required" to listOf("Enter a share link or raw config, or fill the address, port and credential to build one", "یک لینک اشتراک یا کانفیگ خام وارد کنید، یا نشانی، پورت و اعتبارنامه را پر کنید", "输入分享链接或原始配置，或填写地址、端口和凭据以生成", "Введите ссылку или сырой конфиг, либо адрес, порт и данные доступа", "Introduce un enlace o config cruda, o rellena dirección, puerto y credencial", "أدخل رابط مشاركة أو إعداداً خاماً، أو املأ العنوان والمنفذ وبيانات الاعتماد"),
         "tun_descriptors_hint" to listOf("TUN descriptors are added when the VPN starts.", "توصیف‌گرهای TUN هنگام شروع VPN افزوده می‌شوند.", "TUN 描述符在 VPN 启动时添加。", "Дескрипторы TUN добавляются при запуске VPN.", "Los descriptores TUN se añaden al iniciar el VPN.", "تُضاف واصفات TUN عند بدء VPN."),
+        "preset_ads" to listOf("Block ads and trackers", "مسدودسازی تبلیغات و ردیاب‌ها", "拦截广告与跟踪器", "Блокировать рекламу и трекеры", "Bloquear anuncios y rastreadores", "حظر الإعلانات والمتتبعات"),
+        "preset_private" to listOf("Bypass private networks", "عبور از شبکه‌های خصوصی", "绕过私有网络", "Обходить частные сети", "Omitir redes privadas", "تجاوز الشبكات الخاصة"),
+        "preset_local" to listOf("Bypass local hostnames", "عبور از نام‌های میزبان محلی", "绕过本地主机名", "Обходить локальные имена хостов", "Omitir nombres locales", "تجاوز أسماء المضيف المحلية"),
+        "preset_ad_domains" to listOf("Block common ad domains", "مسدودسازی دامنه‌های تبلیغاتی رایج", "拦截常见广告域名", "Блокировать частые рекламные домены", "Bloquear dominios de anuncios comunes", "حظر نطاقات الإعلانات الشائعة"),
+        "process_rules_hint" to listOf("Process rules are not applied in TUN mode. Use per-app split tunnel instead.", "قواعد فرایند در حالت تونل اعمال نمی‌شوند. از تونل تفکیکی برنامه‌ی‌به‌برنامه استفاده کنید.", "进程规则在 TUN 模式下不生效，请改用按应用分流。", "Правила процессов не применяются в режиме TUN. Используйте раздельный туннель по приложениям.", "Las reglas por proceso no se aplican en modo TUN. Usa el túnel dividido por app.", "لا تُطبَّق قواعد العمليات في وضع النفق. استخدم النفق المنقسم حسب التطبيق."),
+        "routing_empty_body" to listOf("Add a rule to route domains, addresses, or ports.", "برای مسیریابی دامنه‌ها، نشانی‌ها یا پورت‌ها قاعده‌ای بیفزایید.", "添加规则以路由域名、地址或端口。", "Добавьте правило для доменов, адресов или портов.", "Añade una regla para enrutar dominios, direcciones o puertos.", "أضف قاعدة لتوجيه النطاقات أو العناوين أو المنافذ."),
+        "kind_domain" to listOf("Domain", "دامنه", "域名", "Домен", "Dominio", "نطاق"),
+        "kind_domain_suffix" to listOf("Domain suffix", "پسوند دامنه", "域名后缀", "Суффикс домена", "Sufijo de dominio", "لاحقة النطاق"),
+        "kind_domain_keyword" to listOf("Domain keyword", "کلیدواژهٔ دامنه", "域名关键字", "Ключевое слово домена", "Palabra clave de dominio", "كلمة مفتاحية للنطاق"),
+        "kind_geosite" to listOf("Geosite", "Geosite", "Geosite", "Geosite", "Geosite", "Geosite"),
+        "kind_port" to listOf("Port", "پورت", "端口", "Порт", "Puerto", "المنفذ"),
+        "kind_process" to listOf("Process", "فرایند", "进程", "Процесс", "Proceso", "العملية"),
+        "kind_network" to listOf("Network", "شبکه", "网络", "Сеть", "Red", "الشبكة"),
+        "move_rule_up" to listOf("Move rule up", "انتقال قاعده به بالا", "上移规则", "Переместить правило выше", "Subir la regla", "تحريك القاعدة لأعلى"),
+        "move_rule_down" to listOf("Move rule down", "انتقال قاعده به پایین", "下移规则", "Переместить правило ниже", "Bajar la regla", "تحريك القاعدة لأسفل"),
     )
 
     fun t(language: Language, key: String): String {
