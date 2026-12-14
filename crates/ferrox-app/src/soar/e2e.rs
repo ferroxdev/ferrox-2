@@ -231,9 +231,18 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
         let _ = server.run();
     });
 
-    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("front"));
+    // Windows refuses TCP on some ephemeral ports that UDP has just taken.
+    let (front, tcp_front) = (0..32)
+        .find_map(|_| {
+            let front = UdpSocket::bind("127.0.0.1:0").expect("front");
+            let addr = front.local_addr().expect("front addr");
+            TcpListener::bind(addr)
+                .ok()
+                .map(|listener| (front, listener))
+        })
+        .expect("a port for both UDP and TCP");
+    let front = Arc::new(front);
     let resolver = front.local_addr().expect("resolver");
-    let tcp_front = TcpListener::bind(resolver).expect("tcp front");
     let back_hello = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back hello"));
     let back_tcp = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back tcp"));
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
