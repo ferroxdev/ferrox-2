@@ -551,7 +551,11 @@ impl Session {
         if header >= budget - b.len() {
             return false;
         }
-        hi = hi.min(lo + (budget - b.len() - header) as u64);
+        let room = budget - b.len() - header;
+        if room == 0 {
+            return false;
+        }
+        hi = hi.min(lo + room as u64);
         let fin = stream.sfin && !stream.sfin_acked && hi == stream.send_pos();
         let start = (lo - stream.sbase) as usize;
         let end = (hi - stream.sbase) as usize;
