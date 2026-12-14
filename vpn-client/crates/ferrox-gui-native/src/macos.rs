@@ -4180,9 +4180,9 @@ impl Controller {
         if !settings.lane.kind.is_off() {
             let name = settings.lane.kind.label().to_owned();
             let endpoint = if settings.lane.chain_warp {
-                "Chained through WARP".to_owned()
+                format!("{mode} · Chained through WARP")
             } else {
-                "Direct lane".to_owned()
+                format!("{mode} · Direct lane")
             };
             drop(settings);
             drop(profiles);
@@ -4205,7 +4205,12 @@ impl Controller {
                     "Import a profile to begin.".to_owned(),
                 )
             },
-            |profile| (profile.name.clone(), profile.endpoint()),
+            |profile| {
+                (
+                    profile.name.clone(),
+                    format!("{mode} · {}", profile.endpoint()),
+                )
+            },
         );
         drop(settings);
         drop(profiles);
