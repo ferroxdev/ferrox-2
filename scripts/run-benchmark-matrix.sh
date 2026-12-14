@@ -142,7 +142,7 @@ matrix_graceful_stop() {
       # the next cell's bind with EADDRINUSE or EACCES.
       native="$(matrix_native_pid "$pid")"
       [[ -n "$native" ]] || native="$pid"
-      taskkill //PID "$native" //T //F >/dev/null 2>&1 || true
+      taskkill.exe //PID "$native" //T //F >/dev/null 2>&1 || true
       return 0
       ;;
   esac
@@ -787,13 +787,16 @@ PY
 # An MSYS pid is not a Windows pid: the sampler opens the process natively, so translate once.
 matrix_native_pid() {
   local native
-  native=$(cat "/proc/$1/winpid" 2>/dev/null) && [ -n "$native" ] || native="$1"
+  native=$(cat "/proc/$1/winpid" 2>/dev/null) && [ -n "$native" ] || \
+    native=$(ps -W 2>/dev/null | awk -v pid="$1" '$1 == pid { print $4; exit }')
+  [ -n "$native" ] || native="$1"
   printf '%s' "$native"
 }
 
 matrix_start_server() {
   local label="$1" bin="$2" config="$3" logdir="$4"
   local -a args=()
+  server_bin="$bin"
   case "$(config_arg_for "$label")" in
     long) args=(run -config "$config") ;;
     short) args=(run -c "$config") ;;
@@ -836,6 +839,7 @@ matrix_start_sshd() {
   chmod 600 "$dir/authorized_keys"
   bin="$(command -v sshd || true)"
   [[ -n "$bin" ]] || bin=/usr/sbin/sshd
+  server_bin="$bin"
   "$bin" -D -f "$dir/sshd_config" -E "$dir/sshd.log" >>"$logdir/server.log" 2>&1 &
   server_pid=$!
 }
@@ -897,11 +901,27 @@ server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
+  local image owners owner
   matrix_graceful_stop "$server_pid"
   wait "$server_pid" 2>/dev/null || true
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
+      # The msys pid is not the native pid, so a pid kill can miss the image; kill
+      # the server image by name before the next cell reuses the port.
+      if [[ -n "${server_bin:-}" ]]; then
+        image="$(basename "$server_bin")"
+        case "$image" in *.*) ;; *) image="$image.exe" ;; esac
+        taskkill.exe //IM "$image" //F >/dev/null 2>&1 || true
+      fi
       if [[ -n "$matrix_stop_udp_port" ]]; then
+        # netstat reports native pids; kill the socket owner even if the image name
+        # and the msys pid both missed it.
+        owners="$(netstat.exe -ano -p UDP 2>/dev/null \
+          | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
+        for owner in $owners; do
+          [[ "$owner" =~ ^[0-9]+$ ]] || continue
+          taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
+        done
         matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
       fi
       ;;
