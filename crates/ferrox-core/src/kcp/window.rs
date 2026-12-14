@@ -794,7 +794,7 @@ mod tests {
         }
         let mut sizes = Vec::new();
         w.flush(0, 100, 64, 0, 0, None, SegmentOption::NONE, &mut |batch| {
-            sizes.push(batch.len())
+            sizes.push(batch.len());
         });
         assert_eq!(
             sizes,
