@@ -1642,6 +1642,7 @@ impl ScanState {
 
     /// Append one outcome line: recording during a scan must not rewrite the whole state file per failed candidate. Later lines win on load.
     fn append(&self, entry: &ScanEntry) {
+        use std::io::Write as _;
         let Some(path) = &self.path else {
             return;
         };
@@ -1658,7 +1659,6 @@ impl ScanState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

@@ -2050,9 +2050,9 @@ impl MeekHttp {
 
     /// Both socket timeouts on the TCP stream under any meek wrapper.
     fn set_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), String> {
-        // TCP_NODELAY is set once at connect; repeating it on every deadline arm would be a third sockopt per syscall for no state change.
         stream
-            .set_read_timeout(Some(timeout))
+            .set_nodelay(true)
+            .and_then(|()| stream.set_read_timeout(Some(timeout)))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
             .map_err(|error| format!("psiphon meek socket: {error}"))
     }

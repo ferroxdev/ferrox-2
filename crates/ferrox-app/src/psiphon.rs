@@ -8735,6 +8735,9 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                 } else {
                     dials.len().min(FRONTED_VARIANTS - 1)
                 };
+                // Folded raw candidates obey the same scan skip set as probed ones: a candidate that just failed must not re-enter through the raw lists.
+                let mut folded = Vec::new();
+                let mut folded_variants = 0usize;
                 add_fronted_variants(
                     &server,
                     &dials,
@@ -8748,8 +8751,8 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                     false,
                     front,
                     false,
-                    &mut builtin,
-                    &mut builtin_variants,
+                    &mut folded,
+                    &mut folded_variants,
                     reserve,
                 );
                 if !settings.cdn_snis.is_empty() && !meek.disable_sni {
@@ -8766,10 +8769,25 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                         false,
                         front,
                         false,
-                        &mut builtin,
-                        &mut builtin_variants,
+                        &mut folded,
+                        &mut folded_variants,
                         0,
                     );
+                }
+                for variant in folded {
+                    let failed = variant.meek.as_ref().is_some_and(|candidate| {
+                        skipped.contains(
+                            &crate::psiphon_cdn::ScanCandidate {
+                                ip: candidate.dial.clone(),
+                                sni: candidate.sni.clone(),
+                            }
+                            .key(),
+                        )
+                    });
+                    if !failed {
+                        builtin.push(variant);
+                        builtin_variants += 1;
+                    }
                 }
             }
             overrides.truncate(override_take);
@@ -10754,7 +10772,7 @@ fn meek_entry(
         .first()
         .map(String::as_str)
         .or_else(|| entry.get("meekFrontingDomain").and_then(Json::as_str))
-        .or_else(|| regex.as_deref())
+        .or(regex.as_deref())
         .unwrap_or(&host)
         .to_owned();
     let (dial, port) = split_fronting_address_with(&raw, default_port);

@@ -127,15 +127,7 @@ pub fn build_lane(
     outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {}}));
     outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
     rules.extend(routing_rules(&settings.routing));
-    let mut dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
-    if settings.tun && dns.is_none() {
-        // Cleared/migrated DNS settings must not leave a TUN with no resolver at all: port-53 traffic would otherwise follow the LAN stub through the exit.
-        dns = Some(json!({
-            "servers": [{"address": "1.1.1.1"}],
-            "queryStrategy": "UseIP",
-            "disableCache": true
-        }));
-    }
+    let dns = dns_or_default_tun(settings, lane_carries_udp(lane.kind));
     if settings.tun && dns.is_some() {
         route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
@@ -958,7 +950,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     let mut rules = routing_rules(&settings.routing);
-    let dns = dns_block(&settings.dns, true);
+    let dns = dns_or_default_tun(settings, true);
     if settings.tun && dns.is_some() {
         route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
@@ -1423,6 +1415,19 @@ fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bo
         "protocol": "tun",
         "settings": settings
     })
+}
+
+/// The document DNS block, with a default resolver injected for TUN mode when the user's DNS settings are cleared or migrated empty: a TUN with no resolver at all sends port-53 traffic to the LAN stub through the exit.
+fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
+    let dns = dns_block(&settings.dns, udp_lane);
+    if settings.tun && dns.is_none() {
+        return Some(json!({
+            "servers": [{"address": "1.1.1.1"}],
+            "queryStrategy": "UseIP",
+            "disableCache": true
+        }));
+    }
+    dns
 }
 
 fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
