@@ -498,6 +498,7 @@ impl WireGuardOut {
                 crate::wg_stack::ForwardControl {
                     stop: thread_stop,
                     ready: None,
+                    port: Some(local.port()),
                     preclaimed: Some(reply_rx),
                 },
             );

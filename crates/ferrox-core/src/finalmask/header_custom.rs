@@ -14,6 +14,12 @@ use std::time::Duration;
 /// socket pair, so a reused value survives a reconnect the way the reference's state store does.
 const STATE_TTL: Duration = Duration::from_secs(5);
 
+/// Cap on remembered socket-pair variable sets: entries prune on TTL, but a high-connection-rate peer completes handshakes faster than the TTL drains them.
+const MAX_STATE_ENTRIES: usize = 4096;
+
+/// The largest byte count one configured item may name or produce: item lengths and expression targets past this refuse at load or run time instead of allocating on a peer's handshake.
+const MAX_ITEM: usize = 1 << 20;
+
 /// One `clients`, `servers` or `errors` entry: the items a side sends or expects in order.
 #[derive(Debug, Clone, Default)]
 pub struct Sequence {
@@ -86,6 +92,10 @@ impl HeaderCustom {
                     return None;
                 }
                 if !(0..=255).contains(&item.rand_min) || !(0..=255).contains(&item.rand_max) {
+                    return None;
+                }
+                // Random-run lengths allocate before the first read and delays sleep outside the caller's handshake deadline: cap both like the fragment stage caps its delays.
+                if item.rand > 1_048_576 || item.delay.0 < 0 || item.delay.1 > 60_000 {
                     return None;
                 }
                 if let Some(expr) = &item.transform {
@@ -178,9 +188,10 @@ impl StateStore {
         let key = (local, remote);
         if vars.is_empty() {
             self.entries.remove(&key);
-        } else {
+        } else if self.entries.len() < MAX_STATE_ENTRIES || self.entries.contains_key(&key) {
             self.entries.insert(key, (vars.clone(), now));
         }
+        // Past the cap, new pairs simply do not remember: reuse still works for pairs already stored.
     }
 
     fn prune(&mut self, now: Duration) {
@@ -661,6 +672,9 @@ fn evaluate_expr(expr: &Expr, ctx: &Context) -> io::Result<Value> {
                 return Err(invalid("pad fill must not be empty"));
             }
             let target = usize::try_from(target).map_err(|_| invalid("pad target too long"))?;
+            if target > MAX_ITEM {
+                return Err(invalid("pad target too long"));
+            }
             if target < source.len() {
                 return Err(invalid("pad target shorter than source"));
             }
@@ -836,8 +850,12 @@ fn length_arg(arg: &ExprArg, ctx: &Context) -> io::Result<usize> {
     if reads_metadata(arg) {
         return Err(invalid("expression length depends on metadata"));
     }
-    usize::try_from(evaluate_arg(arg, ctx)?.u64()?)
-        .map_err(|_| invalid("expression length too long"))
+    let length = usize::try_from(evaluate_arg(arg, ctx)?.u64()?)
+        .map_err(|_| invalid("expression length too long"))?;
+    if length > MAX_ITEM {
+        return Err(invalid("expression length too long"));
+    }
+    Ok(length)
 }
 
 fn reads_metadata(arg: &ExprArg) -> bool {
@@ -1042,6 +1060,26 @@ mod tests {
             STATE_TTL + Duration::from_millis(1),
         );
         assert!(expired.vars.is_empty());
+    }
+
+    /// The state store caps remembered pairs: past the cap, new pairs are not stored (stored pairs still update).
+    #[test]
+    fn state_store_caps_remembered_pairs() {
+        let mut store = StateStore::default();
+        let vars: Vars = [("tx".to_owned(), vec![7])].into_iter().collect();
+        for port in 0..(MAX_STATE_ENTRIES as u16 + 100) {
+            let local: SocketAddr = format!("127.0.0.1:{port}").parse().expect("local");
+            let remote: SocketAddr = format!("127.0.0.2:{port}").parse().expect("remote");
+            store.set(Some(local), Some(remote), &vars, Duration::ZERO);
+        }
+        assert_eq!(store.entries.len(), MAX_STATE_ENTRIES);
+        let local: SocketAddr = "127.0.0.1:1".parse().expect("local");
+        let remote: SocketAddr = "127.0.0.2:1".parse().expect("remote");
+        assert!(
+            store
+                .get(Some(local), Some(remote), Duration::ZERO)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1356,6 +1394,64 @@ mod tests {
             ],
         });
         item
+    }
+
+    /// Item lengths and delays past the cap refuse the whole config at load instead of allocating or sleeping on a peer's handshake.
+    #[test]
+    fn an_oversized_rand_run_or_delay_refuses_the_config() {
+        let mut huge_rand = item();
+        huge_rand.rand = 1_048_577;
+        assert!(
+            HeaderCustom::new(
+                vec![Sequence {
+                    items: vec![huge_rand]
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .is_none()
+        );
+        let mut long_delay = item();
+        long_delay.delay = (0, 120_000);
+        assert!(
+            HeaderCustom::new(
+                vec![Sequence {
+                    items: vec![long_delay]
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .is_none()
+        );
+        let mut negative_delay = item();
+        negative_delay.delay = (-1, 10);
+        assert!(
+            HeaderCustom::new(
+                vec![Sequence {
+                    items: vec![negative_delay]
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .is_none()
+        );
+    }
+
+    /// A pad target that fits `usize` but exceeds the item cap refuses before reserving, so no multi-gigabyte zeroing happens on the handshake thread.
+    #[test]
+    fn a_multi_gigabyte_pad_target_is_refused_before_allocating() {
+        let mut run =
+            mask(pad_target(1 << 33), item()).open(MaskRole::Client, None, None, Duration::ZERO);
+        let (result, counts) = crate::alloc_count::measure(|| {
+            run.handshake(&mut Wire::new(Vec::new()), Duration::ZERO)
+        });
+        let error = result.expect_err("too large");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            counts.bytes < 1 << 20,
+            "the refused pad allocated {} bytes",
+            counts.bytes
+        );
     }
 
     #[test]

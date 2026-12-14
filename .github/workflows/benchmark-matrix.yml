@@ -114,12 +114,12 @@ jobs:
             case "${WANT_RUNNER:-all}" in
               ubuntu) oses='["ubuntu-latest"]' ;;
               ubuntu-arm) oses='["ubuntu-24.04-arm"]' ;;
-              macos) oses='["macos-15"]' ;;
+              macos) oses='["macos-latest"]' ;;
               windows) oses='["windows-latest"]' ;;
               *) if [[ "$tier" == "full" ]]; then
-                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-15"]'
+                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]'
                  else
-                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-15", "windows-latest"]'
+                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]'
                  fi ;;
             esac
           fi
@@ -377,7 +377,7 @@ jobs:
   ab:
     name: base vs head on one runner
     if: github.event_name == 'workflow_dispatch' && inputs.base_ref != ''
-    runs-on: ${{ inputs.runner == 'macos' && 'macos-15' || inputs.runner == 'ubuntu-arm' && 'ubuntu-24.04-arm' || inputs.runner == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.runner == 'macos' && 'macos-latest' || inputs.runner == 'ubuntu-arm' && 'ubuntu-24.04-arm' || inputs.runner == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

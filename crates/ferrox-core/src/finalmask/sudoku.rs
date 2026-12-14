@@ -636,6 +636,13 @@ impl Reader {
         if buf.is_empty() {
             return Ok(0);
         }
+        // Peek always starts at the read cursor: a second peek without an intervening read returns the same head, and the consumed prefix is compacted so peek-only traffic cannot grow `pending` without bound.
+        self.peek_at = self.at;
+        if self.at > 0 {
+            self.pending.drain(..self.at);
+            self.peek_at = self.peek_at.saturating_sub(self.at);
+            self.at = 0;
+        }
         let mut empty_fills = 0u32;
         loop {
             if self.peek_at < self.pending.len() {
@@ -643,6 +650,12 @@ impl Reader {
                 buf[..n].copy_from_slice(&self.pending[self.peek_at..self.peek_at + n]);
                 self.peek_at += n;
                 return Ok(n);
+            }
+            if self.pending.len() - self.at > READ_CHUNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "sudoku: peek buffer full",
+                ));
             }
             let before = self.pending.len();
             if !self.fill(inner)? {
@@ -1480,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_peek_reads_the_chunk_that_arrived_later() {
+    fn a_second_peek_returns_the_same_head_until_the_read_consumes_it() {
         struct Split<'a> {
             wire: &'a [u8],
             at: usize,
@@ -1523,14 +1536,60 @@ mod tests {
         let first = reader
             .peek_from(&mut source, &mut ahead)
             .expect("peeks the first chunk");
-        let second = reader
-            .peek_from(&mut source, &mut ahead[first..])
-            .expect("peeks the later chunk");
-        let peeked = &ahead[..first + second];
-        assert!(
-            peeked.windows(host.len()).any(|window| window == host),
-            "a peek must advance through bytes decoded after the first chunk"
+        let again = reader
+            .peek_from(&mut source, &mut ahead)
+            .expect("peeks again");
+        assert_eq!(
+            again, first,
+            "a second peek returns the same head, not the continuation"
         );
+        assert_eq!(&ahead[..again], request);
+        let mut consumed = vec![0u8; request.len()];
+        let mut got = 0;
+        while got < consumed.len() {
+            got += reader
+                .read_from(&mut source, &mut consumed[got..])
+                .expect("consumes the request");
+        }
+        let later = reader
+            .peek_from(&mut source, &mut ahead)
+            .expect("peeks the later chunk");
+        assert_eq!(
+            &ahead[..later],
+            host,
+            "after consuming, the later chunk is the head"
+        );
+    }
+
+    /// Peek/read cycling over a long stream keeps the pending buffer bounded: the consumed prefix compacts on peek instead of being retained until a full drain.
+    #[test]
+    fn peek_read_cycling_keeps_the_pending_buffer_bounded() {
+        let config = stage("hunter2", "", &[]);
+        let plain = vec![7u8; 256 * 1024];
+        let mut writer = config.open_write(MaskRole::Client);
+        let mut wire = Vec::new();
+        writer.write(&mut wire, &plain).expect("encodes");
+        let mut source = wire.as_slice();
+        let mut reader = config.open_read(MaskRole::Server);
+        let mut peeked = [0u8; 16];
+        let mut consumed = 0usize;
+        while consumed < plain.len() {
+            reader.peek_from(&mut source, &mut peeked).expect("peeks");
+            let pending = reader
+                .reader
+                .as_ref()
+                .map_or(0, |inner| inner.pending.len());
+            assert!(
+                pending <= 3 * READ_CHUNK,
+                "pending grew to {pending} at {consumed}"
+            );
+            let mut chunk = [0u8; 16];
+            let n = reader.read_from(&mut source, &mut chunk).expect("reads");
+            assert!(n > 0, "read made no progress at {consumed}");
+            assert_eq!(chunk[..n], peeked[..n], "read returns what peek showed");
+            consumed += n;
+        }
+        assert_eq!(consumed, plain.len());
     }
 
     #[test]

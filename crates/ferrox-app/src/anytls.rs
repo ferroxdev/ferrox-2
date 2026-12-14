@@ -84,7 +84,7 @@ impl Padding {
         if scheme.is_empty() {
             return None;
         }
-        let stop = scheme.get("stop")?.parse::<i64>().ok()? as u32;
+        let stop = scheme.get("stop")?.parse::<u32>().ok()?;
         let md5 = format!("{:x}", md5::compute(raw));
         let mut records = BTreeMap::new();
         for (key, value) in &scheme {
@@ -423,6 +423,8 @@ struct Shared {
     alive: AtomicBool,
     next_id: AtomicU32,
     settings_received: AtomicBool,
+    /// The last (peer padding-md5, peer version) pair this session already answered: repeated identical SETTINGS frames do not re-elicit the replies.
+    settings_answered: Mutex<Option<(String, u32)>>,
     peer_version: AtomicU32,
     padding: Mutex<Arc<Padding>>,
     padding_updated: AtomicBool,
@@ -451,6 +453,7 @@ impl Shared {
             alive: AtomicBool::new(true),
             next_id: AtomicU32::new(1),
             settings_received: AtomicBool::new(false),
+            settings_answered: Mutex::new(None),
             peer_version: AtomicU32::new(0),
             padding: Mutex::new(Arc::new(padding)),
             padding_updated: AtomicBool::new(false),
@@ -469,6 +472,20 @@ impl Shared {
 
     fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Whether this SETTINGS pair still owes its replies: the first sighting (and any change) answers, an identical repeat does not.
+    fn settings_due(&self, peer_md5: &str, version: u32) -> bool {
+        let mut held = self
+            .settings_answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (peer_md5.to_owned(), version);
+        if held.as_ref() == Some(&key) {
+            return false;
+        }
+        *held = Some(key);
+        true
     }
 
     fn write_frame(&self, command: u8, stream: u32, payload: &[u8]) -> std::io::Result<()> {
@@ -641,6 +658,8 @@ impl Shared {
             return Ok(());
         }
         let mut data = packet;
+        // A peer controls the step list, so one packet's emitted padding is capped exactly as in `encode_packet`: past the budget, steps pass payload through with no waste instead of expanding the packet without bound.
+        let mut padding_left = PADDING_LIMIT;
         for size in padding.steps(count) {
             let size = match size {
                 PaddingSize::Check => {
@@ -657,10 +676,14 @@ impl Shared {
                 continue;
             }
             if data.is_empty() {
-                write_padded(&mut **writer, &[], size, true)?;
+                let waste = size.min(padding_left);
+                write_padded(&mut **writer, &[], waste, true)?;
+                padding_left -= waste;
             } else {
                 let remaining = size - data.len();
-                write_padded(&mut **writer, data, remaining, false)?;
+                let waste = remaining.min(padding_left);
+                write_padded(&mut **writer, data, waste, false)?;
+                padding_left -= waste;
                 data = &[];
             }
         }
@@ -1526,6 +1549,7 @@ pub(crate) fn serve_inbound(
         }
     };
     let halted = stop.as_ref().map(|stop| stop.shared());
+    let path = path.to_owned();
     let sessions = Arc::new(AtomicUsize::new(0));
     let stream_live = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
@@ -1547,18 +1571,26 @@ pub(crate) fn serve_inbound(
             let passwords = passwords.clone();
             let padding = padding.clone();
             let stream_live = Arc::clone(&stream_live);
-            std::thread::spawn(move || {
-                let _slot = slot;
-                serve_connection(
-                    stream,
-                    tls,
-                    &passwords,
-                    padding,
-                    freedom,
-                    plan,
-                    &stream_live,
-                );
-            });
+            let path = path.clone();
+            if std::thread::Builder::new()
+                .name("ferrox-anytls-session".to_owned())
+                .spawn(move || {
+                    let _slot = slot;
+                    serve_connection(
+                        stream,
+                        tls,
+                        &passwords,
+                        padding,
+                        freedom,
+                        plan,
+                        &stream_live,
+                    );
+                })
+                .is_err()
+            {
+                // OS thread exhaustion must not kill the accept loop: the closure (and its slot) already dropped with the failed spawn.
+                eprintln!("anytls inbound in {path}: cannot start a session worker");
+            }
         }
         drop(listener);
         if let Some(stop) = stop {
@@ -1731,6 +1763,14 @@ fn read_server(
                 }
                 let settings = parse_settings(&frame.payload);
                 shared.settings_received.store(true, Ordering::Relaxed);
+                let peer_md5 = settings.get("padding-md5").map_or("", String::as_str);
+                let peer_version = settings
+                    .get("v")
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .unwrap_or(0);
+                if !shared.settings_due(peer_md5, peer_version) {
+                    continue;
+                }
                 let padding = Arc::clone(
                     &shared
                         .padding
@@ -1812,10 +1852,21 @@ fn open_stream(
         pending_done: Arc::new(AtomicBool::new(false)),
     };
     let context = Arc::clone(context);
-    std::thread::spawn(move || {
-        let _slots = (session_slot, global_slot);
-        serve_stream(stream, &context);
-    });
+    if std::thread::Builder::new()
+        .name("ferrox-anytls-stream".to_owned())
+        .spawn(move || {
+            let _slots = (session_slot, global_slot);
+            serve_stream(stream, &context);
+        })
+        .is_err()
+    {
+        shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        refuse_stream(shared, id);
+    }
 }
 
 fn refuse_stream(shared: &Shared, id: u32) {
@@ -3194,6 +3245,73 @@ mod tests {
         assert!(
             encoded.ends_with(b"abc"),
             "the rejected padding record dropped the payload: {encoded:?}"
+        );
+    }
+
+    /// Identical SETTINGS frames answer once: the reply amplification a repeated frame bought is gone, and any change answers again.
+    #[test]
+    fn identical_settings_frames_are_answered_once() {
+        let shared = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=8\n1=100-100").expect("parses"),
+            true,
+        );
+        assert!(shared.settings_due("md5-a", 2));
+        assert!(!shared.settings_due("md5-a", 2));
+        assert!(!shared.settings_due("md5-a", 2));
+        assert!(
+            shared.settings_due("md5-b", 2),
+            "a changed md5 answers again"
+        );
+        assert!(
+            shared.settings_due("md5-b", 3),
+            "a changed version answers again"
+        );
+    }
+
+    struct SharedCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl std::io::Write for SharedCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(buf.len(), Ordering::Relaxed);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::proxy::FrameWrite for SharedCount {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            self.0
+                .fetch_add(parts.iter().map(|part| part.len()).sum(), Ordering::Relaxed);
+            true
+        }
+    }
+
+    /// The blocking writer path obeys the same per-packet padding budget as `encode_packet`: a peer-scheduled scheme with thousands of 1 MiB steps cannot expand one write to gigabytes.
+    #[test]
+    fn a_peer_padding_scheme_cannot_expand_one_blocking_write() {
+        let mut scheme = String::from("stop=1000000\n1=");
+        for step in 0..4_000 {
+            if step > 0 {
+                scheme.push(',');
+            }
+            scheme.push_str("1048576-1048576");
+        }
+        assert!(
+            Padding::new(b"stop=-1\n1=100-100").is_none(),
+            "a negative stop refuses the whole scheme instead of meaning never"
+        );
+        let padding = Padding::new(scheme.as_bytes()).expect("parses");
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared::new(Box::new(SharedCount(Arc::clone(&counted))), padding, false);
+        shared.write_frame(PSH, 1, b"abc").expect("writes");
+        let emitted = counted.load(Ordering::Relaxed);
+        assert!(
+            emitted <= PADDING_LIMIT + MAX_FRAME + 64,
+            "one blocking write emitted {emitted} bytes under a peer scheme"
         );
     }
 

@@ -308,7 +308,7 @@ jobs:
   engine-macos:
     name: engine macos
     if: github.event_name == 'workflow_dispatch' && (inputs.macos || vars.FERROX_MACOS_RUNNERS == 'true')
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

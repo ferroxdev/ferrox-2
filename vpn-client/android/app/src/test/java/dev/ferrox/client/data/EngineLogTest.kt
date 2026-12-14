@@ -43,6 +43,97 @@ class EngineLogTest {
     }
 
     @Test
+    fun a_source_dying_mid_copy_leaves_the_existing_target_byte_identical() {
+        val dir = kotlin.io.path.createTempDirectory("copy-atomically").toFile()
+        try {
+            val target = java.io.File(dir, "geo.dat")
+            target.writeText("good")
+            val dying = object : java.io.InputStream() {
+                private var sent = false
+                override fun read(): Int {
+                    if (!sent) {
+                        sent = true
+                        return 'p'.code
+                    }
+                    throw java.io.IOException("source died")
+                }
+            }
+            assertFalse(copyAtomically({ dying }, target))
+            assertEquals("good", target.readText())
+            assertTrue(
+                "no temp sibling remains",
+                dir.listFiles()!!.none { it.name.contains(".tmp-") },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun a_length_mismatch_is_rejected_without_touching_the_target() {
+        val dir = kotlin.io.path.createTempDirectory("copy-atomically-len").toFile()
+        try {
+            val target = java.io.File(dir, "geo.dat")
+            target.writeText("old")
+            assertFalse(
+                copyAtomically({ "short".byteInputStream() }, target, expectedLength = 10L),
+            )
+            assertEquals("old", target.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun a_torn_prefix_target_is_replaced_by_the_complete_source() {
+        val dir = kotlin.io.path.createTempDirectory("copy-atomically-torn").toFile()
+        try {
+            val target = java.io.File(dir, "geo.dat")
+            target.writeText("trunc")
+            assertTrue(copyAtomically({ "complete-data".byteInputStream() }, target))
+            assertEquals("complete-data", target.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun the_executable_bit_is_set_before_publishing() {
+        val dir = kotlin.io.path.createTempDirectory("copy-atomically-exec").toFile()
+        try {
+            val target = java.io.File(dir, "ferrox-app")
+            assertTrue(
+                copyAtomically(
+                    { "elf".byteInputStream() },
+                    target,
+                    expectedLength = 3L,
+                    executable = true,
+                ),
+            )
+            assertTrue(target.canExecute())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun close_and_join_returns_promptly_when_a_grandchild_holds_the_pipe() {
+        val process = ProcessBuilder("sh", "-c", "(sleep 2; echo late) & echo done")
+            .redirectErrorStream(true)
+            .start()
+        val reader = Thread {
+            runCatching { process.inputStream.readBytes() }
+        }
+        reader.isDaemon = true
+        reader.start()
+        process.destroyForcibly()
+        val started = System.nanoTime()
+        closeAndJoinReaders(process, listOf(reader), 300L)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("close+join bounded, took ${elapsedMs}ms", elapsedMs < 1_500)
+    }
+
+    @Test
     fun a_final_line_without_a_newline_is_still_delivered() {
         val lines = mutableListOf<String>()
         forEachBoundedLine(StringReader("one\ntwo")) { lines.add(it) }

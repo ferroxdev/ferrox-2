@@ -119,8 +119,8 @@ class FerroxVpnService : VpnService() {
         wakeLock = null
     }
 
+    // Detach only: FerroxClient.ownedTun is the sole closer of the shared descriptor, so the service never closes an fd the engine may still be adopting.
     private fun closeTunnel() {
-        bestEffort { tunnel?.close() }
         tunnel = null
     }
 
@@ -162,7 +162,6 @@ class FerroxVpnService : VpnService() {
             if (!connection.isConnected && !connection.isBusy) {
                 observing?.cancel()
                 observing = null
-                bestEffort { current.close() }
                 tunnel = null
                 startVpn()
             }
@@ -202,6 +201,8 @@ class FerroxVpnService : VpnService() {
                 startWatchdog = null
                 observing?.cancel()
                 observing = null
+                // A manual reconnect earns a fresh retry budget instead of inheriting the exhausted counter.
+                retryAttempts = 0
                 closeTunnel()
             }
             val settings = client.state.value.settings
@@ -412,6 +413,7 @@ class FerroxVpnService : VpnService() {
                         retryAttempts < MAX_RESTARTS && tunnel != null
                     ) {
                         retryAttempts++
+                        client.disconnect()
                         closeTunnel()
                         starting = false
                         retryJob?.cancel()

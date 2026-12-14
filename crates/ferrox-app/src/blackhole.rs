@@ -23,7 +23,12 @@ const WINDOW: usize = 16 * 1024;
 
 /// The sink: the answer, then the peer's bytes, then the close.
 pub(crate) fn serve(mut client: Connection, answer: &Response) {
-    if answer.write_to(&mut client).is_err() {
+    let grace = crate::budgets::sink_grace();
+    // The answer write is bounded by the same grace: a peer that never reads must not pin this thread in `write_all` on a large custom answer.
+    let _ = client.set_write_timeout(Some(grace));
+    let written = answer.write_to(&mut client);
+    let _ = client.set_write_timeout(None);
+    if written.is_err() {
         return;
     }
     // The peer's read side ends with the answer, so the client reads the answer and the end of the flow together.
@@ -33,8 +38,10 @@ pub(crate) fn serve(mut client: Connection, answer: &Response) {
         return;
     }
     // The peer's bytes are read to their end, so the close is a finish and not the reset an unread request earns.
-    let grace = crate::budgets::sink_grace();
-    absorb(&mut client, Instant::now() + grace);
+    let deadline = Instant::now()
+        .checked_add(grace)
+        .unwrap_or_else(Instant::now);
+    absorb(&mut client, deadline);
 }
 
 /// The peer's bytes, read to their end or to the deadline, and how many of them
@@ -193,6 +200,64 @@ mod tests {
             client.read(&mut buf).expect("reads"),
             0,
             "nothing was written"
+        );
+    }
+
+    /// A fabricated sink grace neither panics the deadline arithmetic nor parks the flow: the accessor clamps and the deadline construction is checked.
+    #[test]
+    fn a_fabricated_sink_grace_neither_panics_nor_parks() {
+        let root = settings(r#"{"budgets": {"sinkGrace": "18446744073709551615ms"}}"#);
+        crate::budgets::apply(&crate::config::budgets(&root).expect("parses"));
+        assert_eq!(
+            crate::budgets::sink_grace(),
+            Duration::from_secs(60),
+            "the grace is clamped at the accessor"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            serve(Connection::Tcp(stream), &Response::Http);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").expect("writes");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = client.read(&mut buf).expect("reads");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, ferrox_core::blackhole::HTTP_403);
+        server.join().expect("serve returns without panicking");
+        crate::budgets::clear();
+    }
+
+    /// The answer write carries the grace timeout: a peer that never reads a multi-megabyte custom answer cannot pin the sink thread in `write_all`.
+    #[test]
+    fn the_answer_write_times_out_for_a_peer_that_never_reads() {
+        let answer = Response::Custom(Arc::from(vec![7u8; 8 * 1024 * 1024].as_slice()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            crate::budgets::apply(&crate::config::Budgets {
+                sink_grace: Some(Duration::from_millis(100)),
+                ..Default::default()
+            });
+            serve(Connection::Tcp(stream), &answer);
+            let _ = returned_tx.send(());
+        });
+        let _client = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        assert!(
+            returned_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "serve returned promptly instead of blocking in the answer write"
         );
     }
 

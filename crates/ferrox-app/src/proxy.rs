@@ -175,6 +175,10 @@ fn inbound_ports(field: &Json) -> Vec<u16> {
             eprintln!("port range `{piece}` descends, piece skipped");
             continue;
         }
+        if ports.len() as u64 + u64::from(to) - u64::from(from) + 1 > 65_536 {
+            eprintln!("port range `{piece}` exceeds the port ceiling, piece skipped");
+            continue;
+        }
         ports.extend(from..=to);
     }
     ports
@@ -197,6 +201,8 @@ impl DokodemoRewrite {
             .get("address")
             .or_else(|| settings.get("rewriteAddress"))
             .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
             .map(str::to_owned);
         let port = settings
             .get("port")
@@ -17561,6 +17567,19 @@ impl FrameSource for Half<crate::ssh::SshChannel> {
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
         }
     }
+
+    fn wait_frame(&self, turn: Duration) -> FrameWait<Self::Frame> {
+        match self {
+            Self::Split { read, .. } => match read.lock() {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(_) => FrameWait::Lost,
+            },
+            Self::Shared { inner, .. } => match Self::spin_lock(inner) {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(()) => FrameWait::Lost,
+            },
+        }
+    }
 }
 
 impl<T: LaneWrite> Write for Half<T> {
@@ -17924,12 +17943,28 @@ pub(crate) trait Adopted {
     fn bytes(&self) -> &[u8];
 }
 
+/// What blocking for a queued payload found: a record to adopt, a turn that elapsed empty, the
+/// channel's end, a poisoned lane, or a source that can only copy through `Read`.
+pub(crate) enum FrameWait<F> {
+    Frame(F),
+    Idle,
+    Eof,
+    Lost,
+    Unsupported,
+}
+
 /// A stream that can hand over whole queued payloads; whatever it has not queued is read through
 /// `Half::read_once`.
 trait FrameSource {
     type Frame: Adopted + Send + 'static;
 
     fn take_frame(&self) -> Option<Self::Frame>;
+
+    /// Blocks up to `turn` for a queued record, so a lane that drained the queue adopts the next
+    /// one instead of copying it through a read.
+    fn wait_frame(&self, _turn: Duration) -> FrameWait<Self::Frame> {
+        FrameWait::Unsupported
+    }
 }
 
 /// The queued frames one download batch gathers into a single `writev`, kept to `sendmsg_ready`'s
@@ -18045,8 +18080,20 @@ where
         lane.sent = 0;
         return flush_batch(lane, to, ended).unwrap_or(Next::More);
     }
-    match from.read_once(lane.buffer.as_mut()) {
-        Ok(0) => {
+    match from.wait_frame(crate::budgets::RELAY_POLL) {
+        FrameWait::Frame(frame) => {
+            lane.frames.push(frame);
+            while lane.frames.len() < DOWNLOAD_FRAMES {
+                match from.take_frame() {
+                    Some(frame) => lane.frames.push(frame),
+                    None => break,
+                }
+            }
+            lane.total = lane.frames.iter().map(|frame| frame.bytes().len()).sum();
+            lane.sent = 0;
+            flush_batch(lane, to, ended).unwrap_or(Next::More)
+        }
+        FrameWait::Eof => {
             if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
                 if lane.at.lost {
                     lane.at.lost = false;
@@ -18057,13 +18104,7 @@ where
             to.spill_write();
             Next::Done
         }
-        Ok(n) => {
-            lane.at.pending = n;
-            lane.at.sent = 0;
-            let _ = lane.buffer.filled(n);
-            flush_lane(&lane.buffer, &sink, &mut lane.at, ended).unwrap_or(Next::More)
-        }
-        Err(error) if is_timeout(&error) => {
+        FrameWait::Idle => {
             if ended.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE) {
                 ended.mark_failed();
                 Next::Done
@@ -18073,10 +18114,43 @@ where
                 settle_lane(&sink, &mut lane.at, ended).unwrap_or(Next::Idle)
             }
         }
-        Err(_) => {
+        FrameWait::Lost => {
             ended.mark_failed();
             Next::Done
         }
+        FrameWait::Unsupported => match from.read_once(lane.buffer.as_mut()) {
+            Ok(0) => {
+                if let Some(next) = settle_lane(&sink, &mut lane.at, ended) {
+                    if lane.at.lost {
+                        lane.at.lost = false;
+                        ended.mark_failed();
+                    }
+                    return next;
+                }
+                to.spill_write();
+                Next::Done
+            }
+            Ok(n) => {
+                lane.at.pending = n;
+                lane.at.sent = 0;
+                let _ = lane.buffer.filled(n);
+                flush_lane(&lane.buffer, &sink, &mut lane.at, ended).unwrap_or(Next::More)
+            }
+            Err(error) if is_timeout(&error) => {
+                if ended.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE) {
+                    ended.mark_failed();
+                    Next::Done
+                } else {
+                    note_wait_finish(ended);
+                    lane.buffer.release();
+                    settle_lane(&sink, &mut lane.at, ended).unwrap_or(Next::Idle)
+                }
+            }
+            Err(_) => {
+                ended.mark_failed();
+                Next::Done
+            }
+        },
     }
 }
 
@@ -23246,7 +23320,7 @@ fn dokodemo_port_map(inbound: &Json) -> Result<HashMap<String, DokodemoPortMapEn
         return Ok(HashMap::new());
     };
     let Json::Obj(pairs) = map else {
-        return Ok(HashMap::new());
+        return Err("`portMap` is not an object".to_owned());
     };
     let mut rewritten = HashMap::new();
     for (key, value) in pairs {
@@ -23257,7 +23331,12 @@ fn dokodemo_port_map(inbound: &Json) -> Result<HashMap<String, DokodemoPortMapEn
         let port = if port_text.is_empty() {
             None
         } else {
-            Some(port_text.parse::<i64>().unwrap_or(0) as u16)
+            // A wrapped/truncated port would silently rewrite flows to a different service: refuse like the other malformed shapes.
+            Some(
+                port_text
+                    .parse::<u16>()
+                    .map_err(|_| format!("the entry for `{key}` is not host:port"))?,
+            )
         };
         rewritten.insert(
             key.clone(),
@@ -28478,6 +28557,12 @@ pub(crate) fn dial_tls_session_until(
         let uplink = uplink.with_mask(mask);
         let uplink = arm_sni(current, uplink, fast);
         let probe_bound = PROBE_DEADLINE.with(std::cell::Cell::get);
+        // An absolute bound (probe or explicit deadline) must land on a handle whose reads enforce it against a trickling peer, not a bare Tcp whose per-read timeout resets on every byte.
+        let uplink = if probe_bound.is_some() || deadline.is_some() {
+            uplink.with_read_deadline_arm()
+        } else {
+            uplink
+        };
         if let Some(deadline) = probe_bound {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -36984,6 +37069,7 @@ fn dokodemo_udp_door(
 
 /// The transparent dokodemo UDP door: every datagram carries its own original destination,
 /// and the answer must leave from that destination or the client drops it.
+#[allow(clippy::too_many_lines)]
 fn dokodemo_transparent_udp_door(
     socket: &UdpSocket,
     out: &Outbound,
@@ -37059,14 +37145,33 @@ fn dokodemo_transparent_udp_door(
                 };
                 let alive = Arc::new(AtomicBool::new(true));
                 let reader_alive = alive.clone();
+                let door_stop = stop.cloned();
                 thread::spawn(move || {
+                    // Mirror the non-transparent reader: poll timeouts, idle expiry and door stop, so legs actually die and become evictable instead of accumulating threads forever.
+                    let _ = reader.set_read_timeout(Some(UDP_POLL));
                     let mut back = udp_buffer();
-                    while let Ok(read) = reader.recv(&mut back) {
-                        let Some((_source, payload)) = parse_socks_udp(&back[..read]) else {
-                            continue;
-                        };
-                        if writer.send_to(payload, client).is_err() {
+                    let mut quiet = Instant::now();
+                    loop {
+                        if door_stop.as_ref().is_some_and(|stop| stop.stopped()) {
                             break;
+                        }
+                        match reader.recv(&mut back) {
+                            Ok(read) => {
+                                quiet = Instant::now();
+                                let Some((_source, payload)) = parse_socks_udp(&back[..read])
+                                else {
+                                    continue;
+                                };
+                                if writer.send_to(payload, client).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) if is_timeout(&error) => {
+                                if quiet.elapsed() >= budgets::udp_idle() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                     reader_alive.store(false, Ordering::Relaxed);
@@ -46123,6 +46228,10 @@ impl FrameWrite for Connection {
 
     #[cfg(windows)]
     fn write_ready(&mut self, parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
+        // Same masked-length guard as the unix arm: a masked frame has no plaintext count to report.
+        if self.has_mask() {
+            return None;
+        }
         Some(Connection::write_ready(self, parts))
     }
 
@@ -56395,6 +56504,22 @@ mod tests {
         assert_eq!(dokodemo_networks(&absent), ["tcp"]);
     }
 
+    /// An empty rewrite host is absent, not a configured empty-name target: the fallbacks keyed on `configured()` must still fire.
+    #[test]
+    fn an_empty_rewrite_host_is_absent_not_configured() {
+        for text in [
+            r#"{"settings": {"rewriteAddress": "", "rewritePort": 8443}}"#,
+            r#"{"settings": {"address": "  ", "port": 8443}}"#,
+        ] {
+            let inbound = crate::json::parse(text).expect("parses");
+            assert_eq!(
+                DokodemoRewrite::from_config(&inbound).configured(),
+                None,
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn a_dokodemo_port_map_overrides_one_half_of_the_target() {
         let inbound = crate::json::parse(
@@ -63544,6 +63669,43 @@ mod tests {
         let _ = release.send(());
         serving.join().expect("joins");
         assert!(refused, "a silent peer must fail the probe handshake");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// A peer trickling one byte at a time below the per-read timeout still loses the probe handshake at its absolute deadline.
+    #[test]
+    fn a_trickling_probe_handshake_does_not_outlive_its_deadline() {
+        use std::time::Instant;
+
+        let (_server_config, client_config) = carried_tls_configs();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let (release, hold) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            // A valid TLS record header first, then the body dribbles in below the per-read timeout: only an absolute deadline stops this handshake.
+            let mut wire = vec![0x16, 0x03, 0x03, 0x10, 0x00];
+            wire.extend(std::iter::repeat_n(7u8, 4096));
+            let stop = Instant::now() + Duration::from_secs(10);
+            for byte in wire {
+                if Instant::now() >= stop || hold.try_recv().is_ok() {
+                    break;
+                }
+                if stream.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            drop(stream);
+        });
+        let started = Instant::now();
+        let deadline = ProbeDeadlineGuard::enter(Some(started + Duration::from_millis(250)));
+        let refused = dial_tls_session(&server, &client_config, None).is_none();
+        drop(deadline);
+        let elapsed = started.elapsed();
+        let _ = release.send(());
+        serving.join().expect("joins");
+        assert!(refused, "a trickling peer must fail the probe handshake");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
@@ -88986,6 +89148,51 @@ mod tests {
             0,
             "a bad entry is the Build's refusal"
         );
+        // Out-of-range or non-numeric rewrite ports refuse instead of wrapping to a different service port; a non-object table refuses too.
+        for bad_value in ["127.0.0.1:70000", "127.0.0.1:-1", "127.0.0.1:abc"] {
+            let text = format!(
+                r#"{{"inbounds":[{{"protocol":"dokodemo-door","settings":{{"address":"127.0.0.1","port":80,"network":"tcp","portMap":{{"80":"{bad_value}"}}}}}}]}}"#
+            );
+            let root = crate::json::parse(&text).expect("parses");
+            let inbound = &root
+                .get("inbounds")
+                .and_then(Json::as_arr)
+                .expect("inbounds")[0];
+            assert_eq!(
+                serve_dokodemo(
+                    "127.0.0.1:0",
+                    inbound,
+                    "dokodemo-door",
+                    &freedom(),
+                    "test",
+                    None,
+                    false,
+                )
+                .0,
+                0,
+                "entry `{bad_value}` refuses"
+            );
+        }
+        let text = r#"{"inbounds":[{"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":80,"network":"tcp","portMap":["80"]}}]}"#;
+        let root = crate::json::parse(text).expect("parses");
+        let inbound = &root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        assert_eq!(
+            serve_dokodemo(
+                "127.0.0.1:0",
+                inbound,
+                "dokodemo-door",
+                &freedom(),
+                "test",
+                None,
+                false,
+            )
+            .0,
+            0,
+            "a non-object portMap refuses"
+        );
         let echo = echo_loop();
         let probe = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let door = probe.local_addr().expect("addr").port();
@@ -98789,6 +98996,27 @@ mod relay_tests {
     /// A half-closed direct flow whose peer stays open and silent hands its threads back on the
     /// response grace: the reply leg reads with a bound and checks the sibling's end, so a peer
     /// that never closes cannot park a thread for the life of the process.
+    /// The windows `FrameWrite::write_ready` honors the masked-length guard like the unix arm: a masked connection reports `None` (blocking path) instead of a plaintext count its encoded frame cannot support.
+    #[cfg(windows)]
+    #[test]
+    fn a_masked_connection_reports_no_ready_count_on_windows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let _ = sender.send(stream);
+        });
+        let client = std::net::TcpStream::connect(addr).expect("connects");
+        let _peer = receiver.recv().expect("accepted");
+        let mut masked = Connection::Tcp(client).with_sni(ferrox_core::evasion::SniShape::Record);
+        assert!(masked.has_mask(), "the sni-armed shape is masked");
+        assert!(
+            <Connection as FrameWrite>::write_ready(&mut masked, &[b"hello"]).is_none(),
+            "no plaintext count for a masked frame"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_half_closed_direct_flow_hands_its_threads_back() {

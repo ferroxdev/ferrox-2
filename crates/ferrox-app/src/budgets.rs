@@ -223,7 +223,8 @@ pub(crate) fn goaway_grace() -> Duration {
 }
 
 pub(crate) fn sink_grace() -> Duration {
-    wait(Named::SinkGrace)
+    // A sink drain is a per-flow thread's whole life: clamp the configured grace so a fabricated duration cannot park it (or overflow the deadline arithmetic) effectively forever.
+    wait(Named::SinkGrace).min(Duration::from_secs(60))
 }
 
 pub(crate) fn carrier_probe() -> Duration {
