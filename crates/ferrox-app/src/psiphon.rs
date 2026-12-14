@@ -8786,7 +8786,6 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                     });
                     if !failed {
                         builtin.push(variant);
-                        builtin_variants += 1;
                     }
                 }
             }
