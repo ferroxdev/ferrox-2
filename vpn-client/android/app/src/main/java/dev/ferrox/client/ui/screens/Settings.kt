@@ -301,9 +301,9 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 val authMissing = draft.proxyUsername.isBlank() || draft.proxyPassword.isEmpty()
                 Text(
                     if (authMissing) {
-                        "Set both the proxy username and password."
+                        t("lan_auth_missing")
                     } else {
-                        "Devices on your network must sign in to the local proxy."
+                        t("lan_auth_hint")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (authMissing) {
@@ -362,6 +362,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !connected,
             )
+            if (!portsValid(draft)) {
+                Text(
+                    t("ports_invalid_hint"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             OutlinedTextField(
                 value = draft.tunMtu.toString(),
                 onValueChange = { value ->
@@ -393,13 +400,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 enabled = !connected,
             )
             Text(
-                "CIDRs routed outside the tunnel.",
+                t("excluded_routes_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (connected) {
                 Text(
-                    "Disconnect before changing the mode or ports.",
+                    t("disconnect_before_ports"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -409,7 +416,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
         SectionCard(title = t("permissions")) {
             if (!vpnGranted) {
                 Text(
-                    "VPN permission is required for TUN mode.",
+                    t("vpn_permission_required"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -418,7 +425,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 }) { Text(t("grant_vpn_permission")) }
             } else {
                 Text(
-                    "VPN permission granted.",
+                    t("permission_granted"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -430,7 +437,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }) { Text(t("open_vpn_settings")) }
             if (!batteryIgnored) {
                 Text(
-                    "Battery optimization can suspend the engine while the screen is off.",
+                    t("battery_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -450,7 +457,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
             if (!notifGranted) {
                 Text(
-                    "Notifications show the tunnel status while the VPN runs.",
+                    t("notifications_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -483,7 +490,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     Text(t("choose_apps"))
                 }
                 Text(
-                    "  ${draft.perAppPackages.size} selected",
+                    "  ${draft.perAppPackages.size} " + t("selected_count"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -559,7 +566,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
             state.update?.let { update ->
                 Text(
-                    "Current ${update.current} · Latest ${update.latest}",
+                    "${t("update_status")} ${update.current} · ${t("update_latest")} ${update.latest}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -630,10 +637,10 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
         SectionCard(title = t("diagnostics")) {
             OutlinedButton(onClick = {
                 copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
-                Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, t("diagnostics_copied"), Toast.LENGTH_SHORT).show()
             }) { Text(t("copy_diagnostics")) }
             Text(
-                "Copies the connection state, engine paths and the latest warnings.",
+                t("diagnostics_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -700,8 +707,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             title = { Text(t("restore_backup")) },
             text = {
                 Text(
-                    "This replaces profiles, subscriptions, routing, DNS and settings, " +
-                        "and disconnects the current VPN.",
+                    t("restore_confirm"),
                 )
             },
             confirmButton = {
