@@ -496,6 +496,8 @@ impl Api {
         let mut flow = Flow::new();
         let mut last_id = 0u32;
         loop {
+            // Responses arm the write timeout to their own deadline; restore the idle bound so unrelated frames never inherit a leftover near-zero clock.
+            let _ = stream.set_write_timeout(Some(idle));
             let frame_deadline = std::time::Instant::now()
                 .checked_add(idle)
                 .unwrap_or_else(std::time::Instant::now);
@@ -910,11 +912,11 @@ impl Api {
         responses: &mut HashMap<u32, Response>,
         idle: Duration,
     ) -> bool {
-        let write_by = std::time::Instant::now()
-            .checked_add(idle)
-            .unwrap_or_else(std::time::Instant::now);
         flow.end_request(id);
         let Some(request) = grpc_message(&call.body) else {
+            let write_by = std::time::Instant::now()
+                .checked_add(idle)
+                .unwrap_or_else(std::time::Instant::now);
             let head = [(":status", "200"), ("content-type", "application/grpc")];
             let block = h2::block_encode(&head);
             if !arm_write_deadline(stream, write_by)
@@ -926,13 +928,15 @@ impl Api {
                 ("grpc-status", "13"),
                 ("grpc-message", "malformed unary request"),
             ]);
-            if !h2::write_frame(
-                stream,
-                h2::T_HEADERS,
-                h2::F_END_HEADERS | h2::F_END,
-                id,
-                &trailers,
-            ) {
+            if !arm_write_deadline(stream, write_by)
+                || !h2::write_frame(
+                    stream,
+                    h2::T_HEADERS,
+                    h2::F_END_HEADERS | h2::F_END,
+                    id,
+                    &trailers,
+                )
+            {
                 return false;
             }
             flow.close(id);
@@ -940,6 +944,10 @@ impl Api {
         };
         match self.dispatch(&call.path, request) {
             Ok(answer) => {
+                // The write budget starts when dispatch returns: slow handler work must not eat the peer's write window and drop a healthy connection.
+                let write_by = std::time::Instant::now()
+                    .checked_add(idle)
+                    .unwrap_or_else(std::time::Instant::now);
                 // Enforce the held-response budget on the answer's size before framing copies it: the check after allocation cannot bound peak memory.
                 let buffered: usize = responses
                     .values()
@@ -957,13 +965,15 @@ impl Api {
                         ("grpc-status", "8"),
                         ("grpc-message", "response budget exhausted"),
                     ]);
-                    if !h2::write_frame(
-                        stream,
-                        h2::T_HEADERS,
-                        h2::F_END_HEADERS | h2::F_END,
-                        id,
-                        &trailers,
-                    ) {
+                    if !arm_write_deadline(stream, write_by)
+                        || !h2::write_frame(
+                            stream,
+                            h2::T_HEADERS,
+                            h2::F_END_HEADERS | h2::F_END,
+                            id,
+                            &trailers,
+                        )
+                    {
                         return false;
                     }
                     flow.close(id);
@@ -993,6 +1003,9 @@ impl Api {
                 flush_response(stream, id, flow, responses)
             }
             Err((status, message)) => {
+                let write_by = std::time::Instant::now()
+                    .checked_add(idle)
+                    .unwrap_or_else(std::time::Instant::now);
                 let code = status.to_string();
                 let message = percent(&message);
                 let head = [(":status", "200"), ("content-type", "application/grpc")];
@@ -1006,13 +1019,15 @@ impl Api {
                     ("grpc-status", code.as_str()),
                     ("grpc-message", message.as_str()),
                 ]);
-                if !h2::write_frame(
-                    stream,
-                    h2::T_HEADERS,
-                    h2::F_END_HEADERS | h2::F_END,
-                    id,
-                    &trailers,
-                ) {
+                if !arm_write_deadline(stream, write_by)
+                    || !h2::write_frame(
+                        stream,
+                        h2::T_HEADERS,
+                        h2::F_END_HEADERS | h2::F_END,
+                        id,
+                        &trailers,
+                    )
+                {
                     return false;
                 }
                 flow.close(id);
