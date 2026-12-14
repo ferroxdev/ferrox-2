@@ -982,11 +982,14 @@ impl Pacer {
     /// Admit one whole datagram against the bucket: affordable charges reserve atomically; a charge larger than one burst can never be afforded whole, so it is admitted once carrying the deficit (tokens go negative) instead of being shed forever. Unaffordable ordinary charges refund and refuse.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn admit_charged(&mut self, charged: usize) -> bool {
+        self.refill(Instant::now());
+        let solvent = self.tokens >= 0.0;
         let taken = self.try_reserve_partial(charged);
         if taken >= charged {
             return true;
         }
-        if (charged as f64) > self.burst_cap() {
+        // Oversize admits only from a solvent balance: once carries the deficit, but a second oversize while in deficit sheds like any unaffordable charge (otherwise jumbo datagrams bypass admission at line rate).
+        if (charged as f64) > self.burst_cap() && solvent {
             self.tokens -= (charged - taken) as f64;
             return true;
         }
@@ -4523,6 +4526,15 @@ mod tests {
         assert!(
             !bucket.admit_charged(1_000),
             "ordinary datagrams wait for refill while in deficit"
+        );
+        assert!(
+            !bucket.admit_charged(70_000),
+            "a second oversize datagram sheds while the deficit stands"
+        );
+        bucket.refill(std::time::Instant::now() + Duration::from_secs(2));
+        assert!(
+            bucket.admit_charged(70_000),
+            "oversize admits again once the bucket refills to non-negative"
         );
     }
 
