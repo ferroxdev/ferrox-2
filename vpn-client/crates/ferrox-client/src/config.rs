@@ -1095,16 +1095,7 @@ fn prepare_document(
     let lan_allowed = settings.allow_lan
         && !settings.proxy_username.is_empty()
         && !settings.proxy_password.is_empty();
-    if !lan_allowed {
-        for inbound in &mut inbounds {
-            if is_tun_inbound(inbound) {
-                continue;
-            }
-            if let Some(fields) = inbound.as_object_mut() {
-                fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
-            }
-        }
-    } else {
+    if lan_allowed {
         let (user, pass) = (
             settings.proxy_username.clone(),
             settings.proxy_password.clone(),
@@ -1129,6 +1120,15 @@ fn prepare_document(
             if let Some(inner) = inner.as_object_mut() {
                 inner.insert("auth".to_owned(), Value::String("password".to_owned()));
                 inner.insert("accounts".to_owned(), json!([{"user": user, "pass": pass}]));
+            }
+        }
+    } else {
+        for inbound in &mut inbounds {
+            if is_tun_inbound(inbound) {
+                continue;
+            }
+            if let Some(fields) = inbound.as_object_mut() {
+                fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
             }
         }
     }
@@ -1224,15 +1224,17 @@ fn prepare_document(
         && let Some(chosen) = outbounds.get_mut(index)
         && let Some(fields) = chosen.as_object_mut()
     {
-        let tag = fields
+        let tag = match fields
             .get("tag")
             .and_then(Value::as_str)
             .filter(|tag| !tag.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
+        {
+            Some(existing) => existing.to_owned(),
+            None => {
                 fields.insert("tag".to_owned(), Value::String("ferrox-proxy".to_owned()));
                 "ferrox-proxy".to_owned()
-            });
+            }
+        };
         let front_rule =
             json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag});
         let routing = object

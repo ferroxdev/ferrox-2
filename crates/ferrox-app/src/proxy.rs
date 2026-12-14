@@ -24556,8 +24556,8 @@ fn tun_routes(
 ) -> Result<Option<Arc<crate::tun_route::Guard>>, std::io::Error> {
     if !spec.auto_route() {
         if !spec.route_address().is_empty() || !spec.route_exclude().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
                 "`route_address` and `route_exclude_address` need `auto_route`",
             ));
         }
@@ -90073,7 +90073,7 @@ mod tests {
         let port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
-            serve_mixed(stream, &freedom(), &accounts);
+            serve_mixed(stream, &freedom(), &accounts, &accounts, true);
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
         client
@@ -90644,7 +90644,9 @@ mod tests {
         thread::spawn(move || {
             for stream in front.incoming().take(2) {
                 let Ok(stream) = stream else { continue };
-                thread::spawn(|| serve_mixed(stream, &freedom(), &no_accounts()));
+                thread::spawn(|| {
+                    serve_mixed(stream, &freedom(), &no_accounts(), &no_accounts(), true)
+                });
             }
         });
         let mut socks = socks_tcp_client(port, echo_socks);
@@ -90669,7 +90671,7 @@ mod tests {
         let quiet = Connection::connect(addr).expect("connects");
         let (stream, _) = front.accept().expect("accepts");
         let at = Instant::now();
-        serve_mixed(stream, &freedom(), &no_accounts());
+        serve_mixed(stream, &freedom(), &no_accounts(), &no_accounts(), true);
         budgets::clear();
         drop(quiet);
         assert!(

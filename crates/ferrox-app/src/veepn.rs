@@ -134,14 +134,14 @@ impl VeepnOut {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.region.is_empty() {
                 if let Some((name, _)) = &plane.region
-                    && let Some(found) = plane.lists.get(name.as_str())
+                    && let Some(found) = plane.lists.get(&**name)
                 {
                     lists.push(Arc::clone(&found.0));
                 }
                 if lists.is_empty() {
                     lists.extend(plane.lists.values().map(|(servers, _)| Arc::clone(servers)));
                 }
-            } else if let Some(found) = plane.lists.get(self.region.as_str()) {
+            } else if let Some(found) = plane.lists.get(&*self.region) {
                 lists.push(Arc::clone(&found.0));
             }
         }
