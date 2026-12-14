@@ -39018,6 +39018,7 @@ fn serve_dns_tcp(mut client: Connection, dns: &DnsOut, asked: &Destination) {
 /// one, a hijack answers the source in place, and a direct datagram rides the
 /// rewritten lane the first one named. Each answer goes back framed to the
 /// socket the datagram came from.
+#[allow(clippy::too_many_lines)]
 fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
     let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let mut lanes: HashMap<SocketAddr, (DnsUpstream, thread::JoinHandle<()>)> = HashMap::new();
@@ -39036,7 +39037,7 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
             ferrox_core::dns::Step::Quiet => {}
             ferrox_core::dns::Step::Reply(answer) => {
                 let (head, payload) = socks_udp_parts(&mut frame, &dest, &answer);
-                if send_to_two(&relay, head, payload, src).is_err() {
+                if send_to_two(relay, head, payload, src).is_err() {
                     break;
                 }
             }
@@ -39211,7 +39212,7 @@ fn serve_socks_udp_foxy(
                         quiet = Instant::now();
                         if let Some(src) = client {
                             let (head, payload) = socks_udp_parts(&mut reply, dest, &datagram[..n]);
-                            let _ = send_to_two(&relay, head, payload, src);
+                            let _ = send_to_two(relay, head, payload, src);
                         }
                     }
                     Err(error) if is_timeout(&error) => break,
@@ -39397,7 +39398,7 @@ fn drain_foxy_ip_tunnel(
                 let peer = socket_from_bytes(read.source, read.destination);
                 if let Some(src) = client {
                     let (head, payload) = socks_udp_parts(reply, &peer, read.payload);
-                    let _ = send_to_two(&relay, head, payload, src);
+                    let _ = send_to_two(relay, head, payload, src);
                 }
             }
             Err(error) if is_timeout(&error) => break,
