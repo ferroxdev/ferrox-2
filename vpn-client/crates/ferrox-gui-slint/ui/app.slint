@@ -792,6 +792,7 @@ export component AppWindow inherits Window {
     callback toggle-route(int);
     callback move-route(int, int);
     callback validate-config(string, string);
+    callback connect-raw(string, string);
     callback backup();
     callback restore(string);
     callback clear-logs();
@@ -2190,6 +2191,7 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         GhostButton { text: "Cancel"; clicked => { root.show-config = false; } }
                         GhostButton { text: "Validate"; clicked => { root.validate-config(root.config-text, root.config-format-index == 1 ? "yaml" : "json"); } }
+                        PrimaryButton { text: "Launch"; clicked => { root.connect-raw(root.config-text, root.config-format-index == 1 ? "yaml" : "json"); root.show-config = false; } }
                     }
                 }
             }

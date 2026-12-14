@@ -16,16 +16,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAppearance,
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
-    NSSavePanel, NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar, NSStatusItem,
-    NSTextAlignment, NSTextField, NSTextView, NSTitlePosition, NSVariableStatusItemLength, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBox, NSBoxType,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString,
+    NSPopUpButton, NSSavePanel, NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar,
+    NSStatusItem, NSTextAlignment, NSTextField, NSTextView, NSTitlePosition,
+    NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -991,11 +991,12 @@ define_class!(
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str("Raw config"));
             alert.setInformativeText(&NSString::from_str(
-                "Paste a JSON or YAML config. Validate before importing.",
+                "Paste a JSON or YAML config, then validate it, import it as a profile, or connect through it.",
             ));
             alert.setAccessoryView(Some(&accessory));
             alert.addButtonWithTitle(&NSString::from_str("Validate"));
             alert.addButtonWithTitle(&NSString::from_str("Import"));
+            alert.addButtonWithTitle(&NSString::from_str("Connect"));
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));
             let response = alert.runModal();
             let text = text_view.string().to_string();
@@ -1016,6 +1017,16 @@ define_class!(
                 let _ = self.ivars().handle.send(Command::ImportText {
                     text,
                     subscription: None,
+                });
+            } else if response == NSAlertThirdButtonReturn {
+                let format = if text.trim_start().starts_with(['{', '[']) {
+                    "json"
+                } else {
+                    "yaml"
+                };
+                let _ = self.ivars().handle.send(Command::ConnectRaw {
+                    text,
+                    format: format.to_owned(),
                 });
             }
         }

@@ -71,6 +71,31 @@ pub fn build(
     })
 }
 
+/// Builds a connection from a full engine document the config editor handed over: the same preparation a raw profile gets, so the loopback inbound and the TUN capture are the app's, not the document's.
+pub fn from_document(
+    text: &str,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<EngineConfig, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("config is not JSON: {error}"))?;
+    if value
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|outbounds| {
+            outbounds
+                .iter()
+                .any(|outbound| outbound.get("type").is_some())
+        })
+    {
+        return Err(
+            "a sing-box document cannot be launched from the editor; import it as a profile instead"
+                .to_owned(),
+        );
+    }
+    build_raw(text, Protocol::Vless, settings, socks_port, None)
+}
+
 /// Builds the engine document for a lane. A lane is a connection type the
 /// engine carries itself, so it does not need a profile or a share link.
 pub fn build_lane(

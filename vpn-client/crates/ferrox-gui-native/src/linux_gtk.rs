@@ -31,6 +31,7 @@ struct Widgets {
     window: gtk4::glib::object::WeakRef<ApplicationWindow>,
     header_status: Label,
     header_engine: Label,
+    header_connect: Button,
     connect_btn: Button,
     home_name: Label,
     home_sub: Label,
@@ -143,6 +144,7 @@ struct GuiState {
     subs_dirty: bool,
     routing_dirty: bool,
     traffic_dirty: bool,
+    traffic_visible: bool,
     home_dirty: bool,
     last_rebuild: Instant,
     edit_window: Option<Window>,
@@ -341,6 +343,8 @@ impl GuiState {
                     "tools",
                     &format!("{title}: {text}"),
                 ));
+                // The generate buttons exist to hand the value to another field, so the clipboard is where it goes.
+                copy_text(&text);
                 self.diagnostics = format!("{title}: {text}");
                 self.home_dirty = true;
             }
@@ -416,6 +420,7 @@ pub fn run() {
         subs_dirty: false,
         routing_dirty: true,
         traffic_dirty: false,
+        traffic_visible: false,
         home_dirty: false,
         last_rebuild: Instant::now(),
         edit_window: None,
@@ -441,6 +446,15 @@ fn build_ui(app: &Application, state: &Shared) {
         .default_height(780)
         .build();
     let header = HeaderBar::new();
+    let header_connect = Button::with_label("Connect");
+    header_connect.add_css_class("suggested-action");
+    {
+        let state = Rc::clone(state);
+        header_connect.connect_clicked(move |_| {
+            state.borrow_mut().connect_clicked();
+        });
+    }
+    header.pack_end(&header_connect);
     window.set_titlebar(Some(&header));
 
     let stack = Stack::new();
@@ -449,13 +463,14 @@ fn build_ui(app: &Application, state: &Shared) {
         let state = Rc::clone(state);
         stack.connect_visible_child_name_notify(move |stack| {
             let detail = stack.visible_child_name().as_deref() == Some("traffic");
+            state.borrow_mut().traffic_visible = detail;
             state.borrow().send(Command::SetStatsDetail(detail));
         });
     }
     let sidebar = StackSidebar::new();
     sidebar.set_stack(&stack);
 
-    let widgets = build_pages(state, &window, &stack);
+    let widgets = build_pages(state, &window, &stack, &header_connect);
     let main_box = GtkBox::new(Orientation::Horizontal, 0);
     main_box.append(&sidebar);
     main_box.append(&stack);
@@ -510,7 +525,12 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<Widgets> {
+fn build_pages(
+    state: &Shared,
+    window: &ApplicationWindow,
+    stack: &Stack,
+    header_connect: &Button,
+) -> Rc<Widgets> {
     let (home, home_w) = home_page(state, window);
     stack.add_titled(&home, Some("home"), "Home");
     let (profiles, prof_w) = profiles_page(state, window);
@@ -537,6 +557,7 @@ fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<
         window: window.downgrade(),
         header_status: home_w.header_status,
         header_engine: home_w.header_engine,
+        header_connect: header_connect.clone(),
         connect_btn: home_w.connect_btn,
         home_name: home_w.home_name,
         home_sub: home_w.home_sub,
@@ -912,11 +933,13 @@ fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, Profile
     import_path.set_hexpand(true);
     let import_file_btn = Button::with_label("Import file");
     let validate_btn = Button::with_label("Validate");
+    let launch_btn = Button::with_label("Launch config");
     import_row.append(&import_text_btn);
     import_row.append(&paste_btn);
     import_row.append(&import_path);
     import_row.append(&import_file_btn);
     import_row.append(&validate_btn);
+    import_row.append(&launch_btn);
     page.append(&import_row);
     let config_status = Label::new(None::<&str>);
     config_status.set_halign(gtk4::Align::Start);
@@ -963,6 +986,19 @@ fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, Profile
             let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ValidateConfig {
+                    text,
+                    format: "auto".to_owned(),
+                });
+            }
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        let import_text = import_text.clone();
+        launch_btn.connect_clicked(move |_| {
+            let text = buffer_text(&import_text);
+            if !text.trim().is_empty() {
+                state.borrow().send(Command::ConnectRaw {
                     text,
                     format: "auto".to_owned(),
                 });
@@ -2213,18 +2249,19 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
             format!("Exit {}", state.exit_info)
         };
         widgets.home_exit.set_text(&exit_text);
-        widgets
-            .connect_btn
-            .set_label(if state.state.is_connected() || state.state.is_busy() {
-                "Disconnect"
-            } else {
-                "Connect"
-            });
+        let action_label = if state.state.is_connected() || state.state.is_busy() {
+            "Disconnect"
+        } else {
+            "Connect"
+        };
+        widgets.connect_btn.set_label(action_label);
+        widgets.header_connect.set_label(action_label);
         let can_connect = state.state.is_connected()
             || state.state.is_busy()
             || !state.settings.lane.kind.is_off()
             || state.selected_profile().is_some();
         widgets.connect_btn.set_sensitive(can_connect);
+        widgets.header_connect.set_sensitive(can_connect);
         rebuild_recent(&state, widgets);
         state.home_dirty = false;
     }
@@ -2265,7 +2302,9 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         widgets.home_uptime.set_text(&uptime_text);
         widgets.up_area.queue_draw();
         widgets.down_area.queue_draw();
-        rebuild_connections(&state, widgets);
+        if state.traffic_visible {
+            rebuild_connections(&state, widgets);
+        }
         state.traffic_dirty = false;
     }
     if state.logs_dirty && state.last_rebuild.elapsed() > Duration::from_millis(500) {

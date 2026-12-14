@@ -11,6 +11,7 @@ use ferrox_client::{
 };
 use slint::{Color, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,7 @@ struct State {
     settings: Shared<Settings>,
     raw_profiles: Shared<Vec<Profile>>,
     raw_subscriptions: Shared<Vec<Subscription>>,
-    logs: Shared<Vec<LogItem>>,
+    logs: Shared<VecDeque<LogItem>>,
     profile_filter: Shared<String>,
     log_filter: Shared<String>,
     log_level: Shared<i32>,
@@ -76,6 +77,7 @@ struct State {
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
+    connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
@@ -87,7 +89,7 @@ impl State {
             settings: Arc::new(Mutex::new(Settings::default())),
             raw_profiles: Arc::new(Mutex::new(Vec::new())),
             raw_subscriptions: Arc::new(Mutex::new(Vec::new())),
-            logs: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
             profile_filter: Arc::new(Mutex::new(String::new())),
             log_filter: Arc::new(Mutex::new(String::new())),
             log_level: Arc::new(Mutex::new(0)),
@@ -95,6 +97,7 @@ impl State {
             down_history: Arc::new(Mutex::new(Vec::new())),
             up_history: Arc::new(Mutex::new(Vec::new())),
             history_models: Arc::new(Mutex::new(None)),
+            connections_sig: Arc::new(Mutex::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             toast_seq: Arc::new(AtomicU64::new(0)),
@@ -1057,6 +1060,13 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         });
     });
     let h = handle.clone();
+    ui.on_connect_raw(move |text, format| {
+        h.post(Command::ConnectRaw {
+            text: text.to_string(),
+            format: format.to_string(),
+        });
+    });
+    let h = handle.clone();
     ui.on_backup(move || h.post(Command::Backup(String::new())));
     let h = handle.clone();
     ui.on_restore(move |path| h.post(Command::Restore(path.to_string())));
@@ -1182,17 +1192,16 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
         Event::Stats(snapshot) => apply_stats(ui, &snapshot, state),
         Event::Log(entry) => {
             let mut logs = state.logs.lock().expect("logs lock");
-            logs.push(log_item(&entry));
-            if logs.len() > 600 {
-                logs.remove(0);
+            logs.push_back(log_item(&entry));
+            while logs.len() > 600 {
+                logs.pop_front();
             }
             logs_changed = true;
         }
         Event::Logs(list) => {
-            let mut rows: Vec<LogItem> = list.iter().map(log_item).collect();
-            if rows.len() > 600 {
-                rows.drain(..rows.len() - 600);
-            }
+            let mut rows: VecDeque<LogItem> = list.iter().map(log_item).collect();
+            let excess = rows.len().saturating_sub(600);
+            rows.drain(..excess);
             *state.logs.lock().expect("logs lock") = rows;
             logs_changed = true;
         }
@@ -1368,8 +1377,23 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
         }
     }
     if ui.get_page() == 3 {
-        let rows: Vec<ConnectionRow> = snapshot.connections.iter().map(connection_row).collect();
-        ui.set_connections_model(ModelRc::new(VecModel::from(rows)));
+        let signature = (
+            snapshot.connections.len(),
+            snapshot.up_bytes,
+            snapshot.down_bytes,
+            snapshot.total_connections,
+        );
+        let mut cached = state
+            .connections_sig
+            .lock()
+            .expect("connections signature lock");
+        if cached.as_ref() != Some(&signature) {
+            *cached = Some(signature);
+            drop(cached);
+            let rows: Vec<ConnectionRow> =
+                snapshot.connections.iter().map(connection_row).collect();
+            ui.set_connections_model(ModelRc::new(VecModel::from(rows)));
+        }
     }
 }
 

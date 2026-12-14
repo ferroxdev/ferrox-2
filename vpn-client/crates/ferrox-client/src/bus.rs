@@ -62,6 +62,10 @@ pub enum Command {
         text: String,
         format: String,
     },
+    ConnectRaw {
+        text: String,
+        format: String,
+    },
     Backup(String),
     Restore(String),
     ExportProfiles(String),
