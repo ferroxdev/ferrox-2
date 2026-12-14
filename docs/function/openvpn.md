@@ -71,7 +71,11 @@ reset, the dedicated acknowledgment packet and the renegotiation session.
 `crates/ferrox-core/src/openvpn/control.rs` strips the NUL padding and
 whitespace a control record carries, then classifies it as one of the nine
 commands, checking `INFO_PRE` before `INFO` and treating any `PUSH_` prefix as
-a pushed reply. A control frame's trailing `tls-crypt-v2` client key is
+a pushed reply. `crates/ferrox-core/src/openvpn/challenge.rs` parses the
+`OPEN_URL`, `WEB_AUTH` and `CR_TEXT` challenges an `INFO_PRE` record carries,
+reading `R` as "a secret is required" and `E` as "echo the answer" and
+dropping the webview-only `WEB_AUTH` flags. A control frame's trailing
+`tls-crypt-v2` client key is
 measured by its two-byte length and unwrapped against the 128-byte server key.
 
 The compression framing is the reference's: `0xfa` plain, `0xfb` plain with the
@@ -152,6 +156,7 @@ that would dial it is the open half of this row.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/openvpn/mod.rs
+- paths: crates/ferrox-core/src/openvpn/challenge.rs
 - paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
 - paths: crates/ferrox-core/src/openvpn/reliable.rs

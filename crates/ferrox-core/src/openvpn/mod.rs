@@ -9,6 +9,7 @@
 //! the two endpoints are not here: these are the pieces a client or server lane
 //! shares, kept apart so each can be checked without a socket.
 
+mod challenge;
 mod compression;
 mod control;
 mod fragments;
@@ -17,6 +18,7 @@ mod pushed;
 mod reliable;
 mod session;
 
+pub use challenge::{ServerChallenge, ServerChallengeKind, parse_server_pushed_challenge};
 pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
     CompressionSettings, DataCompression, resolve_allow_compression,
