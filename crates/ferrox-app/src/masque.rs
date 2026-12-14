@@ -3360,7 +3360,7 @@ pub(crate) fn serve_inbound(
     let stack_out = out.clone();
     let stack_stop = stop.map(|stop| stop.shared());
     std::thread::spawn(move || {
-        wg_stack::server(
+        wg_stack::server_pool(
             device,
             to_tunnel,
             packets_rx,

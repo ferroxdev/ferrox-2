@@ -11,6 +11,7 @@
 //! directly and leaves their routing to the caller.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -1717,6 +1718,136 @@ pub(crate) fn server(
             return;
         }
     }
+}
+
+/// Deepest backlog one stack lane accepts before the router waits for room.
+const SERVER_LANE_DEPTH: usize = 256;
+/// Upper bound on the inner stack lanes a carrier fans its flows across.
+const SERVER_MAX_LANES: usize = 4;
+
+/// Run the server stack across a small pool of lanes. One router thread owns the
+/// inbound packet channel and sends each inner packet to a lane by flow affinity,
+/// so every flow lands on exactly one lane and concurrent flows run on separate
+/// cores; each lane is an independent `ServerStack` with its own interface,
+/// socket set and pump loop. A host that offers a single core keeps the existing
+/// single-lane `server` untouched.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn server_pool(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    out: Outbound,
+    headroom: usize,
+    fragment: usize,
+    recycle: Option<Sender<Vec<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+) {
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, SERVER_MAX_LANES);
+    if lanes <= 1 {
+        server(
+            config, to_tunnel, packets, out, headroom, fragment, recycle, stop,
+        );
+        return;
+    }
+    let to_tunnel: ToTunnel = to_tunnel.into();
+    let mut senders = Vec::with_capacity(lanes);
+    for _ in 0..lanes {
+        let (tx, rx) = mpsc::sync_channel::<Packet>(SERVER_LANE_DEPTH);
+        let lane_config = config.clone();
+        let lane_to_tunnel = to_tunnel.clone();
+        let lane_out = out.clone();
+        let lane_recycle = recycle.clone();
+        let lane_stop = stop.clone();
+        std::thread::spawn(move || {
+            server(
+                lane_config,
+                lane_to_tunnel,
+                rx,
+                lane_out,
+                headroom,
+                fragment,
+                lane_recycle,
+                lane_stop,
+            );
+        });
+        senders.push(tx);
+    }
+    loop {
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        match packets.recv_timeout(TICK) {
+            Ok(packet) => {
+                let lane = lane_of(&packet.peer, &packet.bytes[packet.at..], lanes);
+                if senders[lane].send(packet).is_err() {
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Which stack lane owns an inner packet. Every TCP segment of a flow hashes on
+/// its five-tuple so concurrent connections split across lanes, while UDP (and
+/// any IP fragment) hashes on its endpoints alone so a datagram's fragments and
+/// the lane that reassembles them stay together.
+fn lane_of(peer: &[u8; 32], packet: &[u8], lanes: usize) -> usize {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    peer.hash(&mut hash);
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= IPV4_HEADER => {
+            packet[12..16].hash(&mut hash);
+            packet[16..20].hash(&mut hash);
+            let protocol = packet[9];
+            let fragmented = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
+            if protocol == PROTOCOL_TCP && !fragmented {
+                let header = usize::from(packet[0] & 0x0f) * 4;
+                PROTOCOL_TCP.hash(&mut hash);
+                if let Some(ports) = packet.get(header..header + 4) {
+                    ports.hash(&mut hash);
+                }
+            } else if protocol == PROTOCOL_UDP {
+                PROTOCOL_UDP.hash(&mut hash);
+            } else {
+                protocol.hash(&mut hash);
+                if fragmented {
+                    packet[4..6].hash(&mut hash);
+                }
+            }
+        }
+        Some(6) if packet.len() >= IPV6_HEADER => {
+            packet[8..24].hash(&mut hash);
+            packet[24..40].hash(&mut hash);
+            match ipv6_transport(packet) {
+                Some((at, protocol)) if protocol == PROTOCOL_TCP => {
+                    PROTOCOL_TCP.hash(&mut hash);
+                    if let Some(ports) = packet.get(at..at + 4) {
+                        ports.hash(&mut hash);
+                    }
+                }
+                Some((at, 44)) => {
+                    // A fragmented IPv6 datagram keeps UDP fragments with their unfragmented flow.
+                    if packet.get(at).copied().unwrap_or(44) == PROTOCOL_UDP {
+                        PROTOCOL_UDP.hash(&mut hash);
+                    } else {
+                        44u8.hash(&mut hash);
+                    }
+                }
+                Some((_, protocol)) if protocol == PROTOCOL_UDP => PROTOCOL_UDP.hash(&mut hash),
+                Some((_, protocol)) => protocol.hash(&mut hash),
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    (hash.finish() as usize) % lanes
 }
 
 /// Run the server stack over a TUN until its reader is dropped.
