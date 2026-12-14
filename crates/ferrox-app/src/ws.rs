@@ -33,10 +33,11 @@ fn accept_key(key: &str) -> [u8; ACCEPT_LEN] {
     out
 }
 
-/// The key the client asks with: twenty-four bytes of base64, on the stack.
+/// The key the client asks with: twenty-four bytes of base64, on the stack, from the thread's
+/// entropy pool — one fill carries 128 dials.
 fn fresh_key() -> Option<[u8; KEY_LEN]> {
     let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).ok()?;
+    crate::entropy::fill(&mut raw)?;
     let mut out = [0u8; KEY_LEN];
     let written = ferrox_core::b64::encode_parts_into(&[&raw], &mut out)
         .expect("the key's window is long enough");
@@ -1584,6 +1585,45 @@ mod tests {
         let (key, counts) = ferrox_core::alloc_count::measure(|| fresh_key().expect("a key"));
         assert_eq!(counts.allocs, 0, "the fresh key is on the stack");
         assert_eq!(key.len(), KEY_LEN, "and it is a whole key");
+    }
+
+    /// 128 dials draw 2048 pooled bytes: one fill, and the 129th dial refills — the syscall a
+    /// dial used to pay for its key is paid once per pool. The pool is aligned to a boundary
+    /// first, so the count is exact whatever this thread drew before.
+    #[test]
+    fn a_hundred_and_twenty_eight_dials_cost_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let mut first = None;
+        for _ in 0..128 {
+            let key = fresh_key().expect("a key");
+            first.get_or_insert(key);
+        }
+        assert_eq!(crate::entropy::fills() - start, 1, "128 keys ride one fill");
+        let extra = fresh_key().expect("a key");
+        assert_eq!(crate::entropy::fills() - start, 2, "the 129th dial refills");
+        assert_ne!(
+            extra,
+            first.expect("the first key"),
+            "a refill hands fresh bytes"
+        );
+    }
+
+    /// A burst of 1000 dials on one thread: 16000 pooled bytes, eight fills, and no key repeats.
+    #[test]
+    fn a_thousand_dials_cost_eight_entropy_fills() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let key = fresh_key().expect("a key");
+            assert!(seen.insert(key), "a burst never repeats a key");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            8,
+            "16000 bytes ride eight fills"
+        );
     }
 
     #[test]

@@ -1472,3 +1472,8 @@ ssh ops-retired-instructions 3802 .github/workflows/ops.yml (method-ops)
 ssh syscalls-per-connect UNBLESSED scripts/count-ops.sh
 ssh payload-copies-per-channel-record 0 ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation
 ssh nanoseconds-per-channel-record UNBLESSED .github/workflows/bench.yml
+carrier-websocket entropy-fills-per-128-dials 1 ferrox-app-ws::tests::a_hundred_and_twenty_eight_dials_cost_one_entropy_fill
+shadowsocks entropy-fills-per-64-datagrams 1 ferrox-app-shadowsocks::tests::sixty_four_datagrams_cost_one_entropy_fill
+shadowsocks-2022 entropy-fills-per-85-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_chacha_datagrams_cost_one_entropy_fill
+carrier-websocket entropy-fills-per-1000-dials 8 ferrox-app-ws::tests::a_thousand_dials_cost_eight_entropy_fills
+shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_client_chacha_datagrams_cost_one_entropy_fill

@@ -25,6 +25,7 @@ mod conn;
 mod dnsapp;
 mod dnsnet;
 mod ech_dns;
+mod entropy;
 mod fastopen;
 mod foxy;
 mod foxy_account;
