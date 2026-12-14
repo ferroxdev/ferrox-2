@@ -260,6 +260,16 @@ impl Service {
                 self.save();
                 self.publish_settings();
             }
+            Command::SetWindow {
+                width,
+                height,
+                maximized,
+            } => {
+                self.store.settings.window.width = width;
+                self.store.settings.window.height = height;
+                self.store.settings.window.maximized = maximized;
+                self.save();
+            }
             Command::SetMode(mode) => self.set_mode(mode),
             Command::SetSystemProxy(on) => self.set_system_proxy(on),
             Command::SetTun(on) => self.set_tun(on),

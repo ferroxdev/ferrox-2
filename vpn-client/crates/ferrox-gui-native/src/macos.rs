@@ -5111,11 +5111,25 @@ pub fn run() {
     let started = Instant::now();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let geometry = ferrox_client::storage::Store::load().map_or_else(
+        |_| ferrox_client::model::WindowState::default(),
+        |store| store.settings.window,
+    );
+    let width = if geometry.width >= 480.0 {
+        f64::from(geometry.width)
+    } else {
+        1120.0
+    };
+    let height = if geometry.height >= 360.0 {
+        f64::from(geometry.height)
+    } else {
+        680.0
+    };
 
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
-            rect(100.0, 100.0, 1120.0, 680.0),
+            rect(100.0, 100.0, width, height),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
@@ -5150,6 +5164,9 @@ pub fn run() {
         )
     };
 
+    if geometry.maximized {
+        window.zoom(None);
+    }
     window.center();
     window.makeKeyAndOrderFront(None);
     app.activate();
@@ -5160,6 +5177,14 @@ pub fn run() {
     );
     app.run();
     if let Some(client) = launcher.ivars().client.borrow_mut().take() {
+        let size = window
+            .contentView()
+            .map_or(NSSize::new(width, height), |view| view.frame().size);
+        client.handle().post(Command::SetWindow {
+            width: size.width as f32,
+            height: size.height as f32,
+            maximized: window.isZoomed(),
+        });
         client.shutdown();
     }
     if let Some(worker) = launcher.ivars().worker.borrow_mut().take() {

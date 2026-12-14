@@ -439,12 +439,37 @@ pub fn run() {
 }
 
 fn build_ui(app: &Application, state: &Shared) {
+    let geometry = state.borrow().settings.window.clone();
+    let width = if geometry.width >= 480.0 {
+        geometry.width as i32
+    } else {
+        1180
+    };
+    let height = if geometry.height >= 360.0 {
+        geometry.height as i32
+    } else {
+        780
+    };
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Ferrox")
-        .default_width(1180)
-        .default_height(780)
+        .default_width(width)
+        .default_height(height)
         .build();
+    if geometry.maximized {
+        window.maximize();
+    }
+    {
+        let state = Rc::clone(state);
+        window.connect_close_request(move |window| {
+            state.borrow().send(Command::SetWindow {
+                width: window.default_width() as f32,
+                height: window.default_height() as f32,
+                maximized: window.is_maximized(),
+            });
+            gtk4::glib::Propagation::Proceed
+        });
+    }
     let header = HeaderBar::new();
     let header_connect = Button::with_label("Connect");
     header_connect.add_css_class("suggested-action");

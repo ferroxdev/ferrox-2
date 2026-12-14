@@ -251,10 +251,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = State::new();
     ui.window()
         .set_position(slint::PhysicalPosition::new(120, 80));
-    let start_minimized = match ferrox_client::storage::Store::load() {
-        Ok(store) => store.settings.start_minimized,
-        Err(_) => false,
+    let (start_minimized, geometry) = match ferrox_client::storage::Store::load() {
+        Ok(store) => (store.settings.start_minimized, store.settings.window),
+        Err(_) => (false, ferrox_client::model::WindowState::default()),
     };
+    if geometry.width >= 480.0 && geometry.height >= 360.0 {
+        ui.window()
+            .set_size(slint::LogicalSize::new(geometry.width, geometry.height));
+    }
     if !start_minimized {
         ui.show()?;
     }
@@ -360,6 +364,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     ui.run()?;
     if let Some(client) = client_slot.borrow_mut().take() {
+        let window = ui.window();
+        let scale = window.scale_factor();
+        let size = window.size();
+        client.handle().post(Command::SetWindow {
+            width: size.width as f32 / scale,
+            height: size.height as f32 / scale,
+            maximized: window.is_maximized(),
+        });
         client.shutdown();
     }
     drop(tray_slot.borrow_mut().take());

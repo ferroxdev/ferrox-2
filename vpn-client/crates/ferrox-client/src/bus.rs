@@ -73,6 +73,11 @@ pub enum Command {
     RefreshStats,
     ResetStats,
     SetStatsDetail(bool),
+    SetWindow {
+        width: f32,
+        height: f32,
+        maximized: bool,
+    },
     CheckUpdate,
     CheckExit,
     GenerateUuid,
