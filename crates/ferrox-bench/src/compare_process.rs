@@ -497,7 +497,10 @@ fn row_json(row: &stats::Row) -> Json {
 
 /// The matrix runs these only when a cell names them, so their verdict is published without deciding the gated engine's job.
 fn opt_in_comparator(engine: &str) -> bool {
-    matches!(engine, "clash-rs" | "corduit")
+    matches!(
+        engine,
+        "clash-rs" | "corduit" | "xray-rs" | "rxray" | "ours" | "aerion" | "shar-core"
+    )
 }
 
 /// The relay implementations under test: both are published, but neither is a peer the other must beat.
@@ -1571,6 +1574,7 @@ fn carries(engine: &str, carrier: &str) -> bool {
         ("xray-rust" | "zeronet", "kcp" | "hysteria")
             | ("sing-box", "kcp" | "hysteria" | "xhttp")
             | ("xray-core" | "xray-rust" | "zeronet", "quic")
+            | ("ours" | "aerion" | "shar-core", "kcp" | "hysteria" | "quic")
     )
 }
 

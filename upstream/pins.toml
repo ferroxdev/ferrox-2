@@ -203,3 +203,66 @@ path          = "lib"
 test_enabled  = false
 ferrox_binary = ""
 note          = "the Cloudflare serverless client and its Worker/Pages panel (v1.3.4, GPLv3): guided deployment, VLESS over Worker/Pages with domain fronting and a generated MITM CA, serverless DoH, Fake SNI + ECH, REAL Cloudflare-IP and WARP/MASQUE scanners from geo CIDRs, chain-proxy imports with optional MUX, SSH with an exit node, Tor bridges, my-IP/ISP metrics and a markdown release-notes reader. Read only; the GPLv3 tree is never copied into this MIT/Apache-2.0 source."
+
+[sources.zeronet]
+repo          = "https://github.com/ZeroNetTeam/Zray-Core"
+rev           = "68308b69629578932d0217406d5c266e54abc8a6"
+topics        = "vless, reality, vision, xhttp, vmess, trojan, shadowsocks, zray"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+suite         = "cargo test -p zero-runtime --test xray_oracle -- --ignored --test-threads=1 vless_mux_matches_the_oracle vless_over_reality_raw_tcp_matches_the_oracle vless_vision_over_reality_matches_the_oracle vless_xudp_matches_the_oracle vless_encryption_matches_the_oracle vless_over_tls_with_a_hello_split_inside_the_name_matches_the_oracle hysteria_matches_the_oracle vision_with_a_custom_testseed_matches_the_oracle reality_with_the_mldsa65_binding_matches_the_oracle"
+ferrox_binary = "ferrox-app"
+seam          = "ZRAY_XRAY_BINARY"
+baseline_env  = "ZRAY_ORACLE_LOG=1 ZRAY_TEST_LOG=debug"
+note          = "MIT-core Rust reimplementation formerly pinned as zeghostwriter/ZeroNet, now maintained by ZeroNetTeam as Zray-Core (GPL-3.0-only tree, read-only here). The old zero-runtime xray_oracle suite was reshaped upstream: its nine oracle rows now cover VLESS mux/REALITY/Vision/XUDP/encryption/TLS-hello-split and Hysteria, so the suite is recorded here but stays disabled until a conformance run proves which rows ferrox-app answers. Its zray-cli binary serves the benchmark matrix's positional-dialect client."
+
+[sources.xray-rs]
+repo          = "https://github.com/abc15018045126/xray-rs"
+rev           = "8c9bacaa168e3d6bd69f4ef8d40a752dd3579d4f"
+topics        = "vless, vision, reality, vmess, trojan, shadowsocks, grpc, websocket, splithttp"
+default_branch = "main"
+path          = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "a 1:1 Rust rewrite of Xray-core (VLESS/Vision, REALITY, VMess, Trojan, Shadowsocks; TCP/TLS/gRPC/WebSocket/SplitHTTP/Hysteria/KCP) shipping an `xray run -c <config>` CLI, so it drives the matrix's xray dialect directly as a client with no adapter."
+
+[sources.rxray]
+repo          = "https://github.com/afterow/rxray"
+rev           = "d18553d2118a2d8d2b28a30c84d6c94e2edb36af"
+topics        = "vless, reality, vision, vmess, trojan, shadowsocks, grpc, ws, httpupgrade, xhttp, xmux"
+default_branch = "master"
+path          = "src"
+test_enabled  = false
+ferrox_binary = ""
+note          = "a Rust Xray-core reimplementation targeting observable equivalence with official v26.11.9 (VLESS/VMess/Trojan/Shadowsocks, REALITY and Vision, XHTTP stream-one/packet-up/stream-up with xmux, http h2c, Hysteria/MASQUE), client and server in one `rxray run -c <config>` binary; drives the matrix's xray dialect directly."
+
+[sources.ours]
+repo          = "https://github.com/janeblower/ours"
+rev           = "aa76e52bee11c7f70d2151c7e45f604b259a9776"
+topics        = "vless, reality, vision, trojan, shadowsocks, hysteria2, tuic, anytls, shadowtls, wireguard, xhttp"
+default_branch = "master"
+path          = "app/ours"
+test_enabled  = false
+ferrox_binary = ""
+note          = "a single static Rust proxy kernel with live reload, route traces and its own TLS 1.3/uTLS/REALITY stack (VLESS Vision/XUDP, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, ShadowTLS, WireGuard; WS/gRPC/HTTP/HTTPUpgrade/XHTTP). Runs from its own YAML (`ours run -c config.yaml`) behind a SOCKS inbound, so a matrix client needs an xray-JSON-to-ours adapter."
+
+[sources.aerion]
+repo          = "https://github.com/MoeclubM/Aerion"
+rev           = "de527b2ab2e1324435273e584dbe05435d97d534"
+topics        = "vless, reality, vision, vmess, trojan, shadowsocks, anytls, hysteria2, tuic, mieru, sudoku, naive"
+default_branch = "main"
+path          = "src"
+test_enabled  = false
+ferrox_binary = ""
+note          = "a pure-Rust client+server core that reads Xray JSON/JSONC, sing-box JSON/JSONC, mihomo YAML and its own TOML, exposing SOCKS5 for desktop/Android dialers. `aerion run --config <file> --profile <name>` picks one profile, so a matrix client needs a thin adapter that names the matrix's single inbound/outbound profile."
+
+[sources.shar-core]
+repo          = "https://github.com/ImanovDev/shar-core"
+rev           = "750a73490850421841f406646e0fc293315c58ba"
+topics        = "vless, vision, reality, xhttp, hysteria2, trojan, shadowsocks, ios, android, ffi"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+ferrox_binary = ""
+note          = "a mobile-first Rust engine (VLESS Vision/XUDP, REALITY, XHTTP, Hysteria2, Trojan, Shadowsocks) with a SOCKS/mixed inbound, exposed only through a C/JNI FFI (`sc_engine_invoke`, apiVersion 3) rather than a CLI binary. Read as the low-memory reference; a matrix client needs a small FFI driver, not a config flag."

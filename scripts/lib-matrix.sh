@@ -503,6 +503,16 @@ matrix_engine_skip_reason() {
       fi ;;
     xray-core-rust:warp-*|sing-box:warp-*|xray-rust:warp-*)
       printf '%s\n' "$engine at this pin has no WARP carrier" ;;
+    aerion:vmess-reality-*|aerion:*-encryption-*|shar-core:*-encryption-*)
+      printf '%s\n' "$engine at this pin has no VMess REALITY or VLESS encryption field" ;;
+    aerion:*-xhttp-h3-*|shar-core:*-xhttp-h3-*)
+      printf '%s\n' "$engine at this pin dials XHTTP over TCP, not HTTP/3" ;;
+    ours:*-kcp-*|ours:*-quic-*|ours:*-hysteria-*|ours:*-xhttp-h2c-*|ours:*-grpc-multi-*)
+      printf '%s\n' "ours at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
+    aerion:*-kcp-*|aerion:*-quic-*|aerion:*-hysteria-*|aerion:*-xhttp-h2c-*|aerion:*-grpc-multi-*)
+      printf '%s\n' "aerion at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
+    shar-core:*-kcp-*|shar-core:*-quic-*|shar-core:*-hysteria-*|shar-core:*-xhttp-h2c-*|shar-core:*-httpupgrade-*)
+      printf '%s\n' "shar-core at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or HTTPUpgrade transport" ;;
     *)
       return 1 ;;
   esac

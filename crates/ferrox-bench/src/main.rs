@@ -104,6 +104,23 @@ const GATE5_ENGINE: &str = "ferrox";
 fn protocols_for(label: &str) -> &'static [&'static str] {
     match label {
         "xray-rust" => &["vless", "vmess", "trojan", "shadowsocks2022", "hysteria"],
+        "ours" => &[
+            "vless",
+            "trojan",
+            "shadowsocks",
+            "shadowsocks2022",
+            "anytls",
+            "tuic",
+        ],
+        "aerion" => &[
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "shadowsocks2022",
+            "tuic",
+        ],
+        "shar-core" => &["vless", "trojan", "shadowsocks", "shadowsocks2022"],
         _ => &[],
     }
 }
