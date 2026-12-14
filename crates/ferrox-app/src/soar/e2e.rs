@@ -153,7 +153,9 @@ fn round_trip(payload: &[u8]) {
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(0, &mut got[filled..]).expect("read");
+        let n = client
+            .read(0, &mut got[filled..])
+            .unwrap_or_else(|error| panic!("read after {filled}: {error}"));
         assert!(n > 0, "the echo closed before the reply");
         filled += n;
     }
