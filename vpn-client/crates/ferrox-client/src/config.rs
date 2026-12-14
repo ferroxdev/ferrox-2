@@ -978,8 +978,12 @@ fn expanded_inbound_ports(inbound: &Value) -> Vec<u64> {
         if let Some((lo, hi)) = text.split_once('-')
             && let (Ok(lo), Ok(hi)) = (lo.trim().parse::<u64>(), hi.trim().parse::<u64>())
         {
-            for port in lo..=hi.min(lo.saturating_add(4096)) {
-                ports.push(port);
+            if hi.saturating_sub(lo) > 4096 {
+                ports.push(u64::MAX);
+            } else {
+                for port in lo..=hi {
+                    ports.push(port);
+                }
             }
         }
     };
@@ -1556,7 +1560,7 @@ fn get<'a>(share: &'a Share, key: &str) -> Option<&'a str> {
 }
 
 fn truthy(value: Option<&str>) -> bool {
-    matches!(value, Some("1" | "true" | "yes"))
+    matches!(value, Some("1" | "true" | "yes" | "on"))
 }
 
 fn userinfo(share: &Share) -> (&str, Option<&str>) {
@@ -1568,12 +1572,15 @@ fn userinfo(share: &Share) -> (&str, Option<&str>) {
 
 /// Translates one share link into an xray outbound object.
 pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, String> {
+    if link.len() > 64 * 1024 {
+        return Err("a share link above 64 KiB is refused".to_owned());
+    }
     let share = split_share(link).map_err(|error: ImportError| error.0)?;
     match protocol {
         Protocol::Vless => Ok(vless_outbound(&share)),
         Protocol::Vmess => vmess_outbound(link),
         Protocol::Trojan => Ok(trojan_outbound(&share)),
-        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => Ok(shadowsocks_outbound(&share)),
+        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => shadowsocks_outbound(&share),
         Protocol::Socks => Ok(server_outbound("socks", &share)),
         Protocol::Http => Ok(server_outbound("http", &share)),
         Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
@@ -1591,21 +1598,25 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
 fn stream_from_share(share: &Share) -> Value {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
-        .unwrap_or("tcp");
-    let security = get(share, "security").unwrap_or_else(|| {
-        if get(share, "pbk").is_some() {
-            "reality"
-        } else if truthy(get(share, "tls")) {
-            "tls"
-        } else {
-            "none"
-        }
-    });
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let security = get(share, "security").map_or_else(
+        || {
+            if get(share, "pbk").is_some() {
+                "reality".to_owned()
+            } else if truthy(get(share, "tls")) {
+                "tls".to_owned()
+            } else {
+                "none".to_owned()
+            }
+        },
+        str::to_ascii_lowercase,
+    );
     let sni = get(share, "sni")
         .or_else(|| get(share, "host"))
         .unwrap_or(share.host.as_str());
     let mut stream = json!({"network": network, "security": security});
-    match security {
+    match security.as_str() {
         "tls" => {
             let mut tls = json!({"serverName": sni});
             if truthy(get(share, "allowinsecure").or_else(|| get(share, "insecure"))) {
@@ -1661,7 +1672,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         _ => {}
     }
-    match network {
+    match network.as_str() {
         "ws" | "websocket" => {
             let mut ws = json!({"path": get(share, "path").unwrap_or("/")});
             if let Some(host) = get(share, "host") {
@@ -1701,7 +1712,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "kcp" | "mkcp" => {
             let mut kcp = json!({
-                "header": {"type": get(share, "headertype").unwrap_or("none")},
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()},
                 "seed": get(share, "seed").or_else(|| get(share, "path")).unwrap_or("")
             });
             for (key, target) in [
@@ -1727,9 +1738,9 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "quic" => {
             stream["quicSettings"] = json!({
-                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none"),
+                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none").to_ascii_lowercase(),
                 "key": get(share, "key").or_else(|| get(share, "path")).unwrap_or(""),
-                "header": {"type": get(share, "headertype").unwrap_or("none")}
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()}
             });
         }
         "tcp" if get(share, "headertype") == Some("http") => {
@@ -1768,6 +1779,28 @@ fn vless_outbound(share: &Share) -> Value {
 fn vmess_outbound(link: &str) -> Result<Value, String> {
     let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
+    if body.split('?').next().unwrap_or(body).contains('@') {
+        let share = split_share(link).map_err(|error: ImportError| error.0)?;
+        let alter_id = get(&share, "aid")
+            .and_then(|aid| aid.parse::<u64>().ok())
+            .unwrap_or(0);
+        let security = get(&share, "encryption")
+            .or_else(|| get(&share, "scy"))
+            .unwrap_or("auto");
+        return Ok(json!({
+            "protocol": "vmess",
+            "settings": {"vnext": [{
+                "address": &share.host,
+                "port": share.port,
+                "users": [{
+                    "id": &share.userinfo,
+                    "alterId": alter_id,
+                    "security": security
+                }]
+            }]},
+            "streamSettings": stream_from_share(&share)
+        }));
+    }
     let bytes =
         crate::import::decode_base64(body).ok_or_else(|| "vmess: body is not base64".to_owned())?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| format!("vmess: {error}"))?;
@@ -1779,13 +1812,15 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
                 .or_else(|| port.as_str().and_then(|s| s.parse().ok()))
         })
         .and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(0);
-    let net = text("net");
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "vmess: a port is required".to_owned())?;
+    let net = text("net").to_ascii_lowercase();
+    let tls_on = text("tls").eq_ignore_ascii_case("tls");
     let mut stream = json!({
-        "network": if net.is_empty() { "tcp" } else { net },
-        "security": if text("tls") == "tls" { "tls" } else { "none" }
+        "network": if net.is_empty() { "tcp" } else { net.as_str() },
+        "security": if tls_on { "tls" } else { "none" }
     });
-    if text("tls") == "tls" {
+    if tls_on {
         let mut tls =
             json!({"serverName": if text("sni").is_empty() { text("host") } else { text("sni") }});
         if !text("alpn").is_empty() {
@@ -1796,7 +1831,7 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
         }
         stream["tlsSettings"] = tls;
     }
-    match net {
+    match net.as_str() {
         "ws" => {
             stream["wsSettings"] = json!({
                 "path": if text("path").is_empty() { "/" } else { text("path") },
@@ -1871,34 +1906,29 @@ fn trojan_outbound(share: &Share) -> Value {
     })
 }
 
-fn shadowsocks_outbound(share: &Share) -> Value {
-    let (userinfo, host, port) = if share.userinfo.is_empty() {
-        let decoded = crate::import::decode_base64(&share.host)
+fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
+    let (credentials, host, port) = if share.userinfo.is_empty() {
+        let decoded = crate::import::decode_base64(share.host.trim())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default();
         let (credentials, hostport) = decoded.rsplit_once('@').unwrap_or(("", ""));
-        let (host, port) = hostport.rsplit_once(':').unwrap_or(("", "0"));
-        (
-            credentials.to_owned(),
-            host.to_owned(),
-            port.parse().unwrap_or(0),
-        )
+        let (host, port) =
+            crate::import::host_port(hostport, 8388).map_err(|error: ImportError| error.0)?;
+        (credentials.to_owned(), host, port)
     } else {
-        let decoded = crate::import::decode_base64(&share.userinfo)
+        let decoded = crate::import::decode_base64(share.userinfo.trim())
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .filter(|decoded| decoded.contains(':'));
-        (
-            decoded.unwrap_or_else(|| share.userinfo.clone()),
-            share.host.clone(),
-            share.port,
-        )
+            .unwrap_or_else(|| share.userinfo.clone());
+        (decoded, share.host.clone(), share.port)
     };
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(&host);
-    let (method, password) = userinfo.split_once(':').unwrap_or(("", ""));
-    json!({
+    let (method, password) = credentials
+        .split_once(':')
+        .ok_or_else(|| "shadowsocks: credentials need method:password".to_owned())?;
+    Ok(json!({
         "protocol": "shadowsocks",
         "settings": {"servers": [{
             "address": host,
@@ -1907,7 +1937,7 @@ fn shadowsocks_outbound(share: &Share) -> Value {
             "password": password
         }]},
         "streamSettings": stream_from_share(share)
-    })
+    }))
 }
 
 fn server_outbound(protocol: &str, share: &Share) -> Value {
@@ -1916,7 +1946,16 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
     if !user.is_empty() {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
-    json!({"protocol": protocol, "settings": {"servers": [server]}})
+    json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)})
+}
+
+fn pin_tls(tls: &mut Value, share: &Share) {
+    if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
 }
 
 fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
@@ -1946,6 +1985,7 @@ fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
     if let Some(obfs_password) = get(share, "obfs-password") {
         tls["obfs-password"] = Value::String(obfs_password.to_owned());
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "hysteria",
         "settings": settings,
@@ -1981,6 +2021,7 @@ fn tuic_outbound(share: &Share) -> Value {
     if truthy(get(share, "allow_insecure").or_else(|| get(share, "insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "tuic",
         "settings": settings,
@@ -1996,6 +2037,7 @@ fn anytls_outbound(share: &Share) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     let mut settings = json!({
         "servers": [{
             "address": &share.host,
@@ -2025,12 +2067,15 @@ fn shadowtls_outbound(share: &Share) -> Value {
         "server_port": share.port,
         "password": password,
     });
-    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u64>().ok()) {
         server["version"] = Value::from(version);
     }
     let mut tls = json!({"serverName": sni});
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
     json!({
         "protocol": "shadowtls",
@@ -2046,7 +2091,7 @@ fn snell_outbound(share: &Share) -> Value {
         share.userinfo.clone()
     };
     let version = get(share, "version")
-        .and_then(|value| value.parse::<u32>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4);
     let mut settings = json!({
         "version": version,
@@ -2082,6 +2127,7 @@ fn naive_outbound(share: &Share) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "naive",
         "settings": {
@@ -2128,23 +2174,35 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
     }
     if let Some(reserved) = get(share, "reserved") {
-        settings["peers"][0]["reserved"] = json!(
-            reserved
-                .split(',')
-                .filter_map(|part| part.trim().parse::<u64>().ok())
-                .collect::<Vec<_>>()
-        );
+        let mut bytes = Vec::new();
+        for part in reserved.split(',') {
+            let byte: u64 = part
+                .trim()
+                .parse()
+                .map_err(|_| "wireguard: a reserved entry is not a byte".to_owned())?;
+            if byte > 255 {
+                return Err("wireguard: a reserved entry is not a byte".to_owned());
+            }
+            bytes.push(byte);
+        }
+        settings["peers"][0]["reserved"] = json!(bytes);
     }
     if let Some(allowed) = get(share, "allowedIPs") {
         settings["peers"][0]["allowedIPs"] =
             json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
     }
-    if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
+    if let Some(mtu_text) = get(share, "mtu") {
+        let mtu: u16 = mtu_text
+            .parse()
+            .map_err(|_| "wireguard: mtu is not a port-sized number".to_owned())?;
+        if mtu == 0 {
+            return Err("wireguard: mtu is not a port-sized number".to_owned());
+        }
         settings["mtu"] = json!(mtu);
     }
     if let Some(keepalive) = get(share, "persistentkeepalive")
         .or_else(|| get(share, "keepalive"))
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
     {
         settings["peers"][0]["keepAlive"] = json!(keepalive);
     }
@@ -2634,6 +2692,153 @@ mod tests {
         assert_eq!(
             value["outbounds"][0]["streamSettings"]["tlsSettings"]["obfs-password"],
             "secret"
+        );
+    }
+
+    #[test]
+    fn a_tls_pin_survives_the_bespoke_builders() {
+        for (link, protocol) in [
+            (
+                "hysteria2://pw@example.com:443?pinnedPeerCertSha256=AB12#H",
+                Protocol::Hysteria2,
+            ),
+            (
+                "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12#T",
+                Protocol::Tuic,
+            ),
+            (
+                "anytls://pw@example.com:443?pinnedPeerCertSha256=AB12#A",
+                Protocol::AnyTls,
+            ),
+            (
+                "shadowtls://pw@example.com:443?pinnedPeerCertSha256=AB12#S",
+                Protocol::ShadowTls,
+            ),
+            (
+                "naive+https://user:pass@example.com:443?pinnedPeerCertSha256=AB12#N",
+                Protocol::Naive,
+            ),
+        ] {
+            let profile = Profile {
+                link: Some(link.to_owned()),
+                protocol,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings(), 1000).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            assert_eq!(
+                value["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+                "AB12",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_socks_link_keeps_its_tls_settings() {
+        let profile = Profile {
+            link: Some("socks://u:p@example.com:1080?security=tls&sni=edge.example#S".to_owned()),
+            protocol: Protocol::Socks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
+            "edge.example"
+        );
+    }
+
+    #[test]
+    fn a_vmess_base64_link_honors_uppercase_net_and_tls() {
+        let body = STANDARD.encode(
+            r#"{"add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"WS","path":"/ws","host":"cdn.example","tls":"TLS"}"#,
+        );
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "ws");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "cdn.example"
+        );
+    }
+
+    #[test]
+    fn a_url_style_vmess_link_becomes_a_vmess_outbound() {
+        let profile = Profile {
+            link: Some(
+                "vmess://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "example.com");
+        assert_eq!(server["port"], 443);
+    }
+
+    #[test]
+    fn a_vmess_link_without_a_port_is_refused() {
+        let body =
+            STANDARD.encode(r#"{"add":"example.com","id":"11111111-1111-1111-1111-111111111111"}"#);
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_methodless_shadowsocks_link_is_refused() {
+        let profile = Profile {
+            link: Some("ss://justpassword@example.com:8388#S".to_owned()),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_link_with_a_bad_reserved_entry_is_refused() {
+        let profile = Profile {
+            link: Some("wg://priv@example.com:51820?publickey=PK&reserved=1,x,3#W".to_owned()),
+            protocol: Protocol::Wireguard,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn camel_case_share_parameters_are_honored() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=TLS&type=GRPC&serviceName=svc&allowInsecure=1#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "grpc");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
         );
     }
 

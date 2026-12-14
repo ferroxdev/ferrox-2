@@ -81,44 +81,35 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         Some((a, b)) => (a, b),
         None => ("", before_query),
     };
-    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
-        let (host, tail) = rest
-            .split_once(']')
-            .ok_or_else(|| ImportError(format!("`{hostport}` is not a bracketed IPv6 host")))?;
-        let port = match tail.strip_prefix(':') {
-            Some(port_text) if !port_text.is_empty() => port_text
-                .parse()
-                .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?,
-            Some(_) => {
-                return Err(ImportError(format!("`{hostport}` has an empty port")));
-            }
-            None if tail.is_empty() => default_port_for_scheme(&scheme.to_ascii_lowercase()),
-            None => {
-                return Err(ImportError(format!("`{hostport}` has text after its host")));
-            }
-        };
-        (host, port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((host, port_text)) => {
-                let port = port_text
-                    .parse()
-                    .map_err(|_| ImportError(format!("`{port_text}` is not a port")))?;
-                (host, port)
-            }
-            None => (
-                hostport,
-                default_port_for_scheme(&scheme.to_ascii_lowercase()),
-            ),
+    let (host, port) = host_port(
+        hostport,
+        default_port_for_scheme(&scheme.to_ascii_lowercase()),
+    )?;
+    if host.is_empty() {
+        return Err(ImportError("a share link needs a host".to_owned()));
+    }
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if matches!(
+        scheme_lower.as_str(),
+        "vless" | "trojan" | "tuic" | "anytls" | "shadowtls" | "naive"
+    ) || scheme_lower.starts_with("naive+")
+    {
+        if userinfo.is_empty() {
+            return Err(ImportError(
+                "a share link needs credentials for this scheme".to_owned(),
+            ));
         }
-    };
+    }
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.insert(percent_decode(key), percent_decode(value));
+        params.insert(
+            percent_decode(key).to_ascii_lowercase(),
+            percent_decode(value),
+        );
     }
     Ok(Share {
         userinfo: percent_decode(userinfo),
@@ -127,6 +118,34 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         params,
         name,
     })
+}
+
+/// Split a link's hostport the way Go's `SplitHostPort` does: brackets name an IPv6 host, one colon splits host/port, anything else is the host at the default port. An explicit port must be 1..=65535.
+pub(crate) fn host_port(hostport: &str, default_port: u16) -> Result<(String, u16), ImportError> {
+    let parse_port = |text: &str| -> Result<u16, ImportError> {
+        let port: u16 = text
+            .parse()
+            .map_err(|_| ImportError(format!("`{text}` is not a port")))?;
+        if port == 0 {
+            return Err(ImportError(format!("`{text}` is not a port")));
+        }
+        Ok(port)
+    };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((inside, "")) => Ok((inside.to_owned(), default_port)),
+            Some((inside, after)) => match after.strip_prefix(':') {
+                Some(text) => Ok((inside.to_owned(), parse_port(text)?)),
+                None => Err(ImportError(format!("`{hostport}` is not a host:port"))),
+            },
+            None => Err(ImportError(format!("`{hostport}` is not a host:port"))),
+        };
+    }
+    if hostport.matches(':').count() == 1 {
+        let (host, text) = hostport.split_once(':').expect("one colon counted");
+        return Ok((host.to_owned(), parse_port(text)?));
+    }
+    Ok((hostport.to_owned(), default_port))
 }
 
 fn default_port_for_scheme(scheme: &str) -> u16 {
@@ -161,6 +180,11 @@ fn plain_profile(share: &Share, name: &str, protocol: Protocol) -> Profile {
 /// Parses one share link. A recognised scheme whose fields do not parse is an
 /// error; an unknown scheme is reported by name, never dialled as direct.
 pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
+    if link.len() > MAX_RAW_PROFILE_BYTES {
+        return Err(ImportError(
+            "a share link above 64 KiB is refused".to_owned(),
+        ));
+    }
     let link = link.trim();
     let scheme = link
         .split_once("://")
@@ -245,7 +269,8 @@ fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
                 .or_else(|| port.as_str().and_then(|text| text.parse().ok()))
         })
         .and_then(|port| u16::try_from(port).ok())
-        .unwrap_or(0);
+        .filter(|port| *port != 0)
+        .ok_or_else(|| ImportError("vmess: a port is required".to_owned()))?;
     let name = {
         let ps = text("ps");
         if ps.is_empty() {
@@ -273,17 +298,8 @@ fn parse_shadowsocks(link: &str) -> Result<Profile, ImportError> {
         let (credentials, hostport) = text
             .rsplit_once('@')
             .ok_or_else(|| ImportError("ss: legacy body needs method:password@host:port".into()))?;
-        let (host, port) = hostport
-            .rsplit_once(':')
-            .ok_or_else(|| ImportError("ss: legacy body needs a port".into()))?;
-        let port = port
-            .parse()
-            .map_err(|_| ImportError("ss: legacy port is not a number".into()))?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host);
-        (credentials.to_owned(), host.to_owned(), port)
+        let (host, port) = host_port(hostport, 8388)?;
+        (credentials.to_owned(), host, port)
     } else {
         let decoded = decode_base64(&share.userinfo).map_or_else(
             || share.userinfo.clone(),
@@ -866,6 +882,40 @@ mod tests {
         assert_eq!(profile.address, "example.com");
         assert_eq!(profile.port, 443);
         assert_eq!(profile.name, "V");
+    }
+
+    #[test]
+    fn a_link_needs_a_host_and_credentials() {
+        assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@:443").is_err());
+        assert!(parse_link("trojan://@example.com:443").is_err());
+        assert!(parse_link("vless://@example.com:443").is_err());
+        assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@example.com:0").is_err());
+    }
+
+    #[test]
+    fn an_oversized_link_is_refused() {
+        let link = format!("vless://{}@example.com:443", "u".repeat(70_000));
+        assert!(parse_link(&link).is_err());
+    }
+
+    #[test]
+    fn a_bare_ipv6_host_keeps_the_scheme_default_port() {
+        let share = split_share("vless://11111111-1111-1111-1111-111111111111@2001:db8::1#V")
+            .expect("share");
+        assert_eq!(share.host, "2001:db8::1");
+        assert_eq!(share.port, 443);
+    }
+
+    #[test]
+    fn a_vmess_link_without_a_port_is_refused() {
+        let body = serde_json::json!({
+            "add": "example.com", "id": "11111111-1111-1111-1111-111111111111"
+        });
+        let link = format!(
+            "vmess://{}",
+            STANDARD.encode(serde_json::to_vec(&body).expect("json"))
+        );
+        assert!(parse_link(&link).is_err());
     }
 
     #[test]
