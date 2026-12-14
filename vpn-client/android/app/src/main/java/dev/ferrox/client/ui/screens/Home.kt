@@ -111,7 +111,8 @@ fun HomeScreen(
     val settings = state.settings
     val lane = settings.lane
     val usingLane = !lane.kind.isOff
-    val selected = state.profiles.firstOrNull { it.id == settings.selectedProfile && it.enabled }
+    val explicitProfile = state.profiles.firstOrNull { it.id == settings.selectedProfile && it.enabled }
+    val selected = explicitProfile
         ?: state.profiles.firstOrNull { it.favorite && it.enabled }
         ?: state.profiles.firstOrNull { it.enabled }
     val wantsTun = settings.tun || settings.mode == ProxyMode.TUN
@@ -126,15 +127,18 @@ fun HomeScreen(
             )
         }
     }
+    var permissionDenied by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
+        permissionDenied = result.resultCode != Activity.RESULT_OK
+        if (!permissionDenied) {
             requestNotifications()
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
         }
     }
     val startTunnel: () -> Unit = {
+        permissionDenied = false
         val prepare = VpnService.prepare(context)
         if (prepare != null) {
             permission.launch(prepare)
@@ -181,7 +185,12 @@ fun HomeScreen(
         is ConnectionState.Disconnected -> ferrox.neutral
     }
     val heroColor = if (connected) ferrox.connected else MaterialTheme.colorScheme.primary
-    val serverName = if (usingLane) lane.kind.label else selected?.name ?: t("no_profiles")
+    val serverName = when {
+        usingLane -> lane.kind.label
+        selected == null -> t("no_profiles")
+        explicitProfile == null -> "${t("automatic")} · ${selected.name}"
+        else -> selected.name
+    }
     val subtitle = when {
         usingLane -> listOf(lane.region, lane.city).filter { it.isNotBlank() }
             .joinToString(" · ").ifBlank { t("automatic_region") }
@@ -204,7 +213,8 @@ fun HomeScreen(
                 connected = connected,
                 busy = busy,
                 heroColor = heroColor,
-                error = (state.connection as? ConnectionState.Failed)?.message,
+                error = (state.connection as? ConnectionState.Failed)?.message
+                    ?: if (permissionDenied) t("vpn_permission_required") else null,
                 onPower = {
                     when {
                         connected || busy -> client.disconnect()
@@ -235,8 +245,12 @@ fun HomeScreen(
                 onSelectLane = { kind ->
                     val next = lane.copy(kind = kind)
                     when {
-                        kind.isOff || wantsTun -> client.updateLane(next)
+                        kind.isOff || connected || busy -> client.updateLane(next)
                         kind == LaneKind.FOXY && state.foxyEmail.isBlank() -> client.updateLane(next)
+                        wantsTun -> {
+                            client.quickConnectLane(next)
+                            if (VpnService.prepare(context) != null) startTunnel()
+                        }
                         else -> client.quickConnectLane(next)
                     }
                 },
@@ -704,7 +718,7 @@ private fun StatusHero(
                     } else {
                         Icon(
                             Icons.Filled.PowerSettingsNew,
-                            contentDescription = null,
+                            contentDescription = statusText,
                             modifier = Modifier.size(50.dp),
                             tint = if (connected) ferrox.onConnected else MaterialTheme.colorScheme.onPrimary,
                         )
