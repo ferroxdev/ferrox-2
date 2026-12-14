@@ -492,7 +492,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
 
         SectionCard(title = t("automation")) {
             ToggleRow(
-                title = t("autostart"),
+                title = t("auto_connect"),
                 checked = draft.autoConnect,
                 onCheckedChange = { persist(draft.copy(autoConnect = it)) },
                 subtitle = t("autostart_hint"),
