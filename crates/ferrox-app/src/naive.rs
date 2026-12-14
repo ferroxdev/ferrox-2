@@ -47,7 +47,26 @@ type Users = Arc<Vec<(String, String)>>;
 
 fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+    crate::entropy::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_padding_draws_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let _ = random_u64();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "256 eight-byte draws ride one fill"
+        );
+    }
 }
 
 fn random_below(limit: usize) -> usize {

@@ -68,7 +68,7 @@ fn now_unix() -> i64 {
 }
 
 fn fill_random(out: &mut [u8]) -> io::Result<()> {
-    getrandom::fill(out).map_err(io::Error::from)
+    crate::entropy::fill(out).ok_or_else(|| io::Error::other("no entropy"))
 }
 
 #[allow(clippy::cast_possible_wrap)] // bounded lengths and counts only
@@ -96,7 +96,7 @@ const MAX_PAYLOAD_V6_I64: i64 = 0xffff;
 
 fn random_u32() -> u32 {
     let mut b = [0u8; 4];
-    let _ = getrandom::fill(&mut b);
+    let _ = crate::entropy::fill(&mut b);
     u32::from_le_bytes(b)
 }
 
@@ -1084,7 +1084,7 @@ impl Profile {
 
 fn random_int31() -> u32 {
     let mut b = [0u8; 4];
-    let _ = getrandom::fill(&mut b);
+    let _ = crate::entropy::fill(&mut b);
     u32::from_le_bytes(b) & 0x7fff_ffff
 }
 
@@ -1099,7 +1099,7 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
         .sum();
     let zeros = 8 * payload_cipher.len() as u64 - ones;
     let random_fill = |padding: &mut [u8]| {
-        let _ = getrandom::fill(padding);
+        let _ = crate::entropy::fill(padding);
     };
     if zeros == 0 {
         random_fill(padding);
@@ -1144,6 +1144,41 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
         if *bit == 1 {
             padding[index / 8] |= 1 << (index % 8);
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn a_run_of_record_randomness_rides_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let _ = random_u32();
+            let _ = random_int31();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "512 four-byte draws ride one fill"
+        );
+    }
+
+    #[test]
+    fn a_run_of_salts_rides_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..128 {
+            let mut salt = [0u8; 16];
+            fill_random(&mut salt).expect("a salt draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "128 sixteen-byte salts ride one fill"
+        );
     }
 }
 

@@ -47,10 +47,30 @@ pub(crate) struct Control {
     pub(crate) random: Vec<u8>,
 }
 
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_control_nonces_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..64 {
+            let control = Control::of(ACTIVE);
+            assert_eq!(control.random.len(), 32, "a control carries 32 nonce bytes");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "64 thirty-two-byte draws ride one fill"
+        );
+    }
+}
+
 impl Control {
     pub(crate) fn of(state: i32) -> Self {
         let mut random = vec![0u8; 32];
-        let _ = getrandom::fill(&mut random);
+        let _ = crate::entropy::fill(&mut random);
         Self { state, random }
     }
 
