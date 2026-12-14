@@ -1776,6 +1776,7 @@ fn vless_outbound(share: &Share) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn vmess_outbound(link: &str) -> Result<Value, String> {
     let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);

@@ -3378,6 +3378,7 @@ fn lane_winner(
 }
 
 /// Give a name its own tunnel source port so its reply pins only its own race.
+#[allow(clippy::too_many_arguments)]
 fn lane_source_port(
     key: Option<&(String, u16)>,
     sources: &mut HashMap<(String, u16), u16>,

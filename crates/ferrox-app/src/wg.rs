@@ -1115,16 +1115,14 @@ impl WireGuardOut {
             )
             .then_some(packet)
         };
-        let Some(packet) = build() else {
-            return None;
-        };
+        let packet = build()?;
         // The deadline is computed before the first send and every send is bounded by what remains of it: a full tunnel queue must not stretch the exchange past DNS_TIMEOUT (the route reserved above leaks with it).
         let deadline = Instant::now() + DNS_TIMEOUT;
         if !self.send_before(packet, deadline) {
             return None;
         }
         let mut resend_at = Instant::now() + DNS_RETRY;
-        let result = loop {
+        loop {
             let now = Instant::now();
             if now >= deadline {
                 break None;
@@ -1174,8 +1172,7 @@ impl WireGuardOut {
                 break None;
             }
             break addresses(&answer, qtype);
-        };
-        result
+        }
     }
 
     /// Ask again over a TCP flow through the same tunnel when a UDP answer is
@@ -1381,6 +1378,7 @@ pub(crate) fn verify_endpoint(
 
 /// Open the server's UDP socket and spawn its reader and stack. Returns the
 /// port the OS bound, or a refusal the startup names.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn serve_inbound(
     inbound: &Json,
     out: &Outbound,

@@ -89,16 +89,15 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
         return Err(ImportError("a share link needs a host".to_owned()));
     }
     let scheme_lower = scheme.to_ascii_lowercase();
-    if matches!(
+    if (matches!(
         scheme_lower.as_str(),
         "vless" | "trojan" | "tuic" | "anytls" | "shadowtls" | "naive"
-    ) || scheme_lower.starts_with("naive+")
+    ) || scheme_lower.starts_with("naive+"))
+        && userinfo.is_empty()
     {
-        if userinfo.is_empty() {
-            return Err(ImportError(
-                "a share link needs credentials for this scheme".to_owned(),
-            ));
-        }
+        return Err(ImportError(
+            "a share link needs credentials for this scheme".to_owned(),
+        ));
     }
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
@@ -113,7 +112,7 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
     }
     Ok(Share {
         userinfo: percent_decode(userinfo),
-        host: host.to_owned(),
+        host,
         port,
         params,
         name,
