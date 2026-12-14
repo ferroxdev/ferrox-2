@@ -5,8 +5,9 @@ roles share, in `crates/ferrox-core/src/openvpn/mod.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
-reassembler, the keepalive ping and OCC payloads, and the typed options a
-`PUSH_REPLY` or `PUSH_UPDATE` carries. A config that names
+reassembler, the keepalive ping and OCC payloads, the typed options a
+`PUSH_REPLY` or `PUSH_UPDATE` carries, and the reliable control-layer buffers.
+A config that names
 `protocol: openvpn` is recognised and refused by name with the open half stated;
 it is no longer an unknown outbound protocol.
 
@@ -53,9 +54,15 @@ address prefixes with their peers, `route` and `route-ipv6` become prefixes,
 gateways and metrics, `net_gateway` and `dhcp` become excluded routes, and the
 scalars (MTU, ping timers, peer id, cipher, auth token, timeouts) are bounded
 the same way; an option that cannot be read is kept as an error for the endpoint
-to report rather than dropping the rest. A control frame's trailing
-`tls-crypt-v2` client key is measured by its two-byte length and unwrapped
-against the 128-byte server key.
+to report rather than dropping the rest. The reliable layer in
+`crates/ferrox-core/src/openvpn/reliable.rs` is the reference's control channel
+under the TLS stream: six in-flight packets, the 12-packet receive window, up to
+four acknowledgments in a control packet and eight held for a dedicated one,
+retransmission doubling from two seconds to a sixty-second ceiling, and a fast
+retransmission after three higher acknowledgments. A full send buffer takes no
+packet id and consumes no acknowledgment, and a callback failure returns the
+acknowledgments it took. A control frame's trailing `tls-crypt-v2` client key is
+measured by its two-byte length and unwrapped against the 128-byte server key.
 
 The compression framing is the reference's: `0xfa` plain, `0xfb` plain with the
 head and tail swapped, `0x66` LZO, `0x69` LZ4, and the `0x50` v2 indicator with
@@ -136,4 +143,5 @@ that would dial it is the open half of this row.
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/openvpn/mod.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
+- paths: crates/ferrox-core/src/openvpn/reliable.rs
 <!-- scope:end -->

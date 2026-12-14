@@ -3,15 +3,17 @@
 //! The bytes on an `OpenVPN` packet, the long-form replay window behind its
 //! packet ids, the two ways a static key protects the control channel
 //! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2, the
-//! `OpenVPN` PRF and the typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries.
-//! The TLS control channel and the two endpoints are not here: these are the
-//! pieces a client or server lane shares, kept apart so each can be checked
-//! without a socket.
+//! `OpenVPN` PRF, the typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries and
+//! the reliable send and receive buffers under the control channel. The TLS
+//! control channel and the two endpoints are not here: these are the pieces a
+//! client or server lane shares, kept apart so each can be checked without a
+//! socket.
 
 mod compression;
 mod fragments;
 mod keepalive;
 mod pushed;
+mod reliable;
 
 pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
@@ -28,6 +30,12 @@ pub use keepalive::{
 pub use pushed::{
     ExcludedRoute, IpPrefix, PushedKind, PushedLocalAddress, PushedOptionError, PushedOptions,
     TunnelRoute,
+};
+pub use reliable::{
+    IncomingReliableState, OutgoingReliableState, RELIABLE_ACKNOWLEDGMENT_SET_CAPACITY,
+    RELIABLE_FAST_RETRANSMISSION_ACK_THRESHOLD, RELIABLE_INITIAL_RETRANSMISSION_TIMEOUT,
+    RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET, RELIABLE_MAXIMUM_RETRANSMISSION_TIMEOUT,
+    RELIABLE_RECEIVE_BUFFER_SIZE, RELIABLE_SEND_BUFFER_SIZE,
 };
 
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
