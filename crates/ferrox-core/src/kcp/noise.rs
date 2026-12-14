@@ -1,5 +1,6 @@
 use super::mask::{Encoder, Mask};
 use crate::finalmask::Range;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -157,6 +158,29 @@ fn millis(value: i64) -> Duration {
     Duration::from_millis(u64::try_from(value).unwrap_or(0))
 }
 
+/// Answer whether this send to `addr` starts a burst and arm the deadline when it does: the
+/// first send and the first past the window start one, a send inside the window adds nothing
+/// and leaves the deadline where it was, and the wait is drawn only when a burst starts.
+fn refresh_reset(
+    state: &mut HashMap<String, Instant>,
+    addr: &str,
+    now: Instant,
+    high: i64,
+    wait: impl Fn() -> Duration,
+) -> bool {
+    match state.get_mut(addr) {
+        Some(until) if high > 0 && now > *until => {
+            *until = now + wait();
+            true
+        }
+        Some(_) => false,
+        None => {
+            state.insert(addr.to_owned(), now + wait());
+            true
+        }
+    }
+}
+
 /// One noise wrapper in the finalmask chain: its own reset map, the byte
 /// masks between it and the next wrapper, and the next wrapper further in.
 pub struct NoiseStage {
@@ -249,22 +273,19 @@ impl NoiseStage {
     /// Write `payload` through this wrapper: its noise burst when due, then its inner masks and
     /// every wrapper inside it, in the order the reference's nested `PacketConn`s produce.
     pub fn write(&self, payload: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
-        let payload = Self::encode(&self.outer_encoder, &self.outer, payload)?;
-        self.write_through(payload.as_slice(), addr, send)
+        let wire = Self::encode(&self.outer_encoder, &self.outer, payload)?;
+        self.write_through(wire.as_ref(), addr, send)
     }
 
     /// Send this stage's noise for `addr` when its reset window has elapsed. Each burst packet
     /// then passes through the wrappers inside it, as a write to this wrapper would.
     pub fn ensure_noise(&self, addr: &str, send: &mut dyn FnMut(&[u8])) {
+        let reset = &self.reset;
         let due = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            let due = state
-                .get(addr)
-                .is_none_or(|until| self.reset.high > 0 && now > *until);
-            let wait = u64::try_from(self.reset.pick().unwrap_or(0).max(0)).unwrap_or(0);
-            state.insert(addr.to_owned(), Instant::now() + Duration::from_secs(wait));
-            due
+            refresh_reset(&mut state, addr, Instant::now(), reset.high, || {
+                Duration::from_secs(u64::try_from(reset.pick().unwrap_or(0).max(0)).unwrap_or(0))
+            })
         };
         if due {
             self.emit(addr, send);
@@ -274,7 +295,7 @@ impl NoiseStage {
     fn emit(&self, addr: &str, send: &mut dyn FnMut(&[u8])) {
         self.source.emit(addr, &self.counter, &mut |packet| {
             if let Some(wire) = Self::encode(&self.inner_encoder, &self.inner, &packet.bytes) {
-                let _ = self.forward(&wire, addr, send);
+                let _ = self.forward(wire.as_ref(), addr, send);
             }
             if !packet.delay.is_zero() {
                 std::thread::sleep(packet.delay);
@@ -285,7 +306,7 @@ impl NoiseStage {
     fn write_through(&self, bytes: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
         self.ensure_noise(addr, send);
         let wire = Self::encode(&self.inner_encoder, &self.inner, bytes)?;
-        self.forward(&wire, addr, send)
+        self.forward(wire.as_ref(), addr, send)
     }
 
     fn forward(&self, bytes: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
@@ -297,12 +318,12 @@ impl NoiseStage {
         }
     }
 
-    fn encode(encoder: &Mutex<Encoder>, mask: &Mask, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn encode<'a>(encoder: &Mutex<Encoder>, mask: &Mask, bytes: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         if mask.is_empty() {
-            return Some(bytes.to_vec());
+            return Some(Cow::Borrowed(bytes));
         }
         let mut encoder = encoder.lock().unwrap_or_else(PoisonError::into_inner);
-        encoder.encode(bytes).map(<[u8]>::to_vec)
+        encoder.encode(bytes).map(|wire| Cow::Owned(wire.to_vec()))
     }
 }
 
@@ -548,6 +569,96 @@ mod tests {
         stage.ensure_noise("a", &mut |wire| sent.push(wire.to_vec()));
         stage.ensure_noise("b", &mut |wire| sent.push(wire.to_vec()));
         assert_eq!(sent, vec![b"n".to_vec(), b"n".to_vec()]);
+    }
+
+    #[test]
+    fn an_empty_mask_write_hands_the_payload_through_without_a_copy() {
+        let stage = NoiseStage::new(
+            Arc::new(Items::new(Vec::new())),
+            Range::ordered(0, 0),
+            Mask::default(),
+            None,
+        );
+        let payload = b"a payload that must not be copied".to_vec();
+        let base = payload.as_ptr();
+        let mut seen = None;
+        stage
+            .write(&payload, "peer", &mut |wire| seen = Some(wire.as_ptr()))
+            .expect("writes");
+        assert_eq!(seen, Some(base), "the empty mask borrows, it does not copy");
+    }
+
+    #[test]
+    fn a_send_inside_the_window_does_not_move_the_deadline() {
+        let base = Instant::now();
+        let window = Duration::from_secs(5);
+        let mut state = HashMap::new();
+        assert!(refresh_reset(&mut state, "a", base, 10, || window));
+        for step in 1..=4 {
+            assert!(!refresh_reset(
+                &mut state,
+                "a",
+                base + Duration::from_secs(step),
+                10,
+                || window
+            ));
+        }
+        assert_eq!(
+            state["a"],
+            base + window,
+            "traffic inside the window leaves the deadline alone"
+        );
+        assert!(refresh_reset(
+            &mut state,
+            "a",
+            base + Duration::from_secs(6),
+            10,
+            || window
+        ));
+        assert_eq!(
+            state["a"],
+            base + Duration::from_secs(6) + window,
+            "the burst re-arms the window"
+        );
+        let mut zero = HashMap::new();
+        assert!(refresh_reset(&mut zero, "a", base, 0, || Duration::ZERO));
+        assert!(!refresh_reset(
+            &mut zero,
+            "a",
+            base + Duration::from_secs(60),
+            0,
+            || Duration::ZERO
+        ));
+    }
+
+    #[test]
+    fn the_wait_is_drawn_only_when_a_burst_starts() {
+        let base = Instant::now();
+        let draws = std::cell::Cell::new(0);
+        let wait = || {
+            draws.set(draws.get() + 1);
+            Duration::from_secs(5)
+        };
+        let mut state = HashMap::new();
+        assert!(refresh_reset(&mut state, "a", base, 10, wait));
+        for step in 1..=4 {
+            assert!(!refresh_reset(
+                &mut state,
+                "a",
+                base + Duration::from_secs(step),
+                10,
+                wait
+            ));
+        }
+        assert_eq!(draws.get(), 1, "a send inside the window draws no wait");
+        assert!(refresh_reset(
+            &mut state,
+            "a",
+            base + Duration::from_secs(6),
+            10,
+            wait
+        ));
+        assert_eq!(draws.get(), 2, "a send after the window draws one");
     }
 
     #[test]

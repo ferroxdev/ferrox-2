@@ -12260,9 +12260,9 @@ fn dns_udp_with(
             }
         })
         .ok()?;
-    let mut framed = Vec::with_capacity(3 + 1 + 4 + 2 + query.len());
-    let frame = socks_udp_frame(&mut framed, &target, query);
-    client.send(frame).ok()?;
+    let mut framed = Vec::new();
+    let (head, payload) = socks_udp_parts(&mut framed, &target, query);
+    send_two(&client, head, payload).ok()?;
     let mut response = vec![0u8; ferrox_core::dns::MESSAGE_MAX + 32];
     let read = client.recv(&mut response).ok()?;
     let (_, payload) = parse_socks_udp(&response[..read])?;
@@ -13541,9 +13541,8 @@ impl ClassicUdpReactor {
         };
         let source = association.source.lock().ok().and_then(|slot| *slot);
         if let Some(source) = source {
-            reply.clear();
-            let out = socks_udp_frame(reply, &uplink.target, &buf[..n]);
-            let _ = association.relay.send_to(out, source);
+            let (head, payload) = socks_udp_parts(reply, &uplink.target, &buf[..n]);
+            let _ = send_to_two(&association.relay, head, payload, source);
         }
         state.uplink = Some(uplink);
     }
@@ -25172,8 +25171,8 @@ fn spawn_udp_uplink_reader(
             let Some(dest) = dest else {
                 continue;
             };
-            let out = socks_udp_frame(&mut reply, &target, &buf[..n]);
-            let _ = udp.send_to(out, dest);
+            let (head, payload) = socks_udp_parts(&mut reply, &target, &buf[..n]);
+            let _ = send_to_two(&udp, head, payload, dest);
         }
     })
 }
@@ -25708,8 +25707,8 @@ where
             let Some(dest) = dest else {
                 continue;
             };
-            let out = socks_udp_frame(&mut reply, &target, chunk);
-            let _ = udp.send_to(out, dest);
+            let (head, payload) = socks_udp_parts(&mut reply, &target, chunk);
+            let _ = send_to_two(&udp, head, payload, dest);
         }
     })
 }
@@ -26255,8 +26254,8 @@ where
             let Some(dest) = dest else {
                 continue;
             };
-            let out = socks_udp_frame(&mut reply, &src_addr, &buf[..n]);
-            let _ = udp.send_to(out, dest);
+            let (head, payload) = socks_udp_parts(&mut reply, &src_addr, &buf[..n]);
+            let _ = send_to_two(&udp, head, payload, dest);
         }
     })
 }
@@ -37339,11 +37338,15 @@ fn serve_socks_udp_sniffed(mut client: Connection, out: &Outbound) {
         {
             dial = Destination::Name(found.domain, dest.port()).socket_client();
         }
-        let frame = match dial {
-            Some(address) => socks_udp_frame(&mut frame, &address, payload),
-            None => &buf[..n],
-        };
-        let _ = relay.send_to(frame, lane_address);
+        match dial {
+            Some(address) => {
+                let (head, payload) = socks_udp_parts(&mut frame, &address, payload);
+                let _ = send_to_two(&relay, head, payload, lane_address);
+            }
+            None => {
+                let _ = relay.send_to(&buf[..n], lane_address);
+            }
+        }
     }
     retire_udp_lanes(relay, std::iter::empty(), Some(lane));
 }
@@ -37705,8 +37708,8 @@ fn serve_socks_udp_portal(
                             while let Ok((data, from)) = flow.down.recv() {
                                 // The header names the sender the bridge saw, so the datagram reads as coming from the address that answered.
                                 let sender = from.unwrap_or(dest);
-                                let frame = socks_udp_frame(&mut frame, &sender, &data);
-                                if output.send_to(frame, client_addr).is_err() {
+                                let (head, payload) = socks_udp_parts(&mut frame, &sender, &data);
+                                if send_to_two(&output, head, payload, client_addr).is_err() {
                                     break;
                                 }
                                 activity.fetch_add(1, Ordering::Relaxed);
@@ -37953,11 +37956,15 @@ fn serve_socks_udp_split(
                     )
                 };
                 if let Some(lane_address) = lane_address {
-                    let frame = match dial {
-                        Some(address) => socks_udp_frame(&mut frame, &address, payload),
-                        None => &buf[..n],
-                    };
-                    let _ = relay.send_to(frame, lane_address);
+                    match dial {
+                        Some(address) => {
+                            let (head, payload) = socks_udp_parts(&mut frame, &address, payload);
+                            let _ = send_to_two(&relay, head, payload, lane_address);
+                        }
+                        None => {
+                            let _ = relay.send_to(&buf[..n], lane_address);
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -38724,8 +38731,8 @@ fn freedom_reader(
             let Some(source) = source.lock().ok().and_then(|slot| *slot) else {
                 continue;
             };
-            let out = socks_udp_frame(&mut framed, &dest, &back[..read]);
-            if relay.send_to(out, source).is_err() {
+            let (head, payload) = socks_udp_parts(&mut framed, &dest, &back[..read]);
+            if send_to_two(&relay, head, payload, source).is_err() {
                 break;
             }
             replies.fetch_add(1, Ordering::Relaxed);
@@ -39028,8 +39035,8 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
         match ferrox_core::dns::decide(payload, &dns.rules, &dns_lookup) {
             ferrox_core::dns::Step::Quiet => {}
             ferrox_core::dns::Step::Reply(answer) => {
-                let out = socks_udp_frame(&mut frame, &dest, &answer);
-                if relay.send_to(out, src).is_err() {
+                let (head, payload) = socks_udp_parts(&mut frame, &dest, &answer);
+                if send_to_two(&relay, head, payload, src).is_err() {
                     break;
                 }
             }
@@ -39070,27 +39077,28 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
                                         read_dns_source(stream, &mut body, &mut body_init)
                                     } {
                                         Some(message) => {
-                                            let out = socks_udp_frame(&mut framed, &named, message);
+                                            let (head, payload) =
+                                                socks_udp_parts(&mut framed, &named, message);
                                             let Some(src) =
                                                 reply_source.lock().ok().and_then(|slot| *slot)
                                             else {
                                                 continue;
                                             };
-                                            relay_write.send_to(out, src).is_ok()
+                                            send_to_two(&relay_write, head, payload, src).is_ok()
                                         }
                                         None => false,
                                     }
                                 }
                                 DnsUpstream::Udp(socket) => match socket.recv(&mut back) {
                                     Ok(read) => {
-                                        let out =
-                                            socks_udp_frame(&mut framed, &named, &back[..read]);
+                                        let (head, payload) =
+                                            socks_udp_parts(&mut framed, &named, &back[..read]);
                                         let Some(src) =
                                             reply_source.lock().ok().and_then(|slot| *slot)
                                         else {
                                             continue;
                                         };
-                                        relay_write.send_to(out, src).is_ok()
+                                        send_to_two(&relay_write, head, payload, src).is_ok()
                                     }
                                     Err(_) => false,
                                 },
@@ -39202,8 +39210,8 @@ fn serve_socks_udp_foxy(
                     Ok(n) => {
                         quiet = Instant::now();
                         if let Some(src) = client {
-                            let out = socks_udp_frame(&mut reply, dest, &datagram[..n]);
-                            let _ = relay.send_to(out, src);
+                            let (head, payload) = socks_udp_parts(&mut reply, dest, &datagram[..n]);
+                            let _ = send_to_two(&relay, head, payload, src);
                         }
                     }
                     Err(error) if is_timeout(&error) => break,
@@ -39388,8 +39396,8 @@ fn drain_foxy_ip_tunnel(
                 }
                 let peer = socket_from_bytes(read.source, read.destination);
                 if let Some(src) = client {
-                    let out = socks_udp_frame(reply, &peer, read.payload);
-                    let _ = relay.send_to(out, src);
+                    let (head, payload) = socks_udp_parts(reply, &peer, read.payload);
+                    let _ = send_to_two(&relay, head, payload, src);
                 }
             }
             Err(error) if is_timeout(&error) => break,
@@ -40059,8 +40067,8 @@ fn spawn_ss_udp_reader2022(
                     let Some(dest) = dest else {
                         continue;
                     };
-                    let out = socks_udp_frame(&mut reply, &target, payload);
-                    let _ = send.send_to(out, dest);
+                    let (head, payload) = socks_udp_parts(&mut reply, &target, payload);
+                    let _ = send_to_two(&send, head, payload, dest);
                 }
                 Err(error) if is_timeout(&error) => {
                     if done.load(Ordering::Relaxed) {
