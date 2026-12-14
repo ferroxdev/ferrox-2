@@ -1,0 +1,10 @@
+# The wildcard: the fastest measured client that a normal matrix run does not
+# include by default. One row per candidate, strongest first. A run appends the
+# top N (default 1) that are not already in its engine list and actually
+# measures them, so the choice is data, never a hardcoded guess.
+#
+# engine ratio basis
+# `ratio` is the engine's median throughput against ferrox across the priced
+# cells of the run named in `basis`. Regenerate after a full run with:
+#   python3 scripts/update-wildcard.py <results-root>
+zeronet 1.10 matrix #46 (ubuntu-latest, AMD EPYC): the strongest measured client outside the default set after the TUIC and Mux.Cool fixes

@@ -20,11 +20,16 @@ ab=0
 selftest=0
 gool_shards=1
 cpu_class="any"
+wildcard=""
+all_clients=0
+engines_typed=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tier) tier="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
-    --engines) engines_list="$2"; shift 2 ;;
+    --engines) engines_list="$2"; engines_typed=1; shift 2 ;;
+    --wildcard) wildcard="$2"; shift 2 ;;
+    --all-clients) all_clients=1; shift ;;
     --repeats) repeats="$2"; shift 2 ;;
     --bench-bin) bench_bin="$2"; shift 2 ;;
     --ferrox-bin) ferrox_bin="$2"; shift 2 ;;
@@ -43,6 +48,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$gool_shards" =~ ^[1-9][0-9]*$ ]] || { echo "::error::--shards needs a positive integer, got $gool_shards" >&2; exit 2; }
+[[ -z "$wildcard" || "$wildcard" =~ ^[0-9]+$ ]] || { echo "::error::--wildcard needs a non-negative integer, got $wildcard" >&2; exit 2; }
 export MATRIX_GOOL_SHARDS="$gool_shards"
 case "$tier" in
   smoke | standard | full) ;;
@@ -378,6 +384,40 @@ if ((selftest)); then
   exit $?
 fi
 
+# The clients a normal run leaves out. The wildcard adds the measured strongest
+# of them; --all-clients adds the whole set for a run that refreshes the ranks.
+optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core)
+
+engine_in_list() {
+  local want="$1" have
+  for have in ${engines_list//,/ }; do
+    [[ "${have%%=*}" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+append_engine() {
+  local want="$1"
+  engine_in_list "$want" && return 0
+  engines_list="${engines_list:+$engines_list,}$want"
+}
+
+resolve_wildcard() {
+  local want="$1" picked=0 engine _ratio _basis
+  (( want > 0 )) || return 0
+  [[ -f scripts/bench-wildcard.tsv ]] || return 0
+  while read -r engine _ratio _basis; do
+    [[ -z "$engine" || "$engine" == \#* ]] && continue
+    engine_in_list "$engine" && continue
+    engine_platform_supported "$engine" || continue
+    append_engine "$engine"
+    note "wildcard: adding $engine (measured fastest outside the default set)"
+    picked=$((picked + 1))
+    (( picked >= want )) && break
+  done <scripts/bench-wildcard.tsv
+  (( picked )) || note "wildcard: no measured candidate is buildable; run --all-clients to refresh scripts/bench-wildcard.tsv"
+}
+
 main() {
 mkdir -p "$out" "$engine_dir"
 [[ -f "$pins_file" ]] || fail "$pins_file is missing; refusing to guess a comparator"
@@ -404,6 +444,13 @@ if [[ -z "$engines_list" ]]; then
   else
     engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust"
   fi
+fi
+if ((all_clients)); then
+  for engine in "${optional_clients[@]}"; do append_engine "$engine"; done
+elif [[ -n "$wildcard" ]]; then
+  resolve_wildcard "$wildcard"
+elif [[ "$engines_typed" == 0 && "$tier" != "smoke" ]]; then
+  resolve_wildcard 1
 fi
 if [[ -z "$repeats" ]]; then
   if [[ "$tier" == "full" ]]; then repeats=5; else repeats=3; fi
@@ -462,7 +509,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet sing-box xray-rust clash-rs corduit; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs corduit shar-core; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -521,7 +568,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust aether clash-rs corduit; do
+    for pin in xray-core xray-core-rust sing-box xray-rust aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"

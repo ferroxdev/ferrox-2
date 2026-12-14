@@ -25,6 +25,16 @@ on:
         required: false
         default: ""
         type: string
+      wildcard:
+        description: "Add the N fastest measured clients outside the default set (blank = 1 for standard/full, 0 for smoke)"
+        required: false
+        default: ""
+        type: string
+      all_clients:
+        description: "Measure every client in the optional set (the full-run population for the wildcard ranking)"
+        required: false
+        default: false
+        type: boolean
       runner:
         description: "Which platform measures it"
         required: false
@@ -103,6 +113,8 @@ jobs:
           WANT_GAPS: ${{ inputs.gaps }}
           WANT_REPEATS: ${{ inputs.repeats }}
           WANT_ENGINES: ${{ inputs.engines }}
+          WANT_WILDCARD: ${{ inputs.wildcard }}
+          WANT_ALL_CLIENTS: ${{ inputs.all_clients }}
           WANT_RUNNER: ${{ inputs.runner }}
           WANT_SHARDS: ${{ inputs.shards }}
         run: |
@@ -185,12 +197,55 @@ jobs:
           [[ -n "$WANT_REPEATS" ]] && flags="$flags --repeats $WANT_REPEATS"
           [[ -n "$WANT_SHARDS" ]] && flags="$flags --shards $WANT_SHARDS"
           [[ "${WANT_GAPS:-false}" == "true" ]] && flags="$flags --gaps"
+          if [[ -n "$WANT_WILDCARD" && ! "$WANT_WILDCARD" =~ ^[0-9]+$ ]]; then
+            echo "::error::wildcard must be a non-negative integer, got: $WANT_WILDCARD" >&2
+            exit 2
+          fi
+          optional="zeronet,xray-rs,rxray,ours,aerion,clash-rs,corduit,shar-core"
           trees="xray-core,xray-core-rust,sing-box,xray-rust,aether"
+          add_tree() {
+            local have
+            for have in ${trees//,/ }; do
+              [[ "$have" == "$1" ]] && return 0
+            done
+            trees="$trees,$1"
+          }
+          add_optional_tree() {
+            [[ ",$optional," == *",$1,"* ]] && add_tree "$1"
+            return 0
+          }
+          # --all-clients fetches the whole optional set; a wildcard fetches the
+          # ranked rows. Each OS builds only the candidates it supports at run time.
+          add_optional_trees() {
+            local engine
+            for engine in ${optional//,/ }; do add_tree "$engine"; done
+          }
+          add_wildcard_trees() {
+            [[ -f scripts/bench-wildcard.tsv ]] || return 0
+            local engine rest
+            while read -r engine rest; do
+              [[ -z "$engine" || "$engine" == \#* ]] && continue
+              add_optional_tree "$engine"
+            done < scripts/bench-wildcard.tsv
+            return 0
+          }
           if [[ -n "$WANT_ENGINES" ]]; then
             # A typed list is the caller's own, ferrox included or not.
             flags="$flags --engines $WANT_ENGINES"
+            for entry in ${WANT_ENGINES//,/ }; do add_optional_tree "${entry#*=}"; done
+          elif [[ "${WANT_ALL_CLIENTS:-false}" == "true" ]]; then
+            flags="$flags --all-clients"
+            add_optional_trees
           elif [[ "$tier" == "smoke" ]]; then
             trees="xray-core,xray-core-rust,sing-box"
+            if [[ -n "$WANT_WILDCARD" ]]; then
+              flags="$flags --wildcard $WANT_WILDCARD"
+              [[ "$WANT_WILDCARD" == "0" ]] || add_wildcard_trees
+            fi
+          else
+            want="${WANT_WILDCARD:-1}"
+            flags="$flags --wildcard $want"
+            if (( want > 0 )); then add_wildcard_trees; fi
           fi
           {
             echo "tier=$tier"
@@ -446,6 +501,8 @@ jobs:
           ONLY: ${{ inputs.only }}
           REPEATS: ${{ inputs.repeats }}
           ENGINES: ${{ inputs.engines }}
+          WILDCARD: ${{ inputs.wildcard }}
+          ALL_CLIENTS: ${{ inputs.all_clients }}
           CPU_CLASS: ${{ inputs.cpu_class || 'any' }}
         run: |
           common=(--tier "$TIER" --no-build --cpu-class "$CPU_CLASS")
@@ -453,6 +510,8 @@ jobs:
           for pat in "${pats[@]}"; do [[ -n "$pat" ]] && common+=(--only "$pat"); done
           [[ -n "$REPEATS" ]] && common+=(--repeats "$REPEATS")
           [[ -n "$ENGINES" ]] && common+=(--engines "$ENGINES")
+          [[ -n "$WILDCARD" ]] && common+=(--wildcard "$WILDCARD")
+          [[ "$ALL_CLIENTS" == "true" ]] && common+=(--all-clients)
           # A cell whose ratio gate fails still writes its numbers; the gate
           # is a product verdict, not a measurement verdict, and the diff below
           # is exactly how an arm that already loses to a comparator is read.
