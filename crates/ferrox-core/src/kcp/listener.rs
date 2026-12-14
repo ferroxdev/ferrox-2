@@ -618,6 +618,18 @@ impl ServerSock {
             Self::Xdns(xdns) => xdns.send_to(data, addr),
         }
     }
+
+    fn send_many(&self, addr: SocketAddr, datagrams: &[&[u8]]) -> io::Result<()> {
+        match self {
+            Self::Udp(sock) => send_many(sock, Some(addr), datagrams),
+            Self::Icmp(_) | Self::Xdns(_) => {
+                for data in datagrams {
+                    self.send_to(data, addr)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 pub struct Listener {
@@ -792,9 +804,7 @@ impl Listener {
                         let sock_w = sock_r.clone();
                         let noise = inner.config.noise.clone();
                         let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
-                            Box::new(move |datagrams: &[&[u8]]| {
-                                send_many(&sock_w, Some(src), datagrams)
-                            })
+                            Box::new(move |datagrams: &[&[u8]]| sock_w.send_many(src, datagrams))
                         } else if let Some(noise) = noise {
                             let remote = src.to_string();
                             Box::new(move |datagrams: &[&[u8]]| {
@@ -1034,11 +1044,11 @@ mod tests {
         use std::net::UdpSocket;
         use std::time::Duration;
 
-        let receiver = UdpSocket::bind(([127, 0, 0, 1], 0).into()).expect("bind");
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
         receiver
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
-        let sender = UdpSocket::bind(([127, 0, 0, 1], 0).into()).expect("bind");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
         let remote = receiver.local_addr().expect("address");
         let packets: [&[u8]; 3] = [b"one", b"two", b"three"];
         send_many(&sender, Some(remote), &packets).expect("sends a batch");
