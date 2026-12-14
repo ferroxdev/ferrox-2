@@ -404,6 +404,16 @@ class FerroxClient(context: Context) {
             }
             profile?.let { markUsed(it.id) }
             toast(ToastLevel.SUCCESS, "Connected")
+            // Name a live but useless tunnel on the device itself: the engine's own exit is the first leg an excluded dial must cross.
+            scope.launch {
+                if (!runCatching { probeTunnel(launch.socksPort) }.getOrDefault(false) &&
+                    generation == connectionGeneration.get() &&
+                    _state.value.connection.isConnected
+                ) {
+                    log(LogLevel.WARN, "client", "the engine is up but cannot reach 1.1.1.1:443")
+                    toast(ToastLevel.WARNING, "Connected, but the tunnel cannot reach the internet")
+                }
+            }
         } catch (error: Exception) {
             engine.stop()
             currentFront?.stop()
