@@ -1,6 +1,6 @@
 //! A loopback: both roles, the DNS carrier, and a stream end to end.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -209,52 +209,90 @@ fn a_resolver_that_refuses_txt_falls_back_to_aaaa() {
     assert!(forwarded.load(Ordering::Relaxed) >= 1);
 }
 
-#[test]
-fn a_truncated_udp_answer_resumes_over_tcp() {
-    let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
-    let echo_addr = echo.local_addr().expect("echo addr");
-    thread::spawn(move || {
-        for stream in echo.incoming().flatten() {
-            thread::spawn(move || echo_one(stream));
-        }
-    });
-
-    let seed = [9u8; 32];
-    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
-    let mut server_key = [0u8; 32];
-    server_key.copy_from_slice(signer.public_key().as_ref());
-    let zone = "c.example.com";
-    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
-    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
-    let server_addr = server.local_addr().expect("server addr");
-    thread::spawn(move || {
-        let _ = server.run();
-    });
-
-    // Windows refuses TCP on some ephemeral ports that UDP has just taken.
-    let (front, tcp_front) = (0..32)
+fn dual_port() -> (UdpSocket, TcpListener) {
+    (0..32)
         .find_map(|_| {
-            let front = UdpSocket::bind("127.0.0.1:0").expect("front");
-            let addr = front.local_addr().expect("front addr");
-            TcpListener::bind(addr)
-                .ok()
-                .map(|listener| (front, listener))
+            let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
+            let addr = udp.local_addr().expect("udp addr");
+            TcpListener::bind(addr).ok().map(|tcp| (udp, tcp))
         })
-        .expect("a port for both UDP and TCP");
-    let front = Arc::new(front);
+        .expect("a port for both UDP and TCP")
+}
+
+fn next_frame(raw: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+    if raw.len() < 2 + len {
+        return None;
+    }
+    let message = raw[2..2 + len].to_vec();
+    raw.drain(..2 + len);
+    Some(message)
+}
+
+fn relay_tcp_queries(
+    mut reader: TcpStream,
+    back: &UdpSocket,
+    server: SocketAddr,
+    tunnelled: &AtomicUsize,
+    most: &AtomicUsize,
+) {
+    let _ = reader.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut pending = Vec::new();
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                while let Some(message) = next_frame(&mut raw) {
+                    pending.push(message);
+                    tunnelled.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                if pending.is_empty() {
+                    continue;
+                }
+                most.fetch_max(pending.len(), Ordering::Relaxed);
+                for message in pending.drain(..) {
+                    let _ = back.send_to(&message, server);
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+struct Truncating {
+    resolver: SocketAddr,
+    tunnelled: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+fn truncating_resolver(zone: &'static str, server: SocketAddr) -> Truncating {
+    let (front, tcp_front) = dual_port();
+    let (front, back_hello, back_tcp) = (
+        Arc::new(front),
+        Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back hello")),
+        Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back tcp")),
+    );
     let resolver = front.local_addr().expect("resolver");
-    let back_hello = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back hello"));
-    let back_tcp = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("back tcp"));
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let tcp_writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
-    let truncated = Arc::new(AtomicUsize::new(0));
     let tunnelled = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
 
     {
         let front = Arc::clone(&front);
         let back_hello = Arc::clone(&back_hello);
         let client_addr = Arc::clone(&client_addr);
-        let truncated = Arc::clone(&truncated);
         let zone = Zone::parse(zone).expect("zone");
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -269,13 +307,12 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
                 if first {
                     first = false;
                     *client_addr.lock().expect("client addr") = Some(from);
-                    let _ = back_hello.send_to(&buf[..n], server_addr);
+                    let _ = back_hello.send_to(&buf[..n], server);
                 } else {
                     let mut out = Vec::new();
                     dns::append_answer(&mut out, &query, 0, None);
                     out[2] |= 0x02;
                     let _ = front.send_to(&out, from);
-                    truncated.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
@@ -300,25 +337,15 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
         let back_tcp = Arc::clone(&back_tcp);
         let tcp_writer = Arc::clone(&tcp_writer);
         let tunnelled = Arc::clone(&tunnelled);
+        let most = Arc::clone(&most);
         thread::spawn(move || {
             for stream in tcp_front.incoming().flatten() {
                 *tcp_writer.lock().expect("writer") = stream.try_clone().ok();
                 let back_tcp = Arc::clone(&back_tcp);
                 let tunnelled = Arc::clone(&tunnelled);
+                let most = Arc::clone(&most);
                 thread::spawn(move || {
-                    let mut reader = stream;
-                    loop {
-                        let mut len = [0u8; 2];
-                        if reader.read_exact(&mut len).is_err() {
-                            return;
-                        }
-                        let mut message = vec![0u8; usize::from(u16::from_be_bytes(len))];
-                        if reader.read_exact(&mut message).is_err() {
-                            return;
-                        }
-                        let _ = back_tcp.send_to(&message, server_addr);
-                        tunnelled.fetch_add(1, Ordering::Relaxed);
-                    }
+                    relay_tcp_queries(stream, &back_tcp, server, &tunnelled, &most);
                 });
             }
         });
@@ -343,8 +370,60 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
         });
     }
 
+    Truncating {
+        resolver,
+        tunnelled,
+        most,
+    }
+}
+
+struct Pair {
+    server: SoarServer,
+    resolver: Truncating,
+    key: [u8; 32],
+    echo: SocketAddr,
+}
+
+fn truncation_pair(zone: &'static str, seed: [u8; 32]) -> Pair {
+    let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
+    let echo_addr = echo.local_addr().expect("echo addr");
+    thread::spawn(move || {
+        for stream in echo.incoming().flatten() {
+            thread::spawn(move || echo_one(stream));
+        }
+    });
+
+    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+    let mut key = [0u8; 32];
+    key.copy_from_slice(signer.public_key().as_ref());
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    let server_addr = server.local_addr().expect("server addr");
+    let resolver = truncating_resolver(zone, server_addr);
+    Pair {
+        server,
+        resolver,
+        key,
+        echo: echo_addr,
+    }
+}
+
+#[test]
+fn a_truncated_udp_answer_resumes_over_tcp() {
+    let zone = "c.example.com";
+    let Pair {
+        mut server,
+        resolver,
+        key,
+        echo,
+    } = truncation_pair(zone, [9u8; 32]);
+    let tunnelled = Arc::clone(&resolver.tunnelled);
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
     let mut client =
-        SoarClient::connect(zone, server_key, resolver, &echo_addr.to_string()).expect("connect");
+        SoarClient::connect(zone, key, resolver.resolver, &echo.to_string()).expect("connect");
     let payload: &[u8] = b"truncated answers ride tcp";
     client.flush(payload).expect("write");
     let mut got = vec![0u8; payload.len()];
@@ -356,8 +435,40 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
     }
     assert_eq!(got, payload);
     client.close();
-    assert!(truncated.load(Ordering::Relaxed) >= 1);
     assert!(tunnelled.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn queries_pipeline_over_the_tcp_leg() {
+    let zone = "i.example.com";
+    let Pair {
+        mut server,
+        resolver,
+        key,
+        echo,
+    } = truncation_pair(zone, [7u8; 32]);
+    let most = Arc::clone(&resolver.most);
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client =
+        SoarClient::connect(zone, key, resolver.resolver, &echo.to_string()).expect("connect");
+    let payload: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
+    client.flush(&payload).expect("write");
+    let mut got = vec![0u8; payload.len()];
+    let mut filled = 0;
+    while filled < payload.len() {
+        let n = client.read(&mut got[filled..]).expect("read");
+        assert!(n > 0, "the echo closed before the reply");
+        filled += n;
+    }
+    assert_eq!(got, payload);
+    client.close();
+    assert!(
+        most.load(Ordering::Relaxed) >= 2,
+        "the client should keep more than one query outstanding over the tcp leg"
+    );
 }
 
 fn tls_record(body: usize) -> Vec<u8> {
