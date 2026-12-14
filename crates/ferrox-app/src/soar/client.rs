@@ -1,4 +1,4 @@
-//! The client role: handshake through a resolver, then one stream over the tunnel.
+//! The client role: handshake through a resolver, then streams over the tunnel.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -39,7 +39,7 @@ pub(crate) struct SoarClient {
     tcp: Option<TcpStream>,
     tcp_buf: Vec<u8>,
     session: Session,
-    recv: Vec<u8>,
+    recv: HashMap<u64, Vec<u8>>,
     last_data: Instant,
     last_poll: Instant,
 }
@@ -67,8 +67,7 @@ impl SoarClient {
             &secret,
             &mut qtype,
         )?;
-        let mut session = Session::client(sid, keys);
-        session.begin(dest)?;
+        let session = Session::client(sid, keys);
         socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
         let mut client = SoarClient {
             zone,
@@ -82,103 +81,124 @@ impl SoarClient {
             tcp: None,
             tcp_buf: Vec::new(),
             session,
-            recv: Vec::new(),
+            recv: HashMap::new(),
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
         };
+        let id = client.session.open(dest)?;
+        client.await_open(id)?;
+        Ok(client)
+    }
+
+    pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
+        let id = self.session.open(dest)?;
+        self.await_open(id)?;
+        Ok(id)
+    }
+
+    fn await_open(&mut self, id: u64) -> Res<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Some(code) = client.session.opened {
+            if let Some(code) = self.session.opened(id) {
                 if code == 0 {
-                    client.session.opened = None;
-                    return Ok(client);
+                    return Ok(());
                 }
                 return Err(format!("soar: destination dial failed (code {code})"));
             }
-            if let Some(error) = &client.session.reset {
-                return Err(error.clone());
+            if let Some(error) = self.session.reset_of(id) {
+                return Err(error);
+            }
+            if self.session.closed() {
+                return Err("soar: session closed".to_owned());
             }
             if Instant::now() > deadline {
                 return Err("soar: connect timeout".to_owned());
             }
-            client.pump(deadline.min(Instant::now() + POLL))?;
+            self.pump(deadline.min(Instant::now() + POLL))?;
         }
     }
 
-    pub(crate) fn flush(&mut self, data: &[u8]) -> Res<()> {
-        self.session.write(data);
+    pub(crate) fn flush(&mut self, id: u64, data: &[u8]) -> Res<()> {
+        self.session.write(id, data);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.session.pending_send() || self.session.buffered() > SEND_CAP {
+        while self.session.pending_send() || self.session.buffered(id) > SEND_CAP {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            if let Some(error) = &self.session.reset {
-                return Err(error.clone());
+            if let Some(error) = self.session.reset_of(id) {
+                return Err(error);
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
     }
 
-    pub(crate) fn read(&mut self, out: &mut [u8]) -> Res<usize> {
+    pub(crate) fn read(&mut self, id: u64, out: &mut [u8]) -> Res<usize> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if !self.recv.is_empty() {
-                let n = out.len().min(self.recv.len());
-                out[..n].copy_from_slice(&self.recv[..n]);
-                self.recv.drain(..n);
+            if let Some(pending) = self.recv.get_mut(&id)
+                && !pending.is_empty()
+            {
+                let n = out.len().min(pending.len());
+                out[..n].copy_from_slice(&pending[..n]);
+                pending.drain(..n);
                 return Ok(n);
             }
-            if self.session.eof() {
+            if self.session.eof(id) {
                 return Ok(0);
             }
-            if let Some(error) = &self.session.reset {
-                return Err(error.clone());
+            if let Some(error) = self.session.reset_of(id) {
+                return Err(error);
             }
             if Instant::now() > deadline {
                 return Err("soar: read timeout".to_owned());
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
-            self.recv.extend(self.session.take_read());
         }
     }
 
-    pub(crate) fn read_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Res<usize> {
+    pub(crate) fn read_timeout(
+        &mut self,
+        id: u64,
+        out: &mut [u8],
+        timeout: Duration,
+    ) -> Res<usize> {
         let deadline = Instant::now() + timeout;
         loop {
-            if !self.recv.is_empty() {
-                let n = out.len().min(self.recv.len());
-                out[..n].copy_from_slice(&self.recv[..n]);
-                self.recv.drain(..n);
+            if let Some(pending) = self.recv.get_mut(&id)
+                && !pending.is_empty()
+            {
+                let n = out.len().min(pending.len());
+                out[..n].copy_from_slice(&pending[..n]);
+                pending.drain(..n);
                 return Ok(n);
             }
-            if self.session.eof() {
+            if self.session.eof(id) {
                 return Ok(0);
             }
-            if let Some(error) = &self.session.reset {
-                return Err(error.clone());
+            if let Some(error) = self.session.reset_of(id) {
+                return Err(error);
             }
             if Instant::now() >= deadline {
                 return Ok(0);
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
-            self.recv.extend(self.session.take_read());
         }
     }
 
-    pub(crate) fn eof(&self) -> bool {
-        self.session.eof()
+    pub(crate) fn eof(&self, id: u64) -> bool {
+        self.session.eof(id)
     }
 
-    pub(crate) fn close_write(&mut self) -> Res<()> {
-        self.session.finish();
+    pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
+        self.session.finish(id);
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.session.pending_data() {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
-            if let Some(error) = &self.session.reset {
-                return Err(error.clone());
+            if let Some(error) = self.session.reset_of(id) {
+                return Err(error);
             }
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
@@ -186,7 +206,9 @@ impl SoarClient {
     }
 
     pub(crate) fn close(&mut self) {
-        let _ = self.close_write();
+        for id in self.session.ids() {
+            let _ = self.close_write(id);
+        }
     }
 
     fn next_txn(&mut self) -> u16 {
@@ -329,11 +351,16 @@ impl SoarClient {
         self.sample_rtt(rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)));
         self.inflight.remove(&answer.txn);
         self.session.ack_upstream(pn);
-        if self.session.read_len() > 0 {
-            self.last_data = Instant::now();
-            return true;
+        let mut progress = false;
+        for id in self.session.ids() {
+            let data = self.session.take_read(id);
+            if !data.is_empty() {
+                self.recv.entry(id).or_default().extend(data);
+                self.last_data = Instant::now();
+                progress = true;
+            }
         }
-        false
+        progress
     }
 
     /// Pipelines queries while data moves and paces an idle poll otherwise.
@@ -366,8 +393,8 @@ impl SoarClient {
                 progress |= self.answer(&message);
             }
             let flowing = self.session.pending_data()
-                || !self.recv.is_empty()
-                || self.session.read_len() > 0
+                || self.recv.values().any(|pending| !pending.is_empty())
+                || self.session.any_read_len() > 0
                 || now.duration_since(self.last_data) < IDLE;
             if flowing {
                 while self.inflight.len() < MAX_INFLIGHT && built < FLOW_QUOTA {
@@ -390,7 +417,7 @@ impl SoarClient {
                     self.last_poll = Instant::now();
                 }
             }
-            if self.session.opened.is_some() || self.session.reset.is_some() {
+            if self.session.closed() {
                 return Ok(progress);
             }
             if Instant::now() >= deadline {
@@ -504,7 +531,7 @@ mod tests {
             tcp: None,
             tcp_buf: Vec::new(),
             session: Session::client(sid, keys),
-            recv: Vec::new(),
+            recv: HashMap::new(),
             last_data: Instant::now() - IDLE,
             last_poll: Instant::now() - IDLE_POLL,
         }

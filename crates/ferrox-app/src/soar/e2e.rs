@@ -59,12 +59,67 @@ fn a_held_poll_carries_spontaneous_downstream_data() {
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the tunnel closed before the greeting arrived");
         filled += n;
     }
     assert_eq!(got, payload);
-    assert_eq!(client.read(&mut got).expect("eof"), 0);
+    assert_eq!(client.read(0, &mut got).expect("eof"), 0);
+    client.close();
+}
+
+#[test]
+fn two_streams_share_one_session() {
+    let first_echo = TcpListener::bind("127.0.0.1:0").expect("first echo");
+    let first_addr = first_echo.local_addr().expect("first addr");
+    let second_echo = TcpListener::bind("127.0.0.1:0").expect("second echo");
+    let second_addr = second_echo.local_addr().expect("second addr");
+    for listener in [first_echo, second_echo] {
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                thread::spawn(move || echo_one(stream));
+            }
+        });
+    }
+
+    let seed = [5u8; 32];
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed");
+    let mut server_key = [0u8; 32];
+    server_key.copy_from_slice(pair.public_key().as_ref());
+    let zone = "m.example.com";
+    let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
+    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    let resolver = server.local_addr().expect("resolver");
+    thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client =
+        SoarClient::connect(zone, server_key, resolver, &first_addr.to_string()).expect("connect");
+    let second = client.open(&second_addr.to_string()).expect("open");
+    assert_eq!(second, 1, "the second stream takes the session's next id");
+    client.flush(0, b"first stream").expect("first write");
+    client
+        .flush(second, b"second stream")
+        .expect("second write");
+    let mut first = vec![0u8; 12];
+    let mut other = vec![0u8; 13];
+    let mut filled = 0;
+    while filled < first.len() {
+        let n = client.read(0, &mut first[filled..]).expect("first read");
+        assert!(n > 0, "the first echo closed before its reply");
+        filled += n;
+    }
+    filled = 0;
+    while filled < other.len() {
+        let n = client
+            .read(second, &mut other[filled..])
+            .expect("second read");
+        assert!(n > 0, "the second echo closed before its reply");
+        filled += n;
+    }
+    assert_eq!(first, b"first stream".to_vec());
+    assert_eq!(other, b"second stream".to_vec());
     client.close();
 }
 
@@ -92,11 +147,11 @@ fn round_trip(payload: &[u8]) {
 
     let mut client =
         SoarClient::connect(zone, server_key, resolver, &echo_addr.to_string()).expect("connect");
-    client.flush(payload).expect("write");
+    client.flush(0, payload).expect("write");
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the echo closed before the reply");
         filled += n;
     }
@@ -195,11 +250,11 @@ fn a_resolver_that_refuses_txt_falls_back_to_aaaa() {
     let mut client =
         SoarClient::connect(zone, server_key, resolver, &echo_addr.to_string()).expect("connect");
     let payload: &[u8] = b"aaaa fallback";
-    client.flush(payload).expect("write");
+    client.flush(0, payload).expect("write");
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the echo closed before the reply");
         filled += n;
     }
@@ -425,11 +480,11 @@ fn a_truncated_udp_answer_resumes_over_tcp() {
     let mut client =
         SoarClient::connect(zone, key, resolver.resolver, &echo.to_string()).expect("connect");
     let payload: &[u8] = b"truncated answers ride tcp";
-    client.flush(payload).expect("write");
+    client.flush(0, payload).expect("write");
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the echo closed before the reply");
         filled += n;
     }
@@ -455,11 +510,11 @@ fn queries_pipeline_over_the_tcp_leg() {
     let mut client =
         SoarClient::connect(zone, key, resolver.resolver, &echo.to_string()).expect("connect");
     let payload: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
-    client.flush(&payload).expect("write");
+    client.flush(0, &payload).expect("write");
     let mut got = vec![0u8; payload.len()];
     let mut filled = 0;
     while filled < payload.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the echo closed before the reply");
         filled += n;
     }
@@ -556,11 +611,11 @@ fn a_prompt_hello_keeps_the_dialed_connection() {
     )
     .expect("connect");
     let record = tls_record(64);
-    client.flush(&record).expect("write");
+    client.flush(0, &record).expect("write");
     let mut got = vec![0u8; record.len()];
     let mut filled = 0;
     while filled < record.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the destination closed before the echo");
         filled += n;
     }
@@ -600,11 +655,11 @@ fn a_late_hello_gets_a_fresh_connection() {
     .expect("connect");
     thread::sleep(Duration::from_millis(1200));
     let record = tls_record(64);
-    client.flush(&record).expect("write");
+    client.flush(0, &record).expect("write");
     let mut got = vec![0u8; record.len()];
     let mut filled = 0;
     while filled < record.len() {
-        let n = client.read(&mut got[filled..]).expect("read");
+        let n = client.read(0, &mut got[filled..]).expect("read");
         assert!(n > 0, "the fresh connection closed before the echo");
         filled += n;
     }
@@ -641,19 +696,19 @@ fn a_hello_that_never_comes_closes_the_stream() {
     let mut buf = [0u8; 64];
     assert_eq!(
         client
-            .read_timeout(&mut buf, Duration::from_millis(150))
+            .read_timeout(0, &mut buf, Duration::from_millis(150))
             .expect("held"),
         0,
         "the greeting should be held for the first record"
     );
-    assert!(!client.eof());
+    assert!(!client.eof(0));
     assert_eq!(
         client
-            .read_timeout(&mut buf, Duration::from_millis(1500))
+            .read_timeout(0, &mut buf, Duration::from_millis(1500))
             .expect("closed"),
         0,
         "the stream should close without a first record"
     );
-    assert!(client.eof());
+    assert!(client.eof(0));
     assert!(firsts.lock().expect("firsts").is_empty());
 }

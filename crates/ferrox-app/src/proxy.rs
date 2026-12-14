@@ -35698,20 +35698,20 @@ fn dial_soar(
                 Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
                 Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     if !half_closed {
-                        let _ = tunnel.close_write();
+                        let _ = tunnel.close_write(0);
                         half_closed = true;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
             if !pending.is_empty() {
-                let failed = tunnel.flush(&pending).is_err();
+                let failed = tunnel.flush(0, &pending).is_err();
                 pending.clear();
                 if failed {
                     break 'bridge;
                 }
             }
-            match tunnel.read_timeout(&mut buf, Duration::from_millis(100)) {
+            match tunnel.read_timeout(0, &mut buf, Duration::from_millis(100)) {
                 Ok(0) => {}
                 Ok(n) => {
                     if writer.write_all(&buf[..n]).is_err() {
@@ -35720,7 +35720,7 @@ fn dial_soar(
                 }
                 Err(_) => break 'bridge,
             }
-            if tunnel.eof() {
+            if tunnel.eof(0) {
                 break 'bridge;
             }
         }

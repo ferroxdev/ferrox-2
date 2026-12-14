@@ -28,17 +28,20 @@ struct Out {
 }
 
 enum Dest {
-    Idle,
     Pending(Receiver<Option<Connection>>),
     Ready(Out),
     Failed,
 }
 
+struct Lane {
+    dest: Dest,
+    name: Option<String>,
+    write_closed: bool,
+}
+
 struct Entry {
     session: Arc<Mutex<Session>>,
-    dest: Dest,
-    dest_name: Option<String>,
-    write_closed: bool,
+    lanes: HashMap<u64, Lane>,
     hello_key: [u8; 32],
     sid: u16,
     held: VecDeque<Held>,
@@ -347,7 +350,7 @@ impl SoarServer {
             let idle = self
                 .sessions
                 .iter()
-                .filter(|(_, entry)| matches!(&entry.dest, Dest::Idle))
+                .filter(|(_, entry)| entry.lanes.is_empty())
                 .min_by_key(|(_, entry)| entry.last_seen)
                 .map(|(&sid, _)| sid);
             match idle {
@@ -376,9 +379,7 @@ impl SoarServer {
                     sid,
                     Entry {
                         session: Arc::new(Mutex::new(Session::server(sid, keys))),
-                        dest: Dest::Idle,
-                        dest_name: None,
-                        write_closed: false,
+                        lanes: HashMap::new(),
                         hello_key: client_eph,
                         sid,
                         held: VecDeque::new(),
@@ -420,59 +421,80 @@ impl SoarServer {
             drop(session);
             return Reply::NoData(q);
         };
-        if !session.has_dest()
-            && let Some(dest) = session.take_dest()
-        {
-            let (tx, rx) = mpsc::channel();
-            let dial = Arc::clone(dial);
-            entry.dest_name = Some(dest.clone());
-            thread::spawn(move || {
-                let _ = tx.send(dial(&dest));
-            });
-            entry.dest = Dest::Pending(rx);
-        }
-        let dialed = if let Dest::Pending(rx) = &entry.dest {
-            match rx.try_recv() {
-                Ok(Some(stream)) => Some(Ok(stream)),
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
-                Err(mpsc::TryRecvError::Empty) => None,
-            }
-        } else {
-            None
-        };
-        match dialed {
-            Some(Ok(stream)) => {
-                session.opened_frame(0);
-                let holds = entry
-                    .dest_name
-                    .as_deref()
-                    .is_some_and(|dest| holds_first_record(dest, tls_port));
-                let control = stream.try_clone().ok();
+        let ids = session.ids();
+        for &id in &ids {
+            if !session.has_dest(id)
+                && let Some(dest) = session.take_dest(id)
+            {
                 let (tx, rx) = mpsc::channel();
-                let queued = Arc::new(AtomicUsize::new(0));
-                let writer = Arc::clone(&shared);
-                let count = Arc::clone(&queued);
-                let first = holds.then(|| First {
-                    record: FirstRecord {
-                        dialed: Instant::now(),
-                        wait: record_wait,
-                        buf: Vec::new(),
+                let dial = Arc::clone(dial);
+                let name = dest.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(dial(&dest));
+                });
+                entry.lanes.insert(
+                    id,
+                    Lane {
+                        dest: Dest::Pending(rx),
+                        name: Some(name),
+                        write_closed: false,
                     },
-                    dial: Arc::clone(dial),
-                    target: entry.dest_name.clone().unwrap_or_default(),
-                });
-                thread::spawn(move || relay(writer, stream, rx, count, first));
-                entry.dest = Dest::Ready(Out {
-                    tx,
-                    queued,
-                    control,
-                });
+                );
             }
-            Some(Err(())) => {
-                session.reset_stream(1);
-                entry.dest = Dest::Failed;
+        }
+        for &id in &ids {
+            let outcome = match entry.lanes.get(&id).map(|lane| &lane.dest) {
+                Some(Dest::Pending(rx)) => match rx.try_recv() {
+                    Ok(Some(stream)) => Some(Ok(stream)),
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                },
+                _ => None,
+            };
+            match outcome {
+                Some(Ok(stream)) => {
+                    session.opened_frame(id);
+                    let holds = entry
+                        .lanes
+                        .get(&id)
+                        .and_then(|lane| lane.name.as_deref())
+                        .is_some_and(|dest| holds_first_record(dest, tls_port));
+                    let target = entry
+                        .lanes
+                        .get(&id)
+                        .and_then(|lane| lane.name.clone())
+                        .unwrap_or_default();
+                    let control = stream.try_clone().ok();
+                    let (tx, rx) = mpsc::channel();
+                    let queued = Arc::new(AtomicUsize::new(0));
+                    let writer = Arc::clone(&shared);
+                    let count = Arc::clone(&queued);
+                    let first = holds.then(|| First {
+                        record: FirstRecord {
+                            dialed: Instant::now(),
+                            wait: record_wait,
+                            buf: Vec::new(),
+                        },
+                        dial: Arc::clone(dial),
+                        target,
+                    });
+                    thread::spawn(move || relay(writer, stream, rx, count, first, id));
+                    if let Some(lane) = entry.lanes.get_mut(&id) {
+                        lane.dest = Dest::Ready(Out {
+                            tx,
+                            queued,
+                            control,
+                        });
+                    }
+                }
+                Some(Err(())) => {
+                    session.reset_stream(id, 1);
+                    if let Some(lane) = entry.lanes.get_mut(&id) {
+                        lane.dest = Dest::Failed;
+                    }
+                }
+                None => {}
             }
-            None => {}
         }
         entry.held.retain(|held| !session.abandoned(held.up));
         if session.abandoned(up) {
@@ -481,23 +503,39 @@ impl SoarServer {
             reply(socket, limit, &q, addr, 0, Some(&wire));
             return Reply::Sent;
         }
-        let ready = matches!(&entry.dest, Dest::Ready(_));
-        let room = matches!(&entry.dest, Dest::Ready(out) if out.queued.load(Ordering::Relaxed) < WRITE_CAP);
-        let inbound = if ready && room && !session.aborted() {
-            session.take_read()
-        } else {
-            Vec::new()
-        };
-        let fin = ready && !entry.write_closed && session.eof();
+        let mut inbound = Vec::new();
+        let mut finishing = Vec::new();
+        for &id in &ids {
+            let Some(lane) = entry.lanes.get(&id) else {
+                continue;
+            };
+            if !matches!(&lane.dest, Dest::Ready(_)) {
+                continue;
+            }
+            let room = matches!(&lane.dest, Dest::Ready(out) if out.queued.load(Ordering::Relaxed) < WRITE_CAP);
+            if room && !session.aborted(id) {
+                let chunk = session.take_read(id);
+                if !chunk.is_empty() {
+                    inbound.push((id, chunk));
+                }
+            }
+            if !lane.write_closed && session.eof(id) {
+                finishing.push(id);
+            }
+        }
         session.expire(Instant::now(), LOSS_TIMEOUT);
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
+        let waiting = entry
+            .lanes
+            .values()
+            .any(|lane| matches!(&lane.dest, Dest::Pending(_)));
         if !data
             && inbound.is_empty()
-            && !fin
+            && finishing.is_empty()
             && !hold.is_zero()
-            && !matches!(&entry.dest, Dest::Pending(_))
-            && !session.aborted()
+            && !waiting
+            && !session.closed()
         {
             let now = Instant::now();
             return Reply::Hold(Held {
@@ -519,14 +557,20 @@ impl SoarServer {
         };
         let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
-        if let Dest::Ready(out) = &mut entry.dest {
-            if !inbound.is_empty() {
-                out.queued.fetch_add(inbound.len(), Ordering::Relaxed);
-                let _ = out.tx.send(WriteCmd::Data(inbound));
+        for (id, chunk) in inbound {
+            if let Some(Dest::Ready(out)) = entry.lanes.get_mut(&id).map(|lane| &mut lane.dest) {
+                out.queued.fetch_add(chunk.len(), Ordering::Relaxed);
+                let _ = out.tx.send(WriteCmd::Data(chunk));
             }
-            if fin {
-                entry.write_closed = true;
-                let _ = out.tx.send(WriteCmd::Fin);
+        }
+        for id in finishing {
+            if let Some(lane) = entry.lanes.get_mut(&id)
+                && !lane.write_closed
+            {
+                lane.write_closed = true;
+                if let Dest::Ready(out) = &lane.dest {
+                    let _ = out.tx.send(WriteCmd::Fin);
+                }
             }
         }
         reply(socket, limit, &q, addr, 0, Some(&wire));
@@ -635,23 +679,25 @@ impl SoarServer {
 }
 
 fn retire(entry: Entry) {
-    if let Dest::Ready(out) = &entry.dest {
-        if let Some(control) = &out.control {
-            let _ = control.shutdown(Shutdown::Both);
+    for lane in entry.lanes.values() {
+        if let Dest::Ready(out) = &lane.dest {
+            if let Some(control) = &out.control {
+                let _ = control.shutdown(Shutdown::Both);
+            }
+            let _ = out.tx.send(WriteCmd::Close);
         }
-        let _ = out.tx.send(WriteCmd::Close);
     }
 }
 
-fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
+fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection, id: u64) {
     let mut buf = [0u8; 16384];
     loop {
         let full = match shared.lock() {
             Ok(session) => {
-                if session.aborted() {
+                if session.aborted(id) {
                     return;
                 }
-                session.buffered() > SEND_BUFFER
+                session.buffered(id) > SEND_BUFFER
             }
             Err(_) => return,
         };
@@ -662,14 +708,14 @@ fn pump_read(shared: Arc<Mutex<Session>>, mut reader: Connection) {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => match shared.lock() {
-                Ok(mut session) => session.write(&buf[..n]),
+                Ok(mut session) => session.write(id, &buf[..n]),
                 Err(_) => return,
             },
             Err(_) => break,
         }
     }
     if let Ok(mut session) = shared.lock() {
-        session.finish();
+        session.finish(id);
     }
 }
 
@@ -729,6 +775,7 @@ fn relay(
     cmds: Receiver<WriteCmd>,
     queued: Arc<AtomicUsize>,
     mut first: Option<First>,
+    id: u64,
 ) {
     let mut fin = false;
     if let Some(first) = first.as_mut() {
@@ -739,7 +786,7 @@ fn relay(
                 .saturating_sub(first.record.dialed.elapsed());
             let Ok(cmd) = cmds.recv_timeout(left) else {
                 if let Ok(mut session) = shared.lock() {
-                    session.finish();
+                    session.finish(id);
                 }
                 let _ = dest.shutdown(Shutdown::Both);
                 return;
@@ -767,7 +814,7 @@ fn relay(
             let held = std::mem::take(&mut first.record.buf);
             if dest.write_all(&held).is_err() {
                 if let Ok(mut session) = shared.lock() {
-                    session.reset_stream(2);
+                    session.reset_stream(id, 2);
                 }
                 let _ = dest.shutdown(Shutdown::Both);
                 return;
@@ -779,7 +826,7 @@ fn relay(
     }
     if let Ok(reader) = dest.try_clone() {
         let shared = Arc::clone(&shared);
-        thread::spawn(move || pump_read(shared, reader));
+        thread::spawn(move || pump_read(shared, reader, id));
     }
     if fin {
         let _ = dest.shutdown(Shutdown::Write);
@@ -789,7 +836,7 @@ fn relay(
             WriteCmd::Data(data) => {
                 if dest.write_all(&data).is_err() {
                     if let Ok(mut session) = shared.lock() {
-                        session.reset_stream(2);
+                        session.reset_stream(id, 2);
                     }
                     break;
                 }
@@ -879,24 +926,28 @@ mod tests {
         let answer = dns::parse_answer(&buf[..n]).unwrap();
         let (sid, keys) = client_finish(&server_key, &secret, &answer.txt).unwrap();
         let mut session = Session::client(sid, keys);
-        session.begin(&dest).unwrap();
+        session.open(&dest).unwrap();
         let (_, wire) = session.build(&[CLIENT_HEAD], BUDGET, Instant::now(), 0);
         let query = dns::append_query(2, &wire, &zone, dns::TYPE_TXT, 1232);
         server.handle(&query, addr);
         for _ in 0..200 {
-            if matches!(
-                server.sessions.get(&sid).map(|entry| &entry.dest),
-                Some(Dest::Ready(_))
-            ) {
+            if server.sessions.get(&sid).is_some_and(|entry| {
+                entry
+                    .lanes
+                    .values()
+                    .any(|lane| matches!(&lane.dest, Dest::Ready(_)))
+            }) {
                 break;
             }
             server.handle(&query, addr);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(matches!(
-            server.sessions.get(&sid).map(|entry| &entry.dest),
-            Some(Dest::Ready(_))
-        ));
+        assert!(server.sessions.get(&sid).is_some_and(|entry| {
+            entry
+                .lanes
+                .values()
+                .any(|lane| matches!(&lane.dest, Dest::Ready(_)))
+        }));
         socket.set_nonblocking(true).unwrap();
         while socket.recv_from(&mut buf).is_ok() {}
         socket.set_nonblocking(false).unwrap();

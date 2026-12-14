@@ -1,4 +1,4 @@
-//! The transport-independent session: one stream, flow control, acknowledgement,
+//! The transport-independent session: streams, flow control, acknowledgement,
 //! retransmission and the frame/packet assembly shared by both roles.
 
 use std::collections::{BTreeMap, HashMap};
@@ -16,35 +16,26 @@ const MAX_ACK: usize = 16;
 const MAX_GAPS: usize = 1024;
 const MAX_PIECES: usize = 4096;
 const MAX_ABANDONED: usize = 256;
+const CLIENT_STREAMS: usize = 64;
+const SERVER_STREAMS: usize = 128;
+
+struct SentRange {
+    id: u64,
+    lo: u64,
+    hi: u64,
+    fin: bool,
+}
 
 struct Sent {
     at: Instant,
     reply_to: u64,
-    lo: u64,
-    hi: u64,
-    stream: bool,
-    fin: bool,
+    ranges: Vec<SentRange>,
     ack: Ranges,
     ctrls: Vec<Vec<u8>>,
     lost: Vec<u64>,
 }
 
-pub(super) struct Session {
-    client: bool,
-    pub(super) sid: u16,
-    send: Cipher,
-    recv: Cipher,
-    next_pn: u64,
-    peer_largest: Option<u64>,
-    peer_seen: Ranges,
-    to_ack: Ranges,
-    lost_q: Vec<u64>,
-    reply_of: HashMap<u64, u64>,
-    abandoned: Ranges,
-    ctrl_q: Vec<Vec<u8>>,
-    sent: BTreeMap<u64, Sent>,
-    last_expire: Option<Instant>,
-
+struct Stream {
     sbuf: Vec<u8>,
     sbase: u64,
     spending: Ranges,
@@ -54,7 +45,6 @@ pub(super) struct Session {
     sfin_sent: bool,
     sfin_acked: bool,
     sabort: bool,
-
     rbuf: Vec<u8>,
     rread: u64,
     rooo: BTreeMap<u64, Vec<u8>>,
@@ -65,31 +55,14 @@ pub(super) struct Session {
     rmax: u64,
     window: u64,
     rclosed: bool,
-
     dest_parsed: bool,
-    pub(super) opened: Option<u64>,
-    pub(super) reset: Option<String>,
-    pub(super) close_code: Option<u64>,
+    opened: Option<u64>,
+    reset: Option<String>,
 }
 
-impl Session {
-    fn base(client: bool, sid: u16, send: Cipher, recv: Cipher) -> Self {
-        let window = if client { CLIENT_WINDOW } else { SERVER_WINDOW };
-        let mut session = Session {
-            client,
-            sid,
-            send,
-            recv,
-            next_pn: 0,
-            peer_largest: None,
-            peer_seen: Ranges::new(),
-            to_ack: Ranges::new(),
-            lost_q: Vec::new(),
-            reply_of: HashMap::new(),
-            abandoned: Ranges::new(),
-            ctrl_q: Vec::new(),
-            sent: BTreeMap::new(),
-            last_expire: None,
+impl Stream {
+    fn new(window: u64) -> Self {
+        Stream {
             sbuf: Vec::new(),
             sbase: 0,
             spending: Ranges::new(),
@@ -112,72 +85,7 @@ impl Session {
             dest_parsed: false,
             opened: None,
             reset: None,
-            close_code: None,
-        };
-        session.ctrl(frames::MAX_STREAM, 0, 0, window);
-        session
-    }
-
-    pub(super) fn client(sid: u16, keys: Keys) -> Self {
-        Session::base(true, sid, keys.up, keys.down)
-    }
-
-    pub(super) fn server(sid: u16, keys: Keys) -> Self {
-        Session::base(false, sid, keys.down, keys.up)
-    }
-
-    fn ctrl(&mut self, typ: u8, id: u64, _code: u64, val: u64) {
-        if typ == frames::CLOSE {
-            let mut frame = vec![frames::CLOSE];
-            varint::put(&mut frame, val);
-            self.ctrl_q.push(frame);
-            return;
         }
-        let mut frame = vec![typ];
-        varint::put(&mut frame, id);
-        varint::put(&mut frame, val);
-        self.ctrl_q.push(frame);
-    }
-
-    pub(super) fn begin(&mut self, dest: &str) -> Res<()> {
-        if dest.len() > u8::MAX as usize {
-            return Err("soar: destination too long".to_owned());
-        }
-        let mut prefix = vec![dest.len() as u8];
-        prefix.extend_from_slice(dest.as_bytes());
-        let start = self.send_pos();
-        self.sbuf.extend_from_slice(&prefix);
-        frames::add(&mut self.spending, start, start + prefix.len() as u64);
-        Ok(())
-    }
-
-    pub(super) fn pending_bytes(&self) -> usize {
-        let mut n = 0u64;
-        for &(lo, hi) in &self.spending {
-            if lo < self.smax {
-                n += hi.min(self.smax) - lo;
-            }
-        }
-        usize::try_from(n).unwrap_or(usize::MAX)
-    }
-
-    pub(super) fn write(&mut self, data: &[u8]) {
-        let start = self.send_pos();
-        self.sbuf.extend_from_slice(data);
-        frames::add(&mut self.spending, start, start + data.len() as u64);
-    }
-
-    pub(super) fn finish(&mut self) {
-        self.sfin = true;
-    }
-
-    pub(super) fn reset_stream(&mut self, code: u64) {
-        self.ctrl(frames::RESET, 0, code, code);
-        self.sabort = true;
-    }
-
-    pub(super) fn opened_frame(&mut self, code: u64) {
-        self.ctrl(frames::OPENED, 0, code, code);
     }
 
     fn send_pos(&self) -> u64 {
@@ -188,118 +96,22 @@ impl Session {
         self.rread + self.rbuf.len() as u64
     }
 
-    pub(super) fn ack_upstream(&mut self, pn: u64) {
-        if let Some(packet) = self.sent.remove(&pn)
-            && packet.stream
-        {
-            self.on_acked(packet.lo, packet.hi, packet.fin);
-        }
-    }
-
-    pub(super) fn take_read(&mut self) -> Vec<u8> {
-        let data = std::mem::take(&mut self.rbuf);
-        self.rread += data.len() as u64;
-        let window = self.rread + self.window;
-        if window > self.rmax + self.window / 2 {
-            self.rmax = window;
-            self.ctrl(frames::MAX_STREAM, 0, 0, window);
-        }
-        data
-    }
-
-    pub(super) fn read_len(&self) -> usize {
-        self.rbuf.len()
-    }
-
-    pub(super) fn eof(&self) -> bool {
-        self.rfin && self.rread == self.rfin_off && self.rbuf.is_empty()
-    }
-
-    pub(super) fn has_dest(&self) -> bool {
-        self.dest_parsed
-    }
-
-    pub(super) fn take_dest(&mut self) -> Option<String> {
-        if self.dest_parsed {
-            return None;
-        }
-        let n = usize::from(*self.rbuf.first()?);
-        if self.rbuf.len() < 1 + n {
-            return None;
-        }
-        let dest = String::from_utf8(self.rbuf[1..1 + n].to_vec()).ok()?;
-        self.rbuf.drain(..1 + n);
-        self.rread += 1 + n as u64;
-        self.dest_parsed = true;
-        Some(dest)
-    }
-
-    pub(super) fn pending_send(&self) -> bool {
-        !self.spending.is_empty() || (self.sfin && !self.sfin_sent)
-    }
-
-    pub(super) fn pending_data(&self) -> bool {
-        !self.sbuf.is_empty() || (self.sfin && !self.sfin_acked)
-    }
-
-    pub(super) fn buffered(&self) -> usize {
-        self.sbuf.len()
-    }
-
-    pub(super) fn wants_send(&self) -> bool {
+    fn wants_send(&self) -> bool {
         !self.sabort
             && ((!self.spending.is_empty() && self.spending[0].0 < self.smax)
                 || (self.sfin && !self.sfin_sent && !self.sfin_acked && self.spending.is_empty()))
     }
 
-    pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
-        if self
-            .last_expire
-            .is_some_and(|last| now.saturating_duration_since(last) < EXPIRE_EVERY)
-        {
-            return;
-        }
-        self.last_expire = Some(now);
-        let mut stale = Vec::new();
-        for (&pn, packet) in &self.sent {
-            if now.saturating_duration_since(packet.at) <= timeout {
-                break;
-            }
-            stale.push(pn);
-        }
-        for pn in stale {
-            self.declare_lost(pn);
-        }
+    fn pending_send(&self) -> bool {
+        !self.spending.is_empty() || (self.sfin && !self.sfin_sent)
     }
 
-    pub(super) fn declare_lost(&mut self, pn: u64) {
-        if self.client {
-            self.lost_q.push(pn);
-            if self.lost_q.len() > 256 {
-                self.lost_q.drain(..self.lost_q.len() - 256);
-            }
-        }
-        let Some(packet) = self.sent.remove(&pn) else {
-            return;
-        };
-        if self.reply_of.get(&packet.reply_to) == Some(&pn) {
-            self.reply_of.remove(&packet.reply_to);
-        }
-        if packet.stream {
-            self.on_lost(packet.lo, packet.hi, packet.fin);
-        }
-        for frame in packet.ctrls {
-            self.ctrl_q.push(frame);
-        }
-        for &(lo, hi) in &packet.ack {
-            if frames::contains(&self.peer_seen, lo) {
-                frames::add(&mut self.to_ack, lo, hi);
-            }
-        }
-        self.lost_q.extend(packet.lost);
-        if self.client && self.lost_q.len() > 256 {
-            self.lost_q.drain(..self.lost_q.len() - 256);
-        }
+    fn pending_data(&self) -> bool {
+        !self.sbuf.is_empty() || (self.sfin && !self.sfin_acked)
+    }
+
+    fn eof(&self) -> bool {
+        self.rfin && self.rread == self.rfin_off && self.rbuf.is_empty()
     }
 
     fn on_lost(&mut self, lo: u64, hi: u64, fin: bool) {
@@ -400,6 +212,358 @@ impl Session {
         }
         Ok(())
     }
+}
+
+pub(super) struct Session {
+    client: bool,
+    pub(super) sid: u16,
+    send: Cipher,
+    recv: Cipher,
+    next_pn: u64,
+    peer_largest: Option<u64>,
+    peer_seen: Ranges,
+    to_ack: Ranges,
+    lost_q: Vec<u64>,
+    reply_of: HashMap<u64, u64>,
+    abandoned: Ranges,
+    ctrl_q: Vec<Vec<u8>>,
+    sent: BTreeMap<u64, Sent>,
+    last_expire: Option<Instant>,
+    streams: BTreeMap<u64, Stream>,
+    next_stream: u64,
+    peer_next: u64,
+    rotate: usize,
+    pub(super) close_code: Option<u64>,
+}
+
+impl Session {
+    fn base(client: bool, sid: u16, send: Cipher, recv: Cipher) -> Self {
+        Session {
+            client,
+            sid,
+            send,
+            recv,
+            next_pn: 0,
+            peer_largest: None,
+            peer_seen: Ranges::new(),
+            to_ack: Ranges::new(),
+            lost_q: Vec::new(),
+            reply_of: HashMap::new(),
+            abandoned: Ranges::new(),
+            ctrl_q: Vec::new(),
+            sent: BTreeMap::new(),
+            last_expire: None,
+            streams: BTreeMap::new(),
+            next_stream: 0,
+            peer_next: 0,
+            rotate: 0,
+            close_code: None,
+        }
+    }
+
+    pub(super) fn client(sid: u16, keys: Keys) -> Self {
+        Session::base(true, sid, keys.up, keys.down)
+    }
+
+    pub(super) fn server(sid: u16, keys: Keys) -> Self {
+        Session::base(false, sid, keys.down, keys.up)
+    }
+
+    fn ctrl(&mut self, typ: u8, id: u64, _code: u64, val: u64) {
+        if typ == frames::CLOSE {
+            let mut frame = vec![frames::CLOSE];
+            varint::put(&mut frame, val);
+            self.ctrl_q.push(frame);
+            return;
+        }
+        let mut frame = vec![typ];
+        varint::put(&mut frame, id);
+        varint::put(&mut frame, val);
+        self.ctrl_q.push(frame);
+    }
+
+    fn window(&self) -> u64 {
+        if self.client {
+            CLIENT_WINDOW
+        } else {
+            SERVER_WINDOW
+        }
+    }
+
+    fn cap(&self) -> usize {
+        if self.client {
+            CLIENT_STREAMS
+        } else {
+            SERVER_STREAMS
+        }
+    }
+
+    fn insert_stream(&mut self, id: u64) {
+        let window = self.window();
+        self.streams.insert(id, Stream::new(window));
+        self.ctrl(frames::MAX_STREAM, id, 0, window);
+    }
+
+    fn ensure_stream(&mut self, id: u64) {
+        if self.client || self.streams.contains_key(&id) {
+            return;
+        }
+        if self.streams.len() >= SERVER_STREAMS || id >= self.peer_next + SERVER_STREAMS as u64 {
+            return;
+        }
+        self.peer_next = self.peer_next.max(id + 1);
+        self.insert_stream(id);
+    }
+
+    pub(super) fn open(&mut self, dest: &str) -> Res<u64> {
+        if !self.client {
+            return Err("soar: a stream opens from the client".to_owned());
+        }
+        if dest.len() > u8::MAX as usize {
+            return Err("soar: destination too long".to_owned());
+        }
+        if self.streams.len() >= self.cap() {
+            return Err("soar: too many streams".to_owned());
+        }
+        let id = self.next_stream;
+        self.next_stream += 1;
+        self.insert_stream(id);
+        let mut prefix = vec![dest.len() as u8];
+        prefix.extend_from_slice(dest.as_bytes());
+        self.write(id, &prefix);
+        Ok(id)
+    }
+
+    pub(super) fn write(&mut self, id: u64, data: &[u8]) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let start = stream.send_pos();
+        stream.sbuf.extend_from_slice(data);
+        frames::add(&mut stream.spending, start, start + data.len() as u64);
+    }
+
+    pub(super) fn finish(&mut self, id: u64) {
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.sfin = true;
+        }
+    }
+
+    pub(super) fn reset_stream(&mut self, id: u64, code: u64) {
+        self.ctrl(frames::RESET, id, code, code);
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.sabort = true;
+        }
+    }
+
+    pub(super) fn opened_frame(&mut self, id: u64) {
+        self.ctrl(frames::OPENED, id, 0, 0);
+    }
+
+    pub(super) fn opened(&self, id: u64) -> Option<u64> {
+        self.streams.get(&id).and_then(|stream| stream.opened)
+    }
+
+    pub(super) fn reset_of(&self, id: u64) -> Option<String> {
+        self.streams
+            .get(&id)
+            .and_then(|stream| stream.reset.clone())
+    }
+
+    pub(super) fn aborted(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|stream| stream.sabort)
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.close_code.is_some()
+    }
+
+    pub(super) fn ids(&self) -> Vec<u64> {
+        self.streams.keys().copied().collect()
+    }
+
+    pub(super) fn ack_upstream(&mut self, pn: u64) {
+        if let Some(Sent { ranges, .. }) = self.sent.remove(&pn) {
+            for range in ranges {
+                if let Some(stream) = self.streams.get_mut(&range.id) {
+                    stream.on_acked(range.lo, range.hi, range.fin);
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_read(&mut self, id: u64) -> Vec<u8> {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return Vec::new();
+        };
+        let data = std::mem::take(&mut stream.rbuf);
+        stream.rread += data.len() as u64;
+        let window = stream.rread + stream.window;
+        if window > stream.rmax + stream.window / 2 {
+            stream.rmax = window;
+            self.ctrl(frames::MAX_STREAM, id, 0, window);
+        }
+        data
+    }
+
+    pub(super) fn read_len(&self, id: u64) -> usize {
+        self.streams.get(&id).map_or(0, |stream| stream.rbuf.len())
+    }
+
+    pub(super) fn any_read_len(&self) -> usize {
+        self.streams.values().map(|stream| stream.rbuf.len()).sum()
+    }
+
+    pub(super) fn eof(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Stream::eof)
+    }
+
+    pub(super) fn has_dest(&self, id: u64) -> bool {
+        self.streams
+            .get(&id)
+            .is_none_or(|stream| stream.dest_parsed)
+    }
+
+    pub(super) fn take_dest(&mut self, id: u64) -> Option<String> {
+        let stream = self.streams.get_mut(&id)?;
+        if stream.dest_parsed {
+            return None;
+        }
+        let n = usize::from(*stream.rbuf.first()?);
+        if stream.rbuf.len() < 1 + n {
+            return None;
+        }
+        let dest = String::from_utf8(stream.rbuf[1..1 + n].to_vec()).ok()?;
+        stream.rbuf.drain(..1 + n);
+        stream.rread += 1 + n as u64;
+        stream.dest_parsed = true;
+        Some(dest)
+    }
+
+    pub(super) fn pending_send(&self) -> bool {
+        self.streams.values().any(Stream::pending_send)
+    }
+
+    pub(super) fn pending_data(&self) -> bool {
+        self.streams.values().any(Stream::pending_data)
+    }
+
+    pub(super) fn pending_bytes(&self) -> usize {
+        let mut n = 0u64;
+        for stream in self.streams.values() {
+            for &(lo, hi) in &stream.spending {
+                if lo < stream.smax {
+                    n += hi.min(stream.smax) - lo;
+                }
+            }
+        }
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn buffered(&self, id: u64) -> usize {
+        self.streams.get(&id).map_or(0, |stream| stream.sbuf.len())
+    }
+
+    pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
+        if self
+            .last_expire
+            .is_some_and(|last| now.saturating_duration_since(last) < EXPIRE_EVERY)
+        {
+            return;
+        }
+        self.last_expire = Some(now);
+        let mut stale = Vec::new();
+        for (&pn, packet) in &self.sent {
+            if now.saturating_duration_since(packet.at) <= timeout {
+                break;
+            }
+            stale.push(pn);
+        }
+        for pn in stale {
+            self.declare_lost(pn);
+        }
+    }
+
+    pub(super) fn declare_lost(&mut self, pn: u64) {
+        if self.client {
+            self.lost_q.push(pn);
+            if self.lost_q.len() > 256 {
+                self.lost_q.drain(..self.lost_q.len() - 256);
+            }
+        }
+        let Some(packet) = self.sent.remove(&pn) else {
+            return;
+        };
+        if self.reply_of.get(&packet.reply_to) == Some(&pn) {
+            self.reply_of.remove(&packet.reply_to);
+        }
+        for range in packet.ranges {
+            if let Some(stream) = self.streams.get_mut(&range.id) {
+                stream.on_lost(range.lo, range.hi, range.fin);
+            }
+        }
+        for frame in packet.ctrls {
+            self.ctrl_q.push(frame);
+        }
+        for &(lo, hi) in &packet.ack {
+            if frames::contains(&self.peer_seen, lo) {
+                frames::add(&mut self.to_ack, lo, hi);
+            }
+        }
+        self.lost_q.extend(packet.lost);
+        if self.client && self.lost_q.len() > 256 {
+            self.lost_q.drain(..self.lost_q.len() - 256);
+        }
+    }
+
+    fn append_stream(
+        &mut self,
+        b: &mut Vec<u8>,
+        packet: &mut Sent,
+        id: u64,
+        budget: usize,
+    ) -> bool {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return false;
+        };
+        if !stream.wants_send() {
+            return false;
+        }
+        if stream.spending.is_empty() {
+            let off = stream.send_pos();
+            let header = frames::stream_header_len(id, off, 0);
+            if header > budget - b.len() {
+                return false;
+            }
+            frames::append_stream(b, id, off, &[], true, false);
+            stream.sfin_sent = true;
+            packet.ranges.push(SentRange {
+                id,
+                lo: off,
+                hi: off,
+                fin: true,
+            });
+            return true;
+        }
+        let (lo, range_hi) = stream.spending[0];
+        let mut hi = range_hi.min(stream.smax);
+        let header = frames::stream_header_len(id, lo, (hi - lo) as usize);
+        if header >= budget - b.len() {
+            return false;
+        }
+        hi = hi.min(lo + (budget - b.len() - header) as u64);
+        let fin = stream.sfin && !stream.sfin_acked && hi == stream.send_pos();
+        let start = (lo - stream.sbase) as usize;
+        let end = (hi - stream.sbase) as usize;
+        let chunk = stream.sbuf[start..end].to_vec();
+        frames::append_stream(b, id, lo, &chunk, fin, false);
+        frames::remove(&mut stream.spending, lo, hi);
+        if fin {
+            stream.sfin_sent = true;
+        }
+        packet.ranges.push(SentRange { id, lo, hi, fin });
+        true
+    }
 
     pub(super) fn build(
         &mut self,
@@ -414,10 +578,7 @@ impl Session {
         let mut packet = Sent {
             at: now,
             reply_to: up_pn,
-            lo: 0,
-            hi: 0,
-            stream: false,
-            fin: false,
+            ranges: Vec::new(),
             ack: Ranges::new(),
             ctrls: Vec::new(),
             lost: Vec::new(),
@@ -461,44 +622,22 @@ impl Session {
                 packet.ack = ranges;
             }
         }
-        if !self.sabort && self.wants_send() {
-            if self.spending.is_empty() {
-                let off = self.send_pos();
-                let header = frames::stream_header_len(0, off, 0);
-                if header <= budget - b.len() {
-                    frames::append_stream(&mut b, 0, off, &[], true, false);
-                    self.sfin_sent = true;
-                    packet.stream = true;
-                    packet.lo = off;
-                    packet.hi = off;
-                    packet.fin = true;
+        let ids = self.ids();
+        if !ids.is_empty() {
+            let start = self.rotate % ids.len();
+            for step in 0..ids.len() {
+                if b.len() >= budget {
+                    break;
                 }
-            } else {
-                let (lo, range_hi) = self.spending[0];
-                let mut hi = range_hi.min(self.smax);
-                let header = frames::stream_header_len(0, lo, (hi - lo) as usize);
-                if header < budget - b.len() {
-                    hi = hi.min(lo + (budget - b.len() - header) as u64);
-                    let fin = self.sfin && !self.sfin_acked && hi == self.send_pos();
-                    let start = (lo - self.sbase) as usize;
-                    let end = (hi - self.sbase) as usize;
-                    let chunk = self.sbuf[start..end].to_vec();
-                    frames::append_stream(&mut b, 0, lo, &chunk, fin, false);
-                    frames::remove(&mut self.spending, lo, hi);
-                    if fin {
-                        self.sfin_sent = true;
-                    }
-                    packet.stream = true;
-                    packet.lo = lo;
-                    packet.hi = hi;
-                    packet.fin = fin;
-                }
+                let id = ids[(start + step) % ids.len()];
+                self.append_stream(&mut b, &mut packet, id, budget);
             }
+            self.rotate = self.rotate.wrapping_add(1);
         }
         while b.len() < MIN_PLAIN {
             b.push(frames::PADDING);
         }
-        if packet.stream
+        if !packet.ranges.is_empty()
             || !packet.ctrls.is_empty()
             || !packet.lost.is_empty()
             || !packet.ack.is_empty()
@@ -517,6 +656,17 @@ impl Session {
             packet::seal_down(&self.send, pn, up_pn, &plain)
         };
         (pn, wire)
+    }
+
+    fn stream_frame(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) {
+        self.ensure_stream(id);
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if let Err(error) = stream.on_data(offset, data, fin) {
+            stream.reset = Some(error);
+            stream.sabort = true;
+        }
     }
 
     pub(super) fn receive(
@@ -572,8 +722,10 @@ impl Session {
                                 if self.reply_of.get(&packet.reply_to) == Some(&pn) {
                                     self.reply_of.remove(&packet.reply_to);
                                 }
-                                if packet.stream {
-                                    self.on_acked(packet.lo, packet.hi, packet.fin);
+                                for range in packet.ranges {
+                                    if let Some(stream) = self.streams.get_mut(&range.id) {
+                                        stream.on_acked(range.lo, range.hi, range.fin);
+                                    }
                                 }
                             }
                         }
@@ -592,31 +744,31 @@ impl Session {
                         }
                     }
                 }
-                Frame::MaxStream { id: 0, limit } => {
-                    self.smax = self.smax.max(limit);
+                Frame::MaxStream { id, limit } => {
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.smax = stream.smax.max(limit);
+                    }
                 }
-                Frame::Opened { id: 0, code } => {
-                    self.opened = Some(code);
+                Frame::Opened { id, code } => {
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.opened = Some(code);
+                    }
                 }
-                Frame::Reset { id: 0, .. } => {
-                    self.reset = Some("soar: stream reset by peer".to_owned());
-                    self.sabort = true;
+                Frame::Reset { id, .. } => {
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.reset = Some("soar: stream reset by peer".to_owned());
+                        stream.sabort = true;
+                    }
                 }
                 Frame::Close { code } => {
                     self.close_code = Some(code);
                 }
                 Frame::Stream {
-                    id: 0,
+                    id,
                     offset,
                     data,
                     fin,
-                } => {
-                    if let Err(error) = self.on_data(offset, &data, fin) {
-                        self.reset = Some(error);
-                        self.sabort = true;
-                    }
-                }
-                _ => {}
+                } => self.stream_frame(id, offset, &data, fin),
             }
         }
         if self.client && eliciting {
@@ -626,10 +778,6 @@ impl Session {
             }
         }
         Some((pn, data, plain[0]))
-    }
-
-    pub(super) fn aborted(&self) -> bool {
-        self.sabort
     }
 
     pub(super) fn abandoned(&self, pn: u64) -> bool {
@@ -650,5 +798,9 @@ impl Session {
 
     pub(super) fn has_data(&self) -> bool {
         !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
+    }
+
+    fn wants_send(&self) -> bool {
+        self.streams.values().any(Stream::wants_send)
     }
 }
