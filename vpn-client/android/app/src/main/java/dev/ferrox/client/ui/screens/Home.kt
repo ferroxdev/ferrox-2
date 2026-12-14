@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -68,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -85,6 +87,7 @@ import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.nowMs
+import dev.ferrox.client.ui.components.ChoiceChip
 import dev.ferrox.client.ui.components.SettingsGroup
 import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.components.TrafficChart
@@ -190,6 +193,32 @@ fun HomeScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        item(key = "hero") {
+            StatusHero(
+                modifier = Modifier.offset(x = shakeX.dp),
+                statusText = statusText,
+                statusColor = statusColor,
+                modeLabel = if (wantsTun) t("tun_mode") else t("local_proxy"),
+                serverName = serverName,
+                subtitle = subtitle,
+                connected = connected,
+                busy = busy,
+                heroColor = heroColor,
+                error = (state.connection as? ConnectionState.Failed)?.message,
+                onPower = {
+                    when {
+                        connected || busy -> client.disconnect()
+                        wantsTun -> startTunnel()
+                        else -> client.connect()
+                    }
+                },
+                latency = selected?.latencyMs,
+                uptimeStart = state.stats.startedMs,
+                exitIp = state.exitInfo?.ip,
+                exitCountry = state.exitInfo?.countryCode,
+                onCheckExit = { client.checkExit() },
+            )
+        }
         item(key = "route") {
             RouteCard(
                 language = state.settings.language,
@@ -216,31 +245,6 @@ fun HomeScreen(
                         client.updateSettings(settings.copy(tun = tun, mode = if (tun) ProxyMode.TUN else ProxyMode.SYSTEM))
                     }
                 },
-            )
-        }
-        item(key = "hero") {
-            StatusHero(
-                modifier = Modifier.offset(x = shakeX.dp),
-                statusText = statusText,
-                statusColor = statusColor,
-                serverName = serverName,
-                subtitle = subtitle,
-                connected = connected,
-                busy = busy,
-                heroColor = heroColor,
-                error = (state.connection as? ConnectionState.Failed)?.message,
-                onPower = {
-                    when {
-                        connected || busy -> client.disconnect()
-                        wantsTun -> startTunnel()
-                        else -> client.connect()
-                    }
-                },
-                latency = selected?.latencyMs,
-                uptimeStart = state.stats.startedMs,
-                exitIp = state.exitInfo?.ip,
-                exitCountry = state.exitInfo?.countryCode,
-                onCheckExit = { client.checkExit() },
             )
         }
         if (usingLane && (lane.kind == LaneKind.FOXY) && state.foxyEmail.isBlank()) {
@@ -578,30 +582,10 @@ private fun RouteCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ModeChip(t("tun_mode"), wantsTun, !busy, Modifier.weight(1f)) { onMode(true) }
-                ModeChip(t("local_proxy"), !wantsTun, !busy, Modifier.weight(1f)) { onMode(false) }
+                ChoiceChip(t("tun_mode"), wantsTun, { onMode(true) }, Modifier.weight(1f), !busy)
+                ChoiceChip(t("local_proxy"), !wantsTun, { onMode(false) }, Modifier.weight(1f), !busy)
             }
         }
-    }
-}
-
-@Composable
-private fun ModeChip(text: String, selected: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier,
-        shape = MaterialTheme.shapes.small,
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-    ) {
-        Text(
-            text,
-            modifier = Modifier.padding(vertical = 10.dp),
-            style = MaterialTheme.typography.labelLarge,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-        )
     }
 }
 
@@ -610,6 +594,7 @@ private fun StatusHero(
     modifier: Modifier,
     statusText: String,
     statusColor: Color,
+    modeLabel: String,
     serverName: String,
     subtitle: String,
     connected: Boolean,
@@ -631,21 +616,47 @@ private fun StatusHero(
         border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(22.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(heroColor.copy(alpha = 0.12f), Color.Transparent),
+                        ),
+                    )
+                }
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = statusColor.copy(alpha = 0.14f),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = statusColor.copy(alpha = 0.14f),
                 ) {
-                    Box(Modifier.size(7.dp).background(statusColor, CircleShape))
-                    Text(statusText, style = MaterialTheme.typography.labelMedium, color = statusColor)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                        Text(statusText, style = MaterialTheme.typography.labelMedium, color = statusColor)
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Text(
+                        modeLabel,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
                 }
             }
             VSpacer(8)
@@ -655,6 +666,9 @@ private fun StatusHero(
                         Brush.radialGradient(listOf(heroColor.copy(alpha = 0.22f), Color.Transparent)),
                         CircleShape,
                     ),
+                )
+                Box(
+                    Modifier.size(136.dp).border(1.dp, heroColor.copy(alpha = 0.22f), CircleShape),
                 )
                 if (busy) {
                     val transition = rememberInfiniteTransition(label = "ring")

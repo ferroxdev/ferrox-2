@@ -62,6 +62,7 @@ import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.Settings
 import dev.ferrox.client.model.Theme
+import dev.ferrox.client.ui.components.ChoiceChip
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.SectionCard
@@ -228,6 +229,11 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Text(
+            t("changes_apply"),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         SectionCard(title = t("appearance")) {
             DropdownField(
                 label = t("language"),
@@ -248,29 +254,28 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
         }
 
         SectionCard(title = t("connection")) {
-            DropdownField(
-                label = t("mode"),
-                value = draft.mode,
-                options = listOf(
-                    "System (local proxy)" to ProxyMode.SYSTEM,
-                    "TUN" to ProxyMode.TUN,
-                ),
-                onSelect = { persist(draft.copy(mode = it, tun = it == ProxyMode.TUN)) },
-                enabled = !connected,
+            val wantsTun = draft.tun || draft.mode == ProxyMode.TUN
+            Text(
+                t("mode"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            ToggleRow(
-                title = t("tun_mode"),
-                checked = draft.tun || draft.mode == ProxyMode.TUN,
-                onCheckedChange = { checked ->
-                    persist(
-                        draft.copy(
-                            tun = checked,
-                            mode = if (checked) ProxyMode.TUN else ProxyMode.SYSTEM,
-                        ),
-                    )
-                },
-                enabled = !connected,
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip(
+                    t("local_proxy"),
+                    !wantsTun,
+                    { persist(draft.copy(tun = false, mode = ProxyMode.SYSTEM)) },
+                    Modifier.weight(1f),
+                    !connected,
+                )
+                ChoiceChip(
+                    t("tun_mode"),
+                    wantsTun,
+                    { persist(draft.copy(tun = true, mode = ProxyMode.TUN)) },
+                    Modifier.weight(1f),
+                    !connected,
+                )
+            }
             ToggleRow(
                 title = t("allow_lan"),
                 checked = draft.allowLan,
@@ -392,6 +397,16 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (connected) {
+                Text(
+                    "Disconnect before changing the mode or ports.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        SectionCard(title = t("permissions")) {
             if (!vpnGranted) {
                 Text(
                     "VPN permission is required for TUN mode.",
@@ -446,9 +461,29 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     )
                 }) { Text(t("allow_notifications")) }
             }
-            if (connected) {
+        }
+
+        SectionCard(title = t("split_tunneling")) {
+            ToggleRow(
+                title = t("per_app_split"),
+                checked = draft.perApp,
+                onCheckedChange = { persist(draft.copy(perApp = it)) },
+                subtitle = t("per_app_hint"),
+                enabled = !connected,
+            )
+            DropdownField(
+                label = t("mode"),
+                value = draft.perAppMode,
+                options = listOf("Exclude apps" to "exclude", "Include apps" to "include"),
+                onSelect = { persist(draft.copy(perAppMode = it)) },
+                enabled = draft.perApp && !connected,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
+                    Text(t("choose_apps"))
+                }
                 Text(
-                    "Disconnect before changing the mode or ports.",
+                    "  ${draft.perAppPackages.size} selected",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -482,42 +517,6 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        SectionCard(title = t("split_tunneling")) {
-            ToggleRow(
-                title = t("per_app_split"),
-                checked = draft.perApp,
-                onCheckedChange = { persist(draft.copy(perApp = it)) },
-                subtitle = t("per_app_hint"),
-                enabled = !connected,
-            )
-            DropdownField(
-                label = t("mode"),
-                value = draft.perAppMode,
-                options = listOf("Exclude apps" to "exclude", "Include apps" to "include"),
-                onSelect = { persist(draft.copy(perAppMode = it)) },
-                enabled = draft.perApp && !connected,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
-                    Text(t("choose_apps"))
-                }
-                Text(
-                    "  ${draft.perAppPackages.size} selected",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        SectionCard(title = t("security")) {
-            ToggleRow(
-                title = t("biometric_lock"),
-                checked = draft.biometricLock,
-                onCheckedChange = { persist(draft.copy(biometricLock = it)) },
-                subtitle = t("biometric_hint"),
             )
         }
 
@@ -589,6 +588,15 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
+        SectionCard(title = t("security")) {
+            ToggleRow(
+                title = t("biometric_lock"),
+                checked = draft.biometricLock,
+                onCheckedChange = { persist(draft.copy(biometricLock = it)) },
+                subtitle = t("biometric_hint"),
+            )
+        }
+
         SectionCard(title = t("backup")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { pendingExport = BackupExport.CLIPBOARD }) {
@@ -619,15 +627,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
-        SectionCard(title = t("tools")) {
-            OutlinedButton(onClick = { client.generateUuid() }, modifier = Modifier.fillMaxWidth()) {
-                Text(t("new_uuid"))
-            }
-            OutlinedButton(onClick = { client.generateWgKeys() }, modifier = Modifier.fillMaxWidth()) {
-                Text(t("new_wg_keypair"))
-            }
+        SectionCard(title = t("diagnostics")) {
+            OutlinedButton(onClick = {
+                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
+                Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+            }) { Text(t("copy_diagnostics")) }
             Text(
-                "Generated with the bundled engine and copied to the clipboard.",
+                "Copies the connection state, engine paths and the latest warnings.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -640,17 +646,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedButton(onClick = {
-                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
-                Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-            }) { Text(t("copy_diagnostics")) }
         }
-
-        Text(
-            "Changes apply automatically.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
     if (showApps) {
         AppPickerDialog(
@@ -966,6 +962,11 @@ private fun diagnostics(state: AppState, version: String): String = buildString 
     appendLine("engine: ${state.settings.enginePath ?: "bundled"}")
     appendLine("engine pid: ${state.enginePid}")
     appendLine("socks: ${state.socksPort} http: ${state.httpPort}")
+    val notable = state.logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
+    if (notable.isNotEmpty()) {
+        appendLine("recent warnings:")
+        notable.takeLast(12).forEach { appendLine("${it.level.name} ${it.message}") }
+    }
 }
 
 private fun splitList(value: String): List<String> =

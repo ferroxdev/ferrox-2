@@ -144,6 +144,8 @@ object I18n {
         "automation" to listOf("Automation", "اتوماسیون", "自动化", "Автоматизация", "Automatización", "الأتمتة"),
         "split_tunneling" to listOf("Split tunneling", "تونل تقسیم‌شده", "分隧道", "Сплит-туннель", "Túnel dividido", "النفق المقسم"),
         "security" to listOf("Security", "امنیت", "安全", "Безопасность", "Seguridad", "الأمان"),
+        "permissions" to listOf("Permissions", "مجوزها", "权限", "Разрешения", "Permisos", "الأذونات"),
+        "diagnostics" to listOf("Diagnostics", "عیب‌یابی", "诊断", "Диагностика", "Diagnóstico", "التشخيص"),
         "network" to listOf("Network", "شبکه", "网络", "Сеть", "Red", "الشبكة"),
         "enabled" to listOf("Enabled", "فعال", "已启用", "Включено", "Activado", "مفعّل"),
         "no_rules" to listOf("No rules", "قانونی نیست", "暂无规则", "Нет правил", "Sin reglas", "لا قواعد"),
