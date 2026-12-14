@@ -127,6 +127,7 @@ fun FerroxApp(client: FerroxClient) {
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                 Scaffold(
                     containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
                     topBar = {
                         TopAppBar(
                             title = {
