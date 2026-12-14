@@ -3090,7 +3090,10 @@ fn lane_targets(
             }
         }
         Destination::Name(host, port) => {
-            for target in resolve(host, *port) {
+            for target in
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(host, *port)))
+                    .unwrap_or_default()
+            {
                 if len == RACES {
                     break;
                 }
@@ -3322,6 +3325,18 @@ fn lane_reply(
             return false;
         }
     }
+    // Bound the pin map: expiry is otherwise lazy per key, so churned names would grow it for the lane's life.
+    if !winners.contains_key(key) && winners.len() >= LANE_PORTS {
+        winners.retain(|_, (_, at)| at.elapsed() < LANE_RACE_AGAIN);
+        if winners.len() >= LANE_PORTS
+            && let Some(oldest) = winners
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
+        {
+            winners.remove(&oldest);
+        }
+    }
     winners.insert(key.clone(), (remote, StdInstant::now()));
     true
 }
@@ -3367,6 +3382,7 @@ fn lane_source_port(
     key: Option<&(String, u16)>,
     sources: &mut HashMap<(String, u16), u16>,
     replies: &mut HashMap<u16, (String, u16)>,
+    winners: &mut HashMap<(String, u16), (SocketAddr, StdInstant)>,
     owned: &mut Vec<(u16, Arc<Sender<LanePacket>>)>,
     routes: &UdpRoutes,
     sender: &Sender<LanePacket>,
@@ -3378,11 +3394,14 @@ fn lane_source_port(
     if let Some(port) = sources.get(key) {
         return Some(*port);
     }
+    // Allocate first: if no port is free the eviction below never happens, so a failed allocation cannot strip a live name of its port for nothing.
+    let (port, arc) = lane_port(routes, sender, lane)?;
     if owned.len() >= LANE_PORTS {
-        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
+        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies/winner entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
         let (evict, evict_sender) = owned[1].clone();
         if let Some(old_key) = replies.remove(&evict) {
             sources.remove(&old_key);
+            winners.remove(&old_key);
         }
         {
             let mut table = routes
@@ -3397,7 +3416,6 @@ fn lane_source_port(
         }
         owned.remove(1);
     }
-    let (port, arc) = lane_port(routes, sender, lane)?;
     owned.push((port, arc));
     sources.insert(key.clone(), port);
     replies.insert(port, key.clone());
@@ -3595,6 +3613,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     key.as_ref(),
                     &mut sources,
                     &mut replies,
+                    &mut winners,
                     &mut owned.ports,
                     routes,
                     &reply_tx,
