@@ -225,11 +225,11 @@ class FerroxVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Ferrox")
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
+                .addAddress("10.0.0.2", 32)
             if (Build.VERSION.SDK_INT >= 29) {
                 builder.setMetered(false)
                 builder.setBlocking(false)
             }
-                .addAddress("10.0.0.2", 32)
             val ipv6 =
                 settings.tunIpv6 && runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
             applyDns(builder, settings, ipv6)?.let { message ->
