@@ -749,6 +749,7 @@ impl Session {
                     }
                 }
                 Frame::MaxStream { id, limit } => {
+                    self.ensure_stream(id);
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.smax = stream.smax.max(limit);
                     }
