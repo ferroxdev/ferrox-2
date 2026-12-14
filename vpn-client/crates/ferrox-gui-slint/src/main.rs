@@ -1465,6 +1465,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_language_index(language_index(settings.language));
     ui.set_theme_index(theme_index(settings.theme));
     ui.set_mode_index(mode_index(settings.mode));
+    ui.set_mode_label(mode_name(settings.mode).into());
     ui.set_system_proxy(settings.system_proxy);
     ui.set_tun(settings.tun);
     ui.set_tun_exclude(settings.tun_exclude.join(", ").into());
@@ -1852,6 +1853,14 @@ fn mode_index(mode: ProxyMode) -> i32 {
         ProxyMode::System => 0,
         ProxyMode::Tun => 1,
         ProxyMode::Manual => 2,
+    }
+}
+
+fn mode_name(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::System => "Local proxy",
+        ProxyMode::Tun => "TUN",
+        ProxyMode::Manual => "Manual",
     }
 }
 
