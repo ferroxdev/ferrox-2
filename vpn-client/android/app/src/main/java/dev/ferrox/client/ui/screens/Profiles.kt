@@ -89,13 +89,13 @@ import dev.ferrox.client.ui.components.ToggleRow
 import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.formatTime
 
-private enum class ProfileSort(val label: String) {
-    MANUAL("Manual"),
-    NAME("Name"),
-    LATENCY("Latency"),
-    PROTOCOL("Protocol"),
-    RECENT("Recently used"),
-    FAVORITE("Favorites first"),
+private enum class ProfileSort(val key: String) {
+    MANUAL("sort_manual"),
+    NAME("name"),
+    LATENCY("latency"),
+    PROTOCOL("protocol"),
+    RECENT("sort_recent"),
+    FAVORITE("sort_favorite"),
 }
 
 @Composable
@@ -157,7 +157,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
             OutlinedButton(onClick = {
                 val options = ScanOptions().apply {
                     setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    setPrompt("Scan a Ferrox profile")
+                    setPrompt(t("scan_profile"))
                     setBeepEnabled(false)
                     setOrientationLocked(false)
                 }
@@ -171,7 +171,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
         DropdownField(
             label = "Sort",
             value = sort,
-            options = ProfileSort.entries.map { it.label to it },
+            options = ProfileSort.entries.map { t(it.key) to it },
             onSelect = { sort = it },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -485,7 +485,7 @@ private fun ProfileRow(
                                 copySensitive(context, profile.name, text)
                                 android.widget.Toast.makeText(
                                     context,
-                                    "Link copied",
+                                    t("link_copied"),
                                     android.widget.Toast.LENGTH_SHORT,
                                 ).show()
                             }
@@ -513,17 +513,17 @@ private fun ProfileRow(
     }
 }
 
-private fun credentialLabel(protocol: Protocol): String = when (protocol) {
-    Protocol.VLESS, Protocol.VMESS -> "Credential (UUID)"
-    Protocol.SHADOWSOCKS -> "Credential (method:password)"
-    Protocol.SHADOWSOCKS2022 -> "Credential (method:key)"
-    Protocol.TUIC -> "Credential (uuid:password)"
-    Protocol.ANYTLS, Protocol.NAIVE -> "Credential (user:password)"
-    Protocol.SOCKS, Protocol.HTTP -> "Credential (user:password, optional)"
-    Protocol.SSH -> "Credential (user:password, optional)"
-    Protocol.SNELL -> "Credential (PSK)"
-    Protocol.HYSTERIA, Protocol.HYSTERIA2 -> "Credential (auth)"
-    else -> "Credential"
+private fun credentialLabel(t: (String) -> String, protocol: Protocol): String = when (protocol) {
+    Protocol.VLESS, Protocol.VMESS -> t("credential_uuid")
+    Protocol.SHADOWSOCKS -> t("credential_method_password")
+    Protocol.SHADOWSOCKS2022 -> t("credential_method_key")
+    Protocol.TUIC -> t("credential_uuid_password")
+    Protocol.ANYTLS, Protocol.NAIVE -> t("credential_user_password")
+    Protocol.SOCKS, Protocol.HTTP -> t("credential_user_password_optional")
+    Protocol.SSH -> t("credential_user_password_optional")
+    Protocol.SNELL -> t("credential_psk")
+    Protocol.HYSTERIA, Protocol.HYSTERIA2 -> t("credential_auth")
+    else -> t("credential")
 }
 
 @Composable
@@ -665,7 +665,7 @@ private fun ProfileEditorDialog(
                     OutlinedTextField(
                         value = userinfo,
                         onValueChange = { userinfo = it },
-                        label = { Text(credentialLabel(protocol)) },
+                        label = { Text(credentialLabel(t, protocol)) },
                         singleLine = true,
                         visualTransformation = passwordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
@@ -674,21 +674,21 @@ private fun ProfileEditorDialog(
                         OutlinedTextField(
                             value = privateKey,
                             onValueChange = { privateKey = it },
-                            label = { Text("Private key (OpenSSH, optional)") },
+                            label = { Text(t("private_key_optional")) },
                             modifier = Modifier.fillMaxWidth(),
                             maxLines = 5,
                         )
                         OutlinedTextField(
                             value = privateKeyPath,
                             onValueChange = { privateKeyPath = it },
-                            label = { Text("Private key path") },
+                            label = { Text(t("private_key_path")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = privateKeyPassphrase,
                             onValueChange = { privateKeyPassphrase = it },
-                            label = { Text("Key passphrase") },
+                            label = { Text(t("key_passphrase")) },
                             singleLine = true,
                             visualTransformation = passwordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth(),
@@ -696,21 +696,21 @@ private fun ProfileEditorDialog(
                         OutlinedTextField(
                             value = hostKey,
                             onValueChange = { hostKey = it },
-                            label = { Text("Pinned host key") },
+                            label = { Text(t("pinned_host_key")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = hostKeyAlgorithms,
                             onValueChange = { hostKeyAlgorithms = it },
-                            label = { Text("Host key algorithms") },
+                            label = { Text(t("host_key_algorithms")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = clientVersion,
                             onValueChange = { clientVersion = it },
-                            label = { Text("Client version") },
+                            label = { Text(t("client_version")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -725,21 +725,21 @@ private fun ProfileEditorDialog(
                         OutlinedTextField(
                             value = transport,
                             onValueChange = { transport = it },
-                            label = { Text("Transport (ws, grpc, h2, kcp, quic)") },
+                            label = { Text(t("transport_label")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = path,
                             onValueChange = { path = it },
-                            label = { Text("Path") },
+                            label = { Text(t("path_label")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = security,
                             onValueChange = { security = it },
-                            label = { Text("Security (tls, reality, none)") },
+                            label = { Text(t("security_label")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -771,7 +771,7 @@ private fun ProfileEditorDialog(
                 )
                 if (!sourceValid) {
                     Text(
-                        "Enter a share link or raw config, or fill the address, port and credential to build one",
+                        t("source_required"),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -967,7 +967,7 @@ private fun ConfigPreviewDialog(profile: Profile, config: String, language: Lang
                 modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
             ) {
                 Text(
-                    "TUN descriptors are added when the VPN starts.",
+                    t("tun_descriptors_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1027,7 +1027,7 @@ private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit
                             putExtra(android.content.Intent.EXTRA_TEXT, text)
                         }
                         context.startActivity(
-                            android.content.Intent.createChooser(send, "Share profile"),
+                            android.content.Intent.createChooser(send, t("share_profile")),
                         )
                     }) { Text(t("share")) }
                 }
