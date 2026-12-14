@@ -901,29 +901,45 @@ server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
-  local image owners owner
+  local image owners owner pwsh
   matrix_graceful_stop "$server_pid"
   wait "$server_pid" 2>/dev/null || true
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
-      # The msys pid is not the native pid, so a pid kill can miss the image; kill
-      # the server image by name before the next cell reuses the port.
+      pwsh="$(command -v powershell.exe || command -v powershell || true)"
+      # The msys pid is not the native pid, so a pid kill can miss the image; stop
+      # the server image and then the native pid that still owns the udp port.
       if [[ -n "${server_bin:-}" ]]; then
         image="$(basename "$server_bin")"
         case "$image" in *.*) ;; *) image="$image.exe" ;; esac
-        taskkill.exe //IM "$image" //F >/dev/null 2>&1 || true
+        if [[ -n "$pwsh" ]]; then
+          "$pwsh" -NoProfile -NonInteractive -Command \
+            "Get-Process -Name '${image%.exe}' -ErrorAction SilentlyContinue | Stop-Process -Force" \
+            >/dev/null 2>&1 || true
+        else
+          taskkill.exe //IM "$image" //F >/dev/null 2>&1 || true
+        fi
       fi
       if [[ -n "$matrix_stop_udp_port" ]]; then
-        # netstat reports native pids; kill the socket owner even if the image name
+        # netstat reports native pids; stop the socket owner even if the image name
         # and the msys pid both missed it.
         owners="$(netstat.exe -ano -p UDP 2>/dev/null \
           | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
         for owner in $owners; do
           [[ "$owner" =~ ^[0-9]+$ ]] || continue
-          taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
+          if [[ -n "$pwsh" ]]; then
+            "$pwsh" -NoProfile -NonInteractive -Command \
+              "Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue" \
+              >/dev/null 2>&1 || true
+          else
+            taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
+          fi
         done
         matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
       fi
+      {
+        echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} owners=${owners:-}"
+      } >>"${celldir:-${out:-/tmp}}/stop.log" 2>/dev/null || true
       ;;
   esac
   matrix_stop_udp_port=""
