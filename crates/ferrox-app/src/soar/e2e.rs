@@ -134,7 +134,7 @@ fn a_resolver_that_refuses_txt_falls_back_to_aaaa() {
     server_key.copy_from_slice(signer.public_key().as_ref());
     let zone = "r.example.com";
     let dial: SoarDial = Arc::new(|dest: &str| TcpStream::connect(dest).ok().map(Connection::from));
-    let mut server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
+    let server = SoarServer::bind(zone, seed, "127.0.0.1:0", dial).expect("server");
     let server_addr = server.local_addr().expect("server addr");
     thread::spawn(move || {
         let _ = server.run();
