@@ -1493,7 +1493,6 @@ pub(crate) fn serve_inbound(
         })
         .is_err()
     {
-        let _ = stack.join();
         if let Some(stop) = err_closed {
             stop.mark_closed();
         }

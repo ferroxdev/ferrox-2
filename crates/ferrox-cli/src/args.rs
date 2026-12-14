@@ -806,7 +806,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "--psiphon-share-port" => {
                 options.psiphon.share_port = port(
                     "psiphon-share-port",
-                    need(&args, index, "psiphon-share-port", "a port").as_str(),
+                    need(&args, index, "psiphon-share-port", "a port"),
                 )
                 .to_string();
                 options.psiphon.share = true;
@@ -815,7 +815,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "--psiphon-share-http" => {
                 options.psiphon.share_http = port(
                     "psiphon-share-http",
-                    need(&args, index, "psiphon-share-http", "a port").as_str(),
+                    need(&args, index, "psiphon-share-http", "a port"),
                 )
                 .to_string();
                 options.psiphon.share = true;
