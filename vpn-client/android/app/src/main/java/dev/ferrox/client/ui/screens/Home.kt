@@ -242,6 +242,7 @@ fun HomeScreen(
                 onProfileMenu = { profileMenu = it },
                 profiles = state.profiles.filter { it.enabled },
                 onSelectProfile = { client.selectProfile(it) },
+                onTestAll = { client.testAllLatency() },
                 onSelectLane = { kind ->
                     val next = lane.copy(kind = kind)
                     when {
@@ -458,6 +459,7 @@ private fun RouteCard(
     onProfileMenu: (Boolean) -> Unit,
     profiles: List<dev.ferrox.client.model.Profile>,
     onSelectProfile: (Long) -> Unit,
+    onTestAll: () -> Unit,
     onSelectLane: (LaneKind) -> Unit,
     onMode: (Boolean) -> Unit,
 ) {
@@ -535,33 +537,32 @@ private fun RouteCard(
                         Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = profileMenu, onDismissRequest = { onProfileMenu(false) }) {
-                        profiles
+                        val fastest = profiles
                             .filter { (it.latencyMs ?: 0) > 0 }
                             .minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
-                            ?.let { fastest ->
-                                DropdownMenuItem(
-                                    leadingIcon = { Icon(Icons.Filled.Speed, contentDescription = null) },
-                                    text = {
-                                        Column {
-                                            Text(t("fastest"), maxLines = 1)
-                                            Text(
-                                                "${fastest.name} · ${fastest.latencyMs} ms",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    },
-                                    onClick = {
-                                        onProfileMenu(false)
-                                        onSelectProfile(fastest.id)
-                                    },
-                                )
-                                androidx.compose.material3.HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                                )
-                            }
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Filled.Speed, contentDescription = null) },
+                            text = {
+                                Column {
+                                    Text(t("fastest"), maxLines = 1)
+                                    Text(
+                                        fastest?.let { "${it.name} · ${it.latencyMs} ms" }
+                                            ?: t("test_latency_first"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            },
+                            onClick = {
+                                onProfileMenu(false)
+                                if (fastest != null) onSelectProfile(fastest.id) else onTestAll()
+                            },
+                        )
+                        androidx.compose.material3.HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        )
                         if (profiles.isEmpty()) {
                             DropdownMenuItem(
                                 text = { Text(t("no_profiles")) },
