@@ -60,6 +60,13 @@ fn datagram_room() -> Vec<u8> {
 /// Hand one flush's datagrams to the socket: Linux takes the whole batch in one `sendmmsg`, every other platform keeps one send per datagram. Each datagram stays its own wire packet, so the bytes the peer reads do not move.
 #[cfg(target_os = "linux")]
 fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
+    // A lone datagram is a control message or ack: `sendmmsg`'s array setup costs more than the one `sendto` it replaces.
+    if let [data] = datagrams {
+        return match remote {
+            Some(addr) => sock.send_to(data, addr).map(|_| ()),
+            None => sock.send(data).map(|_| ()),
+        };
+    }
     send_many_linux(sock, remote, datagrams)
 }
 
