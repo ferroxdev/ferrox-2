@@ -1,7 +1,5 @@
 //! TUIC v5 framing: the authentication header, CONNECT streams, and fragmented PACKET datagrams.
 
-use std::net::IpAddr;
-
 pub const VERSION: u8 = 5;
 pub const ALPN: &[u8] = b"h3";
 
@@ -43,11 +41,20 @@ impl<'a> Address<'a> {
         if bytes.is_empty() {
             return None;
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Some(match ip {
-                IpAddr::V4(ip) => Self::V4(ip.octets()),
-                IpAddr::V6(ip) => Self::V6(ip.octets()),
-            });
+        let (mut colon, mut non_v4) = (false, false);
+        for &c in bytes {
+            if c == b':' {
+                colon = true;
+                break;
+            }
+            non_v4 |= !(c.is_ascii_digit() || c == b'.');
+        }
+        if colon {
+            if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                return Some(Self::V6(ip.octets()));
+            }
+        } else if !non_v4 && let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            return Some(Self::V4(ip.octets()));
         }
         (bytes.len() <= MAX_ADDRESS).then_some(Self::Name(bytes))
     }
@@ -677,5 +684,67 @@ mod tests {
         let old_spent = connect_header_old("192.0.2.1", 443, &mut old, 4096);
         let new_spent = connect_header_new("192.0.2.1", 443, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
+    }
+}
+
+#[cfg(test)]
+mod math_order13_address_cost {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn of_old(host: &str) -> Option<Address<'_>> {
+        let bytes = host.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(match ip {
+                IpAddr::V4(ip) => Address::V4(ip.octets()),
+                IpAddr::V6(ip) => Address::V6(ip.octets()),
+            });
+        }
+        (bytes.len() <= MAX_ADDRESS).then_some(Address::Name(bytes))
+    }
+
+    #[inline(never)]
+    fn address_fast(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(Address::of(std::hint::black_box(host)).map_or(0, Address::wire_len));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_old(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(of_old(std::hint::black_box(host)).map_or(0, Address::wire_len));
+        }
+        total
+    }
+
+    #[test]
+    fn the_address_hint_reads_the_same_family() {
+        let long = "a".repeat(MAX_ADDRESS + 1);
+        for host in [
+            "",
+            "192.0.2.1",
+            "2001:db8::1",
+            "::1",
+            "example.test",
+            "999.1.1.1",
+            "198.51.100.7:443",
+            "[2001:db8::1]",
+            long.as_str(),
+        ] {
+            assert_eq!(Address::of(host), of_old(host), "{host:?}");
+        }
+        assert_eq!(
+            address_fast("example.test", 1024),
+            address_old("example.test", 1024)
+        );
     }
 }

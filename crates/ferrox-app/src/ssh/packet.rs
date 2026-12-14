@@ -728,7 +728,7 @@ impl PacketReader {
             if let Some(mac) = self.mac.as_ref() {
                 let mut tag = [0u8; 64];
                 mac.tag(self.sequence, &[&buffer[..total]], &mut tag);
-                if !constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
+                if !crate::proxy::constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
                     return Err(truncated("ssh packet mac mismatch"));
                 }
             }
@@ -742,7 +742,7 @@ impl PacketReader {
             if let Some(mac) = self.mac.as_ref() {
                 let mut tag = [0u8; 64];
                 mac.tag(self.sequence, &[&buffer[..total]], &mut tag);
-                if !constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
+                if !crate::proxy::constant_time_eq(&tag[..mac.len], &buffer[total..framed]) {
                     return Err(truncated("ssh packet mac mismatch"));
                 }
             }
@@ -813,17 +813,6 @@ impl PacketReader {
             end: total - padding,
         })
     }
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
-    }
-    difference == 0
 }
 
 pub(super) fn read_until(reader: &mut PacketReader, want: u8) -> io::Result<Packet> {
@@ -1285,5 +1274,71 @@ mod tests {
         assert_eq!(negotiated.read_cipher, "aes128-gcm@openssh.com");
         assert_eq!(negotiated.write_mac, "");
         assert_eq!(negotiated.read_mac, "");
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            difference |= a ^ b;
+        }
+        difference == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 40];
+        let right = [0x5au8; 40];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 40];
+        let right = [0x5au8; 40];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_packet_mac_compare_is_the_same_verdict_for_every_width() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

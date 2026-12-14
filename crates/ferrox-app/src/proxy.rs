@@ -36283,10 +36283,19 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
-        == 0
+    let mut diff = 0u64;
+    let mut at = 0;
+    while at + 8 <= left.len() {
+        let a = u64::from_le_bytes(left[at..at + 8].try_into().expect("eight bytes"));
+        let b = u64::from_le_bytes(right[at..at + 8].try_into().expect("eight bytes"));
+        diff |= a ^ b;
+        at += 8;
+    }
+    while at < left.len() {
+        diff |= u64::from(left[at] ^ right[at]);
+        at += 1;
+    }
+    diff == 0
 }
 
 /// An authority as a target: a literal address stays one, a name rides the tunnel untouched, no port means 80.
@@ -103679,5 +103688,69 @@ mod math_order9_authority_cost {
             assert_eq!(dest.authority(), old_authority(&dest));
         }
         assert_eq!(authority_new_probe(256), authority_old_probe(256));
+    }
+}
+
+#[cfg(test)]
+mod math_order13_tag_cost {
+    use super::*;
+
+    fn tag_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        left.iter()
+            .zip(right)
+            .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+            == 0
+    }
+
+    #[inline(never)]
+    fn tag_fast(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn tag_old_probe(left: &[u8], right: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(tag_old(
+                std::hint::black_box(left),
+                std::hint::black_box(right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn every_tag_width_folds_by_word_with_the_same_verdict() {
+        for len in 0..=65 {
+            let left = vec![0x3cu8; len];
+            let mut right = left.clone();
+            assert_eq!(
+                tag_fast(&left, &right, 4),
+                tag_old_probe(&left, &right, 4),
+                "len {len}"
+            );
+            if let Some(first) = right.first_mut() {
+                *first ^= 1;
+            }
+            assert_eq!(
+                tag_fast(&left, &right, 4),
+                tag_old_probe(&left, &right, 4),
+                "forged len {len}"
+            );
+        }
+        let left = [1u8; 32];
+        let right = [2u8; 32];
+        assert_eq!(tag_fast(&left, &right, 4), tag_old_probe(&left, &right, 4));
+        assert!(!constant_time_eq(&left, &right));
     }
 }

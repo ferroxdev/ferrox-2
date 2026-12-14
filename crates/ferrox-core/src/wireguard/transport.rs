@@ -261,9 +261,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    let mut diff = 0u64;
+    let mut at = 0;
+    while at + 8 <= a.len() {
+        let x = u64::from_le_bytes(a[at..at + 8].try_into().expect("eight bytes"));
+        let y = u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"));
         diff |= x ^ y;
+        at += 8;
+    }
+    while at < a.len() {
+        diff |= u64::from(a[at] ^ b[at]);
+        at += 1;
     }
     diff == 0
 }
@@ -657,5 +665,69 @@ mod tests {
             consume_reply(&reply, &enc_key, b"0123456789abcdef").is_none(),
             "a reply against the wrong mac1 does not open"
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order14_ct_cost {
+    use super::*;
+
+    fn ct_eq_old(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    #[inline(never)]
+    fn ct_fast(rounds: usize) -> usize {
+        let a = [0x5au8; 32];
+        let b = [0x5au8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(ct_eq(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ct_old(rounds: usize) -> usize {
+        let a = [0x5au8; 32];
+        let b = [0x5au8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(ct_eq_old(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_cookie_compare_folds_by_word_with_the_same_verdict() {
+        for a in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for b in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(ct_eq(a, b), ct_eq_old(a, b));
+            }
+        }
+        assert_eq!(ct_fast(64), ct_old(64));
     }
 }

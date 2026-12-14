@@ -52,9 +52,12 @@ graph TD
 | uni-read-copies-per-packet | 0 | ferrox-app-tuic::tests::a_uni_run_shares_one_buffer_across_its_packets |
 | uni-read-first-frame-tail-allocations | 0 | ferrox-app-tuic::tests::a_uni_run_keeps_only_the_partial_tail |
 | expiry-map-passes-per-sweep | 2 | ferrox-app-tuic::tests::every_expired_association_costs_one_pass_per_map |
+| uuid-compare-instructions | 2844 | ferrox-app-tuic::math_order14_eq_cost::eq_fast |
 <!-- counts:end -->
 
 ## What was removed
+
+The UUID compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 24-byte compare from **5398** to **2844** retired instructions (`ops.yml`, `eq_fast`).
 
 Against sing-box and ZeroNet this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
 

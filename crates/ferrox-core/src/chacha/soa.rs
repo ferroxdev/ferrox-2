@@ -106,6 +106,12 @@ fn transpose(w0: uint32x4_t, w1: uint32x4_t, w2: uint32x4_t, w3: uint32x4_t) -> 
     }
 }
 
+/// Write one sixteen-byte row of a block's keystream over sixteen output bytes.
+#[inline(always)]
+fn store_row(dst: &mut [u8; 16], row: uint32x4_t) {
+    unsafe { vst1q_u8(dst.as_mut_ptr(), vreinterpretq_u8_u32(row)) };
+}
+
 /// Xor one sixteen-byte row of a block's keystream into sixteen output bytes.
 #[inline(always)]
 fn xor_row(dst: &mut [u8; 16], row: uint32x4_t) {
@@ -277,8 +283,8 @@ fn pass_impl<const FROM: bool>(
     let mut skip = 0usize;
     if let Some(one_time) = head {
         let (key_rows, _) = one_time.as_chunks_mut::<16>();
-        xor_row(&mut key_rows[0], slots[0][0]);
-        xor_row(&mut key_rows[1], slots[0][1]);
+        store_row(&mut key_rows[0], slots[0][0]);
+        store_row(&mut key_rows[1], slots[0][1]);
         skip = 1;
     }
     for (i, (block, slot)) in out

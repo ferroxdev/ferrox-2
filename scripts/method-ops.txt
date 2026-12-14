@@ -385,6 +385,10 @@ reality-tls  tls::reality::oid_scan_cost::the_oid_scan_costs_one_mask_a_word  fe
 carrier-xdrive  xdrive::boundary_scan_cost::the_boundary_scan_costs_one_mask_a_word  ferrox_app::xdrive::boundary_scan_cost::boundary_octet
 carrier-xdrive  xdrive::boundary_scan_cost::the_boundary_scan_costs_one_mask_a_word  ferrox_app::xdrive::boundary_scan_cost::boundary_window
 
+# The slot-body CRC: crc32fast (pclmul with runtime detection), against the eight-table slice walk.
+carrier-xdrive  vmess::math_order15_crc_cost::the_checksum_is_the_same_on_every_octet  crc32fast
+carrier-xdrive  vmess::math_order15_crc_cost::the_checksum_is_the_same_on_every_octet  ferrox_app::vmess::math_order15_crc_cost::crc_slicing
+
 # The form key scan: the same octet kernel over the 8 KiB body, against the per-key `windows` walk.
 carrier-xdrive  xdrive::form_cost::the_form_key_scan_costs_one_mask_a_word  ferrox_app::xdrive::form_cost::form_octet
 carrier-xdrive  xdrive::form_cost::the_form_key_scan_costs_one_mask_a_word  ferrox_app::xdrive::form_cost::form_window
@@ -899,7 +903,53 @@ carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_sam
 carrier-psiphon  psiphon_dns::math_order12_decode_cost::the_name_decodes_the_same_bytes_in_fewer_allocation_steps  ferrox_app::psiphon_dns::math_order12_decode_cost::decode_old
 front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_fast_probe
 front-tun  tun::tests::math_order12_tun_cost::a_live_set_skips_the_expiry_walk  ferrox_app::tun::tests::math_order12_tun_cost::reap_old_probe
+# math-order13: pool offset mask, word nonces, address hints, batched address reads, one auth scan, word tag folds, fused ShadowTLS shift, precomputed padding buckets.
+engine-dns  dnsapp::math_order13_pool_offset_cost::the_pool_offset_matches_the_division_for_every_span_and_clock  ferrox_app::dnsapp::math_order13_pool_offset_cost::offset_fast
+engine-dns  dnsapp::math_order13_pool_offset_cost::the_pool_offset_matches_the_division_for_every_span_and_clock  ferrox_app::dnsapp::math_order13_pool_offset_cost::offset_old
+snell  snell::math_order13_nonce_cost::the_nonce_carries_in_the_same_order  ferrox_app::snell::math_order13_nonce_cost::nonce_fast
+snell  snell::math_order13_nonce_cost::the_nonce_carries_in_the_same_order  ferrox_app::snell::math_order13_nonce_cost::nonce_old
+snell  snell::math_order13_padding_cost::the_precomputed_bucket_matches_the_modulo_for_every_byte  ferrox_app::snell::math_order13_padding_cost::padding_fast
+snell  snell::math_order13_padding_cost::the_precomputed_bucket_matches_the_modulo_for_every_byte  ferrox_app::snell::math_order13_padding_cost::padding_old
+tuic  tuic::math_order13_address_cost::the_address_hint_reads_the_same_family  ferrox_core::tuic::math_order13_address_cost::address_fast
+tuic  tuic::math_order13_address_cost::the_address_hint_reads_the_same_family  ferrox_core::tuic::math_order13_address_cost::address_old
+anytls  anytls::math_order13_address_cost::the_address_read_takes_the_same_bytes_in_one_fewer_call  ferrox_app::anytls::math_order13_address_cost::address_fast
+anytls  anytls::math_order13_address_cost::the_address_read_takes_the_same_bytes_in_one_fewer_call  ferrox_app::anytls::math_order13_address_cost::address_old
+carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::auth_fast
+carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::auth_old
+carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::eq_fast
+carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::eq_old
+record-layer  record::math_order13_head_cost::the_one_time_key_overwrites_the_head_without_a_clear  ferrox_core::record::math_order13_head_cost::head_fast
+record-layer  record::math_order13_head_cost::the_one_time_key_overwrites_the_head_without_a_clear  ferrox_core::record::math_order13_head_cost::head_old
+shadowtls  proxy::math_order13_tag_cost::every_tag_width_folds_by_word_with_the_same_verdict  ferrox_app::proxy::math_order13_tag_cost::tag_fast
+shadowtls  proxy::math_order13_tag_cost::every_tag_width_folds_by_word_with_the_same_verdict  ferrox_app::proxy::math_order13_tag_cost::tag_old_probe
+shadowtls  shadowtls::math_order13_frame_cost::the_body_lands_past_the_tag_gap_without_a_shift  ferrox_app::shadowtls::math_order13_frame_cost::fast_probe
+shadowtls  shadowtls::math_order13_frame_cost::the_body_lands_past_the_tag_gap_without_a_shift  ferrox_app::shadowtls::math_order13_frame_cost::old_probe
+# math-order14: the remaining secret compares fold by word or share the word-folded relay compare.
+naive  naive::math_order14_eq_cost::the_shared_secret_compare_is_the_same_verdict_for_every_length  ferrox_app::naive::math_order14_eq_cost::eq_fast
+naive  naive::math_order14_eq_cost::the_shared_secret_compare_is_the_same_verdict_for_every_length  ferrox_app::naive::math_order14_eq_cost::eq_old
+tuic  tuic::math_order14_eq_cost::the_shared_uuid_compare_is_the_same_verdict_for_every_length  ferrox_app::tuic::math_order14_eq_cost::eq_fast
+tuic  tuic::math_order14_eq_cost::the_shared_uuid_compare_is_the_same_verdict_for_every_length  ferrox_app::tuic::math_order14_eq_cost::eq_old
+ssh  ssh::packet::math_order14_eq_cost::the_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::ssh::packet::math_order14_eq_cost::eq_fast
+ssh  ssh::packet::math_order14_eq_cost::the_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::ssh::packet::math_order14_eq_cost::eq_old
+carrier-psiphon  psiphon::math_order14_eq_cost::the_basic_credential_compare_is_the_same_verdict_for_every_length  ferrox_app::psiphon::math_order14_eq_cost::eq_fast
+carrier-psiphon  psiphon::math_order14_eq_cost::the_basic_credential_compare_is_the_same_verdict_for_every_length  ferrox_app::psiphon::math_order14_eq_cost::eq_old
+carrier-psiphon  psiphon_ssh::math_order14_eq_cost::the_ssh_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::psiphon_ssh::math_order14_eq_cost::eq_fast
+carrier-psiphon  psiphon_ssh::math_order14_eq_cost::the_ssh_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::psiphon_ssh::math_order14_eq_cost::eq_old
+wireguard  wireguard::transport::math_order14_ct_cost::the_cookie_compare_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::transport::math_order14_ct_cost::ct_fast
+wireguard  wireguard::transport::math_order14_ct_cost::the_cookie_compare_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::transport::math_order14_ct_cost::ct_old
+wireguard  wireguard::handshake::math_order14_ct_cost::the_mac1_compare_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::handshake::math_order14_ct_cost::ct_fast
+wireguard  wireguard::handshake::math_order14_ct_cost::the_mac1_compare_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::handshake::math_order14_ct_cost::ct_old
+finalmask  finalmask::xmc::session::math_order14_ct_cost::the_password_compare_folds_by_word_with_the_same_verdict  ferrox_core::finalmask::xmc::session::math_order14_ct_cost::ct_fast
+finalmask  finalmask::xmc::session::math_order14_ct_cost::the_password_compare_folds_by_word_with_the_same_verdict  ferrox_core::finalmask::xmc::session::math_order14_ct_cost::ct_old
+wireguard  wireguard::handshake::math_order14_zero_cost::the_shared_secret_zero_check_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::handshake::math_order14_zero_cost::zero_fast
+wireguard  wireguard::handshake::math_order14_zero_cost::the_shared_secret_zero_check_folds_by_word_with_the_same_verdict  ferrox_core::wireguard::handshake::math_order14_zero_cost::zero_old
 
 # The download lane drains queued records and waits for the next: the per-record move from
 # the reader queue with no relay copy.
 ssh  ssh::session::tests::the_queue_adoption_costs_the_queue_move  ferrox_app::ssh::session::tests::adopt_probe
+
+# math-order16: the batched flush finds its newline by word, forward and backward.
+engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_first_word
+engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_first_byte
+engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_last_word
+engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_last_byte

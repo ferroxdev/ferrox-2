@@ -214,9 +214,7 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
             let window_end = (written + MAX_LINE).min(batch.len());
             let mut seg_end = window_end;
             if seg_end < batch.len()
-                && let Some(pos) = batch[written..seg_end]
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
+                && let Some(pos) = newline_last(&batch[written..seg_end])
             {
                 seg_end = written + pos + 1;
             }
@@ -238,7 +236,7 @@ fn flush_batch(writer: &mut Option<SinkWriter>, batch: &mut Vec<u8>) -> bool {
                 let _ = w.write_all(b"\n");
             }
             while batch.len() > 64 * 1024 {
-                if let Some(pos) = batch.iter().position(|byte| *byte == b'\n') {
+                if let Some(pos) = newline_at(batch) {
                     batch.drain(..=pos);
                 } else {
                     batch.clear();
@@ -264,7 +262,7 @@ fn abandon_suffix(
         batch.clear();
         return Vec::new();
     }
-    let Some(pos) = batch.iter().position(|byte| *byte == b'\n') else {
+    let Some(pos) = newline_at(batch) else {
         terminate_line(writer);
         batch.clear();
         return Vec::new();
@@ -896,6 +894,49 @@ fn needs_escape(word: u64) -> bool {
         | same_byte(word, b']')
         | (word & HIGHS)
         != 0
+}
+
+/// The offset of the first newline, eight bytes a word so a batched flush segments on a word
+/// rather than a byte. The word mask names a hit; the byte is confirmed inside that word.
+fn newline_at(bytes: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        if same_byte(word, b'\n') != 0 {
+            return bytes[at..at + 8]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|offset| at + offset);
+        }
+        at += 8;
+    }
+    bytes[at..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| at + offset)
+}
+
+/// The offset of the last newline. A trailing partial word is walked byte-wise so a newline near
+/// the end costs no more than the byte scan it replaces; the aligned body is eight bytes a word.
+fn newline_last(bytes: &[u8]) -> Option<usize> {
+    let mut at = bytes.len();
+    while !at.is_multiple_of(8) {
+        at -= 1;
+        if bytes[at] == b'\n' {
+            return Some(at);
+        }
+    }
+    while at >= 8 {
+        at -= 8;
+        let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        if same_byte(word, b'\n') != 0 {
+            return bytes[at..at + 8]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map(|offset| at + offset);
+        }
+    }
+    None
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3348,5 +3389,92 @@ mod math_order11_destination_cost {
         assert_eq!(text, long);
         assert_eq!(counts.allocs, 1, "only the test's copy allocates");
         assert_eq!(capped_fast(&long, 64), capped_old(&long, 64));
+    }
+}
+
+#[cfg(test)]
+mod math_order16_scan_cost {
+    fn newline_byte(bytes: &[u8]) -> Option<usize> {
+        bytes.iter().position(|byte| *byte == b'\n')
+    }
+
+    fn newline_byte_last(bytes: &[u8]) -> Option<usize> {
+        bytes.iter().rposition(|byte| *byte == b'\n')
+    }
+
+    #[inline(never)]
+    fn scan_first_word(rounds: usize) -> usize {
+        let mut batch = [b'a'; 4096];
+        batch[4093] = b'\n';
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::newline_at(std::hint::black_box(&batch)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn scan_first_byte(rounds: usize) -> usize {
+        let mut batch = [b'a'; 4096];
+        batch[4093] = b'\n';
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(newline_byte(std::hint::black_box(&batch)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn scan_last_word(rounds: usize) -> usize {
+        let mut batch = [b'a'; 4091];
+        batch[3891] = b'\n';
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::newline_last(std::hint::black_box(&batch)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn scan_last_byte(rounds: usize) -> usize {
+        let mut batch = [b'a'; 4091];
+        batch[3891] = b'\n';
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(newline_byte_last(std::hint::black_box(&batch)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[test]
+    fn the_newline_scan_is_the_same_offset_for_every_position() {
+        for at in [0usize, 1, 7, 8, 9, 4093, 4095] {
+            let mut batch = [b'a'; 4096];
+            batch[at] = b'\n';
+            assert_eq!(super::newline_at(&batch), Some(at));
+            assert_eq!(super::newline_last(&batch), Some(at));
+        }
+        let plain = [b'a'; 4096];
+        assert_eq!(super::newline_at(&plain), None);
+        assert_eq!(super::newline_last(&plain), None);
+        let mut two = [b'a'; 4096];
+        two[8] = b'\n';
+        two[4000] = b'\n';
+        assert_eq!(super::newline_at(&two), Some(8));
+        assert_eq!(super::newline_last(&two), Some(4000));
+        let mut neighbour = [b'a'; 4096];
+        neighbour[2000] = b'\n';
+        neighbour[2001] = 0x0b;
+        assert_eq!(super::newline_at(&neighbour), Some(2000));
+        assert_eq!(super::newline_last(&neighbour), Some(2000));
+        let mut odd = [b'a'; 4093];
+        odd[4091] = b'\n';
+        assert_eq!(super::newline_at(&odd), Some(4091));
+        assert_eq!(super::newline_last(&odd), Some(4091));
+        assert_eq!(scan_first_word(32), scan_first_byte(32));
+        assert_eq!(scan_last_word(24), scan_last_byte(24));
     }
 }

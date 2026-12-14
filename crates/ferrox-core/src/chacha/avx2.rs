@@ -240,6 +240,13 @@ fn transpose(w0: __m256i, w1: __m256i, w2: __m256i, w3: __m256i) -> [__m256i; 4]
     }
 }
 
+/// Write thirty-two bytes of keystream over thirty-two output bytes.
+#[inline(always)]
+fn store_y(dst: &mut [u8], v: __m256i) {
+    debug_assert_eq!(dst.len(), 32, "a ymm row is two sixteen-byte rows");
+    unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+}
+
 /// Xor thirty-two bytes of keystream into thirty-two output bytes.
 #[inline(always)]
 fn xor_y(dst: &mut [u8], v: __m256i) {
@@ -347,7 +354,7 @@ fn pass_impl<const FROM: bool>(
     // The pass's first block is block zero: its first two rows are the one-time key, its last two are dropped, so the buffer starts at block one.
     let mut skip = false;
     if let Some(one_time) = head {
-        xor_y(&mut one_time[..], join_lo(rows[0][0], rows[1][0]));
+        store_y(&mut one_time[..], join_lo(rows[0][0], rows[1][0]));
         skip = true;
     }
     let mut at = 0usize;

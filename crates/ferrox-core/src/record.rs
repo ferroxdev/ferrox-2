@@ -54,7 +54,6 @@ pub fn fill_exact_with_head(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
         "chacha20 block counter would wrap; a nonce's keystream would repeat"
     );
-    head.fill(0);
     u64::from(crate::chacha::xor_blocks(
         key,
         nonce,
@@ -82,7 +81,6 @@ pub fn fill_exact_with_head_from(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
         "chacha20 block counter would wrap; a nonce's keystream would repeat"
     );
-    head.fill(0);
     u64::from(crate::chacha::xor_blocks_from(
         key,
         nonce,
@@ -368,5 +366,55 @@ mod tests {
             "nothing was written"
         );
         assert_eq!(head, [0x55u8; 32], "the head was not touched");
+    }
+}
+
+#[cfg(test)]
+mod math_order13_head_cost {
+    use super::*;
+
+    const KEY: [u8; 32] = [0x5au8; 32];
+    const NONCE: [u8; 12] = [0xa7u8; 12];
+
+    #[inline(never)]
+    fn fill_head(head: &mut [u8; 32], buf: &mut [u8]) -> u64 {
+        fill_exact_with_head(&KEY, &NONCE, 3, head, buf)
+    }
+
+    #[inline(never)]
+    fn head_fast(rounds: usize) -> u64 {
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 1024];
+        for _ in 0..rounds {
+            let mut head = [0xa5u8; 32];
+            total = total.wrapping_add(fill_head(&mut head, &mut buf));
+            std::hint::black_box(&head);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_old(rounds: usize) -> u64 {
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 1024];
+        for _ in 0..rounds {
+            let mut head = [0xa5u8; 32];
+            head.fill(0);
+            std::hint::black_box(&head);
+            total = total.wrapping_add(fill_head(&mut head, &mut buf));
+            std::hint::black_box(&head);
+        }
+        total
+    }
+
+    #[test]
+    fn the_one_time_key_overwrites_the_head_without_a_clear() {
+        let mut buf = vec![0u8; 1024];
+        let mut dirty = [0xa5u8; 32];
+        let mut clean = [0u8; 32];
+        fill_exact_with_head(&KEY, &NONCE, 3, &mut dirty, &mut buf.clone());
+        fill_exact_with_head(&KEY, &NONCE, 3, &mut clean, &mut buf);
+        assert_eq!(dirty, clean, "the caller's bytes are not an input");
+        assert_eq!(head_fast(8), head_old(8));
     }
 }
