@@ -266,24 +266,26 @@ fn prepare(options: &mut Options, paths: &mut Paths) -> (Ports, bool) {
     let user_config = options.outbound == Some(Outbound::Config);
     if user_config {
         ensure_config(options);
+        // Canonicalize once for the front/tun probes below: the private-read path refuses symlinks (O_NOFOLLOW), so a symlinked user config must be resolved before those reads, not after.
+        let canonical = std::fs::canonicalize(&options.config_file)
+            .unwrap_or_else(|_| PathBuf::from(&options.config_file));
+        let canonical_text = canonical.to_string_lossy().into_owned();
         if options.vpn
-            && !config::config_has_tun(&options.config_file)
-                .unwrap_or_else(|error| args::die(&error))
+            && !config::config_has_tun(&canonical_text).unwrap_or_else(|error| args::die(&error))
         {
             args::die(
                 "--vpn adds a TUN inbound to a generated config; this --config has none. Add a `tun` inbound to it, or drop --config and let the launcher generate one; nothing was started.",
             );
         }
         let list = config::config_fronts(
-            &options.config_file,
+            &canonical_text,
             options.vpn_proxy,
             options.fronts_set,
             &options.fronts,
         )
         .unwrap_or_else(|error| args::die(&error));
         options.fronts = list;
-        paths.cfg = std::fs::canonicalize(&options.config_file)
-            .unwrap_or_else(|_| PathBuf::from(&options.config_file));
+        paths.cfg = canonical;
         options.socks_set = false;
         options.http_set = false;
         options.mixed_set = false;

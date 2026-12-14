@@ -289,10 +289,24 @@ fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str
 /// A file-backed secret is at most 64 KiB, may be `-` for standard input, and
 /// loses only a trailing newline so an editor- or `echo`-written file works.
 fn read_secret(flag: &str, path: &str) -> String {
+    fn open_secret(path: &str) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)
+        }
+    }
     let file: Box<dyn Read> = if path == "-" {
         Box::new(std::io::stdin())
     } else {
-        match std::fs::File::open(path) {
+        match open_secret(path) {
             Ok(file) => Box::new(file),
             Err(error) => die(&format!(
                 "--{flag} could not read {path}: {error}; nothing was started."
@@ -315,6 +329,19 @@ fn read_secret(flag: &str, path: &str) -> String {
 }
 
 /// A secret is named once, either inline or in a file; naming it twice is refused.
+/// A link/uuid secret loses surrounding whitespace and a BOM (an editor-written file must still parse); empty after trimming refuses.
+fn trimmed_link_secret(flag: &str, value: String) -> String {
+    let trimmed = value
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{feff}'))
+        .to_owned();
+    if trimmed.is_empty() {
+        die(&format!(
+            "--{flag} is empty after trimming; nothing was started."
+        ));
+    }
+    trimmed
+}
+
 fn secret_value(flag: &str, from_argv: bool, file: Option<String>) -> Option<String> {
     match file {
         Some(path) => {
@@ -332,7 +359,7 @@ fn secret_value(flag: &str, from_argv: bool, file: Option<String>) -> Option<Str
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
     let value = need(args, index, flag, hint);
     match value.parse::<u64>() {
-        Ok(number) if number >= minimum => value.to_owned(),
+        Ok(number) if number >= minimum && number <= u64::from(u32::MAX) => value.to_owned(),
         _ => die(&format!(
             "--{flag} wants {hint}, got '{value}'; nothing was started."
         )),
@@ -777,14 +804,20 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--psiphon-share-port" => {
-                options.psiphon.share_port =
-                    digits(&args, index, "psiphon-share-port", "a port", 1);
+                options.psiphon.share_port = port(
+                    "psiphon-share-port",
+                    &need(&args, index, "psiphon-share-port", "a port"),
+                )
+                .to_string();
                 options.psiphon.share = true;
                 index += 2;
             }
             "--psiphon-share-http" => {
-                options.psiphon.share_http =
-                    digits(&args, index, "psiphon-share-http", "a port", 1);
+                options.psiphon.share_http = port(
+                    "psiphon-share-http",
+                    &need(&args, index, "psiphon-share-http", "a port"),
+                )
+                .to_string();
                 options.psiphon.share = true;
                 index += 2;
             }
@@ -1287,10 +1320,10 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         );
     }
     if let Some(value) = secret_value("vless", vless_arg, vless_file) {
-        options.vless = value;
+        options.vless = trimmed_link_secret("vless", value);
     }
     if let Some(value) = secret_value("uuid", uuid_arg, uuid_file) {
-        options.vmess_id = value;
+        options.vmess_id = trimmed_link_secret("uuid", value);
     }
     if let Some(value) = secret_value("password", password_arg, password_file) {
         options.password = value;
