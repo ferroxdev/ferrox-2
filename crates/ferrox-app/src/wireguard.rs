@@ -229,7 +229,9 @@ fn peer_from_json(peer: &Json) -> Result<PeerConfig, String> {
 }
 
 fn strings(value: Option<&Json>) -> Result<Option<Vec<String>>, String> {
-    let value = value?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
     match value {
         Json::Arr(items) => {
             let mut out = Vec::with_capacity(items.len());
