@@ -135,7 +135,17 @@ load_gap_bases() {
 # Give a server a bounded grace period to exit on SIGTERM, then terminate and reap it,
 # so a wrapper that ignores the signal cannot block the next cell or the summary.
 matrix_graceful_stop() {
-  local pid="$1" i
+  local pid="$1" i native
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      # MSYS kill does not reliably stop a native server; its reused port then fails
+      # the next cell's bind with EADDRINUSE or EACCES.
+      native="$(matrix_native_pid "$pid")"
+      [[ -n "$native" ]] || native="$pid"
+      taskkill //PID "$native" //T //F >/dev/null 2>&1 || true
+      return 0
+      ;;
+  esac
   kill "$pid" 2>/dev/null || true
   for ((i = 0; i < 20; i++)); do
     kill -0 "$pid" 2>/dev/null || return 0
