@@ -517,11 +517,9 @@ fn decode_original(buf: &mut [u8]) -> Option<&mut [u8]> {
     }
     cascade_bkd(buf);
     let hash = u32::from_be_bytes(buf[0..4].try_into().ok()?);
-    if hash != fnv32a(&buf[4..]) {
-        return None;
-    }
     let len = u16::from_be_bytes(buf[4..6].try_into().ok()?) as usize;
-    if len != buf.len() - 6 {
+    if hash != fnv32a(&buf[4..]) || len != buf.len() - 6 {
+        cascade_fwd(buf);
         return None;
     }
     Some(&mut buf[6..])
@@ -709,6 +707,15 @@ mod tests {
         // The reference's `if n < sum` guard plus the hash check: a short forged datagram is refused outright.
         assert_eq!(mask.decode_in_place(&mut buf[..5]), None);
         assert_eq!(&buf[..5], &forged[..5]);
+        // A frame long enough to take the cascade is restored before the reject returns it.
+        let mut long = seal(b"payload");
+        long[6] ^= 0x80;
+        let arrived = long.clone();
+        assert_eq!(mask.decode_in_place(&mut long), None, "tamper drops");
+        assert_eq!(
+            long, arrived,
+            "a rejected frame is handed back as it arrived"
+        );
     }
 
     #[test]
