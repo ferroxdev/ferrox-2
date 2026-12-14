@@ -1087,69 +1087,80 @@ impl CbcCipher {
 }
 
 #[derive(Clone, Debug)]
-enum CbcState {
+enum AesBlock {
     Aes128(Aes128),
     Aes192(Aes192),
     Aes256(Aes256),
 }
 
-impl CbcState {
-    fn new(cipher: CbcCipher, key: &[u8]) -> Self {
-        match cipher {
-            CbcCipher::Aes128Cbc => {
-                Self::Aes128(Aes128::new_from_slice(&key[..16]).expect("a 16-byte AES-128 key"))
+impl AesBlock {
+    fn new(key_length: usize, key: &[u8]) -> Self {
+        match key_length {
+            16 => Self::Aes128(Aes128::new_from_slice(&key[..16]).expect("a 16-byte AES-128 key")),
+            24 => Self::Aes192(Aes192::new_from_slice(&key[..24]).expect("a 24-byte AES-192 key")),
+            32 => Self::Aes256(Aes256::new_from_slice(&key[..32]).expect("a 32-byte AES-256 key")),
+            _ => unreachable!("a data cipher key is 16, 24 or 32 bytes"),
+        }
+    }
+
+    fn encrypt_block(&self, block: &mut [u8; CBC_BLOCK_SIZE]) {
+        match self {
+            Self::Aes128(cipher) => {
+                let typed: &mut Block<Aes128> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.encrypt_block(typed);
             }
-            CbcCipher::Aes192Cbc => {
-                Self::Aes192(Aes192::new_from_slice(&key[..24]).expect("a 24-byte AES-192 key"))
+            Self::Aes192(cipher) => {
+                let typed: &mut Block<Aes192> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.encrypt_block(typed);
             }
-            CbcCipher::Aes256Cbc => {
-                Self::Aes256(Aes256::new_from_slice(&key[..32]).expect("a 32-byte AES-256 key"))
+            Self::Aes256(cipher) => {
+                let typed: &mut Block<Aes256> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.encrypt_block(typed);
             }
         }
     }
 
-    fn encrypt(&self, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+    fn decrypt_block(&self, block: &mut [u8; CBC_BLOCK_SIZE]) {
         match self {
-            Self::Aes128(cipher) => cbc_encrypt_blocks(cipher, iv, data),
-            Self::Aes192(cipher) => cbc_encrypt_blocks(cipher, iv, data),
-            Self::Aes256(cipher) => cbc_encrypt_blocks(cipher, iv, data),
-        }
-    }
-
-    fn decrypt(&self, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
-        match self {
-            Self::Aes128(cipher) => cbc_decrypt_blocks(cipher, iv, data),
-            Self::Aes192(cipher) => cbc_decrypt_blocks(cipher, iv, data),
-            Self::Aes256(cipher) => cbc_decrypt_blocks(cipher, iv, data),
+            Self::Aes128(cipher) => {
+                let typed: &mut Block<Aes128> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.decrypt_block(typed);
+            }
+            Self::Aes192(cipher) => {
+                let typed: &mut Block<Aes192> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.decrypt_block(typed);
+            }
+            Self::Aes256(cipher) => {
+                let typed: &mut Block<Aes256> =
+                    (&mut block[..]).try_into().expect("a 16-byte block");
+                cipher.decrypt_block(typed);
+            }
         }
     }
 }
 
-fn cbc_encrypt_blocks<C>(cipher: &C, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8])
-where
-    C: BlockCipherEncrypt,
-{
+fn cbc_encrypt_blocks(block: &AesBlock, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
     let mut previous = *iv;
     for chunk in data.as_chunks_mut::<CBC_BLOCK_SIZE>().0 {
         for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
             *byte ^= mask;
         }
-        let block: &mut Block<C> = chunk.as_mut_slice().try_into().expect("a 16-byte block");
-        cipher.encrypt_block(block);
+        block.encrypt_block(chunk);
         previous.copy_from_slice(chunk);
     }
 }
 
-fn cbc_decrypt_blocks<C>(cipher: &C, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8])
-where
-    C: BlockCipherDecrypt,
-{
+fn cbc_decrypt_blocks(block: &AesBlock, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
     let mut previous = *iv;
     for chunk in data.as_chunks_mut::<CBC_BLOCK_SIZE>().0 {
         let mut ciphertext = [0u8; CBC_BLOCK_SIZE];
         ciphertext.copy_from_slice(chunk);
-        let block: &mut Block<C> = chunk.as_mut_slice().try_into().expect("a 16-byte block");
-        cipher.decrypt_block(block);
+        block.decrypt_block(chunk);
         for (byte, mask) in chunk.iter_mut().zip(previous.iter()) {
             *byte ^= mask;
         }
@@ -1177,16 +1188,40 @@ fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
     Some(&data[..start])
 }
 
+fn prepend_tag(auth: Option<AuthDigest>, key: &[u8], protected: Vec<u8>) -> Vec<u8> {
+    let Some(auth) = auth else {
+        return protected;
+    };
+    let tag = auth.mac(key, &[&protected]);
+    let mut out = Vec::with_capacity(tag.len() + protected.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&protected);
+    out
+}
+
+fn split_verified<'a>(auth: Option<AuthDigest>, key: &[u8], payload: &'a [u8]) -> Option<&'a [u8]> {
+    let Some(auth) = auth else {
+        return Some(payload);
+    };
+    let size = auth.size();
+    if payload.len() < size {
+        return None;
+    }
+    let (tag, rest) = payload.split_at(size);
+    let expected = auth.mac(key, &[rest]);
+    constant_time_equal(tag, &expected).then_some(rest)
+}
+
 #[derive(Clone, Debug)]
 struct CbcDirection {
-    cipher: CbcState,
+    cipher: AesBlock,
     hmac_key: Vec<u8>,
 }
 
 impl CbcDirection {
     fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, hmac_size: usize) -> Self {
         Self {
-            cipher: CbcState::new(cipher, &slot.cipher_key[..cipher.key_length()]),
+            cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
             hmac_key: slot.hmac_key[..hmac_size].to_vec(),
         }
     }
@@ -1241,42 +1276,23 @@ impl CbcDataCodec {
         ciphertext.extend_from_slice(&packet_id.to_be_bytes());
         ciphertext.extend_from_slice(payload);
         pkcs7_pad(&mut ciphertext, CBC_BLOCK_SIZE);
-        self.send.cipher.encrypt(iv, &mut ciphertext);
+        cbc_encrypt_blocks(&self.send.cipher, iv, &mut ciphertext);
         let mut protected = Vec::with_capacity(CBC_BLOCK_SIZE + ciphertext.len());
         protected.extend_from_slice(iv);
         protected.extend_from_slice(&ciphertext);
-        let Some(auth) = self.auth else {
-            return protected;
-        };
-        let tag = auth.mac(&self.send.hmac_key, &[&protected]);
-        let mut out = Vec::with_capacity(tag.len() + protected.len());
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(&protected);
-        out
+        prepend_tag(self.auth, &self.send.hmac_key, protected)
     }
 
     /// Open one payload; a replayed packet id is refused after the tag verifies.
     pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        let mut protected = payload;
-        if let Some(auth) = self.auth {
-            let hmac_size = auth.size();
-            if protected.len() < hmac_size {
-                return None;
-            }
-            let (tag, rest) = protected.split_at(hmac_size);
-            let expected = auth.mac(&self.receive.hmac_key, &[rest]);
-            if !constant_time_equal(tag, &expected) {
-                return None;
-            }
-            protected = rest;
-        }
+        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
         if protected.len() < CBC_BLOCK_SIZE * 2 || !protected.len().is_multiple_of(CBC_BLOCK_SIZE) {
             return None;
         }
         let mut iv = [0u8; CBC_BLOCK_SIZE];
         iv.copy_from_slice(&protected[..CBC_BLOCK_SIZE]);
         let mut plaintext = protected[CBC_BLOCK_SIZE..].to_vec();
-        self.receive.cipher.decrypt(&iv, &mut plaintext);
+        cbc_decrypt_blocks(&self.receive.cipher, &iv, &mut plaintext);
         let plaintext = pkcs7_unpad(&plaintext, CBC_BLOCK_SIZE)?;
         if plaintext.len() < PACKET_ID_LENGTH {
             return None;
@@ -1286,6 +1302,206 @@ impl CbcDataCodec {
             return None;
         }
         Some((packet_id, plaintext[PACKET_ID_LENGTH..].to_vec()))
+    }
+}
+
+/// An AES stream data-channel cipher this tree carries. `OpenVPN` retained
+/// CFB and OFB for compatibility after CBC and AEAD replaced them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCipher {
+    Aes128Cfb,
+    Aes192Cfb,
+    Aes256Cfb,
+    Aes128Ofb,
+    Aes192Ofb,
+    Aes256Ofb,
+}
+
+impl StreamCipher {
+    /// The reference spelling.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "AES-128-CFB" => Some(Self::Aes128Cfb),
+            "AES-192-CFB" => Some(Self::Aes192Cfb),
+            "AES-256-CFB" => Some(Self::Aes256Cfb),
+            "AES-128-OFB" => Some(Self::Aes128Ofb),
+            "AES-192-OFB" => Some(Self::Aes192Ofb),
+            "AES-256-OFB" => Some(Self::Aes256Ofb),
+            _ => None,
+        }
+    }
+
+    /// The key bytes a data slot uses.
+    #[must_use]
+    pub const fn key_length(self) -> usize {
+        match self {
+            Self::Aes128Cfb | Self::Aes128Ofb => 16,
+            Self::Aes192Cfb | Self::Aes192Ofb => 24,
+            Self::Aes256Cfb | Self::Aes256Ofb => 32,
+        }
+    }
+
+    const fn mode(self) -> StreamMode {
+        match self {
+            Self::Aes128Cfb | Self::Aes192Cfb | Self::Aes256Cfb => StreamMode::Cfb,
+            Self::Aes128Ofb | Self::Aes192Ofb | Self::Aes256Ofb => StreamMode::Ofb,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamMode {
+    Cfb,
+    Ofb,
+}
+
+fn cfb_xor(cipher: &AesBlock, encrypt: bool, iv: &mut [u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+    let mut offset = 0;
+    while offset < data.len() {
+        let count = (data.len() - offset).min(CBC_BLOCK_SIZE);
+        let mut stream = *iv;
+        cipher.encrypt_block(&mut stream);
+        let chunk = &mut data[offset..offset + count];
+        let mut feedback = [0u8; CBC_BLOCK_SIZE];
+        if !encrypt {
+            feedback[..count].copy_from_slice(chunk);
+        }
+        for (byte, key) in chunk.iter_mut().zip(stream.iter()) {
+            *byte ^= key;
+        }
+        if encrypt {
+            feedback[..count].copy_from_slice(chunk);
+        }
+        cfb_feed(iv, &feedback[..count]);
+        offset += count;
+    }
+}
+
+fn cfb_feed(iv: &mut [u8; CBC_BLOCK_SIZE], feedback: &[u8]) {
+    let count = feedback.len();
+    if count == CBC_BLOCK_SIZE {
+        iv.copy_from_slice(feedback);
+        return;
+    }
+    iv.copy_within(count.., 0);
+    iv[CBC_BLOCK_SIZE - count..].copy_from_slice(feedback);
+}
+
+fn ofb_xor(cipher: &AesBlock, iv: &mut [u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+    let mut offset = 0;
+    while offset < data.len() {
+        cipher.encrypt_block(iv);
+        let count = (data.len() - offset).min(CBC_BLOCK_SIZE);
+        for (byte, key) in data[offset..offset + count].iter_mut().zip(iv.iter()) {
+            *byte ^= key;
+        }
+        offset += count;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StreamDirection {
+    cipher: AesBlock,
+    mode: StreamMode,
+    hmac_key: Vec<u8>,
+}
+
+impl StreamDirection {
+    fn from_slot(slot: &StaticKeySlot, cipher: StreamCipher, hmac_size: usize) -> Self {
+        Self {
+            cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
+            mode: cipher.mode(),
+            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+        }
+    }
+
+    fn apply(&self, encrypt: bool, iv: &mut [u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
+        match self.mode {
+            StreamMode::Cfb => cfb_xor(&self.cipher, encrypt, iv, data),
+            StreamMode::Ofb => ofb_xor(&self.cipher, iv, data),
+        }
+    }
+}
+
+/// The stream data channel: `hmac || iv || ciphertext`, where the IV is the
+/// packet id and the caller's session timestamp and the HMAC covers the IV and
+/// ciphertext. A replayed long-form id is refused.
+#[derive(Clone, Debug)]
+pub struct StreamDataCodec {
+    auth: Option<AuthDigest>,
+    send: StreamDirection,
+    receive: StreamDirection,
+    replay: ReplayWindow,
+}
+
+impl StreamDataCodec {
+    /// Build from the 256-byte key material the PRF derives; a server swaps
+    /// the two slots. `None` auth carries no HMAC, as `auth NONE` does.
+    pub fn new(
+        key_material: &[u8],
+        server: bool,
+        cipher: StreamCipher,
+        auth: Option<AuthDigest>,
+        replay_window_size: u32,
+    ) -> Result<Self, &'static str> {
+        if key_material.len() < 256 {
+            return Err("data key material is shorter than 256 bytes");
+        }
+        let mut material = [0u8; 256];
+        material.copy_from_slice(&key_material[..256]);
+        let key = StaticKey::from_material(&material);
+        let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
+        let hmac_size = auth.map_or(0, AuthDigest::size);
+        let window_size = if replay_window_size == 0 {
+            DEFAULT_REPLAY_WINDOW
+        } else {
+            replay_window_size
+        };
+        Ok(Self {
+            auth,
+            send: StreamDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
+            receive: StreamDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            replay: ReplayWindow::new(window_size),
+        })
+    }
+
+    /// Seal one payload under the session timestamp, returning the wire bytes.
+    #[must_use]
+    pub fn encode(&self, packet_id: u32, timestamp: u32, payload: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; CBC_BLOCK_SIZE];
+        header[..PACKET_ID_LENGTH].copy_from_slice(&packet_id.to_be_bytes());
+        header[PACKET_ID_LENGTH..PACKET_ID_LENGTH * 2].copy_from_slice(&timestamp.to_be_bytes());
+        let mut ciphertext = payload.to_vec();
+        let mut state = header;
+        self.send.apply(true, &mut state, &mut ciphertext);
+        let mut protected = Vec::with_capacity(CBC_BLOCK_SIZE + ciphertext.len());
+        protected.extend_from_slice(&header);
+        protected.extend_from_slice(&ciphertext);
+        prepend_tag(self.auth, &self.send.hmac_key, protected)
+    }
+
+    /// Open one payload; a replayed long-form id is refused after the tag
+    /// verifies.
+    pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
+        if protected.len() <= CBC_BLOCK_SIZE {
+            return None;
+        }
+        let mut iv = [0u8; CBC_BLOCK_SIZE];
+        iv.copy_from_slice(&protected[..CBC_BLOCK_SIZE]);
+        let packet_id = u32::from_be_bytes(iv[..PACKET_ID_LENGTH].try_into().unwrap());
+        let timestamp = u32::from_be_bytes(
+            iv[PACKET_ID_LENGTH..PACKET_ID_LENGTH * 2]
+                .try_into()
+                .unwrap(),
+        );
+        let mut plaintext = protected[CBC_BLOCK_SIZE..].to_vec();
+        self.receive.apply(false, &mut iv, &mut plaintext);
+        if !self.replay.accept_long_form(packet_id, timestamp) {
+            return None;
+        }
+        Some((packet_id, plaintext))
     }
 }
 
@@ -1945,7 +2161,7 @@ mod tests {
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
             0xee, 0xff,
         ];
-        let cipher = Aes256::new_from_slice(&key).unwrap();
+        let cipher = AesBlock::new(32, &key);
         cbc_encrypt_blocks(&cipher, &[0u8; CBC_BLOCK_SIZE], &mut block);
         assert_eq!(
             block,
@@ -2015,6 +2231,135 @@ mod tests {
         assert_eq!(encoded.len(), CBC_BLOCK_SIZE * 3);
         assert_eq!(&encoded[..CBC_BLOCK_SIZE], &iv);
         assert_eq!(receiver.decode(&encoded), Some((7, vec![0xab; 12])));
+    }
+
+    #[test]
+    fn aes_cfb_matches_the_nist_vector() {
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let mut iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let mut data = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51,
+        ];
+        let cipher = AesBlock::new(16, &key);
+        cfb_xor(&cipher, true, &mut iv, &mut data);
+        assert_eq!(
+            data,
+            [
+                0x3b, 0x3f, 0xd9, 0x2e, 0xb7, 0x2d, 0xad, 0x20, 0x33, 0x34, 0x49, 0xf8, 0xe8, 0x3c,
+                0xfb, 0x4a, 0xc8, 0xa6, 0x45, 0x37, 0xa0, 0xb3, 0xa9, 0x3f, 0xcd, 0xe3, 0xcd, 0xad,
+                0x9f, 0x1c, 0xe5, 0x8b,
+            ]
+        );
+        let mut iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        cfb_xor(&cipher, false, &mut iv, &mut data);
+        assert_eq!(
+            data,
+            [
+                0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+                0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+                0x45, 0xaf, 0x8e, 0x51,
+            ]
+        );
+    }
+
+    #[test]
+    fn aes_ofb_matches_the_nist_vector() {
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let mut iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let mut data = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51,
+        ];
+        let cipher = AesBlock::new(16, &key);
+        ofb_xor(&cipher, &mut iv, &mut data);
+        assert_eq!(
+            data,
+            [
+                0x3b, 0x3f, 0xd9, 0x2e, 0xb7, 0x2d, 0xad, 0x20, 0x33, 0x34, 0x49, 0xf8, 0xe8, 0x3c,
+                0xfb, 0x4a, 0x77, 0x89, 0x50, 0x8d, 0x16, 0x91, 0x8f, 0x03, 0xf5, 0x3c, 0x52, 0xda,
+                0xc5, 0x4e, 0xd8, 0x25,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stream_record_is_hmac_iv_ciphertext_and_round_trips() {
+        let key_material = material();
+        let tag_size = AuthDigest::Sha256.size();
+        let sender = StreamDataCodec::new(
+            &key_material,
+            false,
+            StreamCipher::Aes128Cfb,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        let mut receiver = StreamDataCodec::new(
+            &key_material,
+            true,
+            StreamCipher::Aes128Cfb,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        assert_eq!(
+            StreamCipher::from_name("AES-128-CFB"),
+            Some(StreamCipher::Aes128Cfb)
+        );
+        assert_eq!(StreamCipher::from_name("AES-128-CBC"), None);
+
+        let encoded = sender.encode(9, 0x1122_3344, b"hello");
+        assert_eq!(encoded.len(), tag_size + CBC_BLOCK_SIZE + 5);
+        assert_eq!(&encoded[tag_size..tag_size + 4], &9u32.to_be_bytes());
+        assert_eq!(
+            &encoded[tag_size + 4..tag_size + 8],
+            &0x1122_3344u32.to_be_bytes()
+        );
+        assert_eq!(&encoded[tag_size + 8..tag_size + CBC_BLOCK_SIZE], &[0u8; 8]);
+        assert_eq!(receiver.decode(&encoded), Some((9, b"hello".to_vec())));
+        assert_eq!(receiver.decode(&encoded), None);
+
+        let mut forged = encoded;
+        forged[0] ^= 1;
+        let mut other = StreamDataCodec::new(
+            &key_material,
+            true,
+            StreamCipher::Aes128Cfb,
+            Some(AuthDigest::Sha256),
+            64,
+        )
+        .unwrap();
+        assert_eq!(other.decode(&forged), None);
+    }
+
+    #[test]
+    fn a_stream_record_without_auth_and_a_partial_block_round_trips() {
+        let key_material = material();
+        let sender =
+            StreamDataCodec::new(&key_material, false, StreamCipher::Aes256Ofb, None, 64).unwrap();
+        let mut receiver =
+            StreamDataCodec::new(&key_material, true, StreamCipher::Aes256Ofb, None, 64).unwrap();
+        let encoded = sender.encode(3, 1, &[0x5au8; 21]);
+        assert_eq!(encoded.len(), CBC_BLOCK_SIZE + 21);
+        assert_eq!(receiver.decode(&encoded), Some((3, vec![0x5a; 21])));
     }
 
     #[test]

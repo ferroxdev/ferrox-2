@@ -3,10 +3,10 @@
 An OpenVPN endpoint is not carried yet. What is carried is the wire half both
 roles share, in `crates/ferrox-core/src/openvpn.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
-`tls-crypt`), the AEAD and AES-CBC data channels, key-method 2 and the OpenVPN
-PRF. A config
-that names `protocol: openvpn` is recognised and refused by name with the open
-half stated; it is no longer an unknown outbound protocol.
+`tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2 and
+the OpenVPN PRF. A config that names `protocol: openvpn` is recognised and
+refused by name with the open half stated; it is no longer an unknown outbound
+protocol.
 
 The packet framing keeps the reference's five-bit opcode and three-bit key id,
 the eight-byte session ids, the acknowledgement list and the `P_DATA_V2` peer
@@ -33,17 +33,20 @@ AES-256-GCM and ChaCha20-Poly1305 are carried. The CBC data channel is
 `hmac || iv || ciphertext`: the plaintext is the four-byte packet id followed by
 the payload and PKCS#7 padding, the IV is the caller's so a record replays, and
 the slot's `auth` HMAC covers the IV and ciphertext (AES-128/192/256-CBC, with
-`auth NONE` carrying no tag). Key-method 2 writes the reserved word, the method
-byte, the client's 48-byte pre-master on a client message, both 32-byte
-randoms, and four
-length-prefixed strings (option string, user, password, peer-info); a reader
-tolerates a message that ends after the option string. The PRF is the OpenVPN
-TLS-1 shape — MD5 over the first secret half XOR SHA-1 over the second — with
-the master-secret and key-expansion labels, and the 256-byte result splits into
-the two static-key slots the data channel reads. A `PUSH_REPLY` or a
-`PUSH_UPDATE` is split into its comma-separated options and can be read by name.
-A control frame's trailing `tls-crypt-v2` client key is measured by its
-two-byte length and unwrapped against the 128-byte server key.
+`auth NONE` carrying no tag). The stream data channel is the same
+`hmac || iv || ciphertext` frame, with the IV a deterministic packet id and the
+caller's session timestamp, AES-128/192/256-CFB or -OFB over the payload, and
+the long-form replay window on the id and timestamp. Key-method 2 writes the
+reserved word, the method byte, the client's 48-byte pre-master on a client
+message, both 32-byte randoms, and four length-prefixed strings (option string,
+user, password, peer-info); a reader tolerates a message that ends after the
+option string. The PRF is the OpenVPN TLS-1 shape — MD5 over the first secret
+half XOR SHA-1 over the second — with the master-secret and key-expansion
+labels, and the 256-byte result splits into the two static-key slots the data
+channel reads. A `PUSH_REPLY` or a `PUSH_UPDATE` is split into its
+comma-separated options and can be read by name. A control frame's trailing
+`tls-crypt-v2` client key is measured by its two-byte length and unwrapped
+against the 128-byte server key.
 
 ## Data path
 
@@ -60,8 +63,10 @@ graph TD
     O -- data --> D{"AEAD or CBC?"}
     D -- AEAD --> E["id || tag || ciphertext"]
     D -- CBC --> F["hmac || iv || ciphertext"]
+    D -- stream --> G["hmac || id/timestamp iv || ciphertext"]
     E --> R
     F --> R
+    G --> R
 ```
 
 ## Measured
@@ -87,8 +92,9 @@ third cipher library; AES-CBC rides the same `aes` block cipher.
 
 What was not removed, and is not carried: the TLS control channel itself
 (`control_channel.go`), both endpoints (`protocol/openvpn/`), generating a
-`tls-crypt-v2` wrapped client key, the stream data ciphers (CFB/OFB), the
-compression settings, and the userspace IP stack wiring. `PUSH_REPLY` and
+`tls-crypt-v2` wrapped client key, the non-AES legacy ciphers (BF/CAST/DES/
+ARIA/CAMELLIA/SEED/SM4), the compression settings, and the userspace IP stack
+wiring. `PUSH_REPLY` and
 `PUSH_UPDATE` are split into their comma-separated options and read by name;
 applying those options (routes, `ifconfig`, DNS) is the endpoint's. The
 OpenConnect half has no wire code at all: `protocol: openconnect` is recognised
