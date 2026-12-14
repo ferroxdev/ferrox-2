@@ -2283,7 +2283,7 @@ impl Connection {
             1 // LOCAL_PEERCRED on macOS
         };
         let rc =
-            unsafe { libc::getsockopt(fd, level, optname, (&raw mut buffer).cast(), &mut len) };
+            unsafe { libc::getsockopt(fd, level, optname, (&raw mut buffer).cast(), &raw mut len) };
         if rc != 0 || len < 8 {
             return None;
         }
