@@ -752,6 +752,11 @@ private fun StatusHero(
                     textAlign = TextAlign.Center,
                 )
             }
+            if (!usingLane && state.profiles.none { it.enabled } && !connected && !busy) {
+                TextButton(onClick = { onNavigate("profiles") }) {
+                    Text(t("add_profile"))
+                }
+            }
             VSpacer(10)
             Row(
                 modifier = Modifier.fillMaxWidth(),
