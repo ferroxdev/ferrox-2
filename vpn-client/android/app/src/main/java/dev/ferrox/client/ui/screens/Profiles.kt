@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
@@ -204,6 +205,10 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                         canMoveUp = index > 0,
                         canMoveDown = index >= 0 && index < state.profiles.lastIndex,
                         onSelect = { client.selectProfile(profile.id) },
+                        onConnect = {
+                            client.selectProfile(profile.id)
+                            client.connect()
+                        },
                         onFavorite = { client.toggleFavorite(profile.id) },
                         onToggleEnabled = {
                             client.saveProfile(profile.copy(enabled = !profile.enabled))
@@ -293,6 +298,7 @@ private fun ProfileRow(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onSelect: () -> Unit,
+    onConnect: () -> Unit,
     onFavorite: () -> Unit,
     onToggleEnabled: () -> Unit,
     onEdit: () -> Unit,
@@ -430,6 +436,14 @@ private fun ProfileRow(
                         onClick = {
                             menu = false
                             onEdit()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("connect")) },
+                        leadingIcon = { Icon(Icons.Filled.PowerSettingsNew, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onConnect()
                         },
                     )
                     DropdownMenuItem(
