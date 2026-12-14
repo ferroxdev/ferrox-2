@@ -236,17 +236,7 @@ class FerroxVpnService : VpnService() {
                 stopVpn()
                 return
             }
-            if (!applySplitTunnel(builder, settings)) {
-                updateNotification(
-                    if (settings.perApp && settings.perAppMode == "include") {
-                        "Select at least one app for include mode"
-                    } else {
-                        "Cannot apply the per-app split-tunnel list"
-                    },
-                )
-                stopVpn()
-                return
-            }
+            applySplitTunnel(builder, settings)
             if (!applyRoutes(builder, settings, ipv6)) {
                 updateNotification("Cannot install the tunnel routes")
                 stopVpn()
@@ -342,7 +332,7 @@ class FerroxVpnService : VpnService() {
         return plan.isNotEmpty() && required > 0 && added == required
     }
 
-    private fun applySplitTunnel(builder: Builder, settings: Settings): Boolean {
+    private fun applySplitTunnel(builder: Builder, settings: Settings) {
         if (settings.perApp && settings.perAppMode == "include") {
             var allowed = 0
             for (pkg in settings.perAppPackages) {
@@ -353,9 +343,12 @@ class FerroxVpnService : VpnService() {
                     Log.w("ferrox-vpn", "per-app package not applied (include): $pkg")
                 }
             }
-            return allowed > 0
+            if (allowed == 0) Log.w("ferrox-vpn", "per-app include list applied nothing; routing every app")
+            return
         }
-        if (runCatching { builder.addDisallowedApplication(packageName) }.isFailure) return false
+        if (runCatching { builder.addDisallowedApplication(packageName) }.isFailure) {
+            Log.w("ferrox-vpn", "own package cannot be excluded from the tunnel; continuing")
+        }
         if (settings.perApp) {
             for (pkg in settings.perAppPackages) {
                 if (pkg == packageName) continue
@@ -364,7 +357,6 @@ class FerroxVpnService : VpnService() {
                 }
             }
         }
-        return true
     }
 
     private fun observe() {
