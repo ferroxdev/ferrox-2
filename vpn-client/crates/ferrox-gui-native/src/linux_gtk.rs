@@ -3350,9 +3350,13 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
 
 fn apply_theme(_state: &GuiState, theme: Theme) {
     if let Some(settings) = gtk4::Settings::default() {
+        static SYSTEM_PREFER_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let system_dark = *SYSTEM_PREFER_DARK
+            .get_or_init(|| settings.property("gtk-application-prefer-dark-theme"));
         let prefer_dark = match theme {
             Theme::Dark => true,
-            Theme::Light | Theme::System => false,
+            Theme::Light => false,
+            Theme::System => system_dark,
         };
         settings.set_property("gtk-application-prefer-dark-theme", prefer_dark);
     }

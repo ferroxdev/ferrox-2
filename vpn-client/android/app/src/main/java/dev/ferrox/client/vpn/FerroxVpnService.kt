@@ -233,7 +233,13 @@ class FerroxVpnService : VpnService() {
                 return
             }
             if (!applySplitTunnel(builder, settings)) {
-                updateNotification("Select at least one app for include mode")
+                updateNotification(
+                    if (settings.perApp && settings.perAppMode == "include") {
+                        "Select at least one app for include mode"
+                    } else {
+                        "Cannot apply the per-app split-tunnel list"
+                    },
+                )
                 stopVpn()
                 return
             }

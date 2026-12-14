@@ -602,9 +602,11 @@ private fun ProfileEditorDialog(
         Protocol.NAIVE,
     )
     val manual = protocol != Protocol.WIREGUARD && protocol != Protocol.UNKNOWN
+    val sshAuthValid = protocol != Protocol.SSH ||
+        userinfo.isNotBlank() || privateKey.isNotBlank() || privateKeyPath.isNotBlank()
     val manualValid = manual && address.isNotBlank() &&
         portValue != null && portValue in 1..65535 &&
-        (!credentialNeeded || userinfo.isNotBlank())
+        (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
     val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
     AlertDialog(
         onDismissRequest = onDismiss,
