@@ -56,15 +56,6 @@ fn encrypt_scalar(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
 
 /// In-place `bytes ^= keystream`.
 pub(crate) fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if std::is_x86_feature_detected!("avx2") {
-            x86::apply_avx2(bytes, key);
-        } else {
-            apply_scalar(bytes, key);
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
     apply_scalar(bytes, key);
 }
 
@@ -226,34 +217,6 @@ mod x86 {
         }
         while at < src.len() {
             dst[at] = src[at] ^ key[at & (WIDTH - 1)];
-            at += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn apply_avx2(bytes: &mut [u8], key: &[u8; WIDTH]) {
-        let stream = unsafe { _mm256_loadu_si256(key.as_ptr().cast()) };
-        let mut at = 0usize;
-        while at + WIDTH <= bytes.len() {
-            let block = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at).cast()) };
-            unsafe {
-                _mm256_storeu_si256(
-                    bytes.as_mut_ptr().add(at).cast(),
-                    _mm256_xor_si256(block, stream),
-                );
-            }
-            at += WIDTH;
-        }
-        if at + STEP <= bytes.len() {
-            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
-            let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
-            unsafe {
-                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
-            }
-            at += STEP;
-        }
-        while at < bytes.len() {
-            bytes[at] ^= key[at & (WIDTH - 1)];
             at += 1;
         }
     }
