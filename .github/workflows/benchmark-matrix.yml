@@ -229,23 +229,21 @@ jobs:
             done < scripts/bench-wildcard.tsv
             return 0
           }
+          if [[ "$tier" == "smoke" && -z "$WANT_ENGINES" ]]; then trees="xray-core,xray-core-rust,sing-box"; fi
           if [[ -n "$WANT_ENGINES" ]]; then
             # A typed list is the caller's own, ferrox included or not.
             flags="$flags --engines $WANT_ENGINES"
             for entry in ${WANT_ENGINES//,/ }; do add_optional_tree "${entry#*=}"; done
-          elif [[ "${WANT_ALL_CLIENTS:-false}" == "true" ]]; then
+          fi
+          if [[ "${WANT_ALL_CLIENTS:-false}" == "true" ]]; then
             flags="$flags --all-clients"
             add_optional_trees
-          elif [[ "$tier" == "smoke" ]]; then
-            trees="xray-core,xray-core-rust,sing-box"
-            if [[ -n "$WANT_WILDCARD" ]]; then
-              flags="$flags --wildcard $WANT_WILDCARD"
-              [[ "$WANT_WILDCARD" == "0" ]] || add_wildcard_trees
-            fi
-          else
-            want="${WANT_WILDCARD:-1}"
-            flags="$flags --wildcard $want"
-            if (( want > 0 )); then add_wildcard_trees; fi
+          elif [[ -n "$WANT_WILDCARD" ]]; then
+            flags="$flags --wildcard $WANT_WILDCARD"
+            [[ "$WANT_WILDCARD" == "0" ]] || add_wildcard_trees
+          elif [[ -z "$WANT_ENGINES" && "$tier" != "smoke" ]]; then
+            flags="$flags --wildcard 1"
+            add_wildcard_trees
           fi
           {
             echo "tier=$tier"
