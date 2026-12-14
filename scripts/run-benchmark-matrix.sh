@@ -76,6 +76,15 @@ cell_iterations() {
   fi
 }
 
+# The ratio baselines are filed on Linux; another OS publishes the gate's number
+# without letting an unfiled baseline decide the job.
+matrix_gate_fatal() {
+  case "${1:-$(uname -s)}" in
+    Linux) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 scenario_kept() {
   local id="$1" pattern keep
   if ((gaps)); then
@@ -367,6 +376,22 @@ selftest_gaps() {
   matrix_engine_skip_reason corduit http-raw-down-8 client \
     | grep -q "HTTP" \
     || { echo "selftest: the corduit HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-tls-raw-up-1 server \
+    | grep -q "client-only" \
+    || { echo "selftest: the mihomo server-role skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-xhttp-down-8 client \
+    | grep -q "xhttp" \
+    || { echo "selftest: the mihomo xhttp skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo http-raw-down-8 client \
+    | grep -q "HTTP" \
+    || { echo "selftest: the mihomo HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vmess-reality-raw-up-1 client >/dev/null \
+    && { echo "selftest: the mihomo VMess REALITY client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo trojan-reality-raw-up-1 client >/dev/null \
+    && { echo "selftest: the mihomo Trojan REALITY client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-reality-raw-down-8 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the mihomo VLESS lazy-header skip lost its reason" >&2; failed=1; }
   # A server that ignores SIGTERM must not hold the matrix open past the grace period.
   bash -c 'trap "" TERM; sleep 60' & stubborn=$!
   started=$SECONDS
@@ -375,6 +400,12 @@ selftest_gaps() {
   [[ "$(cell_iterations 2048)" == 512 && "$(cell_iterations 8)" == 2 \
     && "$(cell_iterations 1)" == 1 ]] \
     || { echo "selftest: the A/B byte divisor is not a quarter with a floor of one" >&2; failed=1; }
+  if ! matrix_gate_fatal Linux; then
+    echo "selftest: the Linux gate is not fatal" >&2; failed=1
+  fi
+  if matrix_gate_fatal Darwin || matrix_gate_fatal MINGW64_NT-10.0; then
+    echo "selftest: a non-Linux gate is fatal without a filed baseline" >&2; failed=1
+  fi
   ((failed == 0)) || return 1
   echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact, stop bounded"
 }
@@ -442,7 +473,7 @@ if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
     engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust"
+    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo"
   fi
 fi
 if ((all_clients)); then
@@ -480,6 +511,10 @@ for entry in $engine_list; do
   label="${entry%%=*}"
   source="${entry#*=}"
   [[ "$label" != "$entry" ]] || label="$source"
+  if ! engine_platform_supported "$label"; then
+    skipped+=("$label (not wired on this platform yet)")
+    continue
+  fi
   if [[ "$label" == "ferrox" || "$label" == "ferrox-splice" ]]; then
     path="$ferrox_bin"
   elif [[ "$source" == /* ]]; then
@@ -509,7 +544,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs corduit shar-core; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo corduit shar-core; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -568,7 +603,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core; do
+    for pin in xray-core xray-core-rust sing-box xray-rust mihomo aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -642,6 +677,7 @@ cpu_count() {
 status=0
 cells_run=0
 cells_skipped=0
+cells_reported=()
 cells_failed=()
 skipped_cells=()
 
@@ -1202,6 +1238,9 @@ PY
     fi
     if ((code == 0)); then
       cells_run=$((cells_run + 1))
+    elif ((code == 1)) && ! matrix_gate_fatal; then
+      cells_reported+=("$cell (gate reported, not fatal on $(uname -s))")
+      echo "::notice::$cell: the process gate reported a deficit; no $(uname -s) baseline is filed, so the cell publishes without deciding the job" >&2
     else
       cells_failed+=("$cell (exit $code)")
       status=1
@@ -1239,12 +1278,14 @@ done < <(scenarios "$tier")
 {
   echo "cells run: $cells_run"
   echo "cells skipped: $cells_skipped"
+  echo "cells reported: ${#cells_reported[@]}"
   echo "cells failed: ${#cells_failed[@]}"
+  for f in "${cells_reported[@]+"${cells_reported[@]}"}"; do echo "reported: $f"; done
   for f in "${cells_failed[@]+"${cells_failed[@]}"}"; do echo "failed: $f"; done
   for s in "${skipped_cells[@]+"${skipped_cells[@]}"}"; do echo "skipped: $s"; done
   for s in "${skipped[@]+"${skipped[@]}"}"; do echo "skipped engine: $s"; done
 } | tee "$out/summary.txt" >&2
-if ((cells_run == 0 && cells_skipped == 0)); then
+if ((cells_run == 0 && cells_skipped == 0 && ${#cells_reported[@]} == 0)); then
   echo "::error::no cells ran or skipped; the filters matched nothing, so this is not a passing run" >&2
   status=1
 fi

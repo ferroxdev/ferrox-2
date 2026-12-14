@@ -77,6 +77,7 @@ engine_platform_supported() {
   case "$1" in
     ours) [[ "$(uname -s)" == Linux ]] ;;
     aerion | shar-core) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
+    mihomo) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
 }
@@ -109,6 +110,9 @@ build() {
     { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; } &&
     { [[ "$name" != ours ]] || built "$engine_dir/ours-bin" >/dev/null; } &&
     { [[ "$name" != aerion ]] || built "$engine_dir/aerion-bin" >/dev/null; } &&
+    { [[ "$name" != clash-rs ]] || built "$engine_dir/clash-rs-bin" >/dev/null; } &&
+    { [[ "$name" != corduit ]] || built "$engine_dir/corduit-bin" >/dev/null; } &&
+    { [[ "$name" != mihomo ]] || built "$engine_dir/mihomo-bin" >/dev/null; } &&
     { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
@@ -116,6 +120,7 @@ build() {
       [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
       [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
+      [[ "$name" != mihomo ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
       [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
@@ -256,6 +261,13 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       corduit_bin="$(built "$engine_dir/corduit-target/release/examples/engine_config_repro")" || return 1
       cp "$corduit_bin" "$engine_dir/corduit-bin" || return 1
       cp scripts/run-corduit.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    mihomo)
+      note "building the pinned Mihomo at $rev"
+      (cd "upstream/$name" && GOENV=off GOWORK=off CGO_ENABLED=0 \
+        go build -trimpath -o "$OLDPWD/$engine_dir/mihomo-bin$(exe_suffix)" .) || return 1
+      cp scripts/run-clash.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     ours)

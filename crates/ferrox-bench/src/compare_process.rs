@@ -1573,6 +1573,7 @@ fn carries(engine: &str, carrier: &str) -> bool {
         (engine, carrier),
         ("xray-rust" | "zeronet", "kcp" | "hysteria")
             | ("sing-box", "kcp" | "hysteria" | "xhttp")
+            | ("mihomo", "kcp" | "hysteria" | "xhttp" | "quic")
             | ("xray-core" | "xray-rust" | "zeronet", "quic")
             | ("ours" | "aerion" | "shar-core", "kcp" | "hysteria" | "quic")
     )
@@ -4094,6 +4095,15 @@ mod tests {
                 .all(|row| !row.label.contains("ferrox vs ferrox-splice")),
             "the two relay implementations are both measured, not pitted against each other"
         );
+    }
+
+    #[test]
+    fn mihomo_is_a_default_comparator_with_the_transport_floor_the_adapter_serves() {
+        assert!(!opt_in_comparator("mihomo"));
+        assert!(carries("mihomo", "raw"));
+        for carrier in ["kcp", "hysteria", "xhttp", "quic"] {
+            assert!(!carries("mihomo", carrier), "mihomo declares no {carrier}");
+        }
     }
 
     #[test]

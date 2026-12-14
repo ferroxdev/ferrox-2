@@ -112,6 +112,7 @@ ENGINE_ORDER = [
     "sing-box",
     "xray-rust",
     "clash-rs",
+    "mihomo",
     "corduit",
 ]
 PALETTE = {
@@ -124,6 +125,7 @@ PALETTE = {
     "sing-box": "#B279A2",
     "xray-rust": "#E45756",
     "clash-rs": "#54A24B",
+    "mihomo": "#8C564B",
     "corduit": "#EECA3B",
 }
 MISSING = "#BBBBBB"
