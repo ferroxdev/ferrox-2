@@ -41,6 +41,7 @@ impl SoarLink {
             Some((index, client)) => (index + 1, Some(Arc::clone(client))),
             None => (0, None),
         };
+        let mut last = None;
         if let Some(client) = reused {
             let opened = client
                 .lock()
@@ -49,7 +50,10 @@ impl SoarLink {
             match opened {
                 Ok(id) => return Ok((client, id)),
                 Err(error) if error.starts_with(REFUSED) => return Err(error),
-                Err(_) => *state = None,
+                Err(error) => {
+                    *state = None;
+                    last = Some(error);
+                }
             }
         }
         let len = self.candidates.len();
@@ -57,8 +61,12 @@ impl SoarLink {
             let Some(address) = resolve(&self.candidates[index]) else {
                 continue;
             };
-            let Ok(session) = SoarClient::session(&self.zone, self.key, address) else {
-                continue;
+            let session = match SoarClient::session(&self.zone, self.key, address) {
+                Ok(session) => session,
+                Err(error) => {
+                    last = Some(error);
+                    continue;
+                }
             };
             self.connects.fetch_add(1, Ordering::Relaxed);
             let client = Arc::new(Mutex::new(session));
@@ -72,10 +80,15 @@ impl SoarLink {
                     return Ok((client, id));
                 }
                 Err(error) if error.starts_with(REFUSED) => return Err(error),
-                Err(_) => {}
+                Err(error) => last = Some(error),
             }
         }
-        Err("soar: no resolver answered an authenticated handshake".to_owned())
+        Err(match last {
+            Some(error) => {
+                format!("soar: no resolver answered an authenticated handshake ({error})")
+            }
+            None => "soar: no resolver answered an authenticated handshake".to_owned(),
+        })
     }
 
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
