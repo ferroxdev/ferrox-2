@@ -732,6 +732,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
 
     let status_row = GtkBox::new(Orientation::Horizontal, 8);
     status_row.append(&header_status);
+    status_row.append(&connect_btn);
     status_row.append(&header_engine);
     page.append(&status_row);
 
@@ -755,7 +756,6 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     page.append(&home_exit);
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
-    actions.append(&connect_btn);
     let check_exit = Button::with_label("Check exit IP");
     actions.append(&check_exit);
     let copy_diag = Button::with_label("Copy diagnostics");
@@ -2187,15 +2187,22 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
             state.settings.lane.kind.label().to_owned()
         };
         widgets.home_name.set_text(&heading);
+        let mode = mode_label(state.settings.mode);
         let subline = if state.settings.lane.kind.is_off() {
             state.selected_profile().map_or_else(
                 || "Import a profile or pick a free lane to begin.".to_owned(),
-                |p| format!("{} · {}", p.endpoint(), format_latency(p.latency_ms)),
+                |p| {
+                    format!(
+                        "{mode} · {} · {}",
+                        p.endpoint(),
+                        format_latency(p.latency_ms)
+                    )
+                },
             )
         } else if state.settings.lane.chain_warp {
-            "Chained through WARP".to_owned()
+            format!("{mode} · Chained through WARP")
         } else {
-            "Direct lane".to_owned()
+            format!("{mode} · Direct lane")
         };
         widgets.home_sub.set_text(&subline);
         widgets.home_failed.set_text(&state.failed_message);
