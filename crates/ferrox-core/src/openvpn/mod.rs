@@ -2,14 +2,16 @@
 //!
 //! The bytes on an `OpenVPN` packet, the long-form replay window behind its
 //! packet ids, the two ways a static key protects the control channel
-//! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2 and the
-//! `OpenVPN` PRF. The TLS control channel and the two endpoints are not here:
-//! these are the pieces a client or server lane shares, kept apart so each can
-//! be checked without a socket.
+//! (`tls-auth` and `tls-crypt`), the AEAD data channel, key-method 2, the
+//! `OpenVPN` PRF and the typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries.
+//! The TLS control channel and the two endpoints are not here: these are the
+//! pieces a client or server lane shares, kept apart so each can be checked
+//! without a socket.
 
 mod compression;
 mod fragments;
 mod keepalive;
+mod pushed;
 
 pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
@@ -22,6 +24,10 @@ pub use fragments::{
 pub use keepalive::{
     DATA_CHANNEL_PING, OCC_EXIT, OCC_MAGIC, OCC_REPLY, OCC_REQUEST, occ_exit, occ_opcode,
     occ_reply, occ_request,
+};
+pub use pushed::{
+    ExcludedRoute, IpPrefix, PushedKind, PushedLocalAddress, PushedOptionError, PushedOptions,
+    TunnelRoute,
 };
 
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};

@@ -5,7 +5,8 @@ roles share, in `crates/ferrox-core/src/openvpn/mod.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
-reassembler, and the keepalive ping and OCC payloads. A config that names
+reassembler, the keepalive ping and OCC payloads, and the typed options a
+`PUSH_REPLY` or `PUSH_UPDATE` carries. A config that names
 `protocol: openvpn` is recognised and refused by name with the open half stated;
 it is no longer an unknown outbound protocol.
 
@@ -45,7 +46,14 @@ option string. The PRF is the OpenVPN TLS-1 shape — MD5 over the first secret
 half XOR SHA-1 over the second — with the master-secret and key-expansion
 labels, and the 256-byte result splits into the two static-key slots the data
 channel reads. A `PUSH_REPLY` or a `PUSH_UPDATE` is split into its
-comma-separated options and can be read by name. A control frame's trailing
+comma-separated options, and the typed parser in
+`crates/ferrox-core/src/openvpn/pushed.rs` reads them with the reference's
+quoting, comment and `positive_atoi` rules: `topology` and `ifconfig` become
+address prefixes with their peers, `route` and `route-ipv6` become prefixes,
+gateways and metrics, `net_gateway` and `dhcp` become excluded routes, and the
+scalars (MTU, ping timers, peer id, cipher, auth token, timeouts) are bounded
+the same way; an option that cannot be read is kept as an error for the endpoint
+to report rather than dropping the rest. A control frame's trailing
 `tls-crypt-v2` client key is measured by its two-byte length and unwrapped
 against the 128-byte server key.
 
@@ -109,9 +117,8 @@ What was not removed, and is not carried: the TLS control channel itself
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers (BF/CAST/DES/
 ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the compression framing
 (so an inbound LZO or LZ4 payload is refused), and the userspace IP stack
-wiring. `PUSH_REPLY` and
-`PUSH_UPDATE` are split into their comma-separated options and read by name;
-applying those options (routes, `ifconfig`, DNS) is the endpoint's. The
+wiring. Applying the typed push options (installing the routes and
+`ifconfig` and resolving the DNS lines) is the endpoint's. The
 OpenConnect half has no wire code at all: `protocol: openconnect` is recognised
 and refused by name, and no AnyConnect, GlobalProtect, Fortinet, F5 or Pulse
 exchange is parsed. No
@@ -128,4 +135,5 @@ that would dial it is the open half of this row.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/openvpn/mod.rs
+- paths: crates/ferrox-core/src/openvpn/pushed.rs
 <!-- scope:end -->
