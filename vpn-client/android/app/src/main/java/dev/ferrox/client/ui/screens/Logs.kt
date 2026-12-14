@@ -2,6 +2,7 @@ package dev.ferrox.client.ui.screens
 
 import dev.ferrox.client.ui.copySensitive
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import android.content.Intent
 import android.widget.Toast
@@ -137,7 +139,7 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
         SearchField(query, { query = it }, t("search"))
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         ) {
             FilterChip(
                 selected = level == null,
