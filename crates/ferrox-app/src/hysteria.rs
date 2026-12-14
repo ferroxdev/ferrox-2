@@ -994,6 +994,12 @@ impl Pacer {
         false
     }
 
+    /// Deduct bytes immediately, carrying any shortfall as deficit (tokens may go negative; later paced sends wait for refill). For small per-fragment overhead charged under the connection lock, where sleeping to pace would stall the driver.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn charge_deficit(&mut self, n: usize) {
+        self.tokens -= n as f64;
+    }
+
     /// A write quantum sized to the rate (~0.1 s of tokens, clamped), so a low advertised rate still makes progress per slice instead of gating a whole 64 KiB chunk for hours.
     fn quantum(&self) -> usize {
         if self.rate <= 0.0 {
@@ -2988,10 +2994,16 @@ fn udp_reader(
             }
             break;
         };
-        // Attempted sends keep their charge even when some fragments fail (see the client writer): refunding failed sends makes failure-mode floods free.
+        // Attempted sends keep their charge even when some fragments fail (see the client writer): refunding failed sends makes failure-mode floods free. Fragment headers are charged by deficit here (immediate deduction, no sleep under the connection lock).
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
+            if let Some(pacer) = &pacer {
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .charge_deficit(wire.len() - frag.payload.len());
+            }
             let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, sock);
@@ -3175,10 +3187,16 @@ pub(crate) fn serve_udp(
             }
             continue;
         };
-        // Attempted sends keep their charge even when some fragments fail: refunding failed sends makes failure-mode floods free (the fragment-build failure above refunds, as no send was attempted).
+        // Attempted sends keep their charge even when some fragments fail: refunding failed sends makes failure-mode floods free (the fragment-build failure above refunds, as no send was attempted). Fragment headers charge by deficit at encode time.
         for frag in fragments {
             wire.clear();
             hysteria::encode_udp_unchecked(&frag, &mut wire);
+            if let Some(tx_pacer) = &session.tx_pacer {
+                tx_pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .charge_deficit(wire.len() - frag.payload.len());
+            }
             let _ = conn.dgram_send(&wire);
         }
         crate::quic::flush_egress(&mut conn, &session.sock);
