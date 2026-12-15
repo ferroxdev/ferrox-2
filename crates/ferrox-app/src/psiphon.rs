@@ -7757,11 +7757,12 @@ fn broker_fronts(broker: &crate::psiphon_tactics::Broker) -> Vec<crate::psiphon_
                 let (pattern, port) = split_fronting_address_with(&address, 443);
                 crate::psiphon_ssh::random_hostname(&pattern).map(|host| (host, port))
             };
-            let Some((dial, port)) = if patterned {
+            let dial_port = if patterned {
                 generated()
             } else {
                 split_dial(&address).or_else(generated)
-            } else {
+            };
+            let Some((dial, port)) = dial_port else {
                 eprintln!("psiphon broker: an address cannot be dialed; skipping it");
                 continue;
             };
