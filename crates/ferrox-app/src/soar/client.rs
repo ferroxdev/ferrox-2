@@ -24,6 +24,7 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLLS: usize = 4;
 const SEND_CAP: usize = 256 << 10;
 const MAX_INFLIGHT: usize = 32;
+const CWND: usize = 4;
 const FLOW_QUOTA: usize = 64;
 const HEAD: u8 = (5 << 4) | 15;
 
@@ -42,6 +43,7 @@ pub(crate) struct SoarClient {
     recv: HashMap<u64, Vec<u8>>,
     last_data: Instant,
     last_poll: Instant,
+    cwnd: usize,
 }
 
 impl SoarClient {
@@ -79,6 +81,7 @@ impl SoarClient {
             recv: HashMap::new(),
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
+            cwnd: CWND,
         })
     }
 
@@ -381,6 +384,9 @@ impl SoarClient {
                 progress = true;
             }
         }
+        if progress || self.session.pending_data() {
+            self.cwnd = (self.cwnd + 1).min(MAX_INFLIGHT);
+        }
         progress
     }
 
@@ -427,14 +433,33 @@ impl SoarClient {
             for message in self.take_tcp_messages() {
                 progress |= self.answer(&message);
             }
-            let flowing = self.session.pending_data()
+            if now.duration_since(self.last_data) >= IDLE && !self.session.pending_data() {
+                self.cwnd = CWND;
+            }
+            let active = self.session.pending_data()
                 || self.recv.values().any(|pending| !pending.is_empty())
                 || self.session.any_read_len() > 0
-                || now.duration_since(self.last_data) < IDLE;
+                || self
+                    .session
+                    .ids()
+                    .iter()
+                    .any(|&id| !self.session.finished(id));
+            let flowing = active || now.duration_since(self.last_data) < IDLE;
             if flowing {
-                while self.inflight.len() < MAX_INFLIGHT && built < FLOW_QUOTA {
+                let data = self.session.pending_data();
+                let cap = if data {
+                    MAX_INFLIGHT
+                } else if active {
+                    self.cwnd.max(IDLE_POLLS)
+                } else {
+                    IDLE_POLLS
+                };
+                while self.inflight.len() < cap && built < FLOW_QUOTA {
                     self.send(budget)?;
                     built += 1;
+                    if data && !self.session.pending_data() {
+                        break;
+                    }
                 }
                 if self.inflight.is_empty() && built >= FLOW_QUOTA {
                     return Ok(progress);
@@ -458,6 +483,13 @@ impl SoarClient {
             if Instant::now() >= deadline {
                 return Ok(progress);
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(progress);
+            }
+            let _ = self
+                .socket
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))));
             let mut buf = [0u8; 4096];
             match self.socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
@@ -569,6 +601,7 @@ mod tests {
             recv: HashMap::new(),
             last_data: Instant::now() - IDLE,
             last_poll: Instant::now() - IDLE_POLL,
+            cwnd: CWND,
         }
     }
 
