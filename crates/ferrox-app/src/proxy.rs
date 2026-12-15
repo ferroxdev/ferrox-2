@@ -12653,8 +12653,6 @@ fn mux_window_identity() -> (usize, usize) {
 /// read instead of eight.
 const MUX_SESSION_ROOM: usize = 8 * READ_SLICE;
 #[cfg(target_os = "linux")]
-const MUX_REACTOR_READS: usize = 8;
-#[cfg(target_os = "linux")]
 const MUX_REACTOR_BUDGET: usize = 32;
 const MUX_UPLOAD_POOL_MAX: usize = 64;
 static MUX_UPLOAD_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -14130,6 +14128,7 @@ impl MuxSession {
     #[cfg(target_os = "linux")]
     fn pump(&mut self) -> bool {
         let mut reads = 0usize;
+        let mut read_any = false;
         loop {
             self.compact();
             match self.drain_frames() {
@@ -14137,12 +14136,14 @@ impl MuxSession {
                     self.teardown();
                     return false;
                 }
-                Ok(true) => continue,
+                Ok(true) => {
+                    self.dirty = crate::reverse::TunnelRead::has_buffered(&*self.read);
+                    return true;
+                }
                 Ok(false) => {}
             }
-            if reads >= MUX_REACTOR_READS && !crate::reverse::TunnelRead::has_buffered(&*self.read)
-            {
-                self.dirty = false;
+            if read_any {
+                self.dirty = crate::reverse::TunnelRead::has_buffered(&*self.read);
                 return true;
             }
             if reads >= MUX_REACTOR_BUDGET {
@@ -14155,7 +14156,10 @@ impl MuxSession {
                     self.teardown();
                     return false;
                 }
-                Ok(_) => reads += 1,
+                Ok(_) => {
+                    reads += 1;
+                    read_any = true;
+                }
                 Err(error) if is_timeout(&error) => {
                     self.dirty = false;
                     return true;
