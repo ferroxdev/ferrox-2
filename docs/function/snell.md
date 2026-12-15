@@ -34,6 +34,8 @@ graph TD
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-record | UNBLESSED | scripts/count-ops.sh |
 | relay-window-allocations-per-pump | 0 | ferrox-app-snell::math_order11_pump_cost::the_relay_window_is_pooled |
+| udp-request-frame-allocations | 0 | ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers |
+| udp-reply-frame-allocations | 0 | ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers |
 | nanoseconds-per-record | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
 

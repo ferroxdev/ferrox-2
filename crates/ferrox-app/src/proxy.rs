@@ -40713,10 +40713,10 @@ fn serve_socks_udp_shadowsocks(relay: &UdpSocket, ss: &ShadowsocksOut, peer: Opt
     let Some(lane) = SsUdpLane::open(relay, ss) else {
         return;
     };
-    let mut buf = vec![0; crate::shadowsocks::DATAGRAM_MAX];
-    while let Ok((n, src)) = relay
-        .recv_from(&mut buf[crate::shadowsocks::SEAL_ROOM..crate::shadowsocks::SEAL_ROOM + UDP_BUF])
-    {
+    let mut buf = shadowsocks_datagram_buffer();
+    while let Ok((n, src)) = relay.recv_from(
+        &mut buf.as_mut()[crate::shadowsocks::SEAL_ROOM..crate::shadowsocks::SEAL_ROOM + UDP_BUF],
+    ) {
         if !source_ip_ok(peer, src) {
             continue;
         }
@@ -40750,7 +40750,7 @@ fn spawn_ss_udp_sources(
     let sources = Arc::clone(sources);
     let master = master.clone();
     Some(RelayPool::global().run(move || {
-        let mut buf = vec![0; crate::shadowsocks::DATAGRAM_MAX];
+        let mut buf = shadowsocks_datagram_buffer();
         let room = crate::shadowsocks::SEAL_ROOM;
         let base = buf.as_ptr() as usize;
         loop {
@@ -42689,6 +42689,11 @@ pub(crate) fn udp_buffer() -> RelayBuf {
     RelayBuf::with_len(UDP_BUF)
 }
 
+/// The larger datagram slot a legacy Shadowsocks relay needs for its salt, address header and tag around a full read.
+pub(crate) fn shadowsocks_datagram_buffer() -> RelayBuf {
+    RelayBuf::with_window(crate::shadowsocks::DATAGRAM_MAX)
+}
+
 /// The largest SOCKS5 UDP request header: the three-byte opening plus the longest address this tree frames.
 const HEAD: usize = 22;
 
@@ -43167,6 +43172,7 @@ struct RelaySpare {
     small: Vec<Vec<u8>>,
     large: Vec<Vec<u8>>,
     datagram: Vec<Vec<u8>>,
+    shadowsocks: Vec<Vec<u8>>,
 }
 
 impl Drop for RelaySpare {
@@ -43180,6 +43186,9 @@ impl Drop for RelaySpare {
         for bytes in std::mem::take(&mut self.datagram) {
             give_relay_shared(UDP_BUF, bytes);
         }
+        for bytes in std::mem::take(&mut self.shadowsocks) {
+            give_relay_shared(crate::shadowsocks::DATAGRAM_MAX, bytes);
+        }
     }
 }
 
@@ -43189,6 +43198,7 @@ thread_local! {
             small: Vec::new(),
             large: Vec::new(),
             datagram: Vec::new(),
+            shadowsocks: Vec::new(),
         })
     };
 }
@@ -43196,11 +43206,13 @@ thread_local! {
 static RELAY_SHARED_SMALL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static RELAY_SHARED_LARGE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static RELAY_SHARED_DATAGRAM: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static RELAY_SHARED_SHADOWSOCKS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 const RELAY_SPARE_MAX: usize = 4;
 const RELAY_SHARED_SMALL_MAX: usize = 128;
 const RELAY_SHARED_LARGE_MAX: usize = 64;
 const RELAY_SHARED_DATAGRAM_MAX: usize = 32;
+const RELAY_SHARED_SHADOWSOCKS_MAX: usize = 32;
 
 fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
     let local = RELAY_SPARE.try_with(|spare| {
@@ -43209,6 +43221,7 @@ fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
             RELAY_SMALL_BUFFER => spare.small.pop(),
             RELAY_BUFFER => spare.large.pop(),
             UDP_BUF => spare.datagram.pop(),
+            crate::shadowsocks::DATAGRAM_MAX => spare.shadowsocks.pop(),
             _ => None,
         }
     });
@@ -43220,7 +43233,11 @@ fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
 
 fn give_relay_window(bytes: Vec<u8>) {
     let len = bytes.len();
-    if len != RELAY_SMALL_BUFFER && len != RELAY_BUFFER && len != UDP_BUF {
+    if len != RELAY_SMALL_BUFFER
+        && len != RELAY_BUFFER
+        && len != UDP_BUF
+        && len != crate::shadowsocks::DATAGRAM_MAX
+    {
         return;
     }
     let mut slot = Some(bytes);
@@ -43229,7 +43246,8 @@ fn give_relay_window(bytes: Vec<u8>) {
         let pool = match len {
             RELAY_SMALL_BUFFER => &mut spare.small,
             RELAY_BUFFER => &mut spare.large,
-            _ => &mut spare.datagram,
+            UDP_BUF => &mut spare.datagram,
+            _ => &mut spare.shadowsocks,
         };
         if pool.len() < RELAY_SPARE_MAX {
             pool.push(slot.take().unwrap());
@@ -43246,6 +43264,7 @@ fn give_relay_shared(quantum: usize, bytes: Vec<u8>) {
         RELAY_SMALL_BUFFER => RELAY_SHARED_SMALL_MAX,
         RELAY_BUFFER => RELAY_SHARED_LARGE_MAX,
         UDP_BUF => RELAY_SHARED_DATAGRAM_MAX,
+        crate::shadowsocks::DATAGRAM_MAX => RELAY_SHARED_SHADOWSOCKS_MAX,
         _ => return,
     };
     let Ok(mut pool) = shared.lock() else { return };
@@ -43258,7 +43277,8 @@ fn shared_relay_pool(quantum: usize) -> &'static Mutex<Vec<Vec<u8>>> {
     match quantum {
         RELAY_SMALL_BUFFER => &RELAY_SHARED_SMALL,
         RELAY_BUFFER => &RELAY_SHARED_LARGE,
-        _ => &RELAY_SHARED_DATAGRAM,
+        UDP_BUF => &RELAY_SHARED_DATAGRAM,
+        _ => &RELAY_SHARED_SHADOWSOCKS,
     }
 }
 
@@ -43281,7 +43301,7 @@ impl RelayBuf {
     #[must_use]
     pub fn with_len(len: usize) -> Self {
         let bytes = match len {
-            RELAY_SMALL_BUFFER | RELAY_BUFFER | UDP_BUF => {
+            RELAY_SMALL_BUFFER | RELAY_BUFFER | UDP_BUF | crate::shadowsocks::DATAGRAM_MAX => {
                 take_relay_window(len).unwrap_or_else(|| vec![0u8; len])
             }
             _ => vec![0u8; len],
@@ -43331,7 +43351,11 @@ impl RelayBuf {
     /// next step takes one again, and `held` is the witness that the park kept none.
     pub fn release(&mut self) {
         let len = self.bytes.len();
-        if len == RELAY_SMALL_BUFFER || len == RELAY_BUFFER || len == UDP_BUF {
+        if len == RELAY_SMALL_BUFFER
+            || len == RELAY_BUFFER
+            || len == UDP_BUF
+            || len == crate::shadowsocks::DATAGRAM_MAX
+        {
             give_relay_window(std::mem::take(&mut self.bytes));
         }
     }
@@ -43404,7 +43428,11 @@ impl RelayBuf {
 impl Drop for RelayBuf {
     fn drop(&mut self) {
         let len = self.bytes.len();
-        if len == RELAY_SMALL_BUFFER || len == RELAY_BUFFER || len == UDP_BUF {
+        if len == RELAY_SMALL_BUFFER
+            || len == RELAY_BUFFER
+            || len == UDP_BUF
+            || len == crate::shadowsocks::DATAGRAM_MAX
+        {
             give_relay_window(std::mem::take(&mut self.bytes));
         }
     }
@@ -60620,6 +60648,35 @@ mod tests {
         assert_eq!(second.capacity(), capacity, "the UDP slot reallocated");
         assert_eq!(counts.allocs, 0, "the UDP slot allocated: {counts:?}");
         assert_eq!(counts.zeroed, 0, "the UDP slot was zeroed: {counts:?}");
+    }
+
+    /// The legacy Shadowsocks slot is larger than UDP_BUF and pooled in its own quantum, so its salt, address prefix and tag do not force a fresh zeroed allocation for every association.
+    #[test]
+    fn a_shadowsocks_datagram_returns_to_the_relay_pool() {
+        drop(shadowsocks_datagram_buffer());
+        let first = shadowsocks_datagram_buffer();
+        let base = first.as_ptr();
+        let capacity = first.capacity();
+        drop(first);
+        let (second, counts) = ferrox_core::alloc_count::measure(shadowsocks_datagram_buffer);
+        assert_eq!(
+            second.as_ptr(),
+            base,
+            "the Shadowsocks slot was a new allocation"
+        );
+        assert_eq!(
+            second.capacity(),
+            capacity,
+            "the Shadowsocks slot reallocated"
+        );
+        assert_eq!(
+            counts.allocs, 0,
+            "the Shadowsocks slot allocated: {counts:?}"
+        );
+        assert_eq!(
+            counts.zeroed, 0,
+            "the Shadowsocks slot was zeroed: {counts:?}"
+        );
     }
 
     /// A park hands the window back and the next step takes one again: the parked direction holds no

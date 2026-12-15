@@ -68,6 +68,7 @@ naive user-space-copies-per-byte-relayed UNBLESSED no copy checker yet
 naive seconds-per-relayed-megabyte UNBLESSED CI bench.yml (no tunnel cell yet)
 
 # --- Shadowsocks AEAD -------------------------------------------------------
+shadowsocks datagram-buffer-reallocations 0 ferrox-app-proxy::tests::a_shadowsocks_datagram_returns_to_the_relay_pool
 shadowsocks ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowsocks aead-calls-per-chunk 2 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
 shadowsocks maximum-payload-per-chunk 16383 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
@@ -1483,6 +1484,8 @@ snell ops-retired-instructions UNBLESSED scripts/count-ops.sh
 snell syscalls-per-connect UNBLESSED scripts/count-ops.sh
 snell payload-copies-per-record UNBLESSED scripts/count-ops.sh
 snell relay-window-allocations-per-pump 0 ferrox-app-snell::math_order11_pump_cost::the_relay_window_is_pooled
+snell udp-request-frame-allocations 0 ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers
+snell udp-reply-frame-allocations 0 ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers
 snell nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
 shadowtls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowtls syscalls-per-connect UNBLESSED scripts/count-ops.sh

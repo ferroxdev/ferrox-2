@@ -1910,8 +1910,8 @@ fn serve_udp_stream(
     let mut by_dest: HashMap<SocketAddr, SocketAddr> = HashMap::new();
     let mut order = VecDeque::new();
     let mut hop = None;
-    let mut buf = vec![0u8; DATAGRAM_MAX];
-    let mut reply = vec![0u8; DATAGRAM_MAX];
+    let mut buf = crate::proxy::shadowsocks_datagram_buffer();
+    let mut reply = crate::proxy::shadowsocks_datagram_buffer();
     loop {
         if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst)) {
             break;
@@ -1975,8 +1975,8 @@ fn serve_udp_aead(
     }
     let mut sources: HashMap<SocketAddr, UdpSource> = HashMap::new();
     let mut probes: Vec<Option<Cipher>> = users.iter().map(|_| None).collect();
-    let mut buf = vec![0u8; DATAGRAM_MAX];
-    let mut reply = vec![0u8; DATAGRAM_MAX];
+    let mut buf = crate::proxy::shadowsocks_datagram_buffer();
+    let mut reply = crate::proxy::shadowsocks_datagram_buffer();
     let mut rows: Vec<poll_set::Row> = Vec::new();
     let mut owners: Vec<Option<(SocketAddr, bool)>> = Vec::new();
     let idle = crate::budgets::udp_idle();
