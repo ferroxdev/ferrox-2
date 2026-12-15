@@ -2488,6 +2488,47 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
 }
 
 #[cfg(test)]
+mod read_cost {
+    use super::Inner;
+    use std::io::{Cursor, Read};
+
+    fn old(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
+        data.clear();
+        let mut scratch = [0u8; 16 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+                return false;
+            }
+            data.extend_from_slice(&scratch[..want]);
+            remaining -= want;
+        }
+        true
+    }
+
+    #[test]
+    fn the_frame_read_costs_the_scratch_and_the_copy() {
+        let payload = [7u8; 64];
+        let mut data = Vec::new();
+        assert!(old(&mut Cursor::new(payload), payload.len(), &mut data));
+        assert_eq!(data, payload);
+    }
+
+    #[test]
+    fn the_frame_read_reads_into_the_owned_buffer() {
+        let payload = [7u8; 64];
+        let mut data = Vec::new();
+        assert!(Inner::read_payload(
+            &mut Cursor::new(payload),
+            payload.len(),
+            &mut data
+        ));
+        assert_eq!(data, payload);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

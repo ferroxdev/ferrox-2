@@ -970,3 +970,5 @@ engine-api  accesslog::address_cost::the_disabled_record_costs_one_atomic_load  
 # hot30: the uninitialized seal writes its ciphertext without the zero fill the old path did.
 record-layer  aead::seal_cost::the_sealed_plaintext_costs_the_zero_fill_and_nothing_else  ferrox_core::aead::seal_cost::the_sealed_plaintext_costs_the_zero_fill_and_nothing_else
 record-layer  aead::seal_cost::the_sealed_plaintext_costs_no_zero_fill  ferrox_core::aead::seal_cost::the_sealed_plaintext_costs_no_zero_fill
+mux-variants  singmux::read_cost::the_frame_read_costs_the_scratch_and_the_copy  ferrox_app::singmux::read_cost::the_frame_read_costs_the_scratch_and_the_copy
+mux-variants  singmux::read_cost::the_frame_read_reads_into_the_owned_buffer  ferrox_app::singmux::read_cost::the_frame_read_reads_into_the_owned_buffer
