@@ -1605,19 +1605,22 @@ impl MeekHttp {
         max_body: usize,
     ) -> Result<Vec<u8>, String> {
         // One-shot callers get one absolute deadline for the whole logical request: without it each retry re-budgets the full timeout and a stubborn front multiplies the caller's bound by the retry count.
-        struct Restore<'a>(&'a mut Option<Instant>, Option<Instant>);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                *self.0 = self.1;
-            }
-        }
         let prior = self.deadline;
         let call_deadline = request_deadline(self.timeout);
         self.deadline = Some(prior.map_or(call_deadline, |deadline| deadline.min(call_deadline)));
-        let _restore = Restore(&mut self.deadline, prior);
         let mut reply = Vec::new();
-        self.round_trip_into(body, &mut reply, Some(max_body))?;
-        Ok(reply)
+        // Restore on every path out, including a panicking sink: the deadline slot is a field, so an RAII guard borrowing it would fight the `&mut self` call.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.round_trip_into(body, &mut reply, Some(max_body))
+        }));
+        self.deadline = prior;
+        match outcome {
+            Ok(result) => {
+                result?;
+                Ok(reply)
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Send one request body and stream the response body into `sink`.
