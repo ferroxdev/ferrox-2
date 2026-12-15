@@ -1,7 +1,7 @@
 use bytes::BufMut as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2730,7 +2730,7 @@ fn read_origin<R: Read>(stream: &mut R, head: &[u8]) -> Option<hysteria::OriginR
 
 /// A target socket of either family: a dual-stack socket reaches both, and a platform without one falls back to the family the first destination named.
 fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::Domain;
     // A configured source or socket option pins this lane's egress: a dual-stack wildcard socket would ignore both and let either family leave from a native address.
     if let Ok(Some(source)) = crate::proxy::flow_source() {
         return crate::proxy::flow_udp_socket(source.is_ipv6());
@@ -2739,18 +2739,21 @@ fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
         return crate::proxy::flow_udp_socket(peer.is_ipv6());
     }
     let dual = (|| {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        let socket = crate::sockopt::datagram_socket(Domain::IPV6).ok()?;
         socket.set_only_v6(false).ok()?;
         let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
         socket.bind(&address.into()).ok()?;
         Some(UdpSocket::from(socket))
     })();
     dual.or_else(|| {
-        UdpSocket::bind(if peer.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })
+        crate::sockopt::datagram_bound(SocketAddr::new(
+            if peer.is_ipv6() {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        ))
         .ok()
     })
 }
@@ -4363,7 +4366,7 @@ pub(crate) fn serve_prepared(
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
+                ) || crate::proxy::is_udp_gone(&e) =>
             {
                 router.idle();
             }

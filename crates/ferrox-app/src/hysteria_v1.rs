@@ -3,7 +3,7 @@
 use bytes::BufMut as _;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1254,7 +1254,7 @@ fn open_udp(
 
 /// A socket that reaches both families, so one association may carry IPv4 and IPv6 destinations — unless the flow names a source or socket options, which pin the egress to one family.
 fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::Domain;
     if let Ok(Some(source)) = crate::proxy::flow_source() {
         return crate::proxy::flow_udp_socket(source.is_ipv6());
     }
@@ -1262,18 +1262,21 @@ fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
         return crate::proxy::flow_udp_socket(peer.is_ipv6());
     }
     let dual = (|| {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        let socket = crate::sockopt::datagram_socket(Domain::IPV6).ok()?;
         socket.set_only_v6(false).ok()?;
         let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
         socket.bind(&address.into()).ok()?;
         Some(UdpSocket::from(socket))
     })();
     dual.or_else(|| {
-        UdpSocket::bind(if peer.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })
+        crate::sockopt::datagram_bound(SocketAddr::new(
+            if peer.is_ipv6() {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        ))
         .ok()
     })
 }

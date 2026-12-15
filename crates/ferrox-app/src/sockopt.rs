@@ -1290,13 +1290,52 @@ pub(crate) fn datagram_target(addr: SocketAddr, timeout: Duration) -> Result<Udp
     datagram_at(None, addr, timeout)
 }
 
+/// Windows reports an ICMP unreachable from a peer that has already gone as a reset on the next
+/// read of an unconnected datagram socket; left armed, a serving loop takes it for the socket's end.
+#[cfg(windows)]
+fn disarm_icmp_reset(socket: &Socket) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
+    // SAFETY: the ioctl reads the four bytes of `off`, the handle is this socket's own, and a synchronous call reads no overlapped structure or completion routine.
+    unsafe {
+        let off = 0u32;
+        let mut returned = 0u32;
+        let _ = WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            std::ptr::addr_of!(off).cast(),
+            u32::try_from(std::mem::size_of_val(&off)).unwrap_or(4),
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disarm_icmp_reset(_socket: &Socket) {}
+
+pub(crate) fn datagram_socket(domain: Domain) -> io::Result<Socket> {
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    disarm_icmp_reset(&socket);
+    Ok(socket)
+}
+
+/// A bound socket of the address's own family, disarmed before the first packet: the reset a departed peer's ICMP queues is not the lane's end.
+pub(crate) fn datagram_bound(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = datagram_socket(domain_of(addr))?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
 pub(crate) fn datagram_at(
     options: Option<&SocketOptions>,
     addr: SocketAddr,
     timeout: Duration,
 ) -> Result<UdpSocket, String> {
-    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("ech: udp socket: {e}"))?;
+    let socket = datagram_socket(domain_of(addr)).map_err(|e| format!("ech: udp socket: {e}"))?;
     if let Some(options) = options {
         options
             .apply(&socket, addr, false, false)
@@ -1389,7 +1428,7 @@ pub(crate) fn bind_datagram_at(
     options: Option<&SocketOptions>,
     addr: SocketAddr,
 ) -> io::Result<UdpSocket> {
-    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = datagram_socket(domain_of(addr))?;
     if let Some(options) = options {
         options.apply_to_datagram(&socket, addr)?;
     }
@@ -1426,7 +1465,7 @@ fn bind_datagram_at_sharing(
     options: Option<&SocketOptions>,
     addr: SocketAddr,
 ) -> io::Result<UdpSocket> {
-    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = datagram_socket(domain_of(addr))?;
     if let Some(options) = options {
         options.apply_to_datagram(&socket, addr)?;
     }
@@ -1471,7 +1510,7 @@ pub(crate) fn bind_datagram_inbound(
     options: Option<&SocketOptions>,
     addr: SocketAddr,
 ) -> io::Result<UdpSocket> {
-    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = datagram_socket(domain_of(addr))?;
     if let Some(options) = options {
         options.apply_to_datagram(&socket, addr)?;
         options.apply_v6_only(&socket)?;
@@ -1573,7 +1612,7 @@ pub(crate) fn probe_datagram(
     options: Option<&SocketOptions>,
     peer: SocketAddr,
 ) -> io::Result<UdpSocket> {
-    let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = datagram_socket(domain_of(peer))?;
     if let Some(options) = options {
         options.apply_to_datagram(&socket, peer)?;
     }
@@ -1594,7 +1633,7 @@ pub(crate) fn bind_datagram_at_underlay(
     addr: SocketAddr,
     peer: SocketAddr,
 ) -> io::Result<UdpSocket> {
-    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = datagram_socket(domain_of(addr))?;
     if let Some(options) = options {
         options.apply_to_datagram(&socket, addr)?;
     }

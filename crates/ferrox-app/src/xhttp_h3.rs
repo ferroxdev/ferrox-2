@@ -2562,7 +2562,7 @@ fn pump_connection(
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+                ) || crate::proxy::is_udp_gone(&error) => {}
             Err(_) => break,
         }
         if !sweep(conn, sock, local, moved, &mut control, draining, goaway) {
