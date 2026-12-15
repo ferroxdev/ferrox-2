@@ -1300,7 +1300,7 @@ mod tests {
             .serialize(&mut wire);
         }
         assert_eq!(wire.len(), 4_200, "three full data segments");
-        let packets: Vec<&[u8]> = wire.chunks_exact(1_400).collect();
+        let packets: [&[u8]; 3] = [&wire[..1_400], &wire[1_400..2_800], &wire[2_800..]];
         send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
         let mut buf = vec![0u8; DATAGRAM_MAX];
         let (len, _) = receiver.recv_from(&mut buf).expect("receives");
