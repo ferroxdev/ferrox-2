@@ -15555,15 +15555,40 @@ pub(crate) fn park_keep_alive<R, W, S>(
     S: FnOnce(Box<dyn WindowRead + Send>, crate::xhttp::XhttpWriter) + Send + 'static,
 {
     read.set_carry(carry);
+    park_keep_alive_head(
+        read,
+        write,
+        settings,
+        HeadBuf::new(),
+        on_session,
+        fd,
+        Instant::now() + budgets::head_arrival(),
+    );
+}
+
+/// Parks a keep-alive connection whose next head is still incomplete: `buf` keeps the bytes already read.
+fn park_keep_alive_head<R, W, S>(
+    read: crate::xhttp::ChainReader<R>,
+    write: W,
+    settings: crate::xhttp::XhttpSettings,
+    buf: HeadBuf,
+    on_session: S,
+    fd: WaitFd,
+    deadline: Instant,
+) where
+    R: Read + Send + 'static + RelayPoll,
+    W: FrameWrite + Send + 'static,
+    S: FnOnce(Box<dyn WindowRead + Send>, crate::xhttp::XhttpWriter) + Send + 'static,
+{
     let ctx = CarriedContext::capture();
-    let deadline = Instant::now() + budgets::head_arrival();
-    let mut state = Some((read, write, settings, on_session, ctx, HeadBuf::new()));
+    let mut state = Some((read, write, settings, on_session, ctx, buf));
     lane_pool::submit(
         Box::new(move || {
             let Some((mut read, write, settings, on_session, ctx, mut buf)) = state.take() else {
                 return Next::Done;
             };
-            read.arm_head_poll();
+            // The lane must hand a quiet pooled socket back after a poll, not sit in the head budget: the deadline bounds the whole read while each round stays a relay turn.
+            read.arm_relay_poll();
             match pump_head(&mut read, &mut buf, crate::xhttp::HEAD_LIMIT, deadline) {
                 HeadRound::Ready(at) => {
                     let prefix = buf.data.split_off(at);
@@ -15589,7 +15614,8 @@ pub(crate) fn park_keep_alive<R, W, S>(
     );
 }
 
-/// Serves one request a parked connection woke for, then parks it again or hands its session on.
+/// Serves the requests a keep-alive connection woke for, reusing this thread for a hot tail and parking
+/// the socket again once the next head is not already there.
 fn keep_alive_serve<R, W, S>(
     head: &[u8],
     prefix: Vec<u8>,
@@ -15603,22 +15629,54 @@ fn keep_alive_serve<R, W, S>(
     W: FrameWrite + Send + 'static,
     S: FnOnce(Box<dyn WindowRead + Send>, crate::xhttp::XhttpWriter) + Send + 'static,
 {
-    match crate::xhttp::accept_core(
-        head,
-        prefix,
-        crate::xhttp::Upload::Read(read),
-        write,
-        &settings,
-        None,
-        None,
-    ) {
-        crate::xhttp::Served::Again(next, next_write, carry) => {
-            park_keep_alive(next, next_write, settings, carry, on_session, fd);
+    let mut head = head.to_vec();
+    let mut prefix = prefix;
+    let mut read = read;
+    let mut write = write;
+    let mut on_session = Some(on_session);
+    loop {
+        match crate::xhttp::accept_core(
+            &head,
+            prefix,
+            crate::xhttp::Upload::Read(read),
+            write,
+            &settings,
+            None,
+            None,
+        ) {
+            crate::xhttp::Served::Again(next, next_write, carry) => {
+                read = next;
+                write = next_write;
+                let deadline = Instant::now() + budgets::head_arrival();
+                let mut buf = HeadBuf::new();
+                read.set_carry(carry);
+                read.arm_relay_poll();
+                match pump_head(&mut read, &mut buf, crate::xhttp::HEAD_LIMIT, deadline) {
+                    HeadRound::Ready(at) => {
+                        prefix = buf.data.split_off(at);
+                        head = buf.data;
+                        read.arm_relay_poll();
+                    }
+                    HeadRound::Idle => {
+                        let Some(on_session) = on_session.take() else {
+                            return;
+                        };
+                        park_keep_alive_head(read, write, settings, buf, on_session, fd, deadline);
+                        return;
+                    }
+                    HeadRound::End | HeadRound::More => return,
+                }
+            }
+            crate::xhttp::Served::Session(reader, writer) => {
+                if let Some(on_session) = on_session.take() {
+                    on_session(reader, writer);
+                }
+                return;
+            }
+            crate::xhttp::Served::Closed
+            | crate::xhttp::Served::Deferred
+            | crate::xhttp::Served::Refused => return,
         }
-        crate::xhttp::Served::Session(reader, writer) => on_session(reader, writer),
-        crate::xhttp::Served::Closed
-        | crate::xhttp::Served::Deferred
-        | crate::xhttp::Served::Refused => {}
     }
 }
 
@@ -73481,6 +73539,77 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         wake.notify_all();
         outcome.expect("the relay lane returns before the preface is read");
+    }
+
+    /// A parked keep-alive head must return on the relay clock: with eight idle POST connections the
+    /// 20 s head budget would hold every relay worker and starve the GETs that carry their downloads.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_keep_alive_head_returns_on_the_relay_clock() {
+        struct ArmProbe {
+            head: Arc<AtomicBool>,
+            relay: Arc<AtomicBool>,
+        }
+        impl Read for ArmProbe {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        }
+        impl RelayPoll for ArmProbe {
+            fn arm_relay_poll(&mut self) {
+                self.relay.store(true, Ordering::SeqCst);
+            }
+            fn arm_head_poll(&mut self) {
+                self.head.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Null;
+        impl Write for Null {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl FrameWrite for Null {
+            fn write_slices(&mut self, _parts: &[&[u8]]) -> bool {
+                true
+            }
+        }
+        let (peer, _wake) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let fd = wait_key(&peer);
+        let head = Arc::new(AtomicBool::new(false));
+        let relay = Arc::new(AtomicBool::new(false));
+        park_keep_alive(
+            crate::xhttp::ChainReader::new(
+                Vec::new(),
+                ArmProbe {
+                    head: Arc::clone(&head),
+                    relay: Arc::clone(&relay),
+                },
+            ),
+            Null,
+            *xhttp_settings("/keep-alive"),
+            Vec::new(),
+            |_, _| {},
+            fd,
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while !head.load(Ordering::SeqCst)
+            && !relay.load(Ordering::SeqCst)
+            && Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            relay.load(Ordering::SeqCst),
+            "the parked head never took the relay clock"
+        );
+        assert!(
+            !head.load(Ordering::SeqCst),
+            "the parked head held the head budget"
+        );
     }
 
     /// The benchmark's download opens eight connections at once, and every one must finish: one
