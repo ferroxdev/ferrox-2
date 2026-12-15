@@ -53661,6 +53661,15 @@ mod tests {
         assert!(before.allocs > 0, "the old shape cloned it a datagram");
     }
 
+    fn fold_two(fold: &mut u32, front: &[u8], tail: &[u8]) {
+        for &byte in front {
+            *fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+        }
+        for &byte in tail {
+            *fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+        }
+    }
+
     /// The frame build that copies the payload: 64 heads and one 1400-byte payload, folded.
     #[test]
     fn the_udp_frame_build_costs_the_copy_and_nothing_else() {
@@ -53671,9 +53680,8 @@ mod tests {
         for _ in 0..64 {
             frame.clear();
             let wire = socks_udp_frame(&mut frame, &dest, &payload);
-            for &byte in wire {
-                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
-            }
+            let head = wire.len() - payload.len();
+            fold_two(&mut fold, &wire[..head], &wire[head..]);
         }
         assert_eq!(fold, 554_187_008, "64 frames of one head and one payload");
     }
@@ -53687,9 +53695,7 @@ mod tests {
         let mut fold: u32 = 0;
         for _ in 0..64 {
             let (front, tail) = socks_udp_parts(&mut head, &dest, &payload);
-            for &byte in front.iter().chain(tail) {
-                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
-            }
+            fold_two(&mut fold, front, tail);
         }
         assert_eq!(
             fold, 554_187_008,

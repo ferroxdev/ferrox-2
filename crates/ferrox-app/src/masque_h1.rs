@@ -937,7 +937,7 @@ mod tests {
     /// The staging read the wire no longer takes: a 16 KiB read, then a copy into pending.
     #[test]
     fn the_staged_read_costs_the_staging_copy_and_nothing_else() {
-        let mut stream = ProbeStream(probe_body());
+        let mut stream: Box<dyn Read + Send> = Box::new(ProbeStream(probe_body()));
         let mut staging = vec![0u8; READ_ROOM];
         let mut pending = Vec::with_capacity(READ_ROOM);
         let mut fold: u32 = 0;
