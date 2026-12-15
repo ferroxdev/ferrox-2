@@ -21,7 +21,7 @@ use crate::budgets::{
 use crate::config::{
     Carrier, Fallback, FallbackNetwork, inbound_carrier, inbound_reality_config,
     inbound_tls_identity, outbound_carrier, outbound_reality, outbound_tls, server_fallbacks,
-    stream_security, tls_ca_roots, trojan_key, uuid_bytes, vless_security_supported,
+    stream_security, trojan_key, uuid_bytes, vless_security_supported,
 };
 use crate::json::Json;
 use ferrox_core::failure::{Failure, Kind, Ladder, Rung, Stage};
@@ -12441,6 +12441,17 @@ pub(crate) fn resolve_name_all_watching(
     }
     let addrs = if let Some(addrs) = cached_lookup(host, port) {
         addrs
+    } else if is_public_hostname(host)
+        && let Some((ips, _)) = crate::dnsapp::Resolver::bootstrap_lookup(host)
+        && ips.iter().any(|ip| is_global_ip(*ip))
+    {
+        // Bootstrap DoH first: it answers by IP with no stub query at all. The system stub (which leaks the name to the LAN/ISP resolver) is only the fallback when bootstrap has no global answer.
+        let global: Vec<SocketAddr> = ips
+            .into_iter()
+            .filter(|ip| is_global_ip(*ip))
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        remember_lookup(host, port, &global)
     } else {
         // The tuple asks the resolver for host and port directly: no `host:port` re-serialisation, no String, no port re-scan.
         let addrs = resolve_bounded_watching(host, port, budgets::dial(), stop, |host, port| {
@@ -24300,7 +24311,6 @@ const TUN_NOT_APPLIED: &[&str] = &[
     "auto_redirect_iproute2_fallback_rule_index",
     "exclude_mptcp",
     "loopback_address",
-    "strict_route",
     "route_address_set",
     "route_exclude_address_set",
     "auto_system_wfp_block_leak",
@@ -24494,6 +24504,9 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
         "inet6_route_exclude_address",
     )?;
     spec = spec.with_routes(auto_route, routes, exclude);
+    if let Some(strict) = tun_bool(inbound, "strict_route")? {
+        spec = spec.with_strict_route(strict);
+    }
     let (hijack_v4, hijack_v6) = tun_dns_hijack(inbound)?;
     spec = spec.with_dns_hijacks(hijack_v4, hijack_v6);
     let mut interface_dns = tun_addresses(inbound, "DNS")?;
@@ -24703,6 +24716,7 @@ fn serve_tun_inbound(
     let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(queue_count));
     let released = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     let mut spawn_failed = false;
+    let strict_route = spec.strict_route();
     for device in devices {
         let route_guard = route_guard.clone();
         let outbound = out.clone();
@@ -24768,6 +24782,15 @@ fn serve_tun_inbound(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     drop(count);
+                    if strict_route && closed.is_none() {
+                        // strict_route in run mode: retain capture into the dead device (the kernel blackholes there) instead of restoring physical defaults and leaking direct. Supervised mode keeps the stop path below; the supervisor owns lifecycle.
+                        if let Some(route_guard) = route_guard {
+                            std::mem::forget(route_guard);
+                        }
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(3600));
+                        }
+                    }
                     drop(route_guard);
                     stopped.store(true, std::sync::atomic::Ordering::Relaxed);
                     let handler_failed = failed.load(std::sync::atomic::Ordering::Relaxed);
@@ -24778,6 +24801,7 @@ fn serve_tun_inbound(
                     }
                     // Run mode has no `Stop` to signal: without this the process parks with capture gone and routes dropped while socks inbounds keep serving a tunnel that no longer exists.
                     if handler_failed && no_stop {
+                        crate::tun_route::release_all();
                         std::process::exit(1);
                     }
                 } else {
@@ -24822,6 +24846,12 @@ fn serve_tun_inbound(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 drop(count);
+                if strict_route && stop.is_none() {
+                    std::mem::forget(err_route_guard);
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
+                }
                 drop(err_route_guard);
                 stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                 let handler_failed = handler_failed.load(std::sync::atomic::Ordering::Relaxed);
@@ -24831,6 +24861,7 @@ fn serve_tun_inbound(
                     stop.mark_closed();
                 }
                 if handler_failed && no_stop {
+                    crate::tun_route::release_all();
                     std::process::exit(1);
                 }
             }
@@ -24893,16 +24924,30 @@ fn serve_tun_non_native(
             };
             tun_ready(&interface, stack);
             let stoppable = workers.is_some();
+            let strict_route = spec.strict_route();
             match (stop.cloned(), workers) {
                 (stop, Some(workers)) => {
                     thread::spawn(move || {
                         for worker in workers {
                             let _ = worker.join();
                         }
+                        if strict_route && stop.is_none() {
+                            // strict_route in run mode: keep capture routes pointing at the dead device (kernel blackholes) instead of restoring physical defaults and leaking direct.
+                            if let Some(route_guard) = route_guard {
+                                std::mem::forget(route_guard);
+                            }
+                            loop {
+                                std::thread::sleep(std::time::Duration::from_secs(3600));
+                            }
+                        }
                         drop(route_guard);
+                        crate::tun_route::release_all();
                         if let Some(stop) = stop {
                             stop.stop();
                             stop.mark_closed();
+                        } else {
+                            // Run mode has no `Stop` to signal: stack death here previously parked the process with capture gone and routes dropped — the same silent leak the native path now exits on.
+                            std::process::exit(1);
                         }
                     });
                 }
@@ -35399,6 +35444,13 @@ fn serve_connect_at(
         return serve_reverse_tcp(&client, portal, asked);
     }
     if let Outbound::Metrics { address } = out {
+        // Same loopback-peer gate as the routed API above: a remote front user routed here must not read local stats.
+        if !client
+            .socket_peer()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return;
+        }
         let Some(mut upstream) = dial_or_report(address) else {
             return;
         };
@@ -48758,7 +48810,11 @@ fn socks4_request(
         // Windows resets a close over unread request bytes, and that reset can discard the refusal.
         let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
         let mut sink = [0u8; 512];
-        while matches!(client.read(&mut sink), Ok(read) if read > 0) {}
+        // Absolute bound, not per-read: a flooding peer resetting the 50 ms timer per read would pin this worker (and its slot) for as long as it floods.
+        let drain_until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < drain_until && matches!(client.read(&mut sink), Ok(read) if read > 0)
+        {
+        }
         return None;
     }
     let mut head = [0u8; 6];
@@ -52445,7 +52501,12 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if quic_tls {
@@ -52462,7 +52523,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -52770,7 +52831,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
             _ => continue,
         };
         let hysteria_roots = match &carrier {
-            Carrier::Hysteria(_) => tls_ca_roots(outbound),
+            Carrier::Hysteria(_) => crate::config::carrier_tls_roots(outbound),
             _ => None,
         };
         let quic_ech = if hysteria_tls {
@@ -53366,7 +53427,12 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if security == "tls" {
@@ -53383,7 +53449,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -53427,7 +53493,12 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             } else {
                 None
             };
-            (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+            (
+                crate::config::carrier_tls_roots(outbound),
+                ech,
+                None,
+                std::sync::Arc::default(),
+            )
         }
         Carrier::Hysteria(_) => {
             let ech = if quic_tls {
@@ -53444,7 +53515,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             (
                 None,
                 ech,
-                tls_ca_roots(outbound),
+                crate::config::carrier_tls_roots(outbound),
                 crate::config::hysteria_verify_names(outbound, &address),
             )
         }
@@ -53693,7 +53764,12 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if security == "tls" {
@@ -53710,7 +53786,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }

@@ -188,6 +188,15 @@ class FerroxClient(context: Context) {
             ) {
                 normalized = normalized.copy(localHttpPort = 0)
             }
+            if (normalized.localMixedPort !in 0..65535) {
+                normalized = normalized.copy(localMixedPort = 10810)
+            }
+            if (normalized.localMixedEnabled &&
+                ((normalized.localSocksEnabled && normalized.localMixedPort == normalized.localSocksPort) ||
+                    (normalized.localHttpEnabled && normalized.localMixedPort == normalized.localHttpPort))
+            ) {
+                normalized = normalized.copy(localMixedEnabled = false)
+            }
             if (normalized.engineSocksPort != 0 &&
                 (normalized.engineSocksPort == normalized.localSocksPort ||
                     normalized.engineSocksPort == normalized.localHttpPort)
@@ -385,7 +394,7 @@ class FerroxClient(context: Context) {
             return
         }
         _state.update {
-            it.copy(connection = ConnectionState.Connecting, socksPort = 0, httpPort = 0)
+            it.copy(connection = ConnectionState.Connecting, socksPort = 0, mixedPort = 0, httpPort = 0)
         }
         val target = if (usingLane) "lane `${lane.kind.label}`" else "profile `${profile?.name}`"
         log(LogLevel.INFO, "client", "connecting to $target")
@@ -409,7 +418,7 @@ class FerroxClient(context: Context) {
                         it.copy(
                             connection = ConnectionState.Disconnected,
                             enginePid = 0,
-                            socksPort = 0,
+                            socksPort = 0, mixedPort = 0,
                             httpPort = 0,
                         )
                     } else {
@@ -428,12 +437,16 @@ class FerroxClient(context: Context) {
                     settings.proxyPassword,
                     socksEnabled = settings.localSocksEnabled,
                     httpEnabled = settings.localHttpEnabled,
+                    mixedPort = settings.localMixedPort,
+                    mixedEnabled = settings.localMixedEnabled,
                     onError = { message -> log(LogLevel.WARN, "front", message) },
                 )
             } catch (error: Exception) {
                 if (
-                    (settings.localSocksPort == 0 && settings.localHttpPort == 0) ||
-                    (!settings.localSocksEnabled && !settings.localHttpEnabled)
+                    (settings.localSocksPort == 0 && settings.localHttpPort == 0 &&
+                        !settings.localMixedEnabled) ||
+                    (!settings.localSocksEnabled && !settings.localHttpEnabled &&
+                        !settings.localMixedEnabled)
                 ) {
                     engine.stop()
                     throw error
@@ -454,6 +467,8 @@ class FerroxClient(context: Context) {
                         settings.proxyPassword,
                         socksEnabled = settings.localSocksEnabled,
                         httpEnabled = settings.localHttpEnabled,
+                        mixedPort = 0,
+                        mixedEnabled = settings.localMixedEnabled,
                         onError = { message -> log(LogLevel.WARN, "front", message) },
                     )
                 } catch (retryError: Exception) {
@@ -471,6 +486,7 @@ class FerroxClient(context: Context) {
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
                     socksPort = front?.socksPort ?: launch.socksPort,
+                    mixedPort = front?.mixedPort ?: 0,
                     httpPort = front?.httpPort ?: 0,
                     stats = Stats(startedMs = connectedAt),
                 )
@@ -502,7 +518,7 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Failed(message),
                     enginePid = 0,
-                    socksPort = 0,
+                    socksPort = 0, mixedPort = 0,
                     httpPort = 0,
                     stats = Stats(),
                 )
@@ -534,7 +550,7 @@ class FerroxClient(context: Context) {
             it.copy(
                 connection = ConnectionState.Disconnected,
                 enginePid = 0,
-                socksPort = 0,
+                socksPort = 0, mixedPort = 0,
                 httpPort = 0,
                 stats = Stats(),
             )
@@ -787,7 +803,7 @@ class FerroxClient(context: Context) {
                         it.copy(
                             connection = ConnectionState.Failed("the engine stopped"),
                             enginePid = 0,
-                            socksPort = 0,
+                            socksPort = 0, mixedPort = 0,
                             httpPort = 0,
                             stats = Stats(),
                         )
@@ -1099,6 +1115,8 @@ class FerroxClient(context: Context) {
                 previous.mode != next.mode ||
                 previous.localSocksPort != next.localSocksPort ||
                 previous.localHttpPort != next.localHttpPort ||
+                previous.localMixedPort != next.localMixedPort ||
+                previous.localMixedEnabled != next.localMixedEnabled ||
                 previous.engineSocksPort != next.engineSocksPort ||
                 previous.allowLan != next.allowLan ||
                 previous.proxyUsername != next.proxyUsername ||
@@ -2223,7 +2241,12 @@ class FerroxClient(context: Context) {
     }
 
     private fun fetch(url: String): String {
-        var parsed = URL(url)
+        // The JDK's malformed-URL message embeds the full spec (token included): never let it reach lastError/logs/toasts.
+        var parsed = try {
+            URL(url)
+        } catch (error: Exception) {
+            throw IOException("malformed subscription URL")
+        }
         repeat(6) {
             if (parsed.protocol != "https") {
                 throw IOException("Unsupported URL scheme; subscription and update URLs must be https")
@@ -2234,12 +2257,29 @@ class FerroxClient(context: Context) {
                 .header("User-Agent", "ferrox-android/$versionName")
                 .header("Accept", "*/*")
                 .build()
-            httpClient.newCall(request).execute().use { response ->
+            // While connected, fetches ride the local front instead of the app UID's VPN exclusion: subscription/VeePN hosts must not learn the real IP or leak through the underlying resolver. The front port is the actually-bound one from state.
+            val frontPort = if (_state.value.connection.isConnected) {
+                _state.value.socksPort.takeIf { it > 0 }
+            } else {
+                null
+            }
+            val client = if (frontPort != null) {
+                httpClient.newBuilder()
+                    .proxy(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", frontPort)))
+                    .build()
+            } else {
+                httpClient
+            }
+            client.newCall(request).execute().use { response ->
                 val code = response.code
                 if (code in 300..399) {
                     val location = response.header("Location")
                     if (location.isNullOrBlank()) throw IOException("Redirect without a location")
-                    val next = URL(parsed, location)
+                    val next = try {
+                        URL(parsed, location)
+                    } catch (error: Exception) {
+                        throw IOException("malformed redirect URL")
+                    }
                     if (parsed.protocol == "https" && next.protocol != "https") {
                         throw IOException("Refusing an insecure redirect")
                     }
@@ -2258,6 +2298,10 @@ class FerroxClient(context: Context) {
     private inner class ValidatingDns : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val bare = hostname.trim('[', ']')
+            // The local front proxy is our own loopback listener, never a subscription target: resolving it is not the guarded path (requirePublicHost still vets the target host).
+            runCatching { java.net.InetAddress.getByName(bare) }.getOrNull()
+                ?.takeIf { it.isLoopbackAddress && bare.any { ch -> ch.isDigit() || ch == '.' } }
+                ?.let { return listOf(it) }
             if (bare.equals("localhost", ignoreCase = true) || bare.endsWith(".localhost")) {
                 throw UnknownHostException("Refusing a subscription host on a local address")
             }

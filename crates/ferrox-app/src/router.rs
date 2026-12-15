@@ -1525,7 +1525,10 @@ impl Routing {
 
     /// Fetch every remote rule set before a geodata refresh takes the live asset lock, so a slow
     /// server delays the refresh rather than a route that needs the old snapshot.
-    pub(crate) fn prefetch_remote_sets(root: &Json) -> RemoteSetCache {
+    pub(crate) fn prefetch_remote_sets(
+        root: &Json,
+        outbound: Option<&crate::proxy::Outbound>,
+    ) -> RemoteSetCache {
         let mut found = HashMap::new();
         let Some(block) = root.get("routing") else {
             return found;
@@ -1584,7 +1587,15 @@ impl Routing {
                 continue;
             }
             found.entry(url.clone()).or_insert_with(|| {
-                let bytes = crate::geodata::fetch_remote(&url)?;
+                // Through the asset outbound when one is named (scheduled reloads): the rule-set host must not learn the real IP from a direct prefetch. The direct fetch remains only for the pre-routing first parse.
+                let bytes = match outbound {
+                    Some(outbound) => {
+                        let mut bytes = Vec::new();
+                        crate::geodata::fetch_via(&url, outbound, &mut bytes)?;
+                        bytes
+                    }
+                    None => crate::geodata::fetch_remote(&url)?,
+                };
                 match RemoteBody::stage(&bytes) {
                     Ok(body) => Ok(body),
                     Err(error) => {

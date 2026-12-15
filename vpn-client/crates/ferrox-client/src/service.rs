@@ -1954,8 +1954,11 @@ fn subscription_host(url: &str) -> Result<String, String> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| format!("{}: not a URL", url_label(url)))?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(format!("{}: unsupported scheme '{scheme}'", url_label(url)));
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "{}: subscription URLs must be https (scheme '{scheme}')",
+            url_label(url)
+        ));
     }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -2195,7 +2198,7 @@ mod tests {
                 panic!("{url} was fetched");
             };
             assert!(
-                error.contains("local address") || error.contains("unsupported scheme"),
+                error.contains("local address") || error.contains("must be https"),
                 "{url}: {error}"
             );
         }

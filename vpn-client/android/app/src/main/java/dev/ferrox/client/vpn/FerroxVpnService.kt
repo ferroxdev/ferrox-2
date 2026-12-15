@@ -235,6 +235,13 @@ class FerroxVpnService : VpnService() {
             }
             val ipv6 =
                 settings.tunIpv6 && runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
+            if (settings.tunIpv6 && !ipv6) {
+                // Fail closed: silently continuing without the v6 address would route IPv6 outside the tunnel while the UI claims it is carried.
+                Log.w("ferrox-vpn", "factory IPv6 address fd00::2 could not be added; refusing to start with IPv6 outside the tunnel")
+                updateNotification("IPv6 could not be enabled; refusing to start with IPv6 outside the tunnel")
+                stopVpn()
+                return
+            }
             applyDns(builder, settings, ipv6)?.let { message ->
                 Log.w("ferrox-vpn", message)
                 updateNotification(message)
@@ -271,7 +278,7 @@ class FerroxVpnService : VpnService() {
             observe()
             watchNetworks()
             reported?.let { bestEffort { setUnderlyingNetworks(arrayOf(it)) } }
-            anchor = reported ?: connectivity?.activeNetwork
+            anchor = reported
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
                 var disconnectedPolls = 0

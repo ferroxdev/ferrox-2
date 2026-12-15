@@ -212,7 +212,8 @@ impl EventSink {
             let _ = self.tx.try_send(event);
             return;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        // Control events (state/settings/shutdown) get a real grace window: a GUI stalled on a long frame must not silently lose them. A dead receiver still returns instantly via Disconnected.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut event = event;
         loop {
             match self.tx.try_send(event) {

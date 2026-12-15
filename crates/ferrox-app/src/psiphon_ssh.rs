@@ -2915,11 +2915,12 @@ impl Session {
         });
         let (tx, rx) = mpsc::channel();
         *lock(&state.open) = Some(tx);
-        if lock(&self.inner.channels)
-            .insert(local, Arc::clone(&state))
-            .is_some()
         {
-            return Err("psiphon ssh channel id collision".to_owned());
+            let mut channels = lock(&self.inner.channels);
+            if channels.contains_key(&local) {
+                return Err("psiphon ssh channel id collision".to_owned());
+            }
+            channels.insert(local, Arc::clone(&state));
         }
 
         let payload = channel_open_payload(channel_type, local, channel_window, extra);
@@ -4072,6 +4073,7 @@ fn with_writer_deadline<T>(
     if deadline.is_some() {
         if previous.is_some() {
             writer.deadline = previous;
+            writer.io.set_write_deadline(previous);
             let _ = arm_write_deadline(&writer.io, previous);
         } else {
             let _ = writer.clear_deadline();
@@ -4227,7 +4229,7 @@ fn direct_socket(
         if timeout.is_zero() {
             return Err("psiphon ssh: establishment deadline expired".to_owned());
         }
-        TcpStream::connect_timeout(&address, timeout)
+        crate::conn::dial_tcp_stream(&address, timeout)
             .map_err(|error| format!("psiphon ssh {}: {error}", server.host))
     }
 }
@@ -5074,6 +5076,8 @@ impl PacketReader {
 
     fn set_deadline(&mut self, deadline: Instant) -> io::Result<()> {
         self.deadline = Some(deadline);
+        // The Shadowsocks reader re-arms from the shared establishment deadline Arc: arm it here too, or a drip peer renews the per-recv sockopt forever and the handshake never times out.
+        self.io.set_write_deadline(Some(deadline));
         arm_deadline(&self.io, self.deadline)
     }
 

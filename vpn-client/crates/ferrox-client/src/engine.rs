@@ -200,6 +200,19 @@ pub fn start(
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+        // Die with the GUI process: a GUI crash/abort must not orphan an engine holding the TUN device and fronts (its TERM path releases routes via the shutdown watcher).
+        let parent_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    std::process::exit(127);
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command.spawn().map_err(|error| {
         cleanup_run_files(&stop_path, &config_path, helper.as_ref());
@@ -553,6 +566,7 @@ fn spawn_pumps(
     failed: &Arc<AtomicBool>,
     live: &Arc<AtomicBool>,
 ) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+    drain_pump_graveyard();
     let mut handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         handles.push(pump(
@@ -594,6 +608,26 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
             break;
         }
         thread::sleep(Duration::from_millis(10));
+    }
+    // A pump wedged on a grandchild-held pipe outlives its budget: retain the handle in a graveyard drained opportunistically at the next spawn instead of dropping it (detach-and-forget repeated per restart).
+    if !handles.is_empty()
+        && let Ok(mut held) = pump_graveyard().lock()
+    {
+        held.append(&mut handles);
+    }
+}
+
+static PUMP_GRAVEYARD: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
+    std::sync::OnceLock::new();
+
+fn pump_graveyard() -> &'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> {
+    PUMP_GRAVEYARD.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Drain finished graveyard pump handles left by earlier reap timeouts; still-running ones stay retained.
+fn drain_pump_graveyard() {
+    if let Ok(mut held) = pump_graveyard().lock() {
+        held.retain(|handle| !handle.is_finished());
     }
 }
 

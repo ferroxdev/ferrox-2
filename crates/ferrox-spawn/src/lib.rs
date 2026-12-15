@@ -156,6 +156,17 @@ pub(crate) mod android {
     static LOG_FDS: std::sync::OnceLock<Mutex<std::collections::HashMap<i32, i32>>> =
         std::sync::OnceLock::new();
 
+    /// Fds handed out by `nativeTakeLogFd` and not yet closed through `nativeCloseFd`: only these may be closed by that export, so a stray or repeated call cannot close an arbitrary (possibly recycled) descriptor.
+    static TAKEN_LOG_FDS: std::sync::OnceLock<Mutex<std::collections::HashSet<i32>>> =
+        std::sync::OnceLock::new();
+
+    fn taken_log_fds() -> std::sync::MutexGuard<'static, std::collections::HashSet<i32>> {
+        TAKEN_LOG_FDS
+            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     unsafe extern "C" {
         static environ: *mut *mut c_char;
         fn vfork() -> i32;
@@ -213,6 +224,16 @@ pub(crate) mod android {
     fn make_pipe() -> Option<(i32, i32)> {
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+            // A host process with stdio closed could land a pipe on 0/1/2, where the child's dup2 dance would close its own stdout: bump anything below 3 above the stdio range.
+            for slot in &mut fds {
+                if *slot < 3 {
+                    let moved = unsafe { libc::fcntl(*slot, libc::F_DUPFD_CLOEXEC, 3) };
+                    if moved >= 0 {
+                        unsafe { libc::close(*slot) };
+                        *slot = moved;
+                    }
+                }
+            }
             Some((fds[0], fds[1]))
         } else {
             None
@@ -388,9 +409,15 @@ pub(crate) mod android {
             .map(|value| value.as_c_str().as_ptr())
             .collect();
         env_ptrs.push(std::ptr::null());
+        let parent_pid = unsafe { libc::getpid() };
         let pid = unsafe { vfork() };
         if pid == 0 {
             unsafe {
+                // Die with the host process: without PDEATHSIG an LMK/host-process kill orphans the engine holding the TUN fd and the front ports.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(127);
+                }
                 libc::close(err_read);
                 if capture {
                     libc::dup2(write_fd, 1);
@@ -843,7 +870,14 @@ pub(crate) mod android {
         pid: jint,
     ) -> jint {
         // Take, do not peek: the returned fd is now the caller's (adopted into `ParcelFileDescriptor`), so `stop`/`sweep` must not close it behind the stream reading it.
-        std::panic::catch_unwind(|| log_fds().remove(&pid).unwrap_or(-1)).unwrap_or(-1)
+        std::panic::catch_unwind(|| {
+            let fd = log_fds().remove(&pid).unwrap_or(-1);
+            if fd >= 0 {
+                taken_log_fds().insert(fd);
+            }
+            fd
+        })
+        .unwrap_or(-1)
     }
 
     /// Close a raw fd `nativeTakeLogFd` handed out but the caller could not adopt. The take already removed it from the map, so this is the only owner.
@@ -857,8 +891,11 @@ pub(crate) mod android {
             if fd < 0 {
                 return;
             }
-            log_fds().retain(|_, held| *held != fd);
-            unsafe { libc::close(fd) };
+            // Only a fd this shim handed out (and still owns) may be closed, and the close happens under the registry lock so a racing take/pid-reuse cannot recycle the number mid-flight.
+            let mut taken = taken_log_fds();
+            if taken.remove(&fd) {
+                unsafe { libc::close(fd) };
+            }
         });
     }
 

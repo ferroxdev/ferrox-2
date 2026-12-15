@@ -634,7 +634,10 @@ impl<R: Read> WsReader<R> {
                 // RFC 6455 has two data opcodes; the tunnel reads both and writes binary, the order the reference keeps.
                 OP_TEXT | OP_DATA | OP_CONT => {
                     if (frame.opcode == OP_CONT) != open {
-                        return Ok(false);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "websocket: fragmented message state mismatch",
+                        ));
                     }
                     if let Some(mask) = frame.mask {
                         apply_mask(&mut self.have[frame.payload], mask);

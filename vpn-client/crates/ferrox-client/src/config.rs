@@ -1469,7 +1469,7 @@ fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
     let dns = dns_block(&settings.dns, udp_lane);
     if settings.tun && dns.is_none() {
         return Some(json!({
-            "servers": [{"address": "1.1.1.1"}],
+            "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
             "queryStrategy": "UseIP",
             "disableCache": true
         }));
@@ -1496,11 +1496,7 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
         servers.push(json!({"address": "fakedns"}));
     }
     let encrypted = !dns.doh_servers.is_empty() || !dns.dot_servers.is_empty();
-    if udp_lane || !encrypted {
-        for server in &dns.servers {
-            servers.push(json!({"address": server}));
-        }
-    }
+    // Encrypted transports first: the engine tries servers serially, so a plain server listed first downgrades every lookup to cleartext UDP/53 even when DoH works.
     for server in &dns.doh_servers {
         let address = if server.starts_with("https://") {
             server.clone()
@@ -1516,6 +1512,11 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
             format!("tls://{server}")
         };
         servers.push(json!({"address": address}));
+    }
+    if udp_lane || !encrypted {
+        for server in &dns.servers {
+            servers.push(json!({"address": server}));
+        }
     }
     Some(json!({
         "servers": servers,
@@ -1992,6 +1993,11 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
 fn trojan_outbound(share: &Share) -> Value {
     // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
     let mut owned = share.clone();
+    if get(&owned, "security").is_some_and(|security| security.eq_ignore_ascii_case("none")) {
+        eprintln!(
+            "warning: trojan link asks for plaintext (security=none); the password-equivalent credential will be sniffable"
+        );
+    }
     if get(&owned, "security").is_none()
         && get(&owned, "tls").is_none()
         && get(&owned, "pbk").is_none()
@@ -2058,6 +2064,9 @@ fn pin_tls(tls: &mut Value, share: &Share) {
     }
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
 }
 
@@ -2205,6 +2214,12 @@ fn shadowtls_outbound(share: &Share) -> Value {
     }
     if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
     json!({
         "protocol": "shadowtls",
@@ -2739,7 +2754,10 @@ mod tests {
         };
         let config = build(&profile, &settings, 9999).expect("config");
         let value: Value = serde_json::from_str(&config.json).expect("json");
-        assert_eq!(value["dns"]["servers"][0]["address"], "1.1.1.1");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
         let outbounds = value["outbounds"].as_array().expect("outbounds");
         assert!(
             outbounds.iter().any(|o| o["tag"] == "dns-out"),
@@ -3388,8 +3406,8 @@ mod tests {
         assert_eq!(value["dns"]["servers"][0]["address"], "localhost");
         assert_eq!(value["dns"]["servers"][0]["domains"][0], "domain:local");
         assert_eq!(
-            value["dns"]["servers"][1]["address"],
-            settings.dns.servers[0].as_str()
+            value["dns"]["servers"][1]["address"], "https://cloudflare-dns.com/dns-query",
+            "encrypted servers come before plain ones (serial fallback must not downgrade first)"
         );
     }
 

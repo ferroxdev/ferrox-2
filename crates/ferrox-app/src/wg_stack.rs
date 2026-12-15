@@ -880,7 +880,12 @@ impl Reassembly {
             self.clocks += 1;
         }
         self.expire(now);
-        if end > INNER_MTU || (packet[0] >> 4 == 4 && header_len + end > 65_535) {
+        // The bound must use the stored offset-0 header when a set exists: fragments disagreeing on IHL would otherwise let the final fragment's smaller header admit a total the assembled packet stamps wrapped.
+        let effective_header = self
+            .parts
+            .get(&key)
+            .map_or(header_len, |part| part.header.len().max(header_len));
+        if end > INNER_MTU || (packet[0] >> 4 == 4 && effective_header + end > 65_535) {
             return Reassembled::Held;
         }
         if offset == end {

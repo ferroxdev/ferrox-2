@@ -154,11 +154,24 @@ impl VeepnOut {
                     }
                     continue;
                 }
-                if let Ok(resolved) = (dial.host.as_ref(), dial.port).to_socket_addrs() {
-                    for address in resolved {
-                        if !edges.contains(&address) {
-                            edges.push(address);
-                        }
+                let resolved: Vec<std::net::SocketAddr> = match crate::dnsapp::installed()
+                    .and_then(|resolver| resolver.lookup_local(dial.host.as_ref()))
+                    .map(|(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| std::net::SocketAddr::new(ip, dial.port))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|addrs| !addrs.is_empty())
+                {
+                    Some(addrs) => addrs,
+                    None => match (dial.host.as_ref(), dial.port).to_socket_addrs() {
+                        Ok(addrs) => addrs.collect(),
+                        Err(_) => Vec::new(),
+                    },
+                };
+                for address in resolved {
+                    if !edges.contains(&address) {
+                        edges.push(address);
                     }
                 }
             }

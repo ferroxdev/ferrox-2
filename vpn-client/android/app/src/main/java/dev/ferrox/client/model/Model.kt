@@ -140,7 +140,7 @@ data class RoutingRule(
 
 @Serializable
 data class DnsSettings(
-    val servers: List<String> = listOf("1.1.1.1", "8.8.8.8"),
+    val servers: List<String> = emptyList(),
     @SerialName("doh_servers") val dohServers: List<String> = listOf("https://cloudflare-dns.com/dns-query"),
     @SerialName("dot_servers") val dotServers: List<String> = emptyList(),
     @SerialName("fake_dns") val fakeDns: Boolean = false,
@@ -278,6 +278,8 @@ data class Settings(
     @SerialName("local_http_port") val localHttpPort: Int = 10809,
     @SerialName("local_socks_enabled") val localSocksEnabled: Boolean = true,
     @SerialName("local_http_enabled") val localHttpEnabled: Boolean = true,
+    @SerialName("local_mixed_port") val localMixedPort: Int = 10810,
+    @SerialName("local_mixed_enabled") val localMixedEnabled: Boolean = true,
     @SerialName("engine_socks_port") val engineSocksPort: Int = 0,
     @SerialName("allow_lan") val allowLan: Boolean = false,
     @SerialName("proxy_username") val proxyUsername: String = "",
@@ -303,7 +305,7 @@ data class Settings(
     @SerialName("per_app_packages") val perAppPackages: List<String> = emptyList(),
     @SerialName("biometric_lock") val biometricLock: Boolean = false,
     @SerialName("tun_mtu") val tunMtu: Int = 1500,
-    @SerialName("tun_ipv6") val tunIpv6: Boolean = false,
+    @SerialName("tun_ipv6") val tunIpv6: Boolean = true,
     val notify: Boolean = true,
     @SerialName("vpn_default_migrated") val vpnDefaultMigrated: Boolean = false,
 )
@@ -415,6 +417,7 @@ data class AppState(
     val enginePid: Int = 0,
     val socksPort: Int = 0,
     val httpPort: Int = 0,
+    val mixedPort: Int = 0,
     val foxyEmail: String = "",
     val laneRegions: List<LaneRegion> = emptyList(),
     val laneRegionKind: LaneKind? = null,

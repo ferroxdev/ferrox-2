@@ -48,9 +48,17 @@ private val json = Json {
     allowSpecialFloatingPointValues = true
 }
 
+private const val MAX_IMPORT_CHARS = 10 * 1024 * 1024
+private const val MAX_LINK_CHARS = 8192
+private const val MAX_PROFILES = 4096
+
 fun importText(text: String, hint: ImportHint = ImportHint.AUTO): ImportResult {
     val trimmed = text.trim().removePrefix("\uFEFF")
     if (trimmed.isEmpty()) return ImportResult.Error("Nothing to import")
+    // Mirror the desktop caps: an oversized import (malicious subscription/file/deep-link) must refuse before any parser allocates proportionally to it.
+    if (trimmed.length > MAX_IMPORT_CHARS) {
+        return ImportResult.Error("Import is too large")
+    }
 
     if (hint == ImportHint.WIREGUARD || (hint == ImportHint.AUTO && looksLikeWireGuard(trimmed))) {
         return parseWireGuard(trimmed)
@@ -136,6 +144,10 @@ fun parseLinks(text: String): ImportResult.Profiles {
     for (token in tokens) {
         val link = token.trim()
         if (link.isEmpty()) continue
+        if (link.length > MAX_LINK_CHARS) {
+            warnings += "Skipped an oversized link"
+            continue
+        }
         val profile = parseLink(link)
         if (profile == null) {
             val scheme = link.substringBefore("://")
@@ -146,6 +158,10 @@ fun parseLinks(text: String): ImportResult.Profiles {
             }
         } else {
             profiles += profile
+            if (profiles.size >= MAX_PROFILES) {
+                warnings += "Stopped at $MAX_PROFILES profiles"
+                break
+            }
         }
     }
     if (profiles.isEmpty()) {
@@ -419,10 +435,17 @@ fun parseClash(text: String): ImportResult {
         Yaml(SafeConstructor(LoaderOptions())).load<Any?>(text)
     }.getOrNull() as? Map<*, *>
         ?: return ImportResult.Error("Invalid Clash YAML")
+    // The conversion below recurses outside the load's protection: a cyclic anchor graph must fail the import here, not overflow the stack.
+    if (runCatching { anyToJson(root) }.isFailure) {
+        return ImportResult.Error("Invalid Clash YAML")
+    }
     val proxies = root["proxies"] as? List<*> ?: return ImportResult.Error("No proxies in Clash config")
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
-    for (item in proxies) {
+    if (proxies.size > MAX_PROFILES) {
+        warnings += "Stopped at $MAX_PROFILES proxies"
+    }
+    for (item in proxies.take(MAX_PROFILES)) {
         val map = item as? Map<*, *> ?: continue
         val type = map["type"]?.toString()?.lowercase() ?: continue
         val name = map["name"]?.toString()?.takeIf { it.isNotBlank() } ?: type
@@ -495,7 +518,10 @@ fun parseXrayConfig(text: String): ImportResult {
     }
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
-    for (outbound in outbounds) {
+    if (outbounds.size > MAX_PROFILES) {
+        warnings += "Stopped at $MAX_PROFILES profiles"
+    }
+    for (outbound in outbounds.take(MAX_PROFILES)) {
         val obj = outbound as? JsonObject ?: continue
         val name = obj.string("protocol")?.lowercase() ?: continue
         val protocol = xrayProtocol(name) ?: continue
@@ -604,7 +630,10 @@ fun parseSingBox(text: String): ImportResult {
     }
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
-    for (outbound in outbounds) {
+    if (outbounds.size > MAX_PROFILES) {
+        warnings += "Stopped at $MAX_PROFILES profiles"
+    }
+    for (outbound in outbounds.take(MAX_PROFILES)) {
         val type = outbound.string("type")?.lowercase() ?: continue
         val name = outbound.string("tag")?.takeIf { it.isNotBlank() } ?: type
         val protocol = singBoxProtocol(type, outbound.string("method"))
@@ -658,18 +687,40 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     else -> null
 }
 
-private fun anyToJson(value: Any?): JsonElement = when (value) {
-    null -> JsonNull
-    is Boolean -> JsonPrimitive(value)
-    is Number -> JsonPrimitive(value)
-    is String -> JsonPrimitive(value)
-    is Map<*, *> -> buildJsonObject {
-        value.forEach { (key, child) ->
-            if (key != null) put(key.toString(), anyToJson(child))
-        }
+private fun anyToJson(value: Any?): JsonElement = anyToJsonDepth(value, 0, mutableSetOf())
+
+/// Depth- and cycle-bounded conversion: a self-referential YAML anchor graph (or absurd nesting) must fail the import, not overflow the stack outside the YAML load's own protection.
+private fun anyToJsonDepth(value: Any?, depth: Int, seen: MutableSet<Any>): JsonElement {
+    if (depth > 32) {
+        throw IllegalArgumentException("import document nests too deeply")
     }
-    is Iterable<*> -> buildJsonArray { value.forEach { add(anyToJson(it)) } }
-    else -> JsonPrimitive(value.toString())
+    return when (value) {
+        null -> JsonNull
+        is Boolean -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is String -> JsonPrimitive(value)
+        is Map<*, *> -> {
+            if (!seen.add(value)) throw IllegalArgumentException("import document contains a cycle")
+            try {
+                buildJsonObject {
+                    value.forEach { (key, child) ->
+                        if (key != null) put(key.toString(), anyToJsonDepth(child, depth + 1, seen))
+                    }
+                }
+            } finally {
+                seen.remove(value)
+            }
+        }
+        is Iterable<*> -> {
+            if (!seen.add(value)) throw IllegalArgumentException("import document contains a cycle")
+            try {
+                buildJsonArray { value.forEach { add(anyToJsonDepth(it, depth + 1, seen)) } }
+            } finally {
+                seen.remove(value)
+            }
+        }
+        else -> JsonPrimitive(value.toString())
+    }
 }
 
 private fun JsonObject.string(key: String): String? =

@@ -59,6 +59,18 @@ fn probe(host: &str, port: u16, budget: Duration) -> Option<u64> {
     let deadline = Instant::now() + budget;
     // Probes resolve on their own pool, so a hung lookup cannot take a worker a flow's dial needs.
     let addresses = crate::proxy::resolve_probe(host, port, budget, |host, port| {
+        // Installed resolver first: foxy edge hostnames must not leak to the system stub on a mere latency ping.
+        if let Some(addrs) = crate::dnsapp::installed()
+            .and_then(|resolver| resolver.lookup_local(host))
+            .map(|(ips, _)| {
+                ips.into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|addrs| !addrs.is_empty())
+        {
+            return Ok(addrs);
+        }
         (host, port)
             .to_socket_addrs()
             .map(std::iter::Iterator::collect)

@@ -2137,6 +2137,18 @@ impl Inner {
         }
         match self.conduit_fresh(until) {
             Ok((conduit, ttl, fresh_mode)) => {
+                // A slower concurrent fetch must not overwrite a fresher install with its older payload (fronts rotate precisely during refresh storms).
+                let current = lock(&self.conduit).clone();
+                let fresher = match (&current, &cached) {
+                    (Some((m, e, c)), Some((m2, e2, c2))) => {
+                        !(m == m2 && e == e2 && Arc::ptr_eq(c, c2)) && *e > *e2
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if fresher && let Some((_, _, existing)) = &current {
+                    return Ok(Arc::clone(existing));
+                }
                 let expiry = Instant::now()
                     .checked_add(ttl)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -2267,14 +2279,73 @@ impl Inner {
             self.settings.inproxy_front_timeouts.clone(),
             self.settings.conduit_protocols.clone(),
             self.settings.dial_timeout(),
-            self.settings.inproxy_offer_timeout,
-            self.settings.inproxy_offer_personal_timeout,
-            self.settings.inproxy_offer_retry_delay,
-            self.settings.inproxy_offer_retry_jitter,
-            self.settings.inproxy_relay_timeout,
-            self.settings.inproxy_await_ready_timeout,
-            self.settings.inproxy_no_match_failover,
-            self.settings.inproxy_no_match_failover_personal,
+            overlay_millis(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientOfferRequestTimeoutMilliseconds",
+                20_000,
+                10_000,
+                self.settings.inproxy_offer_timeout,
+            ),
+            overlay_millis(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientOfferRequestPersonalTimeoutMilliseconds",
+                15_000,
+                10_000,
+                self.settings.inproxy_offer_personal_timeout,
+            ),
+            if integer(
+                self.settings.raw.as_ref(),
+                "InproxyClientOfferRetryDelayMilliseconds",
+            )
+            .is_some()
+            {
+                self.settings.inproxy_offer_retry_delay
+            } else {
+                Duration::from_millis(
+                    number(
+                        tactics.parameters.as_ref(),
+                        "InproxyClientOfferRetryDelayMilliseconds",
+                    )
+                    .unwrap_or(100)
+                    .min(60_000),
+                )
+            },
+            overlay_decimal(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientOfferRetryJitter",
+                self.settings.inproxy_offer_retry_jitter,
+            ),
+            overlay_millis(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientRelayedPacketRequestTimeoutMilliseconds",
+                35_000,
+                10_000,
+                self.settings.inproxy_relay_timeout,
+            ),
+            overlay_millis(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientWebRTCAwaitReadyToProxyTimeoutMilliseconds",
+                20_000,
+                0,
+                self.settings.inproxy_await_ready_timeout,
+            ),
+            overlay_decimal(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientNoMatchFailoverProbability",
+                self.settings.inproxy_no_match_failover,
+            ),
+            overlay_decimal(
+                &self.settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientNoMatchFailoverPersonalProbability",
+                self.settings.inproxy_no_match_failover_personal,
+            ),
             self.settings.meek_headers.clone(),
             self.settings.proxy.clone(),
             self.settings.dns.clone(),
@@ -2351,8 +2422,8 @@ impl Inner {
                 Ok(channel) => return Ok(channel),
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried, and an unconfirmed open retires it the same way.
                 Err(why)
-                    if !session.is_closed() && !why.ends_with("timed out")
-                        || why.contains("refused the channel") =>
+                    if !session.is_closed()
+                        && (!why.ends_with("timed out") || why.contains("refused the channel")) =>
                 {
                     return Err(why);
                 }
@@ -2380,8 +2451,8 @@ impl Inner {
                 }
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried.
                 Err(why)
-                    if !session.is_closed() && !why.ends_with("timed out")
-                        || why.contains("refused the channel") =>
+                    if !session.is_closed()
+                        && (!why.ends_with("timed out") || why.contains("refused the channel")) =>
                 {
                     return Err(why);
                 }
@@ -6010,6 +6081,30 @@ fn millis_setting(settings: Option<&Json>, key: &str, default: u64, non_positive
     Duration::from_millis(millis)
 }
 
+/// A tactics-`Parameters` overlay for a millis knob: configured raw JSON wins when it names the key (the broker/STUN precedent), remote tactics fill only unnamed knobs. Presence is tested on the same raw document `Settings` parsed, because parsed fields have already lost explicit-vs-default.
+fn overlay_millis(
+    settings: &Settings,
+    params: Option<&Json>,
+    key: &str,
+    default: u64,
+    non_positive: u64,
+    configured: Duration,
+) -> Duration {
+    if integer(settings.raw.as_ref(), key).is_some() {
+        configured
+    } else {
+        millis_setting(params, key, default, non_positive)
+    }
+}
+
+fn overlay_decimal(settings: &Settings, params: Option<&Json>, key: &str, configured: f64) -> f64 {
+    if decimal(settings.raw.as_ref(), key).is_some() {
+        configured
+    } else {
+        decimal(params, key).unwrap_or(configured).clamp(0.0, 1.0)
+    }
+}
+
 /// The OSL roots, preferring the plural list and falling back to the legacy single URL.
 fn osl_roots(settings: Option<&Json>) -> Vec<TransferRoot> {
     let global = custom_headers(settings);
@@ -7321,13 +7416,26 @@ pub(crate) fn broker_offer(
                 .find(|(known, _)| known == provider)
                 .map(|(_, timeout)| *timeout)
                 .filter(|timeout| !timeout.is_zero());
-            let offer_timeout = max_request.map_or(settings.inproxy_offer_timeout, |max| {
-                settings.inproxy_offer_timeout.min(max)
-            });
-            let offer_personal_timeout = max_request
-                .map_or(settings.inproxy_offer_personal_timeout, |max| {
-                    settings.inproxy_offer_personal_timeout.min(max)
-                });
+            // Tactics overlay first (configured wins), then the per-front cap: remote parameters can never raise a front's ceiling.
+            let offer_base = overlay_millis(
+                &settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientOfferRequestTimeoutMilliseconds",
+                20_000,
+                10_000,
+                settings.inproxy_offer_timeout,
+            );
+            let offer_personal_base = overlay_millis(
+                &settings,
+                tactics.parameters.as_ref(),
+                "InproxyClientOfferRequestPersonalTimeoutMilliseconds",
+                15_000,
+                10_000,
+                settings.inproxy_offer_personal_timeout,
+            );
+            let offer_timeout = max_request.map_or(offer_base, |max| offer_base.min(max));
+            let offer_personal_timeout =
+                max_request.map_or(offer_personal_base, |max| offer_personal_base.min(max));
             let mut client = match crate::psiphon_broker::Client::connect(
                 crate::psiphon_broker::Broker {
                     public_key: broker.public_key.clone(),
@@ -7340,7 +7448,14 @@ pub(crate) fn broker_offer(
                 &settings.dns,
                 offer_timeout,
                 offer_personal_timeout,
-                settings.inproxy_relay_timeout,
+                overlay_millis(
+                    &settings,
+                    tactics.parameters.as_ref(),
+                    "InproxyClientRelayedPacketRequestTimeoutMilliseconds",
+                    35_000,
+                    10_000,
+                    settings.inproxy_relay_timeout,
+                ),
             ) {
                 Ok(client) => client,
                 Err(error) => {
@@ -18994,6 +19109,56 @@ mod tests {
         .expect("settings");
         assert!(mixed.conduit);
         assert_eq!(mixed.inproxy_prefer_probability, 0.0);
+    }
+
+    /// Tactics Parameters fill only knobs the configured raw JSON does not name; an explicit configured value always wins (the broker/STUN precedent).
+    #[test]
+    fn tactics_parameters_overlay_only_unnamed_knobs() {
+        let settings = Settings::from_json(Some(
+            &json::parse(r#"{"InproxyClientOfferRequestTimeoutMilliseconds":1234}"#)
+                .expect("settings"),
+        ))
+        .expect("settings");
+        let params = json::parse(
+            r#"{"InproxyClientOfferRequestTimeoutMilliseconds":9999,"InproxyClientRelayedPacketRequestTimeoutMilliseconds":7777}"#,
+        )
+        .expect("params");
+        assert_eq!(
+            overlay_millis(
+                &settings,
+                Some(&params),
+                "InproxyClientOfferRequestTimeoutMilliseconds",
+                20_000,
+                10_000,
+                settings.inproxy_offer_timeout,
+            ),
+            Duration::from_millis(1234),
+            "configured offer timeout wins over tactics"
+        );
+        assert_eq!(
+            overlay_millis(
+                &settings,
+                Some(&params),
+                "InproxyClientRelayedPacketRequestTimeoutMilliseconds",
+                35_000,
+                10_000,
+                settings.inproxy_relay_timeout,
+            ),
+            Duration::from_millis(7777),
+            "tactics fills the unnamed relay timeout"
+        );
+        assert_eq!(
+            overlay_millis(
+                &settings,
+                Some(&params),
+                "InproxyClientOfferRequestPersonalTimeoutMilliseconds",
+                15_000,
+                10_000,
+                settings.inproxy_offer_personal_timeout,
+            ),
+            Duration::from_secs(15),
+            "neither names it: the reference default stands"
+        );
     }
 
     #[test]

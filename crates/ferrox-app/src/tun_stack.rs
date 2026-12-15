@@ -119,6 +119,7 @@ pub(crate) fn serve(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_userspace(
     spec: &Spec,
     out: &Outbound,
@@ -464,7 +465,7 @@ pub(crate) fn tcp_only_offload(device: &SyncDevice) -> bool {
     unsafe { libc::ioctl(device.as_raw_fd(), libc::TUNSETOFFLOAD, mask.cast_signed()) == 0 }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 fn spawn_queue(
     device: Arc<SyncDevice>,
     spec: &Spec,
@@ -491,7 +492,7 @@ fn spawn_queue(
     let failed = Arc::new(AtomicBool::new(false));
     let stack_failed = Arc::clone(&failed);
     let stack_stopping = stopping.clone();
-    let stack = thread::Builder::new()
+    let stack = match thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             #[cfg(unix)]
@@ -520,11 +521,15 @@ fn spawn_queue(
             if let Some(flag) = &stack_stopping {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => return Err(error),
+    };
+    let err_failed = Arc::clone(&failed);
     let send_device = Arc::clone(&device);
     let send_stopping = stopping.clone();
     let recv_failed = Arc::clone(&failed);
-    let send = thread::Builder::new()
+    let send = match thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             send_loop(
@@ -540,10 +545,22 @@ fn spawn_queue(
             {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            // A failed second spawn must not abandon the running stack thread: signal stop and join it before returning.
+            err_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(flag) = &stopping {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = stack.join();
+            return Err(error);
+        }
+    };
     let mtu = spec.mtu();
     let recv_stopping = stopping.clone();
-    let recv = thread::Builder::new()
+    let err_stopping = stopping.clone();
+    let recv = match thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             recv_loop(
@@ -562,7 +579,18 @@ fn spawn_queue(
             {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            err_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(flag) = &err_stopping {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = stack.join();
+            let _ = send.join();
+            return Err(error);
+        }
+    };
     Ok(vec![stack, send, recv])
 }
 
@@ -618,7 +646,7 @@ fn send_packet(
                     return false;
                 }
                 packet = returned;
-                thread::sleep(std::time::Duration::from_millis(1));
+                thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(TrySendError::Disconnected(_)) => return false,
         }
@@ -732,12 +760,12 @@ pub(crate) fn recv_loop(
                 if stopping.is_some() {
                     match device.try_recv(&mut buffer) {
                         Ok(0) => {
-                            thread::sleep(std::time::Duration::from_millis(1));
+                            thread::sleep(std::time::Duration::from_millis(5));
                             continue;
                         }
                         Ok(size) => size,
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(std::time::Duration::from_millis(1));
+                            thread::sleep(std::time::Duration::from_millis(5));
                             continue;
                         }
                         Err(error) => {
@@ -752,7 +780,7 @@ pub(crate) fn recv_loop(
                         Ok(size) if size <= buffer.len() => size,
                         Ok(_) => continue,
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(std::time::Duration::from_millis(1));
+                            thread::sleep(std::time::Duration::from_millis(5));
                             continue;
                         }
                         Err(error) => {
@@ -991,7 +1019,7 @@ fn send_packets<W>(
                     if waiting.elapsed() >= std::time::Duration::from_secs(5) {
                         break Ok(());
                     }
-                    thread::sleep(std::time::Duration::from_millis(1));
+                    thread::sleep(std::time::Duration::from_millis(5));
                 }
                 other => break other,
             }

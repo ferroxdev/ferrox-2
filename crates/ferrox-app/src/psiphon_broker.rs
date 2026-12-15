@@ -1259,12 +1259,20 @@ fn wrap_session_packet(
     {
         return Err("psiphon broker: record is too long".to_owned());
     }
-    let mut fields = vec![(Value::UInt(1), Value::Bytes(session_id.to_vec()))];
-    if nonce != 0 {
-        fields.push((Value::UInt(2), Value::UInt(nonce)));
-    }
-    fields.push((Value::UInt(3), Value::Bytes(payload.to_vec())));
-    let record = record(SESSION_PACKET, &Value::Map(fields))?;
+    // Direct encoding instead of building the Value tree (which copied the payload into a Bytes node): canonical map order for single-byte keys 1,2,3 is ascending, exactly as written here.
+    let record = record_with(SESSION_PACKET, |out| {
+        encode_head(5, if nonce != 0 { 3 } else { 2 }, out);
+        encode_head(0, 1, out);
+        encode_head(2, session_id.len() as u64, out);
+        out.extend_from_slice(&session_id);
+        if nonce != 0 {
+            encode_head(0, 2, out);
+            encode_head(0, nonce, out);
+        }
+        encode_head(0, 3, out);
+        encode_head(2, payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    })?;
     obfuscate(&record, key, true)
 }
 
@@ -1278,27 +1286,41 @@ fn unwrap_session_packet(
     if record.kind != SESSION_PACKET {
         return Err("psiphon broker: expected a session packet".to_owned());
     }
-    let session_id = record
-        .value
-        .get(1)
-        .and_then(Value::bytes)
-        .ok_or_else(|| "psiphon broker: session packet has no ID".to_owned())?;
-    let session_id: [u8; 32] = session_id
+    // Move each field's bytes out of the decoded map in one pass instead of borrowing then copying twice.
+    let (mut id_field, mut nonce_field, mut payload_field, mut reset_field) =
+        (None, None, None, None);
+    if let Value::Map(entries) = record.value {
+        for (key, value) in entries {
+            match (key, value) {
+                (Value::UInt(1), value) => id_field = Some(value),
+                (Value::UInt(2), value) => nonce_field = Some(value),
+                (Value::UInt(3), value) => payload_field = Some(value),
+                (Value::UInt(4), value) => reset_field = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let Some(Value::Bytes(session_id_bytes)) = id_field else {
+        return Err("psiphon broker: session packet has no ID".to_owned());
+    };
+    let session_id: [u8; 32] = session_id_bytes
         .try_into()
         .map_err(|_| "psiphon broker: session ID is not 32 bytes".to_owned())?;
-    let reset_token = record
-        .value
-        .get(4)
-        .and_then(Value::bytes)
-        .map(<[u8]>::to_vec);
-    let payload = match record.value.get(3).and_then(Value::bytes) {
-        Some(payload) => payload.to_vec(),
-        None if reset_token.is_some() => Vec::new(),
-        None => return Err("psiphon broker: session packet has no payload".to_owned()),
+    let reset_token = match reset_field {
+        Some(Value::Bytes(bytes)) => Some(bytes),
+        _ => None,
+    };
+    let payload = match payload_field {
+        Some(Value::Bytes(bytes)) => bytes,
+        _ if reset_token.is_some() => Vec::new(),
+        _ => return Err("psiphon broker: session packet has no payload".to_owned()),
     };
     Ok(SessionPacket {
         session_id,
-        nonce: record.value.get(2).and_then(Value::uint).unwrap_or(0),
+        nonce: match nonce_field {
+            Some(Value::UInt(number)) => number,
+            _ => 0,
+        },
         payload,
         reset_token,
     })
@@ -1320,15 +1342,19 @@ fn obfuscate(record: &[u8], key: &Aes256Gcm, timestamped: bool) -> Result<Vec<u8
     put_uvarint(&mut plain, padding as u64);
     plain.resize(plain.len() + padding, 0);
     plain.extend_from_slice(record);
-    let sealed = key
-        .encrypt(
+    // Seal in place: the encrypt() form allocates a second copy of every record only to copy it again into the output.
+    {
+        use aes_gcm::aead::AeadInOut as _;
+        key.encrypt_in_place(
             &Nonce::try_from(&nonce[..]).map_err(|_| "psiphon broker: nonce".to_owned())?,
-            plain.as_slice(),
+            b"",
+            &mut plain,
         )
         .map_err(|_| "psiphon broker: encrypt".to_owned())?;
-    let mut out = Vec::with_capacity(nonce.len() + sealed.len());
+    }
+    let mut out = Vec::with_capacity(nonce.len() + plain.len());
     out.extend_from_slice(&nonce);
-    out.extend_from_slice(&sealed);
+    out.extend_from_slice(&plain);
     Ok(out)
 }
 

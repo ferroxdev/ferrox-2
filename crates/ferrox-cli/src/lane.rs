@@ -110,7 +110,10 @@ pub fn require_bin() -> PathBuf {
 }
 
 pub fn pid(paths: &Paths) -> Option<u32> {
-    read_trim(&paths.pid_file).and_then(|text| text.parse().ok())
+    // Pid 0 is the process-group sentinel, not a lane: kill(0, 0) would probe (and a printed suggestion would signal) the caller's own group.
+    read_trim(&paths.pid_file)
+        .and_then(|text| text.parse().ok())
+        .filter(|pid| *pid > 0)
 }
 
 pub fn alive(pid: u32) -> bool {

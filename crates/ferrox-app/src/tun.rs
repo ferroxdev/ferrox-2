@@ -211,6 +211,7 @@ pub(crate) struct Spec {
     endpoint_independent_nat: bool,
     gso: bool,
     auto_route: bool,
+    strict_route: bool,
     route_address: Vec<(IpAddr, u8)>,
     route_exclude: Vec<(IpAddr, u8)>,
     dns_hijack_v4: Option<Ipv4Addr>,
@@ -262,6 +263,7 @@ impl Spec {
             endpoint_independent_nat: false,
             gso: true,
             auto_route: false,
+            strict_route: false,
             route_address: Vec::new(),
             route_exclude: Vec::new(),
             dns_hijack_v4: None,
@@ -347,6 +349,15 @@ impl Spec {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
+    }
+
+    pub(crate) fn with_strict_route(mut self, strict_route: bool) -> Self {
+        self.strict_route = strict_route;
+        self
+    }
+
+    pub(crate) fn strict_route(&self) -> bool {
+        self.strict_route
     }
 
     pub(crate) fn auto_route(&self) -> bool {
@@ -838,7 +849,13 @@ impl Fragments {
         };
         let len = payload.len();
         let version = packet[0] >> 4;
-        if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
+        // Same stored-header bound as the WG reassembly: disagreeing IHLs must not let the final fragment's smaller header admit a wrapped total.
+        let effective_header = self.sets.get(&key).map_or(header.len(), |set| {
+            set.header
+                .as_ref()
+                .map_or(header.len(), |stored| stored.len().max(header.len()))
+        });
+        if end > FRAGMENT_MAX || (version == 4 && effective_header + end > 0xffff) {
             return Fragmented::Held;
         }
         let present = if let Some(set) = self.sets.get(&key) {

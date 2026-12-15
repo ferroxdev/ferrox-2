@@ -210,6 +210,16 @@ fn answer(mut stream: TcpStream) {
             Ok(n) => read += n,
         }
     }
+    // A head that fills the buffer without its terminator is not a complete request: parsing the prefix would let padding before a Host header hide it from the guard below.
+    if ferrox_core::foxy::head_end_grown(&request[..read], &mut 0).is_none() {
+        let body = "request head too large\n";
+        let response = format!(
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
     let head = String::from_utf8_lossy(&request[..read]);
     let path = head
         .lines()

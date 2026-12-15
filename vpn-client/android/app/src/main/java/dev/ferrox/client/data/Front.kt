@@ -113,10 +113,12 @@ class Meter {
 class Front private constructor(
     val socksPort: Int,
     val httpPort: Int,
+    val mixedPort: Int,
     val meter: Meter,
     private val stop: AtomicBoolean,
     private val socksListener: ServerSocket?,
     private val httpListener: ServerSocket?,
+    private val mixedListener: ServerSocket?,
     private val flows: MutableSet<Socket>,
     private val threads: List<Thread>,
 ) {
@@ -124,6 +126,7 @@ class Front private constructor(
         if (!stop.compareAndSet(false, true)) return
         socksListener?.let { listener -> bestEffort { listener.close() } }
         httpListener?.let { listener -> bestEffort { listener.close() } }
+        mixedListener?.let { listener -> bestEffort { listener.close() } }
         for (client in flows) bestEffort { client.close() }
         for (thread in threads) bestEffort { thread.join(1000) }
     }
@@ -138,9 +141,11 @@ class Front private constructor(
             password: String = "",
             socksEnabled: Boolean = true,
             httpEnabled: Boolean = true,
+            mixedPort: Int = 0,
+            mixedEnabled: Boolean = false,
             onError: (String) -> Unit = {},
         ): Front {
-            if (!socksEnabled && !httpEnabled) {
+            if (!socksEnabled && !httpEnabled && !mixedEnabled) {
                 throw IllegalArgumentException("Enable at least one local proxy")
             }
             if (allowLan && (username.isBlank() || password.isEmpty())) {
@@ -173,6 +178,20 @@ class Front private constructor(
             } else {
                 null
             }
+            val mixed = if (mixedEnabled) {
+                try {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(bind, mixedPort))
+                    }
+                } catch (error: IOException) {
+                    socks?.let { listener -> bestEffort { listener.close() } }
+                    http?.let { listener -> bestEffort { listener.close() } }
+                    throw error
+                }
+            } else {
+                null
+            }
             val stop = AtomicBoolean(false)
             val meter = Meter()
             val slots = Semaphore(MAX_FLOWS)
@@ -188,13 +207,20 @@ class Front private constructor(
                     serveHttp(client, upstreamPort, meter, credential, onError)
                 }
             }
+            mixed?.let { listener ->
+                threads += acceptLoop("ferrox-front-mixed", listener, stop, slots, flows, onError) { client ->
+                    serveMixed(client, upstreamPort, meter, credential, onError)
+                }
+            }
             return Front(
                 socks?.localPort ?: 0,
                 http?.localPort ?: 0,
+                mixed?.localPort ?: 0,
                 meter,
                 stop,
                 socks,
                 http,
+                mixed,
                 flows,
                 threads,
             )
@@ -312,17 +338,42 @@ internal sealed class Target {
     }
 }
 
-private fun serveSocks(
+/// Dispatch on the first byte without consuming it twice: 5 is a SOCKS greeting, anything else is an HTTP head. The byte is handed to the chosen server as its first input byte.
+private fun serveMixed(
     client: Socket,
     upstreamPort: Int,
     meter: Meter,
     credential: ProxyCredential?,
     onError: (String) -> Unit = {},
 ) {
+    val first = client.getInputStream().read()
+    if (first < 0) return
+    if (first == 5) {
+        serveSocks(client, upstreamPort, meter, credential, onError, first)
+    } else {
+        serveHttp(client, upstreamPort, meter, credential, onError, first)
+    }
+}
+
+private fun serveSocks(
+    client: Socket,
+    upstreamPort: Int,
+    meter: Meter,
+    credential: ProxyCredential?,
+    onError: (String) -> Unit = {},
+    firstByte: Int = -1,
+) {
     val input = client.getInputStream()
     val output = client.getOutputStream()
     val greeting = ByteArray(2)
-    readFully(input, greeting)
+    if (firstByte >= 0) {
+        greeting[0] = firstByte.toByte()
+        val second = ByteArray(1)
+        readFully(input, second)
+        greeting[1] = second[0]
+    } else {
+        readFully(input, greeting)
+    }
     if (greeting[0].toInt() != 5) return
     val methods = ByteArray(greeting[1].toInt() and 0xff)
     readFully(input, methods)
@@ -664,10 +715,14 @@ private fun serveHttp(
     meter: Meter,
     credential: ProxyCredential?,
     onError: (String) -> Unit = {},
+    firstByte: Int = -1,
 ) {
     val input = client.getInputStream()
     val output = client.getOutputStream()
     val head = ByteArrayOutputStream()
+    if (firstByte >= 0) {
+        head.write(firstByte)
+    }
     val buffer = ByteArray(4096)
     var extra = ByteArray(0)
     var complete = false

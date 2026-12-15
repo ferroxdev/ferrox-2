@@ -553,6 +553,8 @@ struct SizeAead {
     aead: Aead,
     nonce: [u8; 12],
     counter: u16,
+    /// Set once the 16-bit counter wraps: sealing/opening further would reuse nonce/key pairs (GCM/ChaChaPoly nonce reuse), so the flow closes instead of wrapping like the reference.
+    exhausted: bool,
 }
 
 impl SizeAead {
@@ -570,10 +572,14 @@ impl SizeAead {
             aead,
             nonce,
             counter: 0,
+            exhausted: false,
         })
     }
     /// The wire's 18 bytes open to the frame's total: the two plain octets are sealed here (`AEADChunkSizeParser::Decode`) and the overhead is added back.
     fn unseal_len(&mut self, sealed: &mut [u8; SIZE_FIELD]) -> Option<u16> {
+        if self.exhausted {
+            return None;
+        }
         let (size, tag) = sealed.split_at_mut(HEADER_LEN);
         let tag: [u8; TAG_LEN] = <[u8; TAG_LEN]>::try_from(tag).ok()?;
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
@@ -589,12 +595,18 @@ impl SizeAead {
             }
             Aead::Plain => return None,
         };
+        if self.counter == u16::MAX {
+            self.exhausted = true;
+        }
         self.counter = self.counter.wrapping_add(1);
         // A sealed length past the wire bound wraps the frame total below the tag size and desyncs the stream: refuse it like any other malformed frame instead of returning a short length.
         u16::from_be_bytes([plain[0], plain[1]]).checked_add(TAG_LEN as u16)
     }
     /// The wire's 18 bytes seal the frame's body total less the tag, the shape the reference's encoder writes (`AEADChunkSizeParser::Encode`) and its nonce steps beside the body's.
     fn seal_len(&mut self, total: u16, sealed: &mut [u8; SIZE_FIELD]) -> bool {
+        if self.exhausted {
+            return false;
+        }
         let mut plain = total.wrapping_sub(TAG_LEN as u16).to_be_bytes();
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
@@ -607,6 +619,9 @@ impl SizeAead {
         };
         sealed[..HEADER_LEN].copy_from_slice(&plain);
         sealed[HEADER_LEN..].copy_from_slice(&tag);
+        if self.counter == u16::MAX {
+            self.exhausted = true;
+        }
         self.counter = self.counter.wrapping_add(1);
         true
     }
@@ -617,6 +632,8 @@ pub(crate) struct Flow {
     aead: Aead,
     nonce: [u8; 12],
     counter: u16,
+    /// Set once the 16-bit chunk counter wraps: sealing/opening further would reuse nonce/key pairs, so the flow closes instead of wrapping like the reference.
+    exhausted: bool,
     shake: Option<Shake>,
     /// The sealed size field when the request asks for an authenticated length: the
     /// size parser leaves the mask draw for an AEAD of its own (`proxy/vmess/encoding/server.go`),
@@ -670,6 +687,7 @@ impl Flow {
             aead,
             nonce,
             counter: 0,
+            exhausted: false,
             shake,
             len_seal: None,
             end_marker: true,
@@ -689,6 +707,9 @@ impl Flow {
         &self.nonce
     }
     fn seal_onto(&mut self, plain: &[u8], out: &mut Vec<u8>) -> bool {
+        if self.exhausted && !matches!(self.aead, Aead::Plain) {
+            return false;
+        }
         self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
         let nonce = &self.nonce;
         match &self.aead {
@@ -724,9 +745,15 @@ impl Flow {
     }
     /// Step the nonce; the reference's 16-bit chunk counter wraps at its end (`GenerateChunkNonce`).
     fn advance(&mut self) {
+        if self.counter == u16::MAX {
+            self.exhausted = true;
+        }
         self.counter = self.counter.wrapping_add(1);
     }
     fn open_chunk(&mut self, chunk: &mut [u8]) -> Option<usize> {
+        if self.exhausted && !matches!(self.aead, Aead::Plain) {
+            return None;
+        }
         let plain_len = match &self.aead {
             Aead::Aes(aes) => {
                 if chunk.len() < TAG_LEN {
@@ -4889,7 +4916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_wraps_its_aead_counter_like_the_reference() {
+    fn a_sender_refuses_to_wrap_its_aead_counter() {
         for cipher in [Cipher::Chacha, Cipher::Aes, Cipher::None] {
             let mut send = Flow::fresh(
                 cipher,
@@ -4907,24 +4934,31 @@ mod tests {
                 send.seal_onto(b"ping", &mut sealed),
                 "the final fresh nonce seals"
             );
-            assert_eq!(send.counter, 0, "the 16-bit counter wraps onto nonce 0");
-            assert_eq!(
-                send.nonce(),
-                &first,
-                "chunk 0's nonce is reused after the wrap, as the reference does"
-            );
             let mut again = Vec::new();
-            assert!(
-                send.seal_onto(b"ping", &mut again),
-                "the flow keeps sealing"
-            );
-            if cipher != Cipher::None {
+            if cipher == Cipher::None {
+                assert!(
+                    send.seal_onto(b"ping", &mut again),
+                    "plaintext flows are not nonce-bound and keep sealing"
+                );
+            } else {
+                assert_eq!(send.counter, 0, "the counter wrapped after the final nonce");
+                assert!(
+                    !send.seal_onto(b"ping", &mut again),
+                    "sealing past the wrap would reuse nonce 0 under the same key: refused"
+                );
                 let mut seal = SizeAead::fresh(&[0x02; 16], cipher, &[0x01; 16]).expect("length");
                 seal.counter = u16::MAX;
                 let mut field = [0u8; SIZE_FIELD];
-                assert!(seal.seal_len(32, &mut field), "the length seal wraps too");
-                assert_eq!(seal.counter, 0, "the length counter wraps onto nonce 0");
+                assert!(
+                    seal.seal_len(32, &mut field),
+                    "the final length nonce seals"
+                );
+                assert!(
+                    !seal.seal_len(32, &mut field),
+                    "the length seal refuses past the wrap too"
+                );
             }
+            let _ = first;
         }
     }
 

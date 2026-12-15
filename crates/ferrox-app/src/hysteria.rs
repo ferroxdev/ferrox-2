@@ -2835,7 +2835,7 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
                 let _guard = ResolvingGuard(guard_key);
                 // Installed-resolver-first (hosts, filters, bootstrap-global preference), remembered whole: a system-only answer here would bypass the operator's DNS and poison the cache for every later dialer.
                 if let Some(addrs) =
-                    crate::proxy::resolve_name_all_watching(&host, port, false, None)
+                    crate::proxy::resolve_name_all_watching(&host, port, true, None)
                     && !addrs.is_empty()
                 {
                     crate::proxy::remember_lookup(&host, port, &addrs);
@@ -2863,7 +2863,7 @@ fn target_peer_blocking(address: &str) -> Option<SocketAddr> {
     if let Some(addrs) = crate::proxy::cached_lookup(host, port) {
         return addrs.first().copied();
     }
-    let addrs = crate::proxy::resolve_name_all_watching(host, port, false, None)?;
+    let addrs = crate::proxy::resolve_name_all_watching(host, port, true, None)?;
     if addrs.is_empty() {
         return None;
     }

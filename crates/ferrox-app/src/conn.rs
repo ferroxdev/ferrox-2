@@ -2263,7 +2263,7 @@ impl Connection {
     /// The socket's own peer, without a PROXY header's reported address: process ownership names a
     /// socket on this host, which a remote-reported peer cannot.
     /// The peer credential uid of a unix-socket connection (Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED`): both layouts carry the uid at byte offset 4. `None` on every other shape or platform.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     pub(crate) fn peer_uid(&self) -> Option<u32> {
         use std::os::fd::AsRawFd as _;
         let fd = match self {
@@ -2272,7 +2272,7 @@ impl Connection {
         };
         let mut buffer = [0u8; 64];
         let mut len = buffer.len() as libc::socklen_t;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let (level, optname) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
         #[cfg(target_os = "macos")]
         let (level, optname) = (0, libc::LOCAL_PEERCRED);
@@ -3646,6 +3646,11 @@ impl Iterator for Incoming<'_> {
 /// same arguments, so the dial it issues (and its budget) is byte-for-byte what the TCP path
 /// did before the transport seam — the transport type changed, the syscall did not.
 pub(crate) fn dial_tcp(addr: &SocketAddr, timeout: Duration) -> io::Result<Connection> {
+    Ok(Connection::Tcp(dial_tcp_stream(addr, timeout)?))
+}
+
+/// The same underlay-bound dial as [`dial_tcp`], returning the plain stream the Psiphon transports carry: front/server dials must not bypass the underlay pinning (or the capture check) just because they predated the Connection seam.
+pub(crate) fn dial_tcp_stream(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     static WARNED: std::sync::Once = std::sync::Once::new();
     let domain = if addr.is_ipv4() {
@@ -3675,7 +3680,7 @@ pub(crate) fn dial_tcp(addr: &SocketAddr, timeout: Duration) -> io::Result<Conne
     connect_bounded(&socket, &SockAddr::from(*addr), timeout)?;
     let stream = TcpStream::from(socket);
     let _ = stream.set_nodelay(true);
-    Ok(Connection::Tcp(stream))
+    Ok(stream)
 }
 
 #[cfg(test)]

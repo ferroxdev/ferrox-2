@@ -991,8 +991,10 @@ fn resolve_with_mode(
     if let Some(addresses) = config.cache_addrs(name.as_ref(), port) {
         return Ok(addresses);
     }
-    let prefer_alternate =
-        prefer_alternate.unwrap_or_else(|| coin(config.prefer_alternate_probability));
+    // Configured alternates are the operator's chosen resolver: when any exist they go first deterministically (the coin only decides when none are configured, where it is moot). System-first would otherwise leak every front hostname to the ISP stub on each resolution.
+    let servers = alternate_servers(config);
+    let prefer_alternate = prefer_alternate
+        .unwrap_or_else(|| !servers.is_empty() || coin(config.prefer_alternate_probability));
     let mut system_timeout: Option<io::Error> = None;
     if !prefer_alternate {
         match system_addresses(host, port, deadline) {
@@ -1004,7 +1006,6 @@ fn resolve_with_mode(
         }
     }
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no alternate DNS server");
-    let servers = alternate_servers(config);
     let transform = if coin(config.transform_probability) {
         let scope = servers
             .first()
@@ -1781,6 +1782,10 @@ fn skip_name(reply: &[u8], at: &mut usize) -> io::Result<()> {
         *at += 1;
         match length & 0xc0 {
             0xc0 => {
+                // The second pointer byte must exist: advancing past the end here would make the caller's question-echo slice panic on a truncated reply.
+                reply.get(*at).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "short DNS pointer")
+                })?;
                 *at += 1;
                 return Ok(());
             }
@@ -1812,6 +1817,34 @@ mod tests {
         let error = super::parse_reply([0x12, 0x34], &reply, 1, None, super::QuestionMatch::None)
             .expect_err("a truncated reply is refused");
         assert!(error.to_string().contains("truncated"), "{error}");
+    }
+
+    #[test]
+    fn a_truncated_compression_pointer_is_refused_not_panicked() {
+        // Question name is a lone 0xC0 with its second pointer byte missing: the echo slice past the reply end used to panic (abort under panic=abort).
+        let reply = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0];
+        let error = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(b"\x03www\x07example\x03com\x00"),
+            super::QuestionMatch::Exact,
+        )
+        .expect_err("a truncated pointer is refused");
+        assert!(error.to_string().contains("pointer"), "{error}");
+        // Label-then-lone-pointer variant.
+        let reply = [
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0x03, b'w', b'w', b'w', 0xc0,
+        ];
+        let error = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(b"\x03www\x07example\x03com\x00"),
+            super::QuestionMatch::Exact,
+        )
+        .expect_err("a label plus truncated pointer is refused");
+        assert!(error.to_string().contains("pointer"), "{error}");
     }
 
     #[test]

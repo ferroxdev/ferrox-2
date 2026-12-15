@@ -3850,7 +3850,7 @@ fn target_ips(target: &Target) -> Vec<std::net::IpAddr> {
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return vec![ip];
     }
-    crate::proxy::resolve_name_all_watching(bare, target.port, false, None)
+    crate::proxy::resolve_name_all_watching(bare, target.port, true, None)
         .map_or_default(|addresses| addresses.iter().map(std::net::SocketAddr::ip).collect())
 }
 
@@ -3865,7 +3865,7 @@ fn pinned_peer(
         return allowed(ip).then_some(std::net::SocketAddr::new(ip, target.port));
     }
     let addresses: Vec<_> =
-        crate::proxy::resolve_name_all_watching(bare, target.port, false, None)?.to_vec();
+        crate::proxy::resolve_name_all_watching(bare, target.port, true, None)?.to_vec();
     if addresses.iter().any(|address| !allowed(address.ip())) {
         return None;
     }
@@ -4467,7 +4467,7 @@ impl Http {
         let (host, port) = self.endpoint(target);
         let peer = match peer {
             Some(peer) => peer,
-            None => crate::proxy::resolve_name_all_watching(&host, port, false, None)
+            None => crate::proxy::resolve_name_all_watching(&host, port, true, None)
                 .and_then(|addresses| addresses.first().copied())
                 .ok_or_else(|| carrier_error(format!("{host} resolves to nothing")))?,
         };

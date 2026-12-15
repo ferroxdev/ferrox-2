@@ -293,10 +293,26 @@ impl H3 {
         } else {
             "[::]:0"
         };
-        let socket = UdpSocket::bind(bind).map_err(|error| format!("psiphon h3 bind: {error}"))?;
-        socket
-            .connect(peer)
-            .map_err(|error| format!("psiphon h3 connect {dial}: {error}"))?;
+        // Underlay-bound like every other carrier dial: a plain bind+connect would egress from the real IP under a live capture.
+        let socket = {
+            use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+            let domain = if peer.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|error| format!("psiphon h3 bind: {error}"))?;
+            crate::sockopt::apply_underlay(None, &sock, peer, false)
+                .map_err(|error| format!("psiphon h3 bind: {error}"))?;
+            let bind_addr: std::net::SocketAddr = bind
+                .parse()
+                .map_err(|error| format!("psiphon h3 bind: {error}"))?;
+            sock.bind(&SockAddr::from(bind_addr))
+                .and_then(|()| sock.connect(&SockAddr::from(peer)))
+                .map_err(|error| format!("psiphon h3 connect {dial}: {error}"))?;
+            std::net::UdpSocket::from(sock)
+        };
         socket
             .set_read_timeout(Some(timeout))
             .and_then(|()| socket.set_write_timeout(Some(idle)))

@@ -51,6 +51,21 @@ internal fun tunLineTerminal(line: String): Boolean =
         line.contains("system tun stack is Linux-only") ||
         (line.startsWith("bad config") && line.contains("tun inbound"))
 
+/// One retry with regenerated ports when an ephemeral engine port loses the probe-then-bind race: a fixed operator port is never re-rolled (ensureFree already waited it out), and a second failure propagates.
+internal fun <T> retryEphemeralOnce(
+    fixed: Boolean,
+    ports: () -> Pair<Int, Int>,
+    attempt: (Pair<Int, Int>) -> T,
+): T {
+    val first = ports()
+    if (fixed) return attempt(first)
+    return try {
+        attempt(first)
+    } catch (error: Exception) {
+        attempt(ports())
+    }
+}
+
 internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
     if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
         ready.set(true)
@@ -178,7 +193,10 @@ class Engine(
 
     // The live process log pump and its gate: cleared in stop() so a wedged grandchild-held pipe cannot log into a successor session.
     @Volatile private var logPump: Thread? = null
+    // Pumps that outlived their stop join (a grandchild holding the pipe): retained here and reaped opportunistically at the next launch instead of being dropped mid-read.
+    private val detachedPumps = mutableListOf<Thread>()
     @Volatile private var logPumpLive: AtomicBoolean? = null
+    @Volatile private var logPumpStream: java.io.Closeable? = null
 
     private var spawnLoaded: Boolean = false
 
@@ -210,16 +228,22 @@ class Engine(
 
     fun start(profile: Profile, settings: Settings, tun: ParcelFileDescriptor?): EngineLaunch {
         stop()
-        val socksPort = enginePort(settings)
-        ensureFree(socksPort, settings)
-        val metricsPort = metricsPort(socksPort)
-        return launch(
-            build(profile, settings, socksPort, tun?.fd, metricsPort),
-            socksPort,
-            metricsPort,
-            settings,
-            tun,
-        )
+        return retryEphemeralOnce(
+            settings.engineSocksPort in 1..65535,
+            {
+                val socksPort = enginePort(settings)
+                ensureFree(socksPort, settings)
+                socksPort to metricsPort(socksPort)
+            },
+        ) { (socksPort, metricsPort) ->
+            launch(
+                build(profile, settings, socksPort, tun?.fd, metricsPort),
+                socksPort,
+                metricsPort,
+                settings,
+                tun,
+            )
+        }
     }
 
     fun startLane(
@@ -229,16 +253,22 @@ class Engine(
         foxy: FoxyAccount?,
     ): EngineLaunch {
         stop()
-        val socksPort = enginePort(settings)
-        ensureFree(socksPort, settings)
-        val metricsPort = metricsPort(socksPort)
-        return launch(
-            buildLane(lane, settings, socksPort, tun?.fd, store.laneDir, foxy, metricsPort),
-            socksPort,
-            metricsPort,
-            settings,
-            tun,
-        )
+        return retryEphemeralOnce(
+            settings.engineSocksPort in 1..65535,
+            {
+                val socksPort = enginePort(settings)
+                ensureFree(socksPort, settings)
+                socksPort to metricsPort(socksPort)
+            },
+        ) { (socksPort, metricsPort) ->
+            launch(
+                buildLane(lane, settings, socksPort, tun?.fd, store.laneDir, foxy, metricsPort),
+                socksPort,
+                metricsPort,
+                settings,
+                tun,
+            )
+        }
     }
 
     private fun launch(
@@ -420,12 +450,18 @@ class Engine(
             }
             launch.configFile.delete()
         }
+        // Close the pump stream first: a reader wedged on a grandchild-held pipe blocks in read() even after the engine dies, and dropping the thread reference would leak thread+fd per restart.
+        bestEffort { logPumpStream?.close() }
+        logPumpStream = null
         logPump?.let { pump ->
             if (pump !== Thread.currentThread()) {
                 try {
                     pump.join(1_000)
                 } catch (error: InterruptedException) {
                     Thread.currentThread().interrupt()
+                }
+                if (pump.isAlive) {
+                    synchronized(detachedPumps) { detachedPumps += pump }
                 }
             }
         }
@@ -460,9 +496,12 @@ class Engine(
         }
         val live = AtomicBoolean(true)
         logPumpLive = live
+        synchronized(detachedPumps) { detachedPumps.removeAll { !it.isAlive } }
+        val pumpStream = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+        logPumpStream = pumpStream
         val thread = Thread {
             runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
+                pumpStream.bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
                         remember(line)
@@ -722,6 +761,8 @@ class Engine(
     private fun startLogPump(process: Process, ready: AtomicBoolean, failed: AtomicBoolean) {
         val live = AtomicBoolean(true)
         logPumpLive = live
+        synchronized(detachedPumps) { detachedPumps.removeAll { !it.isAlive } }
+        logPumpStream = process.inputStream
         val thread = Thread {
             runCatching {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->

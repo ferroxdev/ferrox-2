@@ -106,13 +106,17 @@ pub fn store_path() -> PathBuf {
 
 pub fn runtime_dir() -> PathBuf {
     let dir = data_dir().join("run");
-    let _ = secure_dir(&dir);
+    if let Err(error) = secure_dir(&dir) {
+        eprintln!("storage: cannot secure {}: {error}", dir.display());
+    }
     dir
 }
 
 pub fn logs_dir() -> PathBuf {
     let dir = data_dir().join("logs");
-    let _ = secure_dir(&dir);
+    if let Err(error) = secure_dir(&dir) {
+        eprintln!("storage: cannot secure {}: {error}", dir.display());
+    }
     dir
 }
 
@@ -121,6 +125,20 @@ impl Store {
     /// malformed document is an error rather than a silent reset: a user's
     /// profiles are not something to overwrite because one byte moved.
     pub fn load() -> io::Result<Self> {
+        Self::load_inner().inspect_err(|_| Self::quarantine_corrupt())
+    }
+
+    /// Move an unreadable store aside byte-for-byte before the caller falls back to defaults: a later save then writes a fresh document without destroying the corrupt original a recovery could still read.
+    fn quarantine_corrupt() {
+        let path = store_path();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |span| span.as_nanos());
+        let aside = path.with_extension(format!("json.corrupt-{nanos}"));
+        let _ = fs::rename(&path, &aside);
+    }
+
+    fn load_inner() -> io::Result<Self> {
         let path = store_path();
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
@@ -225,7 +243,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
     }
     match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Sync the directory so the rename itself survives the same power loss the file sync above covers.
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
         Err(error) => {
             let _ = fs::remove_file(&tmp);
             Err(error)

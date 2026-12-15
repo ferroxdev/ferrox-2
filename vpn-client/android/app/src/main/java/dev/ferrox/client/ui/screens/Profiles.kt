@@ -799,7 +799,22 @@ private fun ProfileEditorDialog(
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
                 val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()
-                val composed = if (manual && !(rawOnly && !linkChanged)) {
+                // Endpoint-relevant dirty check against the initial field snapshot (name/favorite/enabled excluded: a rename alone must not discard a raw document the manual fields cannot reproduce).
+                val initialPort = when {
+                    existing != null && existing.port in 1..65535 -> existing.port
+                    (profile?.port ?: 0) > 0 -> profile?.port ?: 0
+                    else -> defaultSharePort(existing?.protocol ?: profile?.protocol ?: Protocol.VLESS)
+                }
+                val manualChanged = protocol != (existing?.protocol ?: profile?.protocol ?: Protocol.VLESS) ||
+                    address.trim() != (existing?.host?.takeIf { it.isNotBlank() } ?: profile?.address.orEmpty()).trim() ||
+                    (portValue ?: 0) != initialPort ||
+                    userinfo.trim() != existing?.userinfo.orEmpty().trim() ||
+                    sni.trim() != existing?.params?.get("sni").orEmpty().trim() ||
+                    transport.trim() != existing?.params?.get("type").orEmpty().trim() ||
+                    path.trim() != existing?.params?.get("path").orEmpty().trim() ||
+                    security.trim() != existing?.params?.get("security").orEmpty().trim()
+                val rawChanged = raw.trim() != profile?.raw.orEmpty().trim()
+                val composed = if (manual && !rawChanged && (manualChanged || profile?.raw.isNullOrBlank())) {
                     composeShare(
                         ShareFields(
                             protocol = protocol,
@@ -821,8 +836,10 @@ private fun ProfileEditorDialog(
                         port = portValue ?: 0,
                         link = when {
                             linkChanged && link.isNotBlank() -> link.trim()
-                            rawOnly && !linkChanged -> null
+                            rawOnly && !linkChanged && !manualChanged -> null
                             composed != null -> composed
+                            rawChanged -> originalLink.takeIf { it.isNotBlank() }
+                            raw.isNotBlank() && !manualChanged -> originalLink.takeIf { it.isNotBlank() }
                             raw.isNotBlank() -> null
                             link.isNotBlank() -> link.trim()
                             else -> null

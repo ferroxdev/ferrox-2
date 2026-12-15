@@ -518,7 +518,8 @@ fn happy_eyeballs(node: &Json) -> Result<Option<HappyEyeballs>, String> {
         {
             #[allow(clippy::cast_possible_truncation)] // the guard above makes the cast exact
             let value = *number as u64;
-            value
+            // A config-supplied delay is a scheduling hint, not a wait budget: clamp it so a huge value cannot park dial races (or overflow Instant arithmetic on Windows).
+            value.min(60_000)
         }
         Some(_) => {
             return Err("sockopt.happyEyeballs.tryDelayMs is not a uint64".to_owned());
@@ -870,6 +871,7 @@ impl SocketOptions {
         self.route.0.get().and_then(std::sync::Weak::upgrade)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, String> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
@@ -889,7 +891,9 @@ impl SocketOptions {
                     return Err(format!("ech: resolve {host}: deadline exceeded"));
                 }
                 // Installed resolver first even under a deadline: the bare system answer here would leak the transport hostname in plaintext to the system stub on every query. The deadline bounds its transports through `system_budget`; only a miss (or nesting inside the resolver's own dial) falls to the bounded system answer.
-                match crate::dnsapp::installed()
+                let installed = crate::dnsapp::installed();
+                let has_installed = installed.is_some();
+                match installed
                     .and_then(|resolver| resolver.lookup_local(host))
                     .map(|(ips, _)| {
                         ips.into_iter()
@@ -898,6 +902,10 @@ impl SocketOptions {
                     }) {
                     Some(addrs) if !addrs.is_empty() => addrs,
                     Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
+                    // An installed resolver that answered nothing (error/miss) is authoritative at top level: falling to the system stub would leak the name to the ISP resolver and dial its possibly poisoned answer.
+                    _ if has_installed && !crate::dnsapp::in_lookup() => {
+                        return Err(format!("ech: resolve {host}: nothing"));
+                    }
                     _ => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
                         (host, port)
                             .to_socket_addrs()
@@ -913,28 +921,35 @@ impl SocketOptions {
                     port,
                 )]
             }
-            None => match crate::dnsapp::installed()
-                .and_then(|resolver| resolver.lookup_local(host))
-                .map(|(ips, _)| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect::<Vec<_>>()
-                }) {
-                Some(addrs) if !addrs.is_empty() => addrs,
-                // Authoritative empty/miss at top level stands; nested inside the resolver's own dial, the bounded system answer breaks the cycle instead.
-                Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
-                _ => crate::proxy::resolve_bounded(
-                    host,
-                    port,
-                    crate::budgets::dial(),
-                    |host, port| {
-                        (host, port)
-                            .to_socket_addrs()
-                            .map(std::iter::Iterator::collect)
-                    },
-                )
-                .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?,
-            },
+            None => {
+                let installed = crate::dnsapp::installed();
+                let has_installed = installed.is_some();
+                match installed
+                    .and_then(|resolver| resolver.lookup_local(host))
+                    .map(|(ips, _)| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect::<Vec<_>>()
+                    }) {
+                    Some(addrs) if !addrs.is_empty() => addrs,
+                    // Authoritative empty/miss at top level stands; nested inside the resolver's own dial, the bounded system answer breaks the cycle instead.
+                    Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
+                    _ if has_installed && !crate::dnsapp::in_lookup() => {
+                        return Err(format!("ech: resolve {host}: nothing"));
+                    }
+                    _ => crate::proxy::resolve_bounded(
+                        host,
+                        port,
+                        crate::budgets::dial(),
+                        |host, port| {
+                            (host, port)
+                                .to_socket_addrs()
+                                .map(std::iter::Iterator::collect)
+                        },
+                    )
+                    .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?,
+                }
+            }
         };
         for addr in addrs {
             all.push(addr);
@@ -1169,14 +1184,16 @@ pub(crate) fn connect(
         Some(options) => options.resolve(host, port)?,
         None => match literal_addr(host, port) {
             Some(addr) => addr,
-            None => match crate::dnsapp::system_deadline() {
-                Some(deadline) => {
+            None => {
+                if let Some(deadline) = crate::dnsapp::system_deadline() {
                     let budget = deadline.saturating_duration_since(std::time::Instant::now());
                     if budget.is_zero() {
                         return Err(format!("ech: resolve {host}: deadline exceeded"));
                     }
-                    // Installed resolver first under a deadline too (see `resolve`): only a miss or nesting falls to the bounded system answer.
-                    match crate::dnsapp::installed()
+                    // Installed resolver first under a deadline too (see `resolve`): only nesting inside the resolver's own dial falls to the bounded system answer; an installed miss at top level fails closed.
+                    let installed = crate::dnsapp::installed();
+                    let resolved = installed
+                        .as_ref()
                         .and_then(|resolver| resolver.lookup_local(host))
                         .and_then(|(ips, _)| {
                             ips.into_iter()
@@ -1184,34 +1201,45 @@ pub(crate) fn connect(
                                 .collect::<Vec<_>>()
                                 .first()
                                 .copied()
-                        }) {
-                        Some(addr) => addr,
-                        None => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
+                        });
+                    if let Some(addr) = resolved {
+                        addr
+                    } else if installed.is_some() && !crate::dnsapp::in_lookup() {
+                        return Err(format!("ech: {host} resolved to nothing"));
+                    } else {
+                        crate::proxy::resolve_bounded(host, port, budget, |host, port| {
                             (host, port)
                                 .to_socket_addrs()
                                 .map(std::iter::Iterator::collect)
                         })
                         .and_then(|addrs| addrs.first().copied())
-                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
+                    }
+                } else {
+                    let installed = crate::dnsapp::installed();
+                    let resolved = installed
+                        .as_ref()
+                        .and_then(|resolver| resolver.lookup_local(host))
+                        .and_then(|(ips, _)| {
+                            ips.into_iter()
+                                .map(|ip| SocketAddr::new(ip, port))
+                                .collect::<Vec<_>>()
+                                .first()
+                                .copied()
+                        });
+                    if let Some(addr) = resolved {
+                        addr
+                    } else if installed.is_some() && !crate::dnsapp::in_lookup() {
+                        return Err(format!("ech: {host} resolved to nothing"));
+                    } else {
+                        (host, port)
+                            .to_socket_addrs()
+                            .map_err(|e| format!("ech: resolve {host}: {e}"))?
+                            .next()
+                            .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
                     }
                 }
-                None => match crate::dnsapp::installed()
-                    .and_then(|resolver| resolver.lookup_local(host))
-                    .and_then(|(ips, _)| {
-                        ips.into_iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect::<Vec<_>>()
-                            .first()
-                            .copied()
-                    }) {
-                    Some(addr) => addr,
-                    None => (host, port)
-                        .to_socket_addrs()
-                        .map_err(|e| format!("ech: resolve {host}: {e}"))?
-                        .next()
-                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
-                },
-            },
+            }
         },
     };
     if let Some(options) = options

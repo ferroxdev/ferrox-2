@@ -69,7 +69,11 @@ class MainActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(STATE_PROCESSED, processedIntent)
-        outState.putParcelable(STATE_PENDING, pendingIntent)
+        // A pending external intent's payload can be arbitrarily large: persisting it whole risks the saved-state Binder limit on rotate/background. Oversized pendings are dropped (the sender can reshare); the processed-key hash still suppresses replays of what was saved.
+        val pending = pendingIntent
+        val pendingSize = (pending?.dataString?.length ?: 0) +
+            (pending?.getStringExtra(Intent.EXTRA_TEXT)?.length ?: 0)
+        outState.putParcelable(STATE_PENDING, pending?.takeIf { pendingSize <= MAX_SAVED_INTENT_CHARS })
         super.onSaveInstanceState(outState)
     }
 
@@ -114,7 +118,9 @@ class MainActivity : FragmentActivity() {
 
     private fun automaticIntent(intent: Intent?): Boolean =
         intent?.action == Intent.ACTION_MAIN &&
-            intent.categories?.contains(Intent.CATEGORY_LAUNCHER) == true
+            intent.categories?.contains(Intent.CATEGORY_LAUNCHER) == true &&
+            // Another app can fabricate a MAIN+LAUNCHER intent: only our own launcher entry may start the auto-connect path.
+            intent.component?.packageName == packageName
 
     private fun processIntent(intent: Intent?) {
         if (intent == null) return
@@ -155,7 +161,8 @@ class MainActivity : FragmentActivity() {
         } else {
             intent.data?.getQueryParameter("data").orEmpty()
         }
-        val replacesFoxy = payload.trim().startsWith("foxy://")
+        // Mirror the importer's own account parser (foxy://, FOXY_EMAIL=/FOXY_PASS= credentials, JSON settings/grants) so every shape that would replace the saved account gets the warning.
+        val replacesFoxy = dev.ferrox.client.data.Foxy.parseAccount(payload) != null
         val foxyMessage =
             "Import this Foxy link? It replaces the saved Foxy account and switches the lane to Foxy."
         val message = when {
@@ -183,12 +190,14 @@ class MainActivity : FragmentActivity() {
             .show()
     }
 
-    private fun intentKey(intent: Intent): String = buildString {
-        append(intent.action.orEmpty())
-        append('|')
-        append(intent.dataString.orEmpty())
-        append('|')
-        append(intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty())
+    private fun intentKey(intent: Intent): String {
+        // Hash + length, never the payload itself: keys are persisted in saved state, and a share payload must not be copied there verbatim.
+        val material = intent.action.orEmpty() + '|' + intent.dataString.orEmpty() + '|' +
+            intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(material.toByteArray(Charsets.UTF_8))
+        val fingerprint = digest.take(8).joinToString("") { "%02x".format(it) }
+        return "${intent.action.orEmpty()}|${material.length}|$fingerprint"
     }
 
     private fun handleIntent(intent: Intent) {
@@ -297,5 +306,6 @@ class MainActivity : FragmentActivity() {
         private const val NOTIFICATION_REQUEST = 7
         private const val STATE_PROCESSED = "processed_intent"
         private const val STATE_PENDING = "pending_intent"
+        private const val MAX_SAVED_INTENT_CHARS = 256 * 1024
     }
 }

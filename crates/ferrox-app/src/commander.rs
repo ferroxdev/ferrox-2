@@ -220,7 +220,7 @@ fn read_exact_deadline(
 }
 
 /// Whether a unix-socket peer's credentials match this process (Linux/macOS); unknown credentials refuse.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn unix_peer_ok(uid: Option<u32>) -> bool {
     uid.is_some_and(|uid| uid == unsafe { libc::geteuid() })
 }
@@ -375,6 +375,14 @@ impl Api {
         let Some(address) = self.config.listen.clone() else {
             return Ok(());
         };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+        if address.starts_with("unix:") {
+            // No peer-credential query exists on this platform: admitting unix peers would bypass the uid gate below.
+            return Err(
+                "commander unix socket needs peer credentials, which this platform cannot query; refusing to listen"
+                    .to_owned(),
+            );
+        }
         let targets = if address.starts_with("unix:") {
             vec![
                 crate::conn::parse_target(&address)
@@ -424,7 +432,7 @@ impl Api {
                         continue;
                     };
                     // A unix-socket peer must be this uid: the socket's filesystem permissions (or their absence, for abstract sockets) are not the credential.
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
                     if matches!(stream, crate::conn::Connection::Unix(_))
                         && !unix_peer_ok(stream.peer_uid())
                     {
@@ -1128,6 +1136,9 @@ impl Api {
             }
             if let Some(tag) = &rule.tag {
                 field_str(&mut item, 2, tag);
+            }
+            if out.len() + item.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
             }
             field_bytes(&mut out, 1, &item);
         }
@@ -1871,6 +1882,10 @@ fn flush_response(
     };
     let write_by = response.write_by;
     while response.at < response.framed.len() {
+        // Expiry outranks a closed window: a peer holding the window at 0 and keepaliving with PINGs must not pin this held response (and its worker slot) past write_by forever.
+        if std::time::Instant::now() >= write_by {
+            return false;
+        }
         let room = flow.available(id);
         if room <= 0 {
             return true;
