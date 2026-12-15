@@ -82,6 +82,88 @@ fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) 
 }
 
 #[cfg(target_os = "linux")]
+static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"));
+
+#[cfg(all(test, target_os = "linux"))]
+static GSO_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The longest run `UDP_SEGMENT` can coalesce: equal segments followed by at
+/// most one shorter tail. The kernel cuts the run back into the same datagrams
+/// `sendmmsg` would have written, so no byte on the wire moves.
+#[cfg(target_os = "linux")]
+fn gso_run(datagrams: &[&[u8]], max_payload: usize) -> Option<(usize, u16, usize)> {
+    let gso = datagrams.first()?.len();
+    if gso == 0 || gso > u16::MAX as usize || gso > max_payload {
+        return None;
+    }
+    let mut total = gso;
+    let mut end = 1;
+    while end < datagrams.len() && end < super::window::SEND_BATCH {
+        let len = datagrams[end].len();
+        if len > gso || total.saturating_add(len) > max_payload {
+            break;
+        }
+        total += len;
+        end += 1;
+        if len < gso {
+            break;
+        }
+    }
+    (end > 1).then_some((end, gso as u16, total))
+}
+
+/// One `sendmsg` with a `UDP_SEGMENT` control message: each datagram is its own
+/// iovec, the kernel splits and checksums every segment, and the run costs one
+/// header instead of `sendmmsg`'s one per message.
+#[cfg(target_os = "linux")]
+fn send_segments(
+    sock: &UdpSocket,
+    target: Option<&socket2::SockAddr>,
+    iovecs: &mut [libc::iovec],
+    gso: u16,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    const UDP_SEGMENT: libc::c_int = 103;
+    #[repr(align(8))]
+    struct Control([u8; 32]);
+    let space = unsafe { libc::CMSG_SPACE(2) } as usize;
+    let mut control = Control([0u8; 32]);
+    if space > control.0.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: `control` is aligned and large enough for one two-byte control message, which the calls below fill before the header names it.
+    unsafe {
+        let header = control.0.as_mut_ptr().cast::<libc::cmsghdr>();
+        (*header).cmsg_level = libc::IPPROTO_UDP;
+        (*header).cmsg_type = UDP_SEGMENT;
+        (*header).cmsg_len = libc::CMSG_LEN(2) as _;
+        std::ptr::copy_nonoverlapping(gso.to_ne_bytes().as_ptr(), libc::CMSG_DATA(header), 2);
+    }
+    let (name, name_len) = match target {
+        Some(target) => (target.as_ptr().cast_mut().cast(), target.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let message = libc::msghdr {
+        msg_name: name,
+        msg_namelen: name_len,
+        msg_iov: iovecs.as_mut_ptr(),
+        msg_iovlen: iovecs.len(),
+        msg_control: control.0.as_mut_ptr().cast(),
+        msg_controllen: space as _,
+        msg_flags: 0,
+    };
+    // SAFETY: the name, iovecs and control all outlive the call, and the kernel only reads them.
+    let sent = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const message, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    GSO_WRITES.fetch_add(1, Ordering::Relaxed);
+    Ok(sent as usize)
+}
+
+#[cfg(target_os = "linux")]
 fn send_many_linux(
     sock: &UdpSocket,
     remote: Option<SocketAddr>,
@@ -90,11 +172,51 @@ fn send_many_linux(
     use std::os::fd::AsRawFd;
 
     let target = remote.map(socket2::SockAddr::from);
+    let max_payload = if remote.is_some_and(|addr| addr.is_ipv6()) {
+        65_527
+    } else {
+        65_507
+    };
     let mut done = 0usize;
     let mut attempts = 0u32;
     while done < datagrams.len() {
         let rest = &datagrams[done..];
-        let count = rest.len().min(super::window::SEND_BATCH);
+        let rest = &rest[..rest.len().min(super::window::SEND_BATCH)];
+        if GSO_SUPPORTED.load(Ordering::Relaxed)
+            && let Some((run, gso, total)) = gso_run(rest, max_payload)
+        {
+            let mut iovs: [libc::iovec; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+            for (at, data) in rest[..run].iter().enumerate() {
+                iovs[at] = libc::iovec {
+                    iov_base: data.as_ptr().cast_mut().cast(),
+                    iov_len: data.len(),
+                };
+            }
+            match send_segments(sock, target.as_ref(), &mut iovs[..run], gso) {
+                Ok(sent) if sent >= total => {
+                    done += run;
+                    attempts = 0;
+                    continue;
+                }
+                Ok(sent) if sent >= usize::from(gso) => {
+                    done += (sent / usize::from(gso)).min(run);
+                    attempts = 0;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+                    ) {
+                        GSO_SUPPORTED.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let rest = &datagrams[done..];
+        let rest = &rest[..rest.len().min(super::window::SEND_BATCH)];
+        let count = rest.len();
         let mut msgs: [libc::mmsghdr; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
         let mut iovs: [libc::iovec; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
         for at in 0..count {
@@ -1043,6 +1165,66 @@ mod tests {
     use crate::kcp::connection::ConnMetadata;
     use crate::kcp::mask::{HeaderKind, Mask, Spec};
     use crate::kcp::noise::{Item, Items, NoiseStage};
+
+    #[cfg(target_os = "linux")]
+    /// A GSO run is equal segments plus at most one shorter tail; the tail
+    /// ends the run so the next packet starts one of its own.
+    #[test]
+    fn a_gso_run_is_equal_segments_and_one_short_tail() {
+        let full = [0x5au8; 1400];
+        let short = [0xa5u8; 100];
+        assert_eq!(
+            gso_run(&[&full, &full, &full], 65_507),
+            Some((3, 1400, 4_200))
+        );
+        assert_eq!(
+            gso_run(&[&full, &full, &short], 65_507),
+            Some((3, 1400, 2_900))
+        );
+        assert_eq!(
+            gso_run(&[&full, &short, &full], 65_507),
+            Some((2, 1400, 1_500))
+        );
+        assert_eq!(gso_run(&[&short], 65_507), None);
+        assert_eq!(gso_run(&[&full, &full], 2_000), None);
+        assert_eq!(gso_run(&[&short, &short], 99), None);
+        let many = [full; 17];
+        let refs: Vec<&[u8]> = many.iter().map(|packet| packet.as_slice()).collect();
+        assert_eq!(gso_run(&refs, 65_507), Some((16, 1400, 22_400)));
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// A coalesced run still arrives as one datagram per slice, in order, with
+    /// the short tail kept short: `UDP_SEGMENT` only moves the split into the
+    /// kernel.
+    #[test]
+    fn a_coalesced_run_arrives_as_the_same_datagrams() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let full_a = [0x11u8; 1400];
+        let full_b = [0x22u8; 1400];
+        let short = [0x33u8; 100];
+        let packets: [&[u8]; 3] = [&full_a, &full_b, &short];
+        let before = GSO_WRITES.load(Ordering::Relaxed);
+        send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            GSO_WRITES.load(Ordering::Relaxed) > before,
+            "the equal run took the UDP_SEGMENT path"
+        );
+        for expected in packets {
+            let mut buf = [0u8; 1500];
+            let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+            assert_eq!(&buf[..len], expected);
+        }
+    }
 
     #[cfg(all(target_os = "linux", not(miri)))]
     /// One `sendmmsg` carries the batch without merging it: the receiver still sees one datagram per slice, in order.
