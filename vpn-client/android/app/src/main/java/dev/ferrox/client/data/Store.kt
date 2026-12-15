@@ -23,6 +23,10 @@ class StoreRepository(context: Context) {
     val storeFile: File = File(root, "store.json")
     private val backupFile: File = File(root, "store.json.bak")
 
+    /** Whether a saved store exists at all: distinguishes a fresh install from an explicit stored choice. */
+    val hasSavedStore: Boolean
+        get() = storeFile.isFile || backupFile.isFile
+
     @Volatile
     var loadError: String? = null
         private set

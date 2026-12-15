@@ -651,12 +651,7 @@ impl Reader {
                 self.peek_at += n;
                 return Ok(n);
             }
-            if self.pending.len() - self.at > READ_CHUNK {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "sudoku: peek buffer full",
-                ));
-            }
+            // No pending cap check here: after the reset+compaction above the loop only fills when the buffer is drained to the read cursor, and one fill decodes at most one READ_CHUNK of plaintext, so the retained bound comes from the compaction, not a guard.
             let before = self.pending.len();
             if !self.fill(inner)? {
                 return Ok(0);

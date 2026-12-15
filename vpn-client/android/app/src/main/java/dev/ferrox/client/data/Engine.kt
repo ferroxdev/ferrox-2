@@ -36,18 +36,27 @@ data class EngineLaunch(
 
 data class EngineTraffic(val up: Long, val down: Long)
 
+/**
+ * Whether one engine log line is terminal for a TUN start, mirroring the Rust launchers'
+ * classifier: the device could not open, the routes could not install, the handler ended,
+ * the inbound was refused by config, or the generic `tun inbound: failed:` line. Warnings
+ * under the same prefix (a direct lane, an ignored queue count) precede a healthy up and
+ * must not fail the start while the device is still opening.
+ */
+internal fun tunLineTerminal(line: String): Boolean =
+    line.contains("could not open the device") ||
+        line.contains("could not install the routes") ||
+        line.contains("tun handler ended") ||
+        line.contains("tun inbound: failed:") ||
+        line.contains("system tun stack is Linux-only") ||
+        (line.startsWith("bad config") && line.contains("tun inbound"))
+
 internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
     if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
         ready.set(true)
-        // A warning before the up-line (e.g. the hybrid-stack fallback) must not fail the start forever: the up-line supersedes it, as the Rust twin's latch does.
-        failed.set(false)
+        // Warnings never latch failure (see tunLineTerminal), so there is nothing to clear here: a terminal line that arrived before the up-line stays latched, because the up-line that follows some terminal prints (queue-spawn failure) does not mean a handler is serving.
     }
-    if (
-        line.startsWith("tun handler ended") ||
-            line.startsWith("tun inbound: failed:") ||
-            line.startsWith("tun inbound: could not open the device") ||
-            line.startsWith("tun inbound: could not install the routes")
-    ) {
+    if (tunLineTerminal(line)) {
         failed.set(true)
     }
 }
@@ -268,6 +277,7 @@ class Engine(
         val stopFile = File(store.stateDir, "engine-${System.nanoTime()}.stop")
         stopFile.delete()
         var lastError: Exception? = null
+        var nativePid = -1
         val timeoutMs = if (tunOwned != null) 120_000L else 60_000L
         if (spawnLoaded) {
             val envPairs = arrayOf(
@@ -292,6 +302,7 @@ class Engine(
             } else {
                 -1
             }
+            nativePid = pid
             if (pid > 0) {
                 val tunReady = AtomicBoolean(false)
                 val tunFailed = AtomicBoolean(false)
@@ -313,6 +324,18 @@ class Engine(
                 bestEffort { nativeStop(pid) }
             }
         }
+        if (tunOwned != null) {
+            // Android's forkAndExec closes every fd above stdio in the child regardless of FD_CLOEXEC, so a ProcessBuilder launch can never deliver the tunnel descriptor: fail fast naming the missing shim instead of burning the ready timeout per launch variant on a dead fd.
+            configFile.delete()
+            stopFile.delete()
+            throw EngineException(
+                if (nativePid > 0) {
+                    "the spawned engine did not become ready on 127.0.0.1:$socksPort"
+                } else {
+                    "TUN mode needs the native spawn shim (libferrox_spawn), which is unavailable or failed to spawn; Android cannot pass the tunnel descriptor through ProcessBuilder"
+                },
+            )
+        }
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {
             if (generation != startGeneration.get()) {
@@ -328,9 +351,8 @@ class Engine(
                 File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
             builder.environment()["FERROX_STOP_FILE"] = stopFile.absolutePath
             builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
-            if (tunOwned != null) builder.environment()["FERROX_TUN_FD"] = tunOwned.fd.toString()
             val process = try {
-                startInheritingTunnel(builder, tunOwned)
+                builder.start()
             } catch (error: Exception) {
                 onLog("engine launch via $label failed: ${error.message}")
                 if (lastError == null) {
@@ -385,22 +407,26 @@ class Engine(
     fun stop() {
         startGeneration.incrementAndGet()
         logPumpLive?.set(false)
-        val launch = current ?: return
+        val launch = current
         current = null
-        val process = launch.process
-        if (process != null) {
-            stopProcess(process, launch.stopFile)
-        } else {
-            bestEffort { launch.stopFile.writeText("stop") }
-            if (spawnLoaded) bestEffort { nativeStop(launch.pidValue) }
-            launch.stopFile.delete()
+        if (launch != null) {
+            val process = launch.process
+            if (process != null) {
+                stopProcess(process, launch.stopFile)
+            } else {
+                bestEffort { launch.stopFile.writeText("stop") }
+                if (spawnLoaded) bestEffort { nativeStop(launch.pidValue) }
+                launch.stopFile.delete()
+            }
+            launch.configFile.delete()
         }
-        launch.configFile.delete()
         logPump?.let { pump ->
-            try {
-                pump.join(1_000)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+            if (pump !== Thread.currentThread()) {
+                try {
+                    pump.join(1_000)
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
         logPump = null
@@ -432,13 +458,15 @@ class Engine(
             bestEffort { nativeStop(pid) }
             return
         }
+        val live = AtomicBoolean(true)
+        logPumpLive = live
         val thread = Thread {
             runCatching {
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
                         remember(line)
-                        onLog(line)
+                        if (live.get()) onLog(line)
                     }
                 }
             }.onFailure {
@@ -448,6 +476,7 @@ class Engine(
         }
         thread.name = "ferrox-engine-log"
         thread.isDaemon = true
+        logPump = thread
         val started = runCatching { thread.start() }
         if (started.isFailure) {
             bestEffort { descriptor.close() }
@@ -659,44 +688,34 @@ class Engine(
         throw EngineException("cannot start ferrox-app: ${lastError?.message}")
     }
 
-    private fun startInheritingTunnel(
-        builder: ProcessBuilder,
-        tun: ParcelFileDescriptor?,
-    ): Process {
-        if (tun == null) return builder.start()
-        // The shared descriptor's CLOEXEC bit is restored right after start; serialize launches so no other child can inherit the tunnel inside that window.
-        return synchronized(tunnelStartLock) {
-            val fd = tun.fileDescriptor
-            val flags = try {
-                Os.fcntlInt(fd, OsConstants.F_GETFD, 0)
-            } catch (error: Exception) {
-                throw EngineException("cannot read the tunnel descriptor flags: ${error.message}")
-            }
-            val process = try {
-                Os.fcntlInt(fd, OsConstants.F_SETFD, flags and OsConstants.FD_CLOEXEC.inv())
-                builder.start()
-            } catch (error: Exception) {
-                // Restore even on launch failure; a restore failure here leaves the flag cleared for the next serialized launch, which re-reads flags fresh.
-                bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
-                throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
-            }
-            bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
-            // A restore that silently failed would leak the tunnel fd into every later utility child: verify cleared-then-restored and kill the launch if the descriptor is still inheritable.
-            val restored = runCatching { Os.fcntlInt(fd, OsConstants.F_GETFD, 0) }.getOrNull()
-            if (restored == null || (restored and OsConstants.FD_CLOEXEC) == 0) {
-                process.destroyForcibly()
-                throw EngineException("cannot restore the tunnel descriptor flags")
-            }
-            process
-        }
-    }
 
     private fun ensureFree(port: Int, settings: Settings) {
         if (settings.engineSocksPort !in 1..65535) return
-        try {
-            ServerSocket(port, 0, InetAddress.getByName("127.0.0.1")).close()
-        } catch (error: Exception) {
-            throw EngineException("engine SOCKS port $port is already in use")
+        // A restart can race a slow-dying predecessor still holding the fixed port: wait briefly for it to free instead of failing the start outright.
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (true) {
+            val probe = try {
+                ServerSocket(port, 0, InetAddress.getByName("127.0.0.1"))
+            } catch (error: Exception) {
+                if (System.nanoTime() >= deadline) {
+                    throw EngineException("engine SOCKS port $port is already in use")
+                }
+                try {
+                    Thread.sleep(100)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw EngineException("engine start was interrupted while waiting for port $port")
+                }
+                null
+            }
+            if (probe != null) {
+                // A close failure here must not read as "in use": the bind already proved the port free.
+                try {
+                    probe.close()
+                } catch (_: Exception) {
+                }
+                return
+            }
         }
     }
 

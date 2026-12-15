@@ -152,7 +152,7 @@ pub fn build_lane(
     outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {}}));
     outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
     rules.extend(routing_rules(&settings.routing));
-    let dns = dns_block(&settings.dns, lane_carries_udp(lane.kind));
+    let dns = dns_or_default_tun(settings, lane_carries_udp(lane.kind));
     if settings.tun && dns.is_some() {
         route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
@@ -975,7 +975,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     let mut rules = routing_rules(&settings.routing);
-    let dns = dns_block(&settings.dns, true);
+    let dns = dns_or_default_tun(settings, true);
     if settings.tun && dns.is_some() {
         route_dns(&mut outbounds, &mut rules, &["tun-in"]);
     }
@@ -1003,8 +1003,12 @@ fn expanded_inbound_ports(inbound: &Value) -> Vec<u64> {
         if let Some((lo, hi)) = text.split_once('-')
             && let (Ok(lo), Ok(hi)) = (lo.trim().parse::<u64>(), hi.trim().parse::<u64>())
         {
-            for port in lo..=hi.min(lo.saturating_add(4096)) {
-                ports.push(port);
+            if hi.saturating_sub(lo) > 4096 {
+                ports.push(u64::MAX);
+            } else {
+                for port in lo..=hi {
+                    ports.push(port);
+                }
             }
         }
     };
@@ -1108,7 +1112,40 @@ fn prepare_document(
     let lan_allowed = settings.allow_lan
         && !settings.proxy_username.is_empty()
         && !settings.proxy_password.is_empty();
-    if !lan_allowed {
+    if lan_allowed {
+        let (user, pass) = (
+            settings.proxy_username.clone(),
+            settings.proxy_password.clone(),
+        );
+        for inbound in &mut inbounds {
+            if is_tun_inbound(inbound) {
+                continue;
+            }
+            let protocol = inbound
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some(fields) = inbound.as_object_mut() else {
+                continue;
+            };
+            if !matches!(protocol.as_str(), "socks" | "http" | "mixed") {
+                // No credential shape to inject into this listener: it stays loopback-only even in LAN mode.
+                fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
+                continue;
+            }
+            let inner = fields
+                .entry("settings".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !inner.is_object() {
+                *inner = Value::Object(Map::new());
+            }
+            if let Some(inner) = inner.as_object_mut() {
+                inner.insert("auth".to_owned(), Value::String("password".to_owned()));
+                inner.insert("accounts".to_owned(), json!([{"user": user, "pass": pass}]));
+            }
+        }
+    } else {
         for inbound in &mut inbounds {
             if is_tun_inbound(inbound) {
                 continue;
@@ -1162,19 +1199,38 @@ fn prepare_document(
                             .is_some_and(|inner| inner.contains_key(*key))
                 });
                 if stated {
-                    let auto_route = fields
-                        .get("auto_route")
-                        .or_else(|| {
-                            fields
+                    // The engine reads `settings.auto_route` before the top level, so either level saying false (or routing keys with no auto_route at all, which the engine defaults to false) must force both levels true.
+                    let top_auto = fields.get("auto_route").and_then(Value::as_bool);
+                    let inner_auto = fields
+                        .get("settings")
+                        .and_then(Value::as_object)
+                        .and_then(|inner| inner.get("auto_route"))
+                        .and_then(Value::as_bool);
+                    let routing_stated = [
+                        "route_address",
+                        "inet4_route_address",
+                        "inet6_route_address",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        fields.contains_key(*key)
+                            || fields
                                 .get("settings")
                                 .and_then(Value::as_object)
-                                .and_then(|inner| inner.get("auto_route"))
-                        })
-                        .and_then(Value::as_bool);
-                    if auto_route == Some(false) {
-                        eprintln!(
-                            "ferrox-client: the imported TUN inbound sets auto_route=false; app TUN capture will not route through it"
-                        );
+                                .is_some_and(|inner| inner.contains_key(*key))
+                    });
+                    if top_auto == Some(false) || inner_auto == Some(false) || routing_stated {
+                        if top_auto == Some(false) || inner_auto == Some(false) {
+                            eprintln!(
+                                "ferrox-client: the imported TUN inbound sets auto_route=false; forcing true so the app capture routes"
+                            );
+                        }
+                        fields.insert("auto_route".to_owned(), Value::Bool(true));
+                        if let Some(inner) =
+                            fields.get_mut("settings").and_then(Value::as_object_mut)
+                        {
+                            inner.insert("auto_route".to_owned(), Value::Bool(true));
+                        }
                     }
                 } else {
                     fields.insert("auto_route".to_owned(), Value::Bool(true));
@@ -1204,24 +1260,32 @@ fn prepare_document(
         && let Some(chosen) = outbounds.get_mut(index)
         && let Some(fields) = chosen.as_object_mut()
     {
-        let tag = fields
-            .entry("tag".to_owned())
-            .or_insert_with(|| Value::String("ferrox-proxy".to_owned()))
-            .as_str()
-            .unwrap_or("ferrox-proxy")
-            .to_owned();
+        let tag = if let Some(existing) = fields
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.trim().is_empty())
+        {
+            existing.to_owned()
+        } else {
+            fields.insert("tag".to_owned(), Value::String("ferrox-proxy".to_owned()));
+            "ferrox-proxy".to_owned()
+        };
+        let front_rule =
+            json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag});
         let routing = object
             .entry("routing".to_owned())
             .or_insert_with(|| json!({"rules": []}));
-        if let Some(rules) = routing
-            .as_object_mut()
-            .and_then(|fields| fields.get_mut("rules"))
-            .and_then(Value::as_array_mut)
-        {
-            rules.insert(
-                0,
-                json!({"type": "field", "inboundTag": ["ferrox-client-in"], "outboundTag": tag}),
-            );
+        if !routing.is_object() {
+            *routing = json!({"rules": [front_rule]});
+        } else if let Some(rfields) = routing.as_object_mut() {
+            let rules = rfields
+                .entry("rules".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(rules) = rules.as_array_mut() {
+                rules.insert(0, front_rule);
+            } else {
+                rfields.insert("rules".to_owned(), json!([front_rule]));
+            }
         }
     }
     if settings.tun && matches!(object.get("dns"), Some(dns) if !dns.is_null()) {
@@ -1254,7 +1318,10 @@ fn prepare_document(
 }
 
 fn is_tun_inbound(inbound: &Value) -> bool {
-    inbound.get("protocol").and_then(Value::as_str) == Some("tun")
+    matches!(
+        inbound.get("protocol").and_then(Value::as_str),
+        Some("tun" | "utun" | "wintun" | "tun2socks")
+    )
 }
 
 fn tagged(mut value: Value, tag: &str) -> Value {
@@ -1397,6 +1464,19 @@ fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bo
     })
 }
 
+/// The document DNS block, with a default resolver injected for TUN mode when the user's DNS settings are cleared or migrated empty: a TUN with no resolver at all sends port-53 traffic to the LAN stub through the exit.
+fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
+    let dns = dns_block(&settings.dns, udp_lane);
+    if settings.tun && dns.is_none() {
+        return Some(json!({
+            "servers": [{"address": "1.1.1.1"}],
+            "queryStrategy": "UseIP",
+            "disableCache": true
+        }));
+    }
+    dns
+}
+
 fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
     if dns.servers.is_empty()
         && dns.doh_servers.is_empty()
@@ -1491,7 +1571,7 @@ fn apply_fake_sniffing(inbounds: &mut [Value], dns: &DnsSettings) {
 }
 
 fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> Value {
-    let mut outbounds = vec![outbound.clone()];
+    let mut outbounds = vec![tagged(outbound.clone(), "proxy")];
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
     outbounds.push(json!({"type": "block", "tag": "block"}));
     let rules: Vec<Value> = settings
@@ -1581,7 +1661,7 @@ fn get<'a>(share: &'a Share, key: &str) -> Option<&'a str> {
 }
 
 fn truthy(value: Option<&str>) -> bool {
-    matches!(value, Some("1" | "true" | "yes"))
+    matches!(value, Some("1" | "true" | "yes" | "on"))
 }
 
 fn userinfo(share: &Share) -> (&str, Option<&str>) {
@@ -1593,12 +1673,15 @@ fn userinfo(share: &Share) -> (&str, Option<&str>) {
 
 /// Translates one share link into an xray outbound object.
 pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, String> {
+    if link.len() > 64 * 1024 {
+        return Err("a share link above 64 KiB is refused".to_owned());
+    }
     let share = split_share(link).map_err(|error: ImportError| error.0)?;
     match protocol {
         Protocol::Vless => Ok(vless_outbound(&share)),
         Protocol::Vmess => vmess_outbound(link),
         Protocol::Trojan => Ok(trojan_outbound(&share)),
-        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => Ok(shadowsocks_outbound(&share)),
+        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => shadowsocks_outbound(&share),
         Protocol::Socks => Ok(server_outbound("socks", &share)),
         Protocol::Ssh => Ok(ssh_outbound(&share)),
         Protocol::Http => Ok(server_outbound("http", &share)),
@@ -1617,21 +1700,25 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
 fn stream_from_share(share: &Share) -> Value {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
-        .unwrap_or("tcp");
-    let security = get(share, "security").unwrap_or_else(|| {
-        if get(share, "pbk").is_some() {
-            "reality"
-        } else if truthy(get(share, "tls")) {
-            "tls"
-        } else {
-            "none"
-        }
-    });
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let security = get(share, "security").map_or_else(
+        || {
+            if get(share, "pbk").is_some() {
+                "reality".to_owned()
+            } else if truthy(get(share, "tls")) {
+                "tls".to_owned()
+            } else {
+                "none".to_owned()
+            }
+        },
+        str::to_ascii_lowercase,
+    );
     let sni = get(share, "sni")
         .or_else(|| get(share, "host"))
         .unwrap_or(share.host.as_str());
     let mut stream = json!({"network": network, "security": security});
-    match security {
+    match security.as_str() {
         "tls" => {
             let mut tls = json!({"serverName": sni});
             if truthy(get(share, "allowinsecure").or_else(|| get(share, "insecure"))) {
@@ -1687,7 +1774,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         _ => {}
     }
-    match network {
+    match network.as_str() {
         "ws" | "websocket" => {
             let mut ws = json!({"path": get(share, "path").unwrap_or("/")});
             if let Some(host) = get(share, "host") {
@@ -1727,7 +1814,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "kcp" | "mkcp" => {
             let mut kcp = json!({
-                "header": {"type": get(share, "headertype").unwrap_or("none")},
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()},
                 "seed": get(share, "seed").or_else(|| get(share, "path")).unwrap_or("")
             });
             for (key, target) in [
@@ -1753,9 +1840,9 @@ fn stream_from_share(share: &Share) -> Value {
         }
         "quic" => {
             stream["quicSettings"] = json!({
-                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none"),
+                "security": get(share, "quicsecurity").or_else(|| get(share, "host")).unwrap_or("none").to_ascii_lowercase(),
                 "key": get(share, "key").or_else(|| get(share, "path")).unwrap_or(""),
-                "header": {"type": get(share, "headertype").unwrap_or("none")}
+                "header": {"type": get(share, "headertype").unwrap_or("none").to_ascii_lowercase()}
             });
         }
         "tcp" if get(share, "headertype") == Some("http") => {
@@ -1791,9 +1878,32 @@ fn vless_outbound(share: &Share) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn vmess_outbound(link: &str) -> Result<Value, String> {
     let body = link.split_once("://").map_or(link, |(_, rest)| rest);
     let body = body.split('#').next().unwrap_or(body);
+    if body.split('?').next().unwrap_or(body).contains('@') {
+        let share = split_share(link).map_err(|error: ImportError| error.0)?;
+        let alter_id = get(&share, "aid")
+            .and_then(|aid| aid.parse::<u64>().ok())
+            .unwrap_or(0);
+        let security = get(&share, "encryption")
+            .or_else(|| get(&share, "scy"))
+            .unwrap_or("auto");
+        return Ok(json!({
+            "protocol": "vmess",
+            "settings": {"vnext": [{
+                "address": &share.host,
+                "port": share.port,
+                "users": [{
+                    "id": &share.userinfo,
+                    "alterId": alter_id,
+                    "security": security
+                }]
+            }]},
+            "streamSettings": stream_from_share(&share)
+        }));
+    }
     let bytes =
         crate::import::decode_base64(body).ok_or_else(|| "vmess: body is not base64".to_owned())?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| format!("vmess: {error}"))?;
@@ -1805,13 +1915,15 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
                 .or_else(|| port.as_str().and_then(|s| s.parse().ok()))
         })
         .and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(0);
-    let net = text("net");
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "vmess: a port is required".to_owned())?;
+    let net = text("net").to_ascii_lowercase();
+    let tls_on = text("tls").eq_ignore_ascii_case("tls");
     let mut stream = json!({
-        "network": if net.is_empty() { "tcp" } else { net },
-        "security": if text("tls") == "tls" { "tls" } else { "none" }
+        "network": if net.is_empty() { "tcp" } else { net.as_str() },
+        "security": if tls_on { "tls" } else { "none" }
     });
-    if text("tls") == "tls" {
+    if tls_on {
         let mut tls =
             json!({"serverName": if text("sni").is_empty() { text("host") } else { text("sni") }});
         if !text("alpn").is_empty() {
@@ -1822,7 +1934,7 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
         }
         stream["tlsSettings"] = tls;
     }
-    match net {
+    match net.as_str() {
         "ws" => {
             stream["wsSettings"] = json!({
                 "path": if text("path").is_empty() { "/" } else { text("path") },
@@ -1897,34 +2009,29 @@ fn trojan_outbound(share: &Share) -> Value {
     })
 }
 
-fn shadowsocks_outbound(share: &Share) -> Value {
-    let (userinfo, host, port) = if share.userinfo.is_empty() {
-        let decoded = crate::import::decode_base64(&share.host)
+fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
+    let (credentials, host, port) = if share.userinfo.is_empty() {
+        let decoded = crate::import::decode_base64(share.host.trim())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default();
         let (credentials, hostport) = decoded.rsplit_once('@').unwrap_or(("", ""));
-        let (host, port) = hostport.rsplit_once(':').unwrap_or(("", "0"));
-        (
-            credentials.to_owned(),
-            host.to_owned(),
-            port.parse().unwrap_or(0),
-        )
+        let (host, port) =
+            crate::import::host_port(hostport, 8388).map_err(|error: ImportError| error.0)?;
+        (credentials.to_owned(), host, port)
     } else {
-        let decoded = crate::import::decode_base64(&share.userinfo)
+        let decoded = crate::import::decode_base64(share.userinfo.trim())
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .filter(|decoded| decoded.contains(':'));
-        (
-            decoded.unwrap_or_else(|| share.userinfo.clone()),
-            share.host.clone(),
-            share.port,
-        )
+            .unwrap_or_else(|| share.userinfo.clone());
+        (decoded, share.host.clone(), share.port)
     };
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(&host);
-    let (method, password) = userinfo.split_once(':').unwrap_or(("", ""));
-    json!({
+    let (method, password) = credentials
+        .split_once(':')
+        .ok_or_else(|| "shadowsocks: credentials need method:password".to_owned())?;
+    Ok(json!({
         "protocol": "shadowsocks",
         "settings": {"servers": [{
             "address": host,
@@ -1933,7 +2040,7 @@ fn shadowsocks_outbound(share: &Share) -> Value {
             "password": password
         }]},
         "streamSettings": stream_from_share(share)
-    })
+    }))
 }
 
 fn server_outbound(protocol: &str, share: &Share) -> Value {
@@ -1942,7 +2049,16 @@ fn server_outbound(protocol: &str, share: &Share) -> Value {
     if !user.is_empty() {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
-    json!({"protocol": protocol, "settings": {"servers": [server]}})
+    json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)})
+}
+
+fn pin_tls(tls: &mut Value, share: &Share) {
+    if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
 }
 
 fn ssh_outbound(share: &Share) -> Value {
@@ -1999,6 +2115,7 @@ fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
     if let Some(obfs_password) = get(share, "obfs-password") {
         tls["obfs-password"] = Value::String(obfs_password.to_owned());
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "hysteria",
         "settings": settings,
@@ -2034,6 +2151,7 @@ fn tuic_outbound(share: &Share) -> Value {
     if truthy(get(share, "allow_insecure").or_else(|| get(share, "insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "tuic",
         "settings": settings,
@@ -2049,6 +2167,7 @@ fn anytls_outbound(share: &Share) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     let mut settings = json!({
         "servers": [{
             "address": &share.host,
@@ -2078,12 +2197,15 @@ fn shadowtls_outbound(share: &Share) -> Value {
         "server_port": share.port,
         "password": password,
     });
-    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u64>().ok()) {
         server["version"] = Value::from(version);
     }
     let mut tls = json!({"serverName": sni});
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
     json!({
         "protocol": "shadowtls",
@@ -2099,7 +2221,7 @@ fn snell_outbound(share: &Share) -> Value {
         share.userinfo.clone()
     };
     let version = get(share, "version")
-        .and_then(|value| value.parse::<u32>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4);
     let mut settings = json!({
         "version": version,
@@ -2135,6 +2257,7 @@ fn naive_outbound(share: &Share) -> Value {
     if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
         tls["allowInsecure"] = Value::Bool(true);
     }
+    pin_tls(&mut tls, share);
     json!({
         "protocol": "naive",
         "settings": {
@@ -2181,23 +2304,35 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
     }
     if let Some(reserved) = get(share, "reserved") {
-        settings["peers"][0]["reserved"] = json!(
-            reserved
-                .split(',')
-                .filter_map(|part| part.trim().parse::<u64>().ok())
-                .collect::<Vec<_>>()
-        );
+        let mut bytes = Vec::new();
+        for part in reserved.split(',') {
+            let byte: u64 = part
+                .trim()
+                .parse()
+                .map_err(|_| "wireguard: a reserved entry is not a byte".to_owned())?;
+            if byte > 255 {
+                return Err("wireguard: a reserved entry is not a byte".to_owned());
+            }
+            bytes.push(byte);
+        }
+        settings["peers"][0]["reserved"] = json!(bytes);
     }
     if let Some(allowed) = get(share, "allowedIPs") {
         settings["peers"][0]["allowedIPs"] =
             json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
     }
-    if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
+    if let Some(mtu_text) = get(share, "mtu") {
+        let mtu: u16 = mtu_text
+            .parse()
+            .map_err(|_| "wireguard: mtu is not a port-sized number".to_owned())?;
+        if mtu == 0 {
+            return Err("wireguard: mtu is not a port-sized number".to_owned());
+        }
         settings["mtu"] = json!(mtu);
     }
     if let Some(keepalive) = get(share, "persistentkeepalive")
         .or_else(|| get(share, "keepalive"))
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| value.parse::<u64>().ok())
     {
         settings["peers"][0]["keepAlive"] = json!(keepalive);
     }
@@ -2440,6 +2575,38 @@ mod tests {
         assert_eq!(inbound["listen"], "127.0.0.1");
     }
 
+    /// LAN mode keeps an imported listener's listen address, but must not leave it unauthenticated: the Front credentials are injected.
+    #[test]
+    fn a_lan_imported_listener_carries_the_front_credentials() {
+        let mut settings = settings();
+        settings.allow_lan = true;
+        settings.proxy_username = "lan-user".to_owned();
+        settings.proxy_password = "lan-pass".to_owned();
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert!(
+            inbound.get("listen").is_none(),
+            "listen untouched in LAN mode"
+        );
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["accounts"][0]["user"], "lan-user");
+        assert_eq!(inbound["settings"]["accounts"][0]["pass"], "lan-pass");
+    }
+
     /// String and range spellings of a front port collide the same as the numeric spelling.
     #[test]
     fn a_string_or_range_front_port_still_collides() {
@@ -2485,6 +2652,26 @@ mod tests {
         assert_eq!(value["outbounds"][1]["tag"], "ferrox-proxy");
     }
 
+    /// A routing object without a `rules` array (a common template shape) still gains the front rule, and an empty chosen tag is generated, never emitted empty.
+    #[test]
+    fn the_front_rule_survives_routing_without_rules_and_an_empty_tag() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"domainStrategy":"IPOnDemand"}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            chosen_outbound: Some(1),
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        assert_eq!(rules[0]["inboundTag"], json!(["ferrox-client-in"]));
+        assert_eq!(rules[0]["outboundTag"], "ferrox-proxy");
+        assert_eq!(value["outbounds"][1]["tag"], "ferrox-proxy");
+    }
+
     /// An imported TUN descriptor number is stripped: the engine's TUN fd only ever arrives via the guarded handoff.
     #[test]
     fn an_imported_tun_fd_is_stripped() {
@@ -2510,6 +2697,54 @@ mod tests {
         assert!(
             tun["settings"].get("file_descriptor").is_none(),
             "settings fd stripped"
+        );
+    }
+
+    /// A stated `auto_route=false` in TUN mode is forced true: reporting connected while capturing nothing is the failure this prevents.
+    #[test]
+    fn a_stated_false_auto_route_is_forced_true_in_tun_mode() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"auto_route":false}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["settings"]["auto_route"], true);
+    }
+
+    /// Cleared DNS settings in TUN mode still produce a resolver block and the dns-out route, never a tunnel with no DNS path.
+    #[test]
+    fn a_tun_document_with_cleared_dns_settings_still_resolves() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.dns = crate::model::DnsSettings::default();
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "1.1.1.1");
+        let outbounds = value["outbounds"].as_array().expect("outbounds");
+        assert!(
+            outbounds.iter().any(|o| o["tag"] == "dns-out"),
+            "the dns-out route exists"
         );
     }
 
@@ -2687,6 +2922,153 @@ mod tests {
         assert_eq!(
             value["outbounds"][0]["streamSettings"]["tlsSettings"]["obfs-password"],
             "secret"
+        );
+    }
+
+    #[test]
+    fn a_tls_pin_survives_the_bespoke_builders() {
+        for (link, protocol) in [
+            (
+                "hysteria2://pw@example.com:443?pinnedPeerCertSha256=AB12#H",
+                Protocol::Hysteria2,
+            ),
+            (
+                "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12#T",
+                Protocol::Tuic,
+            ),
+            (
+                "anytls://pw@example.com:443?pinnedPeerCertSha256=AB12#A",
+                Protocol::AnyTls,
+            ),
+            (
+                "shadowtls://pw@example.com:443?pinnedPeerCertSha256=AB12#S",
+                Protocol::ShadowTls,
+            ),
+            (
+                "naive+https://user:pass@example.com:443?pinnedPeerCertSha256=AB12#N",
+                Protocol::Naive,
+            ),
+        ] {
+            let profile = Profile {
+                link: Some(link.to_owned()),
+                protocol,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings(), 1000).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            assert_eq!(
+                value["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+                "AB12",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_socks_link_keeps_its_tls_settings() {
+        let profile = Profile {
+            link: Some("socks://u:p@example.com:1080?security=tls&sni=edge.example#S".to_owned()),
+            protocol: Protocol::Socks,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
+            "edge.example"
+        );
+    }
+
+    #[test]
+    fn a_vmess_base64_link_honors_uppercase_net_and_tls() {
+        let body = STANDARD.encode(
+            r#"{"add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"WS","path":"/ws","host":"cdn.example","tls":"TLS"}"#,
+        );
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "ws");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "cdn.example"
+        );
+    }
+
+    #[test]
+    fn a_url_style_vmess_link_becomes_a_vmess_outbound() {
+        let profile = Profile {
+            link: Some(
+                "vmess://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let server = &value["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "example.com");
+        assert_eq!(server["port"], 443);
+    }
+
+    #[test]
+    fn a_vmess_link_without_a_port_is_refused() {
+        let body =
+            STANDARD.encode(r#"{"add":"example.com","id":"11111111-1111-1111-1111-111111111111"}"#);
+        let profile = Profile {
+            link: Some(format!("vmess://{body}#V")),
+            protocol: Protocol::Vmess,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_methodless_shadowsocks_link_is_refused() {
+        let profile = Profile {
+            link: Some("ss://justpassword@example.com:8388#S".to_owned()),
+            protocol: Protocol::Shadowsocks,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_link_with_a_bad_reserved_entry_is_refused() {
+        let profile = Profile {
+            link: Some("wg://priv@example.com:51820?publickey=PK&reserved=1,x,3#W".to_owned()),
+            protocol: Protocol::Wireguard,
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn camel_case_share_parameters_are_honored() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=TLS&type=GRPC&serviceName=svc&allowInsecure=1#V"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "grpc");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
         );
     }
 
@@ -2920,6 +3302,68 @@ mod tests {
             singbox_document(&outbound, &settings, 1000)["inbounds"][1]["mtu"].as_u64(),
             Some(MAX_TUN_MTU.into())
         );
+    }
+
+    /// Conflicting levels: the engine reads `settings.auto_route` first, so a top-level true must not mask a settings-level false (and routing keys alone must force capture on).
+    #[test]
+    fn a_conflicting_auto_route_is_forced_true_at_both_levels() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","auto_route":true,"settings":{"auto_route":false}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["auto_route"], true);
+        assert_eq!(tun["settings"]["auto_route"], true);
+    }
+
+    /// A non-object `settings` value must not defeat LAN credential injection: it is replaced, never left to serve unauthenticated.
+    #[test]
+    fn a_lan_listener_with_non_object_settings_still_gets_credentials() {
+        let mut settings = settings();
+        settings.allow_lan = true;
+        settings.proxy_username = "lan-user".to_owned();
+        settings.proxy_password = "lan-pass".to_owned();
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820,"settings":null}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["accounts"][0]["user"], "lan-user");
+    }
+
+    #[test]
+    fn the_singbox_document_tags_its_proxy_outbound() {
+        let settings = settings();
+        let outbound =
+            serde_json::json!({"type": "socks", "server": "192.0.2.1", "server_port": 1080});
+        let document = singbox_document(&outbound, &settings, 1000);
+        assert_eq!(document["outbounds"][0]["tag"], "proxy");
+        assert_eq!(document["route"]["final"], "proxy");
     }
 
     #[test]

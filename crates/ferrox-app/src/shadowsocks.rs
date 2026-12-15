@@ -160,7 +160,7 @@ pub(crate) fn serve(mut stream: Connection, users: &[SsUser], freedom: bool) {
     drop(head);
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    if getrandom::fill(&mut salt[..salt_len]).is_err() {
+    if crate::entropy::fill(&mut salt[..salt_len]).is_none() {
         return;
     }
     let Some(send) = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len]) else {
@@ -313,7 +313,7 @@ fn serve_stream(mut stream: Connection, user: &SsUser) {
         return;
     }
     let mut iv = [0u8; IV_LEN];
-    if getrandom::fill(&mut iv).is_err() {
+    if crate::entropy::fill(&mut iv).is_none() {
         return;
     }
     let Some(key) = rc4_md5_key(master.as_bytes(), &iv) else {
@@ -611,7 +611,7 @@ fn accept_stream(
     };
     crate::accesslog::record_current(&target);
     let mut iv = [0u8; IV_LEN];
-    getrandom::fill(&mut iv).ok()?;
+    crate::entropy::fill(&mut iv)?;
     let key = rc4_md5_key(master.as_bytes(), &iv)?;
     let send = Rc4::new(&key)?;
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
@@ -687,7 +687,7 @@ fn accept_on_inner(
     let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).ok()?;
+    crate::entropy::fill(&mut salt[..salt_len])?;
     let send = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len])?;
     writer.write_all(&salt[..salt_len]).ok()?;
     Some((
@@ -755,7 +755,7 @@ fn mux_after_handshake(
 ) -> Option<Accepted> {
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).ok()?;
+    crate::entropy::fill(&mut salt[..salt_len])?;
     let send = Cipher::from_master_key(user.method, &user.master, &salt[..salt_len])?;
     writer.write_all(&salt[..salt_len]).ok()?;
     Some(Accepted::Mux {
@@ -793,7 +793,7 @@ fn stream_mux(
     carried: &[u8],
 ) -> Option<Accepted> {
     let mut iv = [0u8; IV_LEN];
-    getrandom::fill(&mut iv).ok()?;
+    crate::entropy::fill(&mut iv)?;
     let key = rc4_md5_key(master.as_bytes(), &iv)?;
     let send = Rc4::new(&key)?;
     writer.write_all(&iv).ok()?;
@@ -1276,7 +1276,7 @@ pub(crate) fn client_send_handshake(
     let master = MasterKey::new(password, method.key_len());
     if method.is_stream() {
         let mut iv = [0u8; IV_LEN];
-        getrandom::fill(&mut iv).map_err(|_| Kind::Local)?;
+        crate::entropy::fill(&mut iv).ok_or(Kind::Local)?;
         uplink.write_all(&iv).map_err(|error| Kind::of(&error))?;
         let key = rc4_md5_key(master.as_bytes(), &iv).ok_or(Kind::Local)?;
         let mut send = Rc4::new(&key).ok_or(Kind::Local)?;
@@ -1289,7 +1289,7 @@ pub(crate) fn client_send_handshake(
     }
     let salt_len = method.key_len();
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).map_err(|_| Kind::Local)?;
+    crate::entropy::fill(&mut salt[..salt_len]).ok_or(Kind::Local)?;
     uplink
         .write_all(&salt[..salt_len])
         .map_err(|error| Kind::of(&error))?;
@@ -2443,7 +2443,7 @@ pub(crate) fn seal_datagram<'a>(
             return None;
         }
         let mut iv = [0u8; IV_LEN];
-        getrandom::fill(&mut iv).ok()?;
+        crate::entropy::fill(&mut iv)?;
         let key = rc4_md5_key(master.as_bytes(), &iv)?;
         let mut rc4 = Rc4::new(&key)?;
         let clear_at = at - head;
@@ -2458,7 +2458,7 @@ pub(crate) fn seal_datagram<'a>(
         return None;
     }
     let mut salt = [0u8; SALT_LEN];
-    getrandom::fill(&mut salt[..salt_len]).ok()?;
+    crate::entropy::fill(&mut salt[..salt_len])?;
     // The first datagram on the chain builds the engine; every one after rekeys it: the salt is the key, so the HKDF and the schedule run again and the heap holds still.
     let cipher: &mut Cipher = match hop {
         Some(cipher) => {
@@ -3169,6 +3169,56 @@ mod tests {
         );
         let mut wire = stranger;
         assert!(open_datagram_any_watching(&users, &mut wire, &mut hops, None).is_none());
+    }
+
+    /// 64 AES-256 datagrams draw 2048 pooled salt bytes: one fill, and the 65th datagram refills.
+    /// Each sealed datagram still opens, so the pooled salt is a fresh salt, not a reused one.
+    /// The pool is aligned to a boundary first, so the count is exact whatever was drawn before.
+    #[test]
+    fn sixty_four_datagrams_cost_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let master = MasterKey::new("sixty-four-datagrams", 32);
+        let target: SocketAddr = "203.0.113.9:53".parse().expect("addr");
+        let mut hop = None;
+        let mut buf = vec![0u8; DATAGRAM_MAX];
+        for _ in 0..64 {
+            buf[SEAL_ROOM..SEAL_ROOM + 4].copy_from_slice(b"ping");
+            let wire = seal_datagram(
+                &master,
+                Method::Aes256Gcm,
+                &target,
+                &mut buf,
+                SEAL_ROOM,
+                4,
+                &mut hop,
+            )
+            .expect("seals")
+            .to_vec();
+            let (_, payload) = open_from_wire(&master, Method::Aes256Gcm, &wire).expect("opens");
+            assert_eq!(payload, b"ping");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "64 datagrams ride one fill"
+        );
+        buf[SEAL_ROOM..SEAL_ROOM + 4].copy_from_slice(b"ping");
+        seal_datagram(
+            &master,
+            Method::Aes256Gcm,
+            &target,
+            &mut buf,
+            SEAL_ROOM,
+            4,
+            &mut hop,
+        )
+        .expect("seals");
+        assert_eq!(
+            crate::entropy::fills() - start,
+            2,
+            "the 65th datagram refills"
+        );
     }
 
     /// Each source answers on its own association: two clients naming one destination reach the

@@ -3884,7 +3884,7 @@ mod tests {
         datagram(&packet, &mut capsule);
         let (lane, received) = std::sync::mpsc::channel();
         let mut table = std::collections::HashMap::new();
-        table.insert(53, lane);
+        table.insert(53, Arc::new(lane));
         let routes = Arc::new(std::sync::Mutex::new(table));
         let (to_stack, _stack_rx) = std::sync::mpsc::sync_channel(QUEUED_CAP);
         let mut client = bare_client();

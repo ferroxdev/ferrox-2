@@ -54,8 +54,8 @@ pub(crate) trait Wide16: Copy {
     /// One transpose stage over a pair: `self` is the register whose bit `k` is clear, `high` the set one, `upper` says which the result answers to.
     fn gather(self, high: Self, stage: usize, upper: usize) -> Self;
 
-    /// Xor thirty-two bytes, the pass's first block's first two rows, into the caller's one-time key.
-    fn xor_lo32(self, dst: &mut [u8; 32]);
+    /// Write thirty-two bytes, the pass's first block's first two rows, over the caller's one-time key.
+    fn store_lo32(self, dst: &mut [u8; 32]);
 
     /// Xor sixty-four bytes: one whole block.
     fn xor_store(self, dst: &mut [u8; 64]);
@@ -200,7 +200,7 @@ pub(crate) unsafe fn pass_impl<V: Wide16, const FROM: bool>(
         // The pass's first block is block zero: its first two rows are the one-time key, its last two are dropped, so the buffer starts at block one.
         let mut skip = 0usize;
         if let Some(one_time) = head {
-            m[0].xor_lo32(one_time);
+            m[0].store_lo32(one_time);
             skip = 1;
         }
         for (i, (block, word)) in out
@@ -357,8 +357,10 @@ impl Wide16 for P16 {
     }
 
     #[inline]
-    fn xor_lo32(self, dst: &mut [u8; 32]) {
-        xor_words(&self.0, dst);
+    fn store_lo32(self, dst: &mut [u8; 32]) {
+        for (word, bytes) in self.0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
     }
 
     #[inline]

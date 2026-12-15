@@ -100,6 +100,7 @@ graph TD
 | xmc-writer-capacity-growth | 0 | ferrox-core-finalmask-xmc::packet_stream::tests::the_frame_buffer_holds_its_capacity |
 | header-custom-handshake-time | UNBLESSED | not measured |
 | fragment-time | UNBLESSED | CI bench.yml (no cell yet) |
+| password-compare-instructions | 3614 | ferrox-core-finalmask-xmc::math_order14_ct_cost::ct_fast |
 <!-- counts:end -->
 
 ## Ops
@@ -139,6 +140,8 @@ A sudoku write pays four table lookups and one shuffle draw per plaintext octet 
 - **xray-rust** (aimalygin) — the conformance seam, which is this row's gate (`fragment_finalmask_tls_interop`, `fragment_finalmask_tls_vision_direct_interop`), and its `reject_unknown_fields` parser shape; its single-entry limit is not taken, because stages here compose in config order.
 
 ## What we removed
+
+The XMC password compare folded one byte at a time; it now folds a 64-bit word, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `ct_fast`).
 
 - **The per-`Write` scratch buffer and the two copies per piece it costs.** The reference's `fragment/conn.go:Write` allocates `buff := make([]byte, 2048)` on every call, re-grows it when a piece is wider, and copies each piece into it twice (`copy(buff[:3], p)` for the unchanged head, `copy(buff[5:], data[from:to])` for the body) before writing. The delayed lane here gathers the five-byte header and the caller's own body slice into one `write_vectored` (`ferrox-core::finalmask::write_record`), so the body never lands in a buffer of its own: `a_delayed_piece_hands_the_body_over_where_it_lies` pins each piece's base inside the caller's hello (`pieces-restaged-per-hello` 0). The header is still this stage's own five bytes, because a re-headed record cannot be the caller's bytes.
 - **The sudoku decoder's packed-key search and its per-byte group decode.** The old table built a `HashMap` of packed keys and sorted it into a vector, so each hint tuple paid a binary search and each packed wire byte paid an `Option` decode before its six bits joined the bit buffer. This tree ranks the sorted tuple in constant time (`RANK_TERMS`), looks it up through a presence bitmap and a rank-select value array, and reads each packed byte's group from a 256-entry layout table. A clean four-hint group is now one table lookup per hint plus one rank, and its four values are ordered by a fixed five-comparison network instead of a slice sort. The compact arrays are far smaller than the 766,480-byte dense table the rank space would need. What got worse, named: the table build now fills the rank-select arrays, and a 4 KiB probe that constructs a fresh reader for each decode pays more than the old binary search; the 64 KiB stream, where the table is built once per reader, is the case that wins.

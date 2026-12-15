@@ -184,6 +184,21 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     }
 }
 
+fn json_bytes(value: &Json) -> usize {
+    match value {
+        Json::Null | Json::Bool(_) | Json::Num(_) => 16,
+        Json::Str(text) => text.len() + 16,
+        Json::Arr(items) => 16 + items.iter().map(json_bytes).sum::<usize>(),
+        Json::Obj(pairs) => {
+            16 + pairs
+                .iter()
+                .map(|(key, value)| key.len() + json_bytes(value))
+                .sum::<usize>()
+        }
+    }
+}
+const FANOUT_BUDGET: usize = 16 * 1024 * 1024;
+
 /// One inbound handler decodes to one JSON inbound per port it names, or one
 /// device inbound for a tun, which names no port.
 pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
@@ -265,6 +280,18 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         }
         object(pairs)
     };
+    // Fan-out budget: one handler cloned per port can amplify a small config into a large resident tree, so refuse before cloning past it.
+    if protocol != "tun" {
+        let per_port = json_bytes(&inbound_settings)
+            + sniffing.as_ref().map_or(0, json_bytes)
+            + stream.as_ref().map_or(0, json_bytes)
+            + listen.len()
+            + tag.as_ref().map_or(0, String::len)
+            + 64;
+        if per_port.saturating_mul(ports.len()) > FANOUT_BUDGET {
+            return Err("xray inbound fan-out exceeds the cloning budget".to_owned());
+        }
+    }
     if protocol == "tun" {
         Ok(vec![make(None)])
     } else {
@@ -4923,14 +4950,16 @@ fn webhook_config(bytes: &[u8]) -> Result<Json, String> {
 /// selector reads them; the selector lowercases keys, so a repeated entry replaces the first one
 /// even when the two spellings differ only in case.
 fn attribute_map(entries: Vec<(String, Json)>) -> Vec<(String, Json)> {
+    // Index by lower-cased key: a linear scan per entry is quadratic on crafted repeated fields.
     let mut map: Vec<(String, Json)> = Vec::with_capacity(entries.len());
+    let mut slots: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for entry in entries {
-        match map
-            .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&entry.0))
-        {
-            Some(slot) => *slot = entry,
-            None => map.push(entry),
+        let key = entry.0.to_ascii_lowercase();
+        if let Some(&slot) = slots.get(&key) {
+            map[slot] = entry;
+        } else {
+            slots.insert(key, map.len());
+            map.push(entry);
         }
     }
     map
@@ -6311,7 +6340,7 @@ fn dns_rewrite_server(bytes: &[u8]) -> Result<Vec<(&'static str, Json)>, String>
     if let Some(address) = address {
         pairs.push(("rewriteAddress", Json::Str(address)));
     }
-    let port = port as u16;
+    let port = u16::try_from(port).map_err(|_| "endpoint port above 65535".to_owned())?;
     if port != 0 {
         pairs.push(("rewritePort", Json::Num(f64::from(port))));
     }
@@ -6328,16 +6357,23 @@ fn dns_outbound_rule(bytes: &[u8]) -> Result<Json, String> {
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
             (1, 0) => action = dns_rule_action(reader.varint()?)?,
-            (2, 0) => qtypes.push(reader.varint()? as u16),
+            (2, 0) => qtypes
+                .push(u16::try_from(reader.varint()?).map_err(|_| "qtype above 65535".to_owned())?),
             (2, 2) => {
                 let mut packed =
                     Reader::new(reader.bytes()?, "xray.proxy.dns.DNSRuleConfig.q_type");
                 while packed.more() {
-                    qtypes.push(packed.varint()? as u16);
+                    qtypes.push(
+                        u16::try_from(packed.varint()?)
+                            .map_err(|_| "qtype above 65535".to_owned())?,
+                    );
                 }
             }
             (3, 2) => domains.push(Json::Str(domain_rule(reader.bytes()?)?)),
-            (4, 0) => rcode = reader.varint()? as u16,
+            (4, 0) => {
+                rcode =
+                    u16::try_from(reader.varint()?).map_err(|_| "rcode above 65535".to_owned())?;
+            }
             _ => return Err(reader.refuse(field, wire)),
         }
     }
@@ -7514,6 +7550,31 @@ mod tests {
 
     fn dns_outbound_wire(settings: &[u8]) -> Vec<u8> {
         message(&[bytes_field(3, &typed("xray.proxy.dns.Config", settings))])
+    }
+
+    /// An endpoint port past the u16 range refuses instead of wrapping to a different (or zero) port.
+    #[test]
+    fn a_dns_rewrite_port_above_65535_is_refused() {
+        let rewrite = endpoint(&bytes_field(1, &[192, 0, 2, 53]), 65536, 2);
+        let settings = message(&[bytes_field(3, &rewrite)]);
+        let error = outbound(&dns_outbound_wire(&settings)).expect_err("refuses");
+        assert!(error.contains("above 65535"), "{error}");
+    }
+
+    /// Attribute dedup stays linear on many distinct keys (indexed, not scanned).
+    #[test]
+    fn attribute_dedup_of_many_distinct_keys_stays_fast() {
+        let entries: Vec<(String, Json)> = (0..60_000)
+            .map(|at| (format!("key{at}"), Json::Str(format!("v{at}"))))
+            .collect();
+        let started = std::time::Instant::now();
+        let map = attribute_map(entries);
+        assert_eq!(map.len(), 60_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "dedup took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -12942,6 +13003,35 @@ mod tests {
         assert!(fragment_stage(&delays).is_err());
         let matched = message(&[varint_field(9, 1), varint_field(10, 4)]);
         assert!(fragment_stage(&matched).is_ok());
+    }
+
+    /// A 64-port fan-out of a large-settings handler refuses before cloning: the expanded tree is budgeted, not multiplied blindly.
+    #[test]
+    fn a_large_settings_fanout_is_refused_before_cloning() {
+        let account = message(&[
+            bytes_field(1, b"user"),
+            bytes_field(2, &vec![b'p'; 256 * 1024]),
+        ]);
+        let settings = message(&[bytes_field(1, &account)]);
+        let wire = config(
+            &http_inbound(
+                &receiver_range(1000, 1063, Some(&[127, 0, 0, 1])),
+                &settings,
+            ),
+            &freedom_outbound(),
+        );
+        let input = wire.len();
+        let (result, counts) = ferrox_core::alloc_count::measure(|| to_json(&wire));
+        assert!(
+            result.is_err(),
+            "a 64x fan-out of 256 KiB settings must refuse, got Ok"
+        );
+        assert!(
+            counts.bytes < 8 * input.max(1),
+            "the refusal allocated {} bytes for a {}-byte config",
+            counts.bytes,
+            input
+        );
     }
 
     #[test]

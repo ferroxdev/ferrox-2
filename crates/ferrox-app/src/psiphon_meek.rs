@@ -189,8 +189,8 @@ impl PaddingSender {
                 Some(size) => {
                     // Fill before touching the keystream: an entropy failure here must leave the cipher position untouched so the snapshot restore stays exact.
                     self.filler.resize(size, 0);
-                    getrandom::fill(&mut self.filler)
-                        .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+                    crate::entropy::fill(&mut self.filler)
+                        .ok_or_else(|| "psiphon meek padding entropy: no entropy".to_owned())?;
                     let mut header = [1u8, (size >> 8) as u8, size as u8];
                     self.cipher.apply_keystream(&mut header);
                     self.consumed += 3;
@@ -809,6 +809,10 @@ pub(crate) fn connect_inproxy_quic(
 }
 
 /// Send one request over a fresh fronted stream and return its response body.
+#[allow(
+    dead_code,
+    reason = "kept as the one-shot entry the bounded variant wraps; bounded callers use post_bounded"
+)]
 pub(crate) fn post(
     meek: &Meek,
     path: &'static str,
@@ -821,6 +825,23 @@ pub(crate) fn post(
     let mut http =
         MeekHttp::new(meek.clone(), proxy.cloned(), timeout, path, endpoint)?.with_dns(dns.clone());
     http.round_trip(body)
+}
+
+/// `post` with an explicit reply bound for callers whose payload has a tighter known ceiling than the one-shot wire cap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_bounded(
+    meek: &Meek,
+    path: &'static str,
+    endpoint: Option<&'static str>,
+    body: &[u8],
+    timeout: Duration,
+    proxy: Option<&Proxy>,
+    dns: &crate::psiphon_dns::Config,
+    max_body: usize,
+) -> Result<Vec<u8>, String> {
+    let mut http =
+        MeekHttp::new(meek.clone(), proxy.cloned(), timeout, path, endpoint)?.with_dns(dns.clone());
+    http.round_trip_bounded(body, max_body)
 }
 
 fn start_relay(
@@ -1167,19 +1188,32 @@ fn http_transform(meek: &Meek) -> Option<std::sync::Arc<Vec<crate::psiphon_dns::
 struct DeadlineStream<'a> {
     stream: &'a mut MeekStream,
     deadline: Instant,
+    armed_at: Option<Instant>,
 }
 
 impl DeadlineStream<'_> {
     /// The request budget left, armed on the stream before the next syscall.
     fn arm(&mut self) -> std::io::Result<()> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
         if left.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "psiphon meek request deadline",
             ));
         }
-        self.stream.set_timeout(left).map_err(std::io::Error::other)
+        // Segment reads land microseconds apart under one deadline; skip the sockopts until a millisecond has passed. A trickling peer spaces reads past that window and still re-arms against the same expiry above.
+        if self
+            .armed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
+        {
+            return Ok(());
+        }
+        self.stream
+            .set_timeout(left)
+            .map_err(std::io::Error::other)?;
+        self.armed_at = Some(now);
+        Ok(())
     }
 
     fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
@@ -1295,9 +1329,13 @@ pub(crate) struct MeekHttp {
 }
 
 /// Why one meek request failed; a front rejection never carried the body.
+#[allow(clippy::struct_excessive_bools)]
 struct MeekFailure {
     message: String,
     rejected: bool,
+    server_error: bool,
+    /// Nothing was written on this attempt (dial/budget/transform failure before the request): restoring the pre-plan snapshot is exact, unlike a failure after the origin may have consumed the frame.
+    unsent: bool,
     retry_after: Option<Duration>,
     /// The origin answered with an accepted status: it consumed our request payload (and part of its reply may already be delivered), so a retry resumes with `Range` instead of resending.
     responded: bool,
@@ -1306,9 +1344,11 @@ struct MeekFailure {
 impl MeekFailure {
     fn rejected(status: u16) -> Self {
         Self {
+            unsent: false,
             message: format!("psiphon meek status {status}"),
-            // Only front rejections prove the body never reached the origin's padding cipher; a 5xx may have been forwarded (origin advanced), so its identical resend would desync.
-            rejected: matches!(status, 400 | 403 | 407 | 429),
+            // Edge-generated statuses (auth, routing, misdirection, throttling, oversized head) prove the body never reached the origin's padding cipher. 404/408 are excluded: both are classic origin responses after the padding was stripped, so an identical resend would decrypt at the wrong position. A 5xx may have been forwarded (origin advanced), so its identical resend would desync; it is retryable only for an empty poll with nothing encrypted, per the retry predicate.
+            rejected: matches!(status, 400 | 403 | 405 | 407 | 421 | 429 | 431),
+            server_error: (500..=599).contains(&status),
             retry_after: None,
             responded: false,
         }
@@ -1330,8 +1370,20 @@ impl From<String> for MeekFailure {
         Self {
             message,
             rejected: false,
+            server_error: false,
+            unsent: false,
             retry_after: None,
             responded: false,
+        }
+    }
+}
+
+impl MeekFailure {
+    /// A failure before any request byte was written on this attempt.
+    fn unsent(message: String) -> Self {
+        Self {
+            unsent: true,
+            ..Self::from(message)
         }
     }
 }
@@ -1552,6 +1604,10 @@ impl MeekHttp {
     }
 
     /// Send one request body and return the response body.
+    #[allow(
+        dead_code,
+        reason = "the unbounded one-shot shape; bounded callers use round_trip_bounded"
+    )]
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         // One-shot callers (tactics fetches) buffer the reply: bound it at the padded wire cap the streaming path already accepts, not the 1 MiB general cap a legitimate reply can exceed.
         self.round_trip_bounded(body, 8 * 1024 * 1024)
@@ -1563,9 +1619,23 @@ impl MeekHttp {
         body: &[u8],
         max_body: usize,
     ) -> Result<Vec<u8>, String> {
+        // One-shot callers get one absolute deadline for the whole logical request: without it each retry re-budgets the full timeout and a stubborn front multiplies the caller's bound by the retry count.
+        let prior = self.deadline;
+        let call_deadline = request_deadline(self.timeout);
+        self.deadline = Some(prior.map_or(call_deadline, |deadline| deadline.min(call_deadline)));
         let mut reply = Vec::new();
-        self.round_trip_into(body, &mut reply, Some(max_body))?;
-        Ok(reply)
+        // Restore on every path out, including a panicking sink: the deadline slot is a field, so an RAII guard borrowing it would fight the `&mut self` call.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.round_trip_into(body, &mut reply, Some(max_body))
+        }));
+        self.deadline = prior;
+        match outcome {
+            Ok(result) => {
+                result?;
+                Ok(reply)
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Send one request body and stream the response body into `sink`.
@@ -1594,6 +1664,7 @@ impl MeekHttp {
         let mut sender = self.request_padding.take();
         let padded_on = sender.is_some();
         let mut ever_acked = false;
+        let mut drop_padding = false;
         let mut last_snapshot: Option<u64> = None;
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
@@ -1641,6 +1712,8 @@ impl MeekHttp {
                     Err(failure) => {
                         // The cumulative payload budget is spent: no Range resume can shrink a reply already delivered past the bound, so this is terminal, never retried.
                         if sink.exceeded {
+                            ever_acked |= failure.responded || sink.written > 0;
+                            drop_padding = true;
                             return Err(match max_body {
                                 Some(cap) => {
                                     format!("psiphon meek response exceeds the {cap} byte bound")
@@ -1657,15 +1730,23 @@ impl MeekHttp {
                             && (resume
                                 || (sink.written == 0
                                     && (failure.rejected
+                                        || (failure.server_error
+                                            && poll
+                                            && plan
+                                                .as_ref()
+                                                .is_none_or(|plan| plan.header_len == 0))
                                         || (!padded_on && (poll || self.stream.is_none())))));
                         self.stream = None;
                         if !retry {
-                            // A terminal front rejection never reached the server: restore the sender snapshot so a reused client resends identically instead of desyncing.
-                            if !resume
-                                && let (Some(sender), Some(snapshot)) =
+                            // A terminal front rejection never reached the server: restore the sender snapshot so a reused client resends identically instead of desyncing. Any other terminal failure may have been consumed by the origin, so rewinding would desync silently: drop the padding sender instead and let the next request go unpadded (a visible failure) rather than garbled.
+                            if !resume && (failure.rejected || failure.unsent) {
+                                if let (Some(sender), Some(snapshot)) =
                                     (sender.as_mut(), cipher_snapshot)
-                            {
-                                let _ = sender.restore(snapshot);
+                                {
+                                    let _ = sender.restore(snapshot);
+                                }
+                            } else if !resume {
+                                drop_padding = true;
                             }
                             return Err(failure.message);
                         }
@@ -1699,6 +1780,10 @@ impl MeekHttp {
                         // An expired absolute budget waits zero: sleeping the parsed Retry-After anyway would park the relay past the deadline it must enforce, holding the client lock for up to a minute.
                         let wait = self.budget().map_or(Duration::ZERO, |left| wait.min(left));
                         std::thread::sleep(wait);
+                        if !resume {
+                            // The front rejected this attempt: rotate like a dead front instead of redialing the pinned one.
+                            self.pinned = false;
+                        }
                         self.open()?;
                         if resume {
                             attempt_body = &[];
@@ -1721,6 +1806,9 @@ impl MeekHttp {
             Ok(sink.written)
         })();
         self.request_padding = sender;
+        if drop_padding {
+            self.request_padding = None;
+        }
         if result.is_err()
             && !ever_acked
             && let (Some(sender), Some(snapshot)) = (self.request_padding.as_mut(), last_snapshot)
@@ -2052,12 +2140,12 @@ impl MeekHttp {
         max_wire_attempt: usize,
     ) -> Result<(), MeekFailure> {
         if self.stream.is_none() {
-            self.open()?;
+            self.open().map_err(MeekFailure::unsent)?;
         }
         let total = prefix.len() + filler.len() + body.len();
         if total > 0 && self.peer_closed() {
             self.stream = None;
-            self.open()?;
+            self.open().map_err(MeekFailure::unsent)?;
         }
         let cookie = self.cookie_header.as_deref();
         let mut host = self.meek.host.as_str();
@@ -2123,7 +2211,7 @@ impl MeekHttp {
         if let Some(range) = &range_value {
             headers.push(("Range", range.as_str()));
         }
-        let timeout = self.budget()?;
+        let timeout = self.budget().map_err(MeekFailure::unsent)?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
             let lowered: Vec<(String, &str)> = headers
@@ -2182,7 +2270,7 @@ impl MeekHttp {
         );
         if let Some(transform) = self.http_transform.as_deref().map(Vec::as_slice) {
             head = crate::psiphon_dns::apply_bytes_transform(transform, head)
-                .map_err(|error| format!("psiphon meek transform: {error}"))?;
+                .map_err(|error| MeekFailure::unsent(format!("psiphon meek transform: {error}")))?;
         }
         let deadline = request_deadline(timeout);
         let chunk = response_read_chunk(self.limit_buffer_sizes);
@@ -2193,7 +2281,11 @@ impl MeekHttp {
                 .stream
                 .as_mut()
                 .ok_or_else(|| "psiphon meek has no connection".to_owned())?;
-            let mut stream = DeadlineStream { stream, deadline };
+            let mut stream = DeadlineStream {
+                stream,
+                deadline,
+                armed_at: None,
+            };
             if let Err(error) = stream
                 .write_parts(&[head.as_ref(), prefix, filler, body])
                 .and_then(|()| stream.flush())
@@ -3153,9 +3245,10 @@ mod tests {
         server.join().expect("server");
     }
 
-    /// A non-retryable front failure (404) must not leave the taken sender advanced: the next request pads from a fresh stream the origin can strip.
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
     #[test]
-    fn a_failed_padded_attempt_does_not_desync_the_next_request() {
+    fn a_failed_padded_attempt_drops_padding_instead_of_desyncing() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
         let port = listener.local_addr().expect("front address").port();
         let (sent, received) = std::sync::mpsc::channel();
@@ -3194,32 +3287,29 @@ mod tests {
         }
         let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
         assert!(http.request_padding.is_some(), "padding selected");
-        let (_, cookie) = http.cookie.clone().expect("cookie");
+        let _cookie = http.cookie.clone().expect("cookie");
         let mut reply = Vec::new();
         assert!(
             http.round_trip_to(b"hello", &mut reply).is_err(),
-            "a 404 front failure is not retried"
+            "a 404 is terminal: the origin may have consumed the padded frame"
         );
         let _first_wire = received
             .recv_timeout(Duration::from_secs(2))
             .expect("first body");
-        http.stream = None;
+        assert!(
+            http.request_padding.is_none(),
+            "padding is dropped after a possibly-consumed failure"
+        );
         http.round_trip_to(b"second", &mut reply)
-            .expect("the next request goes through");
-        let second_wire = received
+            .expect("the next request goes through unpadded");
+        let second_body = received
             .recv_timeout(Duration::from_secs(2))
             .expect("second body");
         server.join().expect("server");
-        let mut stripper = PaddingReceiver::new(
-            &http.meek.obfuscated_key,
-            &cookie,
-            b"meek-payload-padding-requests",
-        )
-        .expect("receiver");
-        let mut sink = Vec::new();
-        stripper.feed(&second_wire, &mut sink).expect("strips");
-        stripper.finish().expect("clean");
-        assert_eq!(sink, b"second", "the next request pads from a fresh stream");
+        assert_eq!(
+            second_body, b"second",
+            "the next request body arrives intact"
+        );
     }
 
     #[test]
@@ -3644,6 +3734,7 @@ mod tests {
         let mut io = DeadlineStream {
             stream: &mut meek,
             deadline: Instant::now() + Duration::from_millis(40),
+            armed_at: None,
         };
         let mut got = 0usize;
         let mut buf = [0u8; 8];
@@ -3971,8 +4062,8 @@ mod pad_cost {
             let mut out = Vec::with_capacity(header.len() + size);
             out.extend_from_slice(&header);
             out.resize(header.len() + size, 0);
-            getrandom::fill(&mut out[header.len()..])
-                .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+            crate::entropy::fill(&mut out[header.len()..])
+                .ok_or_else(|| "psiphon meek padding entropy: no entropy".to_owned())?;
             return Ok(out);
         }
         let mut prefix = [0u8];

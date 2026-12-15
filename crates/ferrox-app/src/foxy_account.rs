@@ -880,7 +880,10 @@ fn write_exact_chunked<S: Read, W: Write + ?Sized>(
     mut len: usize,
     chunk: usize,
 ) -> Result<(), Failure> {
-    let mut buffer = vec![0u8; chunk];
+    if len == 0 {
+        return Ok(());
+    }
+    let mut buffer = vec![0u8; chunk.min(len)];
     while len > 0 {
         let take = len.min(chunk);
         io.read_exact(&mut buffer[..take])

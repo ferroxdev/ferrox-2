@@ -27,7 +27,25 @@ fn install_signals() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+static CONSOLE_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+extern "system" fn on_console_ctrl(_kind: u32) -> i32 {
+    CONSOLE_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    1
+}
+
+/// A console close or logoff on Windows carries no signal to catch, so the handler only records it for the watcher thread, which restores the routes before exiting.
+#[cfg(windows)]
+fn install_signals() {
+    // SAFETY: the handler only stores into an atomic, which is safe from a console-control callback.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn install_signals() {}
 
 #[cfg(unix)]
@@ -35,7 +53,12 @@ fn signalled() -> bool {
     SIGNAL.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn signalled() -> bool {
+    CONSOLE_CLOSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn signalled() -> bool {
     false
 }

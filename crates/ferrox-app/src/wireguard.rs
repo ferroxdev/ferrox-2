@@ -79,9 +79,12 @@ impl DeviceConfig {
                 .and_then(Json::as_str)
                 .ok_or("wireguard: no `secretKey`")?,
         )?;
-        let mut addresses = strings(settings.get("address"))
-            .or_else(|| strings(settings.get("endpoint")))
-            .unwrap_or_else(|| DEFAULT_ADDRESSES.map(str::to_owned).to_vec());
+        let mut addresses = match settings.get("address") {
+            Some(value @ Json::Arr(_)) => strings(Some(value))?,
+            Some(Json::Null) | None => strings(settings.get("endpoint"))?,
+            Some(_) => return Err("wireguard: `address` is not an array".to_owned()),
+        }
+        .unwrap_or_else(|| DEFAULT_ADDRESSES.map(str::to_owned).to_vec());
         if addresses.is_empty() {
             addresses = DEFAULT_ADDRESSES.map(str::to_owned).to_vec();
         }
@@ -109,17 +112,26 @@ impl DeviceConfig {
         if peers.is_empty() {
             return Err("wireguard: no `peers`".to_owned());
         }
-        let mtu = match settings.get("mtu").and_then(Json::as_u32) {
-            None | Some(0) => DEFAULT_MTU,
-            Some(mtu) if mtu > u32::from(u16::MAX) => {
-                return Err(
-                    "wireguard: `mtu` is past the packet path's 65535-byte ceiling".to_owned(),
-                );
+        let mtu = match settings.get("mtu") {
+            None | Some(Json::Null) => DEFAULT_MTU,
+            Some(value) => {
+                let mtu = value
+                    .as_u32()
+                    .ok_or_else(|| "wireguard: `mtu` is not a number".to_owned())?;
+                match mtu {
+                    0 => DEFAULT_MTU,
+                    mtu if mtu > u32::from(u16::MAX) => {
+                        return Err(
+                            "wireguard: `mtu` is past the packet path's 65535-byte ceiling"
+                                .to_owned(),
+                        );
+                    }
+                    mtu => mtu as usize,
+                }
             }
-            Some(mtu) => mtu as usize,
         };
         let reserved = reserved_from_json(settings.get("reserved"))?;
-        let dns = strings(settings.get("remoteDNS").or_else(|| settings.get("DNS")))
+        let dns = strings(settings.get("remoteDNS").or_else(|| settings.get("DNS")))?
             .unwrap_or_default()
             .iter()
             .map(|address| parse_address(address))
@@ -138,7 +150,14 @@ impl DeviceConfig {
             peers,
             mtu,
             reserved,
-            is_client: settings.get("isClient").and_then(Json::as_bool),
+            is_client: match settings.get("isClient") {
+                None | Some(Json::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| "wireguard: `isClient` is not a boolean".to_owned())?,
+                ),
+            },
             no_kernel_tun,
             large_segments: settings
                 .get("largeSegments")
@@ -210,17 +229,23 @@ fn peer_from_json(peer: &Json) -> Result<PeerConfig, String> {
     })
 }
 
-fn strings(value: Option<&Json>) -> Option<Vec<String>> {
-    let value = value?;
+fn strings(value: Option<&Json>) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
     match value {
-        Json::Arr(items) => Some(
-            items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_owned)
-                .collect(),
-        ),
-        _ => None,
+        Json::Arr(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| "wireguard: address entries must be strings".to_owned())?
+                        .to_owned(),
+                );
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -485,6 +510,25 @@ mod tests {
         );
         assert!(config.peers[0].routes("192.0.2.1".parse().unwrap()));
         assert!(config.peers[0].routes("2001:db8::1".parse().unwrap()));
+    }
+
+    /// Present-but-wrong-typed wireguard fields refuse instead of silently defaulting: address entries must be strings, `mtu` a number, `isClient` a boolean.
+    #[test]
+    fn wrong_typed_wireguard_fields_are_refused_not_defaulted() {
+        let base = |extra: &str| {
+            crate::json::parse(&format!(
+                r#"{{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peers":[{{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}]{extra}}}"#
+            ))
+            .expect("parses")
+        };
+        for (extra, needle) in [
+            (r#","address":[123]"#, "must be strings"),
+            (r#","mtu":"1420""#, "not a number"),
+            (r#","isClient":"true""#, "not a boolean"),
+        ] {
+            let error = DeviceConfig::from_json(&base(extra)).expect_err("refuses");
+            assert!(error.contains(needle), "{error}");
+        }
     }
 
     /// An MTU the packet path cannot name must be refused, not truncated into a bogus ceiling.

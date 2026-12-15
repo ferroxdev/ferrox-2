@@ -16,7 +16,15 @@ class BootReceiver : BroadcastReceiver() {
         val client = FerroxClient.get(context)
         val settings = client.state.value.settings
         if (!settings.autoConnect) return
-        if (!settings.tun && settings.mode != ProxyMode.TUN) return
+        if (!settings.tun && settings.mode != ProxyMode.TUN) {
+            bestEffort {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ProxyService::class.java).setAction(ProxyService.ACTION_START),
+                )
+            }
+            return
+        }
         if (VpnService.prepare(context) != null) return
         bestEffort {
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))

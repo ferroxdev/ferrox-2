@@ -5000,6 +5000,7 @@ impl PacketWriter {
 
     fn clear_deadline(&mut self) -> io::Result<()> {
         self.deadline = None;
+        self.io.set_write_deadline(None);
         self.io.set_write_timeout(None)
     }
 
@@ -5078,6 +5079,7 @@ impl PacketReader {
 
     fn clear_deadline(&mut self) -> io::Result<()> {
         self.deadline = None;
+        self.io.set_write_deadline(None);
         self.io.set_timeout(None)
     }
 
@@ -5152,7 +5154,7 @@ impl PacketReader {
             cipher.apply_keystream(&mut buffer[self.block..total]);
         }
         if let Some(mac) = self.mac.as_ref()
-            && !constant_time_eq(
+            && !crate::proxy::constant_time_eq(
                 &mac.tag(self.sequence, &buffer[..total]),
                 &buffer[total..framed],
             )
@@ -5236,17 +5238,6 @@ fn write_vectored_all(
         IoSlice::advance_slices(&mut slices, written);
     }
     Ok(())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
-    }
-    difference == 0
 }
 
 fn padding_len(payload: usize, block: usize) -> usize {
@@ -6083,6 +6074,9 @@ fn cbor_handshake_json(body: &[u8]) -> Option<crate::json::Json> {
     }
     let mut pairs = Vec::new();
     if let crate::psiphon_broker::Value::Map(entries) = value {
+        let compression_value = entries.iter().find_map(|(key, value)| {
+            matches!(key, crate::psiphon_broker::Value::UInt(11)).then(|| value.clone())
+        });
         for (key, value) in entries {
             let crate::psiphon_broker::Value::UInt(key) = key else {
                 continue;
@@ -6090,8 +6084,40 @@ fn cbor_handshake_json(body: &[u8]) -> Option<crate::json::Json> {
             let Some(name) = handshake_key_name(key) else {
                 continue;
             };
-            let Some(json) = cbor_value_json(&value) else {
-                continue;
+            let json = if key == 10 {
+                match &value {
+                    // The default encoding compresses the payload (zlib bytes under key 11): decode it by the compression the same reply names instead of dropping non-UTF8 bytes.
+                    crate::psiphon_broker::Value::Bytes(bytes) => {
+                        match crate::psiphon_broker::tactics_bytes(
+                            bytes,
+                            compression_value.as_ref(),
+                        ) {
+                            Some(json) => json,
+                            None => continue,
+                        }
+                    }
+                    crate::psiphon_broker::Value::Text(text) => {
+                        match crate::psiphon_broker::tactics_bytes(
+                            text.as_bytes(),
+                            compression_value.as_ref(),
+                        ) {
+                            Some(json) => json,
+                            None => continue,
+                        }
+                    }
+                    crate::psiphon_broker::Value::Map(_) => {
+                        crate::psiphon_broker::value_to_json(&value)
+                    }
+                    _ => match cbor_value_json(&value) {
+                        Some(json) => json,
+                        None => continue,
+                    },
+                }
+            } else {
+                match cbor_value_json(&value) {
+                    Some(json) => json,
+                    None => continue,
+                }
             };
             pairs.push((name.to_owned(), json));
         }
@@ -9705,5 +9731,71 @@ mod math_order8_cost {
         }
         let text = "a%20b%2Fc%3Dd".repeat(64);
         assert_eq!(owned_fast(&text, 4), owned_old(&text, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            difference |= a ^ b;
+        }
+        difference == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 48];
+        let right = [0x5au8; 48];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 48];
+        let right = [0x5au8; 48];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_ssh_packet_mac_compare_is_the_same_verdict_for_every_width() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

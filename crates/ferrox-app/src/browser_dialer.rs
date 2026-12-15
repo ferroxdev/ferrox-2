@@ -309,7 +309,7 @@ impl Bridge {
         let Some(expected) = opener.as_deref() else {
             return false;
         };
-        if constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+        if crate::proxy::constant_time_eq(given.as_bytes(), expected.as_bytes()) {
             opener.take();
             true
         } else {
@@ -322,9 +322,9 @@ impl Bridge {
             return false;
         };
         cookie.split(';').any(|part| {
-            part.trim()
-                .strip_prefix("bd=")
-                .is_some_and(|value| constant_time_eq(value.as_bytes(), self.token.as_bytes()))
+            part.trim().strip_prefix("bd=").is_some_and(|value| {
+                crate::proxy::constant_time_eq(value.as_bytes(), self.token.as_bytes())
+            })
         })
     }
 
@@ -532,23 +532,38 @@ fn url_safe_host(host: &str) -> bool {
     if host.is_empty() {
         return true;
     }
-    if host.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+    // Validate the whole string: delimiters anywhere (including after a colon) would let the browser reinterpret the authority.
+    if host
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == 0x7f || byte == b'\\')
+    {
         return false;
     }
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once("]:") {
-            Some((ip, _)) => ip,
-            None => rest.strip_suffix(']').unwrap_or(rest),
-        }
-    } else if host.matches(':').count() == 1 {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    } else {
-        host
-    };
-    if bare.contains(':') {
-        return bare.parse::<std::net::Ipv6Addr>().is_ok();
+    if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed: `[ip]` or `[ip]:port` and nothing else.
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        return port_ok && ip.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    !bare.contains(['@', '/', '?', '#', '[', ']', '\\'])
+    if host.contains(['@', '/', '?', '#', '[', ']', '\\']) {
+        return false;
+    }
+    match host.split_once(':') {
+        None => true,
+        Some((name, port)) => {
+            // One colon: the suffix must be a port. Several: the whole host must be an IPv6 literal.
+            if host.matches(':').count() == 1 {
+                !name.is_empty() && port.parse::<u16>().is_ok()
+            } else {
+                host.parse::<std::net::Ipv6Addr>().is_ok()
+            }
+        }
+    }
 }
 
 fn url_safe_path(path: &str) -> bool {
@@ -587,6 +602,9 @@ fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connec
         "{scheme}://{}{path}",
         authority(target.host, target.port, target.tls)
     );
+    if !url_dialable(&url) {
+        return None;
+    }
     let early = !target.first.is_empty()
         && target.first.len() as u64 <= u64::from(target.ed)
         && early_fits(&url, target.first);
@@ -808,9 +826,19 @@ fn request_host(head: &[u8]) -> Option<&str> {
 
 /// Whether an `Origin` header names this bridge: a loopback authority (either IP or `localhost` spelling) on the bridge's own port.
 fn origin_matches_bridge(origin: &str, addr: std::net::SocketAddr) -> bool {
-    let authority = origin
-        .split_once("://")
-        .map_or(origin, |(_, authority)| authority);
+    // Serialized origins are canonical: scheme://authority with nothing after the host[:port] authority.
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return false;
+    }
+    if authority.contains('/') {
+        return false;
+    }
     let Some(port) = authority
         .rsplit(':')
         .next()
@@ -864,16 +892,6 @@ fn request_header<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
         let (field, value) = line.split_once(':')?;
         field.eq_ignore_ascii_case(name).then_some(value.trim())
     })
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
 }
 
 fn uuid_v4() -> Option<String> {
@@ -957,6 +975,10 @@ mod tests {
             "http://localhost:9",
             "http://evil.example:48152",
             "http://127.0.0.1",
+            "127.0.0.1:48152",
+            "evil://127.0.0.1:48152",
+            "http://[::1]garbage:48152",
+            "http://127.0.0.1:48152/path",
         ] {
             assert!(!origin_matches_bridge(origin, addr), "{origin}");
         }
@@ -982,6 +1004,12 @@ mod tests {
             "evil.example#frag",
             "evil example",
             "exam\x01ple.com",
+            "good:123@evil.example",
+            "good:443#x",
+            "good:443/x",
+            "[::1]:443@evil.example",
+            "[::1]garbage:443",
+            "good:notaport",
         ] {
             assert!(!url_safe_host(host), "{host:?}");
         }

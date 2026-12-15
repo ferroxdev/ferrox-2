@@ -300,14 +300,21 @@ fn lane_deliver(
 struct RouteReclaim {
     routes: crate::wg_stack::UdpRoutes,
     port: u16,
+    sender: std::sync::Arc<std::sync::mpsc::Sender<crate::wg_stack::LanePacket>>,
 }
 
 impl Drop for RouteReclaim {
     fn drop(&mut self) {
-        self.routes
+        let mut table = self
+            .routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.port);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table
+            .get(&self.port)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.sender))
+        {
+            table.remove(&self.port);
+        }
     }
 }
 
@@ -340,7 +347,7 @@ fn lane_bridge(
                 continue;
             }
         };
-        let Ok((_reply_tx, reply_rx)) = wg_stack::claim_udp_route(&inner.routes, port) else {
+        let Ok((claimed_tx, reply_rx)) = wg_stack::claim_udp_route(&inner.routes, port) else {
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Err(
                     "the datagram lane port is already registered".to_owned()
@@ -351,6 +358,7 @@ fn lane_bridge(
         let _reclaim = RouteReclaim {
             routes: Arc::clone(&inner.routes),
             port,
+            sender: claimed_tx,
         };
         if let Some(ready) = ready.take() {
             let _ = ready.send(Ok(()));
@@ -1903,7 +1911,7 @@ fn warp_identity(private: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let key = rcgen::KeyPair::try_from(canonical.as_slice())
         .map_err(|error| format!("masque warp canonical key: {error}"))?;
     let mut serial = [0u8; 16];
-    getrandom::fill(&mut serial).map_err(|error| format!("masque warp serial: {error}"))?;
+    crate::entropy::fill(&mut serial).ok_or_else(|| "masque warp serial: no entropy".to_owned())?;
     let mut params = rcgen::CertificateParams::default();
     params.not_before = rcgen::date_time_ymd(2020, 1, 1);
     params.not_after = rcgen::date_time_ymd(2100, 1, 1);
@@ -2191,7 +2199,7 @@ fn warp_config(warp: &Warp, max_datagram: usize) -> Result<quiche::Config, Strin
         return Err("masque cannot name the h3 protocol".to_owned());
     }
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| format!("masque warp nonce: {error}"))?;
+    crate::entropy::fill(&mut nonce).ok_or_else(|| "masque warp nonce: no entropy".to_owned())?;
     let base = std::env::temp_dir();
     let stem = format!(
         "ferrox-warp-{}-{:032x}",
@@ -2288,7 +2296,8 @@ fn attempt(
         .ok_or("masque: the QUIC carrier requires security tls")?;
     let mut config = client_config(spec)?;
     let mut scid = vec![0u8; if spec.warp.is_some() { 20 } else { 16 }];
-    getrandom::fill(&mut scid).map_err(|error| format!("masque: no connection id: {error}"))?;
+    crate::entropy::fill(&mut scid)
+        .ok_or_else(|| "masque: no connection id: no entropy".to_owned())?;
     let cid = quiche::ConnectionId::from_ref(&scid);
     if spec.quic_v2 {
         let (wait, tries) = if probe {
@@ -2995,7 +3004,7 @@ fn io(
 }
 
 enum Delivery {
-    Udp(Sender<wg_stack::LanePacket>),
+    Udp(std::sync::Arc<Sender<wg_stack::LanePacket>>),
     Stack,
 }
 
@@ -4170,7 +4179,7 @@ fn demux(
             continue;
         };
         let mut scid = [0u8; CID_LEN];
-        if getrandom::fill(&mut scid).is_err() {
+        if crate::entropy::fill(&mut scid).is_none() {
             continue;
         }
         let scid = quiche::ConnectionId::from_ref(&scid);
@@ -4188,7 +4197,7 @@ fn demux(
             guard.set_stateless_reset_token(None);
         } else {
             let mut token = [0u8; 16];
-            if getrandom::fill(&mut token).is_err() {
+            if crate::entropy::fill(&mut token).is_none() {
                 continue;
             }
             guard.set_stateless_reset_token(Some(u128::from_le_bytes(token)));
@@ -6147,7 +6156,7 @@ mod tests {
         let (to_stack, _stack_rx) = mpsc::sync_channel(QUEUE);
         let (lane, lanes) = mpsc::channel();
         let mut table = HashMap::new();
-        table.insert(4321, lane);
+        table.insert(4321, Arc::new(lane));
         let routes = Arc::new(Mutex::new(table));
         let payload = b"ping";
         let mut packet = Vec::new();
@@ -6654,7 +6663,8 @@ mod tests {
             .parse()
             .map_err(|error| format!("masque: cannot resolve the edge: {error}"))?;
         let mut scid = [0u8; 16];
-        getrandom::fill(&mut scid).map_err(|error| format!("masque: no connection id: {error}"))?;
+        crate::entropy::fill(&mut scid)
+            .ok_or_else(|| "masque: no connection id: no entropy".to_owned())?;
         let cid = quiche::ConnectionId::from_ref(&scid);
         let mut conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
             Some("localhost"),

@@ -267,7 +267,7 @@ impl Drop for FlowLease {
 /// The route table of live client datagram lanes, keyed by the loopback relay
 /// port each lane bound: an inner reply names that port, so the reader hands it
 /// to the lane that asked.
-pub(crate) type UdpRoutes = Arc<Mutex<HashMap<u16, Sender<LanePacket>>>>;
+pub(crate) type UdpRoutes = Arc<Mutex<HashMap<u16, Arc<Sender<LanePacket>>>>>;
 
 /// An inner packet bound for a client lane: the buffer the tunnel read it into, the offset its IP
 /// packet starts at, and the pool that owns the buffer, so the lane reads the packet where it lies
@@ -1968,11 +1968,17 @@ impl ClientStack {
         match lane.send(handed) {
             Ok(()) => None,
             Err(back) => {
-                // The lane is gone (its receiver dropped): remove the stale route so the port is claimable again instead of wedging on a dead entry.
-                self.routes
+                // The lane is gone (its receiver dropped): remove the stale route so the port is claimable again instead of wedging on a dead entry — only while the table still holds the sender we failed on, never a successor's re-claim.
+                let mut table = self
+                    .routes
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&destination_port);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if table
+                    .get(&destination_port)
+                    .is_some_and(|current| Arc::ptr_eq(current, &lane))
+                {
+                    table.remove(&destination_port);
+                }
                 Some(back.0.into_bytes())
             }
         }
@@ -3084,7 +3090,10 @@ fn lane_targets(
             }
         }
         Destination::Name(host, port) => {
-            for target in resolve(host, *port) {
+            for target in
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(host, *port)))
+                    .unwrap_or_default()
+            {
                 if len == RACES {
                     break;
                 }
@@ -3223,10 +3232,11 @@ fn query_tunnel(
     let source = ip_bytes_into(source, &mut source_room);
     let destination = ip_bytes_into(server, &mut destination_room);
     let (reply_tx, reply_rx) = mpsc::channel();
-    let source_port = reserve_dns_port(routes, &reply_tx)?;
+    let (source_port, dns_sender) = reserve_dns_port(routes, &reply_tx)?;
     let _dns_guard = RouteRemoval {
         routes: Arc::clone(routes),
         port: source_port,
+        sender: Some(dns_sender),
     };
     let mut packet = Vec::with_capacity(source.len() + 8 + query.len());
     let datagram = UdpDatagram {
@@ -3282,15 +3292,19 @@ fn query_tunnel(
 
 /// Reserve the port the answer will be addressed to; a lane that already owns it
 /// is skipped so the query never steals a reply from a live call.
-fn reserve_dns_port(routes: &UdpRoutes, sender: &Sender<LanePacket>) -> Option<u16> {
+fn reserve_dns_port(
+    routes: &UdpRoutes,
+    sender: &Sender<LanePacket>,
+) -> Option<(u16, Arc<Sender<LanePacket>>)> {
     let mut table = routes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for _ in 0..DNS_PORT_SPAN {
         let port = DNS_PORT_BASE + (NEXT_DNS_PORT.fetch_add(1, Ordering::Relaxed) % DNS_PORT_SPAN);
         if let std::collections::hash_map::Entry::Vacant(entry) = table.entry(port) {
-            entry.insert(sender.clone());
-            return Some(port);
+            let arc = Arc::new(sender.clone());
+            entry.insert(Arc::clone(&arc));
+            return Some((port, arc));
         }
     }
     None
@@ -3311,20 +3325,37 @@ fn lane_reply(
             return false;
         }
     }
+    // Bound the pin map: expiry is otherwise lazy per key, so churned names would grow it for the lane's life.
+    if !winners.contains_key(key) && winners.len() >= LANE_PORTS {
+        winners.retain(|_, (_, at)| at.elapsed() < LANE_RACE_AGAIN);
+        if winners.len() >= LANE_PORTS
+            && let Some(oldest) = winners
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
+        {
+            winners.remove(&oldest);
+        }
+    }
     winners.insert(key.clone(), (remote, StdInstant::now()));
     true
 }
 
 /// Reserve a tunnel source port for one name on this lane.
-fn lane_port(routes: &UdpRoutes, sender: &Sender<LanePacket>, lane: u16) -> Option<u16> {
+fn lane_port(
+    routes: &UdpRoutes,
+    sender: &Sender<LanePacket>,
+    lane: u16,
+) -> Option<(u16, Arc<Sender<LanePacket>>)> {
     let mut table = routes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for _ in 0..LANE_PORTS {
         let port = 20000 + (NEXT_LANE_PORT.fetch_add(1, Ordering::Relaxed) % 40000);
         if port != lane && !table.contains_key(&port) {
-            table.insert(port, sender.clone());
-            return Some(port);
+            let arc = Arc::new(sender.clone());
+            table.insert(port, Arc::clone(&arc));
+            return Some((port, arc));
         }
     }
     None
@@ -3347,11 +3378,13 @@ fn lane_winner(
 }
 
 /// Give a name its own tunnel source port so its reply pins only its own race.
+#[allow(clippy::too_many_arguments)]
 fn lane_source_port(
     key: Option<&(String, u16)>,
     sources: &mut HashMap<(String, u16), u16>,
     replies: &mut HashMap<u16, (String, u16)>,
-    owned: &mut Vec<u16>,
+    winners: &mut HashMap<(String, u16), (SocketAddr, StdInstant)>,
+    owned: &mut Vec<(u16, Arc<Sender<LanePacket>>)>,
     routes: &UdpRoutes,
     sender: &Sender<LanePacket>,
     lane: u16,
@@ -3362,20 +3395,29 @@ fn lane_source_port(
     if let Some(port) = sources.get(key) {
         return Some(*port);
     }
+    // Allocate first: if no port is free the eviction below never happens, so a failed allocation cannot strip a live name of its port for nothing.
+    let (port, arc) = lane_port(routes, sender, lane)?;
     if owned.len() >= LANE_PORTS {
-        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
-        let evict = owned[1];
+        // At the cap, evict the oldest name port (owned[0] is the relay port and is never evicted): its routes/sources/replies/winner entries go, and the name re-allocates on its next datagram instead of black-holing forever behind the cap.
+        let (evict, evict_sender) = owned[1].clone();
         if let Some(old_key) = replies.remove(&evict) {
             sources.remove(&old_key);
+            winners.remove(&old_key);
         }
-        routes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&evict);
+        {
+            let mut table = routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if table
+                .get(&evict)
+                .is_some_and(|current| Arc::ptr_eq(current, &evict_sender))
+            {
+                table.remove(&evict);
+            }
+        }
         owned.remove(1);
     }
-    let port = lane_port(routes, sender, lane)?;
-    owned.push(port);
+    owned.push((port, arc));
     sources.insert(key.clone(), port);
     replies.insert(port, key.clone());
     Some(port)
@@ -3386,7 +3428,7 @@ fn lane_over(associate: Option<&Connection>, quiet: StdInstant) -> bool {
     associate.is_some_and(crate::proxy::peer_left) || quiet.elapsed() >= crate::budgets::udp_idle()
 }
 
-pub(crate) type UdpRouteClaim = (Sender<LanePacket>, Receiver<LanePacket>);
+pub(crate) type UdpRouteClaim = (Arc<Sender<LanePacket>>, Receiver<LanePacket>);
 
 /// The lifecycle controls of a fixed-target datagram lane.
 pub(crate) struct ForwardControl {
@@ -3401,21 +3443,48 @@ pub(crate) struct ForwardControl {
 struct RouteRemoval {
     routes: UdpRoutes,
     port: u16,
+    /// The exact sender this guard claimed: removal happens only while the table still holds that sender, so a delayed drop cannot delete a successor lane's re-claimed route.
+    sender: Option<Arc<Sender<LanePacket>>>,
+}
+
+impl RouteRemoval {
+    /// Arm from the claim already in the table (the caller-claimed path): captures the incumbent sender so the guard releases only its own claim.
+    fn claimed(routes: &UdpRoutes, port: u16) -> Self {
+        let sender = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&port)
+            .cloned();
+        Self {
+            routes: Arc::clone(routes),
+            port,
+            sender,
+        }
+    }
 }
 
 impl Drop for RouteRemoval {
     fn drop(&mut self) {
-        self.routes
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        let mut table = self
+            .routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.port);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table
+            .get(&self.port)
+            .is_some_and(|current| Arc::ptr_eq(current, sender))
+        {
+            table.remove(&self.port);
+        }
     }
 }
 
 /// Every port a client lane claimed, released together on drop (including poisoned-table recovery and loop panics).
 struct OwnedRoutes {
     routes: UdpRoutes,
-    ports: Vec<u16>,
+    ports: Vec<(u16, Arc<Sender<LanePacket>>)>,
 }
 
 impl Drop for OwnedRoutes {
@@ -3424,8 +3493,13 @@ impl Drop for OwnedRoutes {
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for port in &self.ports {
-            table.remove(port);
+        for (port, sender) in &self.ports {
+            if table
+                .get(port)
+                .is_some_and(|current| Arc::ptr_eq(current, sender))
+            {
+                table.remove(port);
+            }
         }
     }
 }
@@ -3439,8 +3513,9 @@ pub(crate) fn claim_udp_route(routes: &UdpRoutes, port: u16) -> Result<UdpRouteC
     if table.contains_key(&port) {
         return Err(format!("UDP relay port {port} is already registered"));
     }
-    table.insert(port, reply_tx.clone());
-    Ok((reply_tx, reply_rx))
+    let tx = Arc::new(reply_tx);
+    table.insert(port, Arc::clone(&tx));
+    Ok((tx, reply_rx))
 }
 
 /// A client datagram lane: every frame the local SOCKS5 front writes becomes an
@@ -3479,7 +3554,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
     let mut replies: HashMap<u16, (String, u16)> = HashMap::new();
     let mut owned = OwnedRoutes {
         routes: Arc::clone(routes),
-        ports: vec![port],
+        ports: vec![(port, Arc::clone(&reply_tx))],
     };
     let mut quiet = StdInstant::now();
     'lane: loop {
@@ -3539,6 +3614,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     key.as_ref(),
                     &mut sources,
                     &mut replies,
+                    &mut winners,
                     &mut owned.ports,
                     routes,
                     &reply_tx,
@@ -3592,11 +3668,12 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
         port: claimed_port,
     } = control;
     // A caller-claimed route releases on drop: the local-address failure below returns before the port is otherwise known, and loop panics must not leak the claim either.
+    debug_assert!(
+        preclaimed.is_none() || claimed_port.is_some(),
+        "a preclaimed route must carry its claimed port so the guard can release it"
+    );
     let _claimed_guard = match (preclaimed.is_some(), claimed_port) {
-        (true, Some(port)) => Some(RouteRemoval {
-            routes: Arc::clone(routes),
-            port,
-        }),
+        (true, Some(port)) => Some(RouteRemoval::claimed(routes, port)),
         _ => None,
     };
     let to_tunnel: ToTunnel = to_tunnel.clone().into();
@@ -3611,10 +3688,11 @@ pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
     let reply_rx = match preclaimed {
         Some(reply_rx) => reply_rx,
         None => match claim_udp_route(routes, port) {
-            Ok((_reply_tx, reply_rx)) => {
+            Ok((claimed_tx, reply_rx)) => {
                 _self_guard = Some(RouteRemoval {
                     routes: Arc::clone(routes),
                     port,
+                    sender: Some(claimed_tx),
                 });
                 reply_rx
             }
@@ -6105,7 +6183,11 @@ mod tests {
             };
             let mut stack = ClientStack::new(&device(addresses, true), to_tunnel, 0);
             let (lane, replies) = std::sync::mpsc::channel();
-            stack.routes.lock().expect("routes").insert(4321, lane);
+            stack
+                .routes
+                .lock()
+                .expect("routes")
+                .insert(4321, Arc::new(lane));
             let (source, destination): (&[u8], &[u8]) = if ipv6 {
                 (
                     &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
@@ -6634,7 +6716,11 @@ mod tests {
         let (to_tunnel, _packets) = std::sync::mpsc::channel();
         let stack = ClientStack::new(&device(&["10.0.0.1"], true), to_tunnel, 0);
         let (lane, replies) = std::sync::mpsc::channel();
-        stack.routes.lock().expect("routes").insert(4321, lane);
+        stack
+            .routes
+            .lock()
+            .expect("routes")
+            .insert(4321, Arc::new(lane));
         drop(replies);
         let mut bytes = vec![0u8; 16];
         assert!(udp_datagram(
@@ -6695,7 +6781,11 @@ mod tests {
     fn a_route_removal_guard_releases_through_a_poisoned_table() {
         let routes: UdpRoutes = Arc::default();
         let (reply_tx, _reply_rx) = mpsc::channel();
-        routes.lock().expect("lock").insert(4321, reply_tx);
+        let sender = Arc::new(reply_tx);
+        routes
+            .lock()
+            .expect("lock")
+            .insert(4321, Arc::clone(&sender));
         let poison_routes = Arc::clone(&routes);
         let panicked = std::thread::spawn(move || {
             let _held = poison_routes.lock().expect("lock");
@@ -6707,6 +6797,7 @@ mod tests {
             let _guard = RouteRemoval {
                 routes: Arc::clone(&routes),
                 port: 4321,
+                sender: Some(sender.clone()),
             };
         }
         assert!(
@@ -6715,6 +6806,39 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&4321),
             "the guarded route was released through the poison"
+        );
+    }
+
+    /// A delayed guard drop removes only its own claim: a successor that re-claimed the port keeps its route.
+    #[test]
+    fn a_stale_route_guard_does_not_delete_a_successor_claim() {
+        let routes: UdpRoutes = Arc::default();
+        let (tx_a, _rx_a) = mpsc::channel();
+        let sender_a = Arc::new(tx_a);
+        routes
+            .lock()
+            .expect("lock")
+            .insert(4321, Arc::clone(&sender_a));
+        let guard = RouteRemoval {
+            routes: Arc::clone(&routes),
+            port: 4321,
+            sender: Some(sender_a),
+        };
+        // The port is released and re-claimed by a successor before the old guard drops.
+        routes.lock().expect("lock").remove(&4321);
+        let (tx_b, _rx_b) = mpsc::channel();
+        let sender_b = Arc::new(tx_b);
+        routes
+            .lock()
+            .expect("lock")
+            .insert(4321, Arc::clone(&sender_b));
+        drop(guard);
+        let table = routes.lock().expect("lock");
+        assert!(
+            table
+                .get(&4321)
+                .is_some_and(|current| Arc::ptr_eq(current, &sender_b)),
+            "the successor's route survives the stale guard"
         );
     }
 
@@ -6727,7 +6851,11 @@ mod tests {
         let (pool, recycled) = std::sync::mpsc::channel();
         stack.device.recycle = Some(pool);
         let (lane, replies) = std::sync::mpsc::channel();
-        stack.routes.lock().expect("routes").insert(4321, lane);
+        stack
+            .routes
+            .lock()
+            .expect("routes")
+            .insert(4321, Arc::new(lane));
         let mut bytes = vec![0u8; 16];
         assert!(udp_datagram(
             &UdpDatagram {

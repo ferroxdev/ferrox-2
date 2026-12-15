@@ -317,6 +317,8 @@ carrier-xdrive status-instructions 8401 ferrox-app-xdrive::tests::status_fast
 carrier-xdrive chunk-length-instructions 10705 ferrox-app-xdrive::tests::chunk_fast
 carrier-xdrive header-word-instructions 35543 ferrox-app-xdrive::tests::contains_fast
 carrier-xdrive s3-escape-instructions 104679 ferrox-app-xdrive::tests::escape_fast
+carrier-xdrive slot-body-crc-instructions 968270 ferrox-app-xdrive::tests::crc32fast
+carrier-xdrive slot-body-crc-slice-walk-instructions 6063806 ferrox-app-xdrive::tests::crc_slicing
 
 carrier-httpheader ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-httpheader framing-bytes-added 0 ferrox-app-httpheader::tests::header_carries_an_echo_over_loopback
@@ -658,6 +660,8 @@ kcp udphop-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-time UNBLESSED CI bench.yml (no cell yet)
 kcp noise-ops-retired-instructions UNBLESSED scripts/count-ops.sh
+kcp empty-mask-copy-probe-ops 395819 scripts/count-ops.sh
+kcp empty-mask-borrow-probe-ops 378279 scripts/count-ops.sh
 kcp noise-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-time UNBLESSED CI bench.yml (no cell yet)
@@ -676,8 +680,8 @@ carrier-hysteria client-hello-instructions 168589 ferrox-core-hysteria_v1::tests
 carrier-hysteria server-hello-instructions 172692 ferrox-core-hysteria_v1::tests::server_hello_new
 carrier-hysteria server-response-instructions 164537 ferrox-core-hysteria_v1::tests::server_response_new
 carrier-hysteria xplus-keystream-instructions 29589504 ferrox-core-hysteria_v1::tests::xplus_keystream_new
-carrier-hysteria keystream-encrypt-instructions 45170 ferrox-core-hysteria_v1::tests::encrypt_fast
-carrier-hysteria keystream-unshift-instructions 90400 ferrox-core-hysteria_v1::tests::unshift_fast
+carrier-hysteria keystream-encrypt-instructions 11821 ferrox-core-hysteria_v1::tests::encrypt_fast
+carrier-hysteria keystream-unshift-instructions 57830 ferrox-core-hysteria_v1::tests::unshift_fast
 carrier-hysteria ordered-walk-instructions 12299 ferrox-core-hysteria_v1::tests::ordered_scan_new
 carrier-hysteria tcp-flows-per-handshake 2 ferrox-app-proxy::tests::hysteria_shares_one_connection_between_two_flows
 carrier-hysteria closed-connections-reused 0 ferrox-app-proxy::tests::hysteria_redials_when_a_pooled_connection_closes
@@ -1009,6 +1013,8 @@ engine-router seconds-per-decision UNBLESSED CI benchmark-matrix.yml (no routing
 
 # --- SOCKS5, both roles ------------------------------------------------------
 socks ops-retired-instructions 895 scripts/count-ops.sh
+socks udp-frame-build-probe-ops 525465 scripts/count-ops.sh
+socks udp-parts-build-probe-ops 512027 scripts/count-ops.sh
 socks socks-raw-down-8-client-mib-per-second 2658 CI benchmark-matrix.yml
 socks socks-raw-down-8-server-mib-per-second 2808 CI benchmark-matrix.yml
 socks oracle-lines-matching-the-pinned-go 10 ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes
@@ -1183,6 +1189,8 @@ tls-client http-tls-kcp-echo-round-trips 1 ferrox-app-proxy::tests::http_tls_ove
 engine-api ops-retired-instructions UNBLESSED scripts/count-ops.sh
 engine-api syscalls-per-api-call UNBLESSED scripts/count-ops.sh
 engine-api seconds-per-api-call UNBLESSED CI bench.yml (no cell yet)
+engine-api newline-scan-first-instructions 185809 ferrox-app-accesslog::math_order16_scan_cost::scan_first_word
+engine-api newline-scan-last-instructions 14242 ferrox-app-accesslog::math_order16_scan_cost::scan_last_word
 
 # --- wireguard tunnel, both roles ---------------------------------------------
 wireguard ops-retired-instructions UNBLESSED scripts/count-ops.sh
@@ -1229,6 +1237,8 @@ wireguard cached-name-lookup-allocations 0 ferrox-app-wg::tests::a_routed_destin
 wireguard routed-lane-target-allocations 0 ferrox-app-wg-stack::tests::a_datagrams_targets_never_reach_the_allocator
 wireguard routed-lane-targets-kept-in-answer-order 2 ferrox-app-wg-stack::tests::a_datagrams_targets_never_reach_the_allocator
 carrier-masque ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-masque h1-staged-read-probe-ops 9200701 scripts/count-ops.sh
+carrier-masque h1-tail-read-probe-ops 8159464 scripts/count-ops.sh
 carrier-masque tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_to_a_freedom_dial
 carrier-masque ipv6-tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_over_ipv6
 carrier-masque udp-echo-round-trips 1 ferrox-app-masque::tests::a_datagram_flow_crosses_the_tunnel_to_a_freedom_dial
@@ -1472,3 +1482,19 @@ ssh ops-retired-instructions 3802 .github/workflows/ops.yml (method-ops)
 ssh syscalls-per-connect UNBLESSED scripts/count-ops.sh
 ssh payload-copies-per-channel-record 0 ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation
 ssh nanoseconds-per-channel-record UNBLESSED .github/workflows/bench.yml
+carrier-websocket entropy-fills-per-128-dials 1 ferrox-app-ws::tests::a_hundred_and_twenty_eight_dials_cost_one_entropy_fill
+shadowsocks entropy-fills-per-64-datagrams 1 ferrox-app-shadowsocks::tests::sixty_four_datagrams_cost_one_entropy_fill
+shadowsocks-2022 entropy-fills-per-85-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_chacha_datagrams_cost_one_entropy_fill
+carrier-websocket entropy-fills-per-1000-dials 8 ferrox-app-ws::tests::a_thousand_dials_cost_eight_entropy_fills
+shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_client_chacha_datagrams_cost_one_entropy_fill
+naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
+tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
+ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast
+carrier-psiphon basic-credential-compare-instructions 2457 ferrox-app-psiphon::math_order14_eq_cost::eq_fast
+carrier-psiphon ssh-packet-mac-compare-instructions 3999 ferrox-app-psiphon-ssh::math_order14_eq_cost::eq_fast
+wireguard cookie-compare-instructions 3227 ferrox-core-wireguard-transport::math_order14_ct_cost::ct_fast
+wireguard mac1-compare-instructions 2844 ferrox-core-wireguard-handshake::math_order14_ct_cost::ct_fast
+wireguard shared-secret-zero-check-instructions 2256 ferrox-core-wireguard-handshake::math_order14_zero_cost::zero_fast
+finalmask password-compare-instructions 3614 ferrox-core-finalmask-xmc::math_order14_ct_cost::ct_fast
+shadowsocks-2022 udp-relay-forward-block-builds-per-85-datagrams 2 ferrox-app-shadowsocks2022::tests::eighty_five_forwarded_datagrams_build_two_block_keys
+shadowsocks-2022 udp-relay-return-body-builds-per-session 1 ferrox-app-shadowsocks2022::tests::eighty_five_relayed_replies_build_one_body_key

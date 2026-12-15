@@ -215,6 +215,7 @@ pub(crate) struct Spec {
     route_exclude: Vec<(IpAddr, u8)>,
     dns_hijack_v4: Option<Ipv4Addr>,
     dns_hijack_v6: Option<Ipv6Addr>,
+    dns_servers: Vec<IpAddr>,
     fd: Option<i32>,
     tap: bool,
     peer: Option<String>,
@@ -239,6 +240,8 @@ impl Spec {
             || {
                 if cfg!(target_os = "macos") {
                     String::new()
+                } else if cfg!(windows) {
+                    format!("ferrox0-{}", std::process::id())
                 } else {
                     "ferrox0".to_owned()
                 }
@@ -251,7 +254,10 @@ impl Spec {
                 .filter(|m| *m > 0)
                 .map_or(DEFAULT_MTU, |m| m.clamp(MIN_MTU, MAX_MTU)),
             addresses: vec![(address, prefix)],
-            queues: queues.unwrap_or_else(default_queues),
+            queues: match queues {
+                Some(0) | None => default_queues(),
+                Some(wanted) => wanted.clamp(1, max_queues()),
+            },
             udp_idle: budgets::udp_idle(),
             endpoint_independent_nat: false,
             gso: true,
@@ -260,6 +266,7 @@ impl Spec {
             route_exclude: Vec::new(),
             dns_hijack_v4: None,
             dns_hijack_v6: None,
+            dns_servers: Vec::new(),
             fd: None,
             tap: false,
             peer: None,
@@ -329,6 +336,17 @@ impl Spec {
         self.dns_hijack_v4 = v4;
         self.dns_hijack_v6 = v6;
         self
+    }
+
+    /// The interface DNS servers a Windows TUN config names; applied to the adapter there.
+    pub(crate) fn with_dns_servers(mut self, servers: Vec<IpAddr>) -> Self {
+        self.dns_servers = servers;
+        self
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn dns_servers(&self) -> &[IpAddr] {
+        &self.dns_servers
     }
 
     pub(crate) fn auto_route(&self) -> bool {
@@ -420,11 +438,7 @@ impl Spec {
                 ));
             }
         }
-        let max_queues = if cfg!(target_os = "linux") {
-            MAX_QUEUES
-        } else {
-            1
-        };
+        let max_queues = max_queues();
         if self.queues == 0 || self.queues > max_queues {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -435,6 +449,14 @@ impl Spec {
             ));
         }
         Ok(())
+    }
+}
+
+fn max_queues() -> usize {
+    if cfg!(target_os = "linux") {
+        MAX_QUEUES
+    } else {
+        1
     }
 }
 
@@ -546,8 +568,27 @@ fn window_shift(options: &[u8]) -> Option<u8> {
 /// A server initial sequence no peer can predict. Without OS entropy there is no safe sequence: a clock-derived one is predictable from the client's own.
 fn initial_sequence(_client: u32) -> Option<u32> {
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).ok()?;
+    crate::entropy::fill(&mut raw)?;
     Some(u32::from_ne_bytes(raw))
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_initial_sequences_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..512 {
+            initial_sequence(0).expect("a sequence draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "512 four-byte draws ride one fill"
+        );
+    }
 }
 
 /// The MSS a SYN offers, or `None` when it carries none or a malformed one.
@@ -3550,16 +3591,23 @@ impl Handler {
                 // The relay ends the association with its control connection; a watcher parks on that socket so the next datagram can drop the lane instead of framing at a dead address.
                 if let Ok(mut control) = direct.control.try_clone() {
                     let dead = Arc::clone(&self.direct_dead);
-                    std::thread::spawn(move || {
-                        let mut byte = [0u8; 1];
-                        loop {
-                            match control.read(&mut byte) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
+                    let err_dead = Arc::clone(&dead);
+                    if std::thread::Builder::new()
+                        .name("ferrox-tun-direct-watcher".to_owned())
+                        .spawn(move || {
+                            let mut byte = [0u8; 1];
+                            loop {
+                                match control.read(&mut byte) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
                             }
-                        }
-                        dead.store(true, Relaxed);
-                    });
+                            dead.store(true, Relaxed);
+                        })
+                        .is_err()
+                    {
+                        err_dead.store(true, Relaxed);
+                    }
                 }
                 self.direct_datagram = Some(direct);
             }
@@ -4399,88 +4447,99 @@ fn spawn_leg_reader(
     let shown = shown.map(|(ip, port)| SocketAddr::new(ip, port));
     let expected = expected.map(|(ip, port)| SocketAddr::new(ip, port));
     let stop = Arc::clone(stop);
-    let worker = std::thread::spawn(move || {
-        let _control = control;
-        let mut buf = crate::proxy::udp_buffer();
-        let mut out: Vec<u8> = Vec::with_capacity(IPV6_HEADER + UDP_HEADER + mtu);
-        // Poll at the cancellation bound or the caller's idle budget, whichever is shorter, so a short `udp_timeout` keeps its own deadline.
-        let poll = idle.min(std::time::Duration::from_millis(200));
-        let mut last_heard = std::time::Instant::now();
-        let mut armed = None;
-        while !stop.load(Relaxed) {
-            let now = std::time::Instant::now();
-            let outbound = heard
-                .lock()
-                .map_or(last_heard, |heard| (*heard).max(last_heard));
-            let Some(left) = idle.checked_sub(now.saturating_duration_since(outbound)) else {
-                break;
-            };
-            if left.is_zero() {
-                break;
-            }
-            // Each receive observes only the budget left, so a reply cannot extend a leg past its idle deadline between polls.
-            let wanted = left.min(poll).max(std::time::Duration::from_millis(1));
-            if armed != Some(wanted) && reader.set_read_timeout(Some(wanted)).is_ok() {
-                armed = Some(wanted);
-            }
-            let n = match reader.recv(&mut buf) {
-                Ok(n) => n,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
+    let err_ended = ended.clone();
+    let err_key = key;
+    let worker = match std::thread::Builder::new()
+        .name("ferrox-tun-leg".to_owned())
+        .spawn(move || {
+            let _control = control;
+            let mut buf = crate::proxy::udp_buffer();
+            let mut out: Vec<u8> = Vec::with_capacity(IPV6_HEADER + UDP_HEADER + mtu);
+            // Poll at the cancellation bound or the caller's idle budget, whichever is shorter, so a short `udp_timeout` keeps its own deadline.
+            let poll = idle.min(std::time::Duration::from_millis(200));
+            let mut last_heard = std::time::Instant::now();
+            let mut armed = None;
+            while !stop.load(Relaxed) {
+                let now = std::time::Instant::now();
+                let outbound = heard
+                    .lock()
+                    .map_or(last_heard, |heard| (*heard).max(last_heard));
+                let Some(left) = idle.checked_sub(now.saturating_duration_since(outbound)) else {
+                    break;
+                };
+                if left.is_zero() {
+                    break;
                 }
-                Err(_) => break,
-            };
-            let Some((source, payload)) = crate::proxy::parse_socks_udp_dest(&buf[..n]) else {
-                continue;
-            };
-            let source = match source {
-                crate::proxy::Destination::Address(addr) => Some(addr),
-                crate::proxy::Destination::Name(name, port) => {
-                    if expected.is_some() {
+                // Each receive observes only the budget left, so a reply cannot extend a leg past its idle deadline between polls.
+                let wanted = left.min(poll).max(std::time::Duration::from_millis(1));
+                if armed != Some(wanted) && reader.set_read_timeout(Some(wanted)).is_ok() {
+                    armed = Some(wanted);
+                }
+                let n = match reader.recv(&mut buf) {
+                    Ok(n) => n,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
                         continue;
                     }
-                    reply_source_for_name(&name, port, client_len == 16)
+                    Err(_) => break,
+                };
+                let Some((source, payload)) = crate::proxy::parse_socks_udp_dest(&buf[..n]) else {
+                    continue;
+                };
+                let source = match source {
+                    crate::proxy::Destination::Address(addr) => Some(addr),
+                    crate::proxy::Destination::Name(name, port) => {
+                        if expected.is_some() {
+                            continue;
+                        }
+                        reply_source_for_name(&name, port, client_len == 16)
+                    }
+                };
+                if expected.is_some_and(|expected| source != Some(expected)) {
+                    continue;
                 }
-            };
-            if expected.is_some_and(|expected| source != Some(expected)) {
-                continue;
-            }
-            if expected.is_none() && !eim_accepts(source) {
-                continue;
-            }
-            let Some((endpoint, source_port)) =
-                shown.or(source).map(|addr| (addr.ip(), addr.port()))
-            else {
-                continue;
-            };
-            let (endpoint_bytes, endpoint_len) = addr_octets(endpoint);
-            let datagram = UdpDatagram {
-                source: &endpoint_bytes[..endpoint_len],
-                destination: &client_bytes[..client_len],
-                source_port,
-                destination_port: client.1,
-                payload,
-            };
-            out.clear();
-            if !udp_datagram(&datagram, &mut out) {
-                continue;
-            }
-            match dev_writer.write_packet(&out) {
-                Ok(true) => {
-                    last_heard = std::time::Instant::now();
+                if expected.is_none() && !eim_accepts(source) {
+                    continue;
                 }
-                // A dropped packet is not activity: stamping it would keep the leg alive on releases the device never received.
-                Ok(false) => {}
-                Err(_) => break,
+                let Some((endpoint, source_port)) =
+                    shown.or(source).map(|addr| (addr.ip(), addr.port()))
+                else {
+                    continue;
+                };
+                let (endpoint_bytes, endpoint_len) = addr_octets(endpoint);
+                let datagram = UdpDatagram {
+                    source: &endpoint_bytes[..endpoint_len],
+                    destination: &client_bytes[..client_len],
+                    source_port,
+                    destination_port: client.1,
+                    payload,
+                };
+                out.clear();
+                if !udp_datagram(&datagram, &mut out) {
+                    continue;
+                }
+                match dev_writer.write_packet(&out) {
+                    Ok(true) => {
+                        last_heard = std::time::Instant::now();
+                    }
+                    // A dropped packet is not activity: stamping it would keep the leg alive on releases the device never received.
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
             }
+            let _ = ended.send(Ended::Datagram(key, id));
+        }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("tun leg reader spawn failed: {error}");
+            let _ = err_ended.send(Ended::Datagram(err_key, id));
+            return Ok(());
         }
-        let _ = ended.send(Ended::Datagram(key, id));
-    });
+    };
     if let Some(workers) = workers {
         workers.add(worker);
     }
@@ -4547,15 +4606,20 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(0)).queues(),
+            default_queues(),
+            "a zero queue count reads as the default"
+        );
         assert!(
             Spec::with(None, None, None, None, Some(0))
                 .validate()
-                .is_err()
+                .is_ok()
         );
-        assert!(
-            Spec::with(None, None, None, None, Some(5))
-                .validate()
-                .is_err()
+        assert_eq!(
+            Spec::with(None, None, None, None, Some(5)).queues(),
+            if cfg!(target_os = "linux") { 4 } else { 1 },
+            "an over platform queue count clamps instead of refusing the inbound"
         );
         assert!(
             Spec::with(None, None, None, Some(0), None)

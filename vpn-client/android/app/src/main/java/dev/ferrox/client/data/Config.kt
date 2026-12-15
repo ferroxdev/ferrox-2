@@ -1424,7 +1424,7 @@ private fun prepareDocument(
         if (((inbound?.get("tag") as? JsonPrimitive)?.contentOrNull) == "ferrox-client-in") {
             return@filterNot true
         }
-        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) == "tun") {
+        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) in TUN_PROTOCOLS) {
             return@filterNot false
         }
         expandedPorts(inbound?.get("port")).any { it == -1 || it in frontPorts }
@@ -1433,11 +1433,30 @@ private fun prepareDocument(
     val lanAllowed = settings.allowLan && settings.proxyUsername.isNotBlank() && settings.proxyPassword.isNotEmpty()
     for (entry in imported.take(64)) {
         val inbound = entry as? JsonObject
-        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
+        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull in TUN_PROTOCOLS) {
             if (tunFd == null || tunSeen) continue
-            kept += withoutTunFd(inbound)
+            kept += withoutTunFd(inbound ?: continue, settings)
             tunSeen = true
         } else if (!lanAllowed && inbound != null) {
+            val copy = inbound.toMutableMap()
+            copy["listen"] = JsonPrimitive("127.0.0.1")
+            kept += JsonObject(copy)
+        } else if (inbound != null && ((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) in
+            setOf("socks", "http", "mixed")) {
+            // LAN mode keeps the listen address but must not serve unauthenticated: inject the Front credentials the user set for LAN mode.
+            val copy = inbound.toMutableMap()
+            val tunSettings = (copy["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf<String, JsonElement>()
+            tunSettings["auth"] = JsonPrimitive("password")
+            tunSettings["accounts"] = buildJsonArray {
+                add(buildJsonObject {
+                    put("user", settings.proxyUsername.trim())
+                    put("pass", settings.proxyPassword)
+                })
+            }
+            copy["settings"] = JsonObject(tunSettings)
+            kept += JsonObject(copy)
+        } else if (inbound != null) {
+            // LAN mode: listeners with no credential shape to inject stay loopback-only rather than binding their listen-less 0.0.0.0 default unauthenticated.
             val copy = inbound.toMutableMap()
             copy["listen"] = JsonPrimitive("127.0.0.1")
             kept += JsonObject(copy)
@@ -1481,7 +1500,7 @@ private fun prepareDocument(
         val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
         val tunTags = ((document["inbounds"] as? JsonArray) ?: JsonArray(emptyList())).mapNotNull { entry ->
             val inbound = entry as? JsonObject ?: return@mapNotNull null
-            if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) != "tun") return@mapNotNull null
+            if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) !in TUN_PROTOCOLS) return@mapNotNull null
             (inbound["tag"] as? JsonPrimitive)?.contentOrNull
         }
         // No `dns` section of its own leaves the device's queries on a lane that may refuse UDP; `dns-out` answers them directly, unless the document already decides port 53 itself.
@@ -1498,6 +1517,8 @@ private fun prepareDocument(
     }
 }
 
+private val TUN_PROTOCOLS = setOf("tun", "utun", "wintun", "tun2socks")
+
 /// Expand an imported inbound's `port` field the way the engine reads it; `-1` marks an unresolved `env:` reference (potential collision).
 private fun expandedPorts(value: JsonElement?): List<Int> {
     val text = (value as? JsonPrimitive)?.content ?: return emptyList()
@@ -1507,10 +1528,17 @@ private fun expandedPorts(value: JsonElement?): List<Int> {
         val trimmed = part.trim()
         val range = trimmed.split('-')
         if (range.size == 2) {
-            val lo = range[0].trim().toIntOrNull()
-            val hi = range[1].trim().toIntOrNull()
+            val lo = range[0].trim().toLongOrNull()
+            val hi = range[1].trim().toLongOrNull()
             if (lo != null && hi != null) {
-                for (port in lo..hi.coerceAtMost(lo + 4096)) ports += port
+                // Parse as Long so an over-Int range still reads as a wide range (potential collision sentinel), never as "not a range at all".
+                if (hi >= lo && hi - lo > 4096) {
+                    ports += -1
+                } else if (hi >= lo) {
+                    for (port in lo..hi) {
+                        if (port in 0..Int.MAX_VALUE.toLong()) ports += port.toInt()
+                    }
+                }
                 continue
             }
         }
@@ -1520,14 +1548,28 @@ private fun expandedPorts(value: JsonElement?): List<Int> {
 }
 
 // The config's own TUN is kept, but must never claim a descriptor by number: the VpnService fd arrives only through the FERROX_TUN_FD handoff, which is the fd actually inherited by the child.
-private fun withoutTunFd(inbound: JsonObject): JsonObject {
+private fun withoutTunFd(inbound: JsonObject, settings: Settings): JsonObject {
     val copy = inbound.toMutableMap()
-    for (key in listOf("fd", "file_descriptor", "file-descriptor")) copy.remove(key)
-    val settings = (copy["settings"] as? JsonObject)?.toMutableMap()
-    if (settings != null) {
-        for (key in listOf("fd", "file_descriptor", "file-descriptor")) settings.remove(key)
-        copy["settings"] = JsonObject(settings)
-    }
+    val fdKeys = listOf("fd", "file_descriptor", "file-descriptor")
+    // Route tables are stripped with the excludes: the engine refuses them under auto_route=false, and the Builder owns routes on Android (an auto_system_routing_table would flip the engine to installing its own).
+    val excludeKeys = listOf(
+        "route_exclude_address",
+        "inet4_route_exclude_address",
+        "inet6_route_exclude_address",
+        "route_address",
+        "inet4_route_address",
+        "inet6_route_address",
+        "auto_system_routing_table",
+        "autoSystemRoutingTable",
+    )
+    for (key in fdKeys + excludeKeys) copy.remove(key)
+    val tunSettings = (copy["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf<String, JsonElement>()
+    for (key in fdKeys + excludeKeys) tunSettings.remove(key)
+    // The Builder owns routes and MTU on Android, and only the native (hev) stack can open the inherited fd: an imported userspace stack name (`gvisor`/`system`/...) with its fd stripped could never open, and imported excludes are inert (the service applies settings.tunExclude at the Builder), so the kept inbound is normalized to the generated shape.
+    tunSettings["stack"] = JsonPrimitive("hev")
+    tunSettings["auto_route"] = JsonPrimitive(false)
+    tunSettings["mtu"] = JsonPrimitive(settings.tunMtu.coerceIn(576, 9000))
+    copy["settings"] = JsonObject(tunSettings)
     if (copy["tag"] == null) copy["tag"] = JsonPrimitive("tun-in")
     return JsonObject(copy)
 }

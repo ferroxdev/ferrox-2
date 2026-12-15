@@ -30,24 +30,29 @@ impl<T: Read + Write> ReadWrite for T {}
 struct Wire {
     stream: Box<dyn ReadWrite + Send>,
     pending: Vec<u8>,
+    init: usize,
     scanned: usize,
     closed: bool,
     deadline: Deadline,
 }
 
 impl Wire {
-    /// Read once into the pending buffer, treating EOF and errors as closure.
+    /// Read once into the pending buffer's own tail, treating EOF and errors as closure.
     fn fill(&mut self) -> bool {
-        let mut room = [0u8; READ_ROOM];
-        match self.stream.read(&mut room) {
+        // SAFETY: `init` is the first byte no earlier read initialised, and every byte below it is zeroed or was written by a read that kept its length.
+        match unsafe {
+            crate::proxy::read_into_tail_room(
+                &mut self.stream,
+                &mut self.pending,
+                &mut self.init,
+                READ_ROOM,
+            )
+        } {
             Ok(0) => {
                 self.closed = true;
                 false
             }
-            Ok(n) => {
-                self.pending.extend_from_slice(&room[..n]);
-                true
-            }
+            Ok(_) => true,
             Err(error) if ferrox_core::tls::TlsError::is_timeout(&error) => true,
             Err(_) => {
                 self.closed = true;
@@ -338,6 +343,7 @@ impl Client {
             wire: Wire {
                 stream: Box::new(tls),
                 pending: Vec::new(),
+                init: 0,
                 scanned: 0,
                 closed: false,
                 deadline: Deadline::default(),
@@ -451,10 +457,10 @@ impl Client {
 
     /// Split pending capsules, handle each, and answer the survivors.
     fn pump(&mut self) {
-        let bytes = std::mem::take(&mut self.wire.pending);
         self.wire.scanned = 0;
         let mut capsules = std::mem::take(&mut self.capsules);
-        capsules.extend_from_slice(&bytes);
+        capsules.extend_from_slice(&self.wire.pending);
+        self.wire.pending.clear();
         let mut at = self.capsule_at;
         let mut answers = Vec::new();
         while let Some((used, capsule)) = connectip::capsule_split(&capsules[at..]) {
@@ -587,6 +593,7 @@ pub(crate) fn serve(
     let mut wire = Wire {
         stream: Box::new(stream),
         pending: Vec::new(),
+        init: 0,
         scanned: 0,
         closed: false,
         deadline,
@@ -816,9 +823,9 @@ impl Session {
 
     /// Split pending capsules, forward packets, and answer requests.
     fn pump(&mut self, wire: &mut Wire) {
-        let bytes = std::mem::take(&mut wire.pending);
         wire.scanned = 0;
-        self.capsules.extend_from_slice(&bytes);
+        self.capsules.extend_from_slice(&wire.pending);
+        wire.pending.clear();
         let mut answers = Vec::new();
         while let Some((used, capsule)) =
             connectip::capsule_split(&self.capsules[self.capsule_at..])
@@ -860,6 +867,128 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// A stream that records the address the read lands on, so a staging copy is visible.
+    struct Lands(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Read for Lands {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.store(buf.as_ptr() as usize, Ordering::Relaxed);
+            let n = buf.len().min(3);
+            buf[..n].copy_from_slice(b"abc");
+            Ok(n)
+        }
+    }
+
+    impl Write for Lands {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_h1_read_lands_in_the_pending_buffer() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut wire = Wire {
+            stream: Box::new(Lands(std::sync::Arc::clone(&seen))),
+            pending: Vec::new(),
+            init: 0,
+            scanned: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        assert!(wire.fill(), "a read keeps the wire open");
+        assert_eq!(wire.pending, b"abc");
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            wire.pending.as_ptr() as usize,
+            "the read writes the buffer it appends to, not a staging copy"
+        );
+    }
+
+    /// A stream that answers every read with the same body, so a fill's copies are the frame.
+    struct ProbeStream(Vec<u8>);
+
+    impl Read for ProbeStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            Ok(n)
+        }
+    }
+
+    impl Write for ProbeStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn probe_body() -> Vec<u8> {
+        (0..READ_ROOM).map(|i| (i as u8).wrapping_mul(41)).collect()
+    }
+
+    /// The staging read the wire no longer takes: a 16 KiB read, then a copy into pending.
+    #[test]
+    fn the_staged_read_costs_the_staging_copy_and_nothing_else() {
+        let mut stream: Box<dyn Read + Send> = Box::new(ProbeStream(probe_body()));
+        let mut staging = vec![0u8; READ_ROOM];
+        let mut pending = Vec::with_capacity(READ_ROOM);
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            pending.clear();
+            let n = stream.read(&mut staging).expect("a read");
+            pending.extend_from_slice(&staging[..n]);
+            for &byte in &pending {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+        }
+        assert_eq!(fold, 1_342_701_568, "64 staged reads of one 16 KiB body");
+    }
+
+    /// The tail read that replaces it: one 16 KiB read into pending's own room, same fold.
+    #[test]
+    fn the_tail_read_costs_the_read_and_nothing_else() {
+        let mut wire = Wire {
+            stream: Box::new(ProbeStream(probe_body())),
+            pending: Vec::with_capacity(READ_ROOM),
+            init: 0,
+            scanned: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            assert!(wire.fill());
+            for &byte in &wire.pending {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+            wire.pending.clear();
+        }
+        assert_eq!(fold, 1_342_701_568, "the tail folds the same 16 KiB body");
+    }
+
+    #[test]
+    fn a_pump_keeps_the_read_buffer_room_for_the_next_fill() {
+        let mut client = bare_client();
+        client.wire.pending = Vec::with_capacity(4096);
+        let base = client.wire.pending.as_ptr();
+        client.pump();
+        assert_eq!(client.wire.pending.len(), 0);
+        assert_eq!(
+            client.wire.pending.capacity(),
+            4096,
+            "pump keeps the pending room"
+        );
+        assert_eq!(client.wire.pending.as_ptr(), base, "and its allocation");
+    }
+
     #[test]
     fn a_stopped_h1_session_stops_relaying_before_its_next_read() {
         let mut session = Session {
@@ -876,6 +1005,7 @@ mod tests {
         let mut wire = Wire {
             stream: Box::new(std::io::Cursor::new(Vec::new())),
             pending: Vec::new(),
+            init: 0,
             scanned: 0,
             closed: false,
             deadline: Deadline::default(),
@@ -968,6 +1098,7 @@ mod tests {
             wire: Wire {
                 stream: Box::new(std::io::Cursor::new(Vec::new())),
                 pending: Vec::new(),
+                init: 0,
                 scanned: 0,
                 closed: false,
                 deadline: Deadline::default(),
@@ -1137,6 +1268,7 @@ mod tests {
         let mut wire = Wire {
             stream: Box::new(std::io::Cursor::new(Vec::new())),
             pending: Vec::new(),
+            init: 0,
             scanned: 0,
             closed: false,
             deadline: Deadline::default(),

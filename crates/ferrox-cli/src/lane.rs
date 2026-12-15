@@ -1102,21 +1102,30 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
     true
 }
 
+/// Whether a TUN log tail carries a terminal line: the device could not open, the routes could not install, the handler ended, the inbound was refused, or the generic `tun inbound: failed:` line. Warnings under the same prefix precede a healthy up and must not fail the wait.
+fn tun_log_terminal(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.contains("could not open the device")
+            || line.contains("could not install the routes")
+            || line.contains("tun handler ended")
+            || line.contains("tun inbound: failed:")
+            || line.contains("system tun stack is Linux-only")
+            || (line.starts_with("bad config") && line.contains("tun inbound"))
+    })
+}
+
 /// Wait for the app's readiness line: the device is open and its routes are in.
 pub fn wait_tun(paths: &Paths) -> bool {
     for _ in 0..600 {
         let text = crate::read_tail(&paths.log, 1024 * 1024).text;
+        if tun_log_terminal(&text) {
+            return false;
+        }
         if text
             .lines()
             .any(|line| line.starts_with("tun inbound: interface ") && line.contains(" up (stack "))
         {
             return true;
-        }
-        if text
-            .lines()
-            .any(|line| line.starts_with("tun inbound:") && !line.contains(" up (stack "))
-        {
-            return false;
         }
         if !running(paths) {
             return false;

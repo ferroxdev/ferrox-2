@@ -12,6 +12,8 @@ const MAX_PADDING: usize = 256;
 const MIN_PADDING: usize = SEED_LENGTH;
 const REQUEST_NONCE: u8 = 1;
 const RESPONSE_NONCE: u8 = 2;
+/// Tactics reply bound: the 1 MiB inner payload ceiling plus fixed framing overhead (preamble seed+pad, ephemeral key, box tag), instead of the general 8 MiB one-shot cap.
+const REPLY_BOUND: usize = 1024 * 1024 + MAX_PADDING + SEED_LENGTH + 8 + 32 + 16 + 4096;
 
 /// The keys and front a server entry needs to answer a tactics request.
 #[derive(Debug, Clone)]
@@ -83,8 +85,17 @@ impl Tactics {
         obfuscator.obfuscate(&mut boxed);
         let mut body = obfuscator.preamble.clone();
         body.extend_from_slice(&boxed);
-        let mut reply =
-            psiphon_meek::post(&keys.meek, "/", Some("tactics"), &body, timeout, proxy, dns)?;
+        // The tactics payload is capped at 1 MiB inside the seal; bound the buffered reply at that plus the fixed framing overhead (preamble seed+pad, ephemeral key, box tag) instead of the general 8 MiB one-shot cap.
+        let mut reply = psiphon_meek::post_bounded(
+            &keys.meek,
+            "/",
+            Some("tactics"),
+            &body,
+            timeout,
+            proxy,
+            dns,
+            REPLY_BOUND,
+        )?;
         let boxed = open_preamble(&keyword, &mut reply)?;
         let plain = open(
             &keys.public_key,
@@ -116,8 +127,8 @@ impl Obfuscator {
         preamble.extend_from_slice(&MAGIC.to_be_bytes());
         preamble.extend_from_slice(&u32::try_from(padding_len).unwrap_or(0).to_be_bytes());
         let mut padding = vec![0u8; padding_len];
-        getrandom::fill(&mut padding)
-            .map_err(|error| format!("psiphon tactics entropy: {error}"))?;
+        crate::entropy::fill(&mut padding)
+            .ok_or_else(|| "psiphon tactics entropy: no entropy".to_owned())?;
         preamble.extend_from_slice(&padding);
         client.apply(&mut preamble[SEED_LENGTH..]);
         Ok(Self { preamble, client })
@@ -251,6 +262,27 @@ fn api_params(identity: &Identity<'_>, compress_tactics: bool) -> String {
         body.push_str(&json_escape(region));
         body.push('"');
     }
+    if let Some(location) = identity.device_location {
+        body.push_str(r#","device_location":"#);
+        body.push('"');
+        body.push_str(&json_escape(location));
+        body.push('"');
+    }
+    if identity.split_tunnel {
+        body.push_str(r#","split_tunnel":"1""#);
+    }
+    if !identity.split_tunnel_regions.is_empty() {
+        body.push_str(r#","split_tunnel_regions":["#);
+        for (index, region) in identity.split_tunnel_regions.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            body.push_str(&json_escape(region));
+            body.push('"');
+        }
+        body.push(']');
+    }
     if compress_tactics {
         body.push_str(r#","psiphon_api_response_version":"1""#);
     }
@@ -297,6 +329,7 @@ fn tactics_from_json(payload: &Json) -> Tactics {
         .unwrap_or("")
         .to_owned();
     let parameters = tactics.get("Parameters");
+    warn_unapplied_parameters(parameters);
     let brokers =
         brokers_from(parameters.and_then(|parameters| parameters.get("InproxyBrokerSpecs")));
     let compartments = compartments_from(
@@ -324,6 +357,57 @@ fn tactics_from_json(payload: &Json) -> Tactics {
     }
 }
 
+/// Remote `Parameters` keys this build actually consumes: the broker/compartment/STUN lists read here, plus the DSL fetcher knobs applied in `psiphon.rs`. Anything else the server pushes is named once so a silently-ignored adaptation is at least visible (keys only, never values).
+const CONSUMED_PARAMETER_KEYS: [&str; 18] = [
+    "InproxyBrokerSpecs",
+    "InproxyCommonCompartmentIDs",
+    "InproxyClientSTUNServerAddresses",
+    "InproxySTUNServerAddresses",
+    "InproxyClientSTUNServerAddressesRFC5780",
+    "InproxySTUNServerAddressesRFC5780",
+    "EnableDSLFetcher",
+    "DSLFetcherTunneledRequestTimeout",
+    "DSLFetcherTunneledRequestRetryCount",
+    "DSLFetcherTunneledRequestRetryDelay",
+    "DSLFetcherTunneledRequestRetryDelayJitter",
+    "DSLFetcherTunneledFetchTTL",
+    "DSLFetcherTunneledDiscoverServerEntriesMinCount",
+    "DSLFetcherTunneledDiscoverServerEntriesMaxCount",
+    "DSLFetcherTunneledGetServerEntriesMinCount",
+    "DSLFetcherTunneledGetServerEntriesMaxCount",
+    "DSLPrioritizeDialNewServerEntryProbability",
+    "DSLPrioritizeDialExistingServerEntryProbability",
+];
+
+fn unapplied_parameter_keys(parameters: Option<&Json>) -> Vec<String> {
+    let mut keys: Vec<String> = match parameters {
+        Some(crate::json::Json::Obj(fields)) => fields
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| !CONSUMED_PARAMETER_KEYS.contains(&key.as_str()))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn warn_unapplied_parameters(parameters: Option<&Json>) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let unapplied = unapplied_parameter_keys(parameters);
+    if !unapplied.is_empty() {
+        eprintln!(
+            "psiphon tactics: Parameters key(s) not applied by this build: {}",
+            unapplied.join(", ")
+        );
+    }
+}
+
 /// The client-specific list wins over the generic one, as in the reference.
 fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<String> {
     for key in [client, generic] {
@@ -336,6 +420,7 @@ fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<Stri
         let addresses: Vec<String> = addresses
             .iter()
             .filter_map(Json::as_str)
+            .take(MAX_TACTICS_LIST)
             .map(str::to_owned)
             .collect();
         if !addresses.is_empty() {
@@ -345,11 +430,27 @@ fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<Stri
     Vec::new()
 }
 
+/// Generous bound for every remote tactics list: a 1 MiB payload must not expand into tens of thousands of fronts the dialer then walks.
+const MAX_TACTICS_LIST: usize = 64;
+
 /// Parse a configured `InproxyBrokerSpecs` value, with the same validation as tactics.
 pub(crate) fn brokers_from(specs: Option<&Json>) -> Vec<Broker> {
-    specs
-        .and_then(Json::as_arr)
-        .map_or_default(|specs| specs.iter().filter_map(broker).collect())
+    let specs = specs.and_then(Json::as_arr);
+    if let Some(specs) = specs
+        && specs.len() > MAX_TACTICS_LIST
+    {
+        eprintln!(
+            "psiphon tactics: {} broker specs; keeping the first {MAX_TACTICS_LIST}",
+            specs.len()
+        );
+    }
+    specs.map_or_default(|specs| {
+        specs
+            .iter()
+            .filter_map(broker)
+            .take(MAX_TACTICS_LIST)
+            .collect()
+    })
 }
 
 /// Parse a configured `InproxyCommonCompartmentIDs` value, with the same validation as tactics.
@@ -357,6 +458,7 @@ pub(crate) fn compartments_from(ids: Option<&Json>) -> Vec<String> {
     ids.and_then(Json::as_arr).map_or_default(|ids| {
         ids.iter()
             .filter_map(Json::as_str)
+            .take(MAX_TACTICS_LIST)
             .map(str::to_owned)
             .collect()
     })
@@ -373,10 +475,22 @@ fn broker(spec: &Json) -> Option<Broker> {
         .and_then(Json::as_str)
         .filter(|secret| !secret.is_empty())?
         .to_owned();
+    // A root secret that does not decode to the 32-byte key the broker client needs can never complete a handshake; drop the broker here rather than per dial.
+    let root_ok =
+        ferrox_core::b64::decode(root_secret.as_bytes()).is_some_and(|decoded| decoded.len() == 32);
+    if !root_ok {
+        return None;
+    }
     let fronts: Vec<Fronting> = spec
         .get("BrokerFrontingSpecs")
         .and_then(Json::as_arr)
-        .map_or_default(|specs| specs.iter().filter_map(fronting).collect());
+        .map_or_default(|specs| {
+            specs
+                .iter()
+                .filter_map(fronting)
+                .take(MAX_TACTICS_LIST)
+                .collect()
+        });
     if fronts.is_empty() {
         return None;
     }
@@ -396,6 +510,7 @@ fn fronting(spec: &Json) -> Option<Fronting> {
             addresses
                 .iter()
                 .filter_map(Json::as_str)
+                .take(MAX_TACTICS_LIST)
                 .map(str::to_owned)
                 .collect()
         });
@@ -627,8 +742,24 @@ mod tests {
     }
 
     #[test]
+    fn unapplied_parameter_keys_names_only_unconsumed_keys() {
+        let parameters = crate::json::parse(
+            r#"{"InproxyBrokerSpecs":[],"EnableDSLFetcher":true,"InproxyClientOfferRequestTimeoutMilliseconds":1234,"SomeFutureKnob":{}}"#,
+        )
+        .expect("parameters");
+        assert_eq!(
+            unapplied_parameter_keys(Some(&parameters)),
+            vec![
+                "InproxyClientOfferRequestTimeoutMilliseconds".to_owned(),
+                "SomeFutureKnob".to_owned()
+            ]
+        );
+        assert_eq!(unapplied_parameter_keys(None), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_payload_names_the_brokers_and_compartments() {
-        let text = br#"{"Tag":"tag","Tactics":{"TTL":"1h","Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[{"Host":"broker.example"}]}],"InproxyCommonCompartmentIDs":["c1","c2"],"InproxyClientSTUNServerAddresses":["192.0.2.10"]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"TTL":"1h","Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example"}]}],"InproxyCommonCompartmentIDs":["c1","c2"],"InproxyClientSTUNServerAddresses":["192.0.2.10"]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(tactics.tag, "tag");
         assert_eq!(tactics.ttl, "1h");
@@ -636,7 +767,7 @@ mod tests {
             tactics.brokers,
             vec![Broker {
                 public_key: "pk".to_owned(),
-                root_secret: "rs".to_owned(),
+                root_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                 fronts: vec![Fronting {
                     host: "broker.example".to_owned(),
                     addresses: Vec::new(),
@@ -657,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_broker_without_a_fronting_entry_is_skipped() {
-        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[]},{"BrokerPublicKey":"ok","BrokerRootObfuscationSecret":"rs2","BrokerFrontingSpecs":[{"Host":"broker.example"}]}]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[]},{"BrokerPublicKey":"ok","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example"}]}]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(tactics.brokers.len(), 1);
         assert_eq!(tactics.brokers[0].public_key, "ok");
@@ -765,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_fronting_spec_keeps_its_provider_id() {
-        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"rs","BrokerFrontingSpecs":[{"Host":"broker.example","FrontingProviderID":"provider"}]}]}}}"#;
+        let text = br#"{"Tag":"tag","Tactics":{"Parameters":{"InproxyBrokerSpecs":[{"BrokerPublicKey":"pk","BrokerRootObfuscationSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","BrokerFrontingSpecs":[{"Host":"broker.example","FrontingProviderID":"provider"}]}]}}}"#;
         let tactics = parse_payload(text).expect("payload");
         assert_eq!(
             tactics.brokers[0].fronts[0].provider_id.as_deref(),

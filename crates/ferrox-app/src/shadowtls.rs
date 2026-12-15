@@ -197,6 +197,23 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
+fn read_frame_into_gapped<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> io::Result<()> {
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header)?;
+    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    frame.clear();
+    frame.extend_from_slice(&header);
+    if header[0] == 23 {
+        frame.resize(5 + TAG, 0);
+    }
+    frame.reserve(length);
+    let read = reader.take(length as u64).read_to_end(frame)?;
+    if read != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
 fn record(kind: u8, version: [u8; 2], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + body.len());
     out.push(kind);
@@ -258,7 +275,7 @@ impl<R: Read + Write> Write for Prefixed<R> {
 
 fn send_alert(writer: &mut impl Write) {
     let mut body = [0u8; 26];
-    if getrandom::fill(&mut body).is_err() {
+    if crate::entropy::fill(&mut body).is_none() {
         return;
     }
     let _ = writer.write_all(&record(21, [3, 3], &body));
@@ -2632,19 +2649,17 @@ fn run_upstream(
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                match read_frame_into(reader, &mut frame) {
+                match read_frame_into_gapped(reader, &mut frame) {
                     Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
                     Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
                     Err(error) => return Err(error),
                 }
                 if frame[0] == 23 {
-                    let body_len = frame.len() - 5;
-                    xor(&mut frame[5..], &mask);
-                    hmac.update(&frame[5..]);
+                    let body_len = frame.len() - 9;
+                    xor(&mut frame[9..], &mask);
+                    hmac.update(&frame[9..]);
                     let sum = tag(&hmac);
-                    frame.resize(frame.len() + TAG, 0);
-                    frame.copy_within(5..5 + body_len, 9);
                     frame[5..9].copy_from_slice(&sum[..TAG]);
                     frame[3..5].copy_from_slice(
                         &u16::try_from(body_len + TAG)
@@ -3890,5 +3905,107 @@ mod math_order11_frame_cost {
         assert_eq!(second_ptr, ptr);
         assert_eq!(counts.allocs, 0, "the second raw relay allocates nothing");
         assert_eq!(counts.bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod math_order13_frame_cost {
+    use super::*;
+    use std::io::Cursor;
+
+    const MASK: [u8; 32] = [0x5au8; 32];
+
+    fn body(len: usize) -> Vec<u8> {
+        (0..len).map(|at| at.wrapping_mul(37) as u8).collect()
+    }
+
+    fn wire(cipher: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + cipher.len());
+        out.push(23);
+        out.extend_from_slice(&[3, 3]);
+        out.extend_from_slice(&(cipher.len() as u16).to_be_bytes());
+        out.extend_from_slice(cipher);
+        out
+    }
+
+    fn fast_frame(cipher: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        read_frame_into_gapped(&mut Cursor::new(wire(cipher)), &mut frame).expect("frame");
+        let body_len = frame.len() - 9;
+        xor(&mut frame[9..], &MASK);
+        let mut hmac = context("probe");
+        hmac.update(&frame[9..]);
+        let sum = tag(&hmac);
+        frame[5..9].copy_from_slice(&sum[..TAG]);
+        frame[3..5].copy_from_slice(&(body_len as u16 + TAG as u16).to_be_bytes());
+        frame
+    }
+
+    fn old_frame(cipher: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        read_frame_into(&mut Cursor::new(wire(cipher)), &mut frame).expect("frame");
+        let body_len = frame.len() - 5;
+        xor(&mut frame[5..], &MASK);
+        let mut hmac = context("probe");
+        hmac.update(&frame[5..]);
+        let sum = tag(&hmac);
+        frame.resize(frame.len() + TAG, 0);
+        frame.copy_within(5..5 + body_len, 9);
+        frame[5..9].copy_from_slice(&sum[..TAG]);
+        frame[3..5].copy_from_slice(&(body_len as u16 + TAG as u16).to_be_bytes());
+        frame
+    }
+
+    #[inline(never)]
+    fn fast_probe(rounds: usize) -> usize {
+        let cipher = body(1024);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut frame = fast_frame(&cipher);
+            total = total.wrapping_add(frame.len());
+            std::hint::black_box(&mut frame);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old_probe(rounds: usize) -> usize {
+        let cipher = body(1024);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut frame = old_frame(&cipher);
+            total = total.wrapping_add(frame.len());
+            std::hint::black_box(&mut frame);
+        }
+        total
+    }
+
+    #[test]
+    fn the_body_lands_past_the_tag_gap_without_a_shift() {
+        for len in [0usize, 1, 4, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4096] {
+            let cipher = body(len);
+            let fast = fast_frame(&cipher);
+            let old = old_frame(&cipher);
+            assert_eq!(fast, old, "len {len}");
+        }
+        assert_eq!(fast_probe(64), old_probe(64));
+
+        let cipher = body(33);
+        let mut packet = wire(&cipher);
+        packet.extend_from_slice(&[0u8; TAG]);
+        let mut frame = Vec::new();
+        read_frame_into_gapped(&mut Cursor::new(packet), &mut frame).expect("frame");
+        assert_eq!(frame.len(), 5 + TAG + cipher.len());
+        assert_eq!(&frame[9..], cipher, "the body lands past the tag gap");
+
+        let mut packet = wire(&cipher);
+        packet[0] = 22;
+        let mut frame = Vec::new();
+        read_frame_into_gapped(&mut Cursor::new(packet), &mut frame).expect("frame");
+        assert_eq!(
+            &frame[5..],
+            cipher,
+            "a non-application record keeps its header"
+        );
     }
 }

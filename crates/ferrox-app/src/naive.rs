@@ -47,7 +47,26 @@ type Users = Arc<Vec<(String, String)>>;
 
 fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+    crate::entropy::fill(&mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_padding_draws_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let _ = random_u64();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "256 eight-byte draws ride one fill"
+        );
+    }
 }
 
 fn random_below(limit: usize) -> usize {
@@ -1666,17 +1685,6 @@ fn parse_basic(value: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 fn verified(value: Option<&[u8]>, users: &Users) -> bool {
     let Some(decoded) = value.and_then(parse_basic) else {
         return false;
@@ -1687,8 +1695,8 @@ fn verified(value: Option<&[u8]>, users: &Users) -> bool {
     let (user, password) = (&decoded[..colon], &decoded[colon + 1..]);
     let mut ok = false;
     for (known_user, known_password) in users.iter() {
-        let matched = constant_time_eq(user, known_user.as_bytes())
-            & constant_time_eq(password, known_password.as_bytes());
+        let matched = crate::proxy::constant_time_eq(user, known_user.as_bytes())
+            & crate::proxy::constant_time_eq(password, known_password.as_bytes());
         ok |= matched;
     }
     ok
@@ -4978,5 +4986,71 @@ mod tests {
         );
         let gzip = crate::json::parse(r#"{"TE": "gzip"}"#).expect("parses");
         assert!(header_pairs(&gzip).is_err());
+    }
+}
+
+#[cfg(test)]
+mod math_order14_eq_cost {
+
+    fn constant_time_eq_old(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in left.iter().zip(right) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    #[inline(never)]
+    fn eq_fast(rounds: usize) -> usize {
+        let left = [0x5au8; 32];
+        let right = [0x5au8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(crate::proxy::constant_time_eq(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn eq_old(rounds: usize) -> usize {
+        let left = [0x5au8; 32];
+        let right = [0x5au8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(constant_time_eq_old(
+                std::hint::black_box(&left),
+                std::hint::black_box(&right),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_shared_secret_compare_is_the_same_verdict_for_every_length() {
+        for left in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for right in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(
+                    crate::proxy::constant_time_eq(left, right),
+                    constant_time_eq_old(left, right)
+                );
+            }
+        }
+        assert_eq!(eq_fast(64), eq_old(64));
     }
 }

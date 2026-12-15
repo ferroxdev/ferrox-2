@@ -39,6 +39,7 @@ base64 = "0.23"
 boring = "5.6"
 boring-sys = "5.6"
 foreign-types = "0.5"
+crc32fast = "1"
 ctr = "0.10"
 flate2 = "1"
 num-bigint = "0.4"
@@ -85,6 +86,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Time",
 ] }

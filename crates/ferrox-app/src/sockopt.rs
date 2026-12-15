@@ -671,9 +671,29 @@ fn roll(addresses: &[SocketAddr]) -> Option<SocketAddr> {
         return None;
     }
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).ok()?;
+    crate::entropy::fill(&mut raw)?;
     let at = usize::try_from(u32::from_le_bytes(raw)).ok()? % addresses.len();
     addresses.get(at).copied()
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_address_rolls_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 1))];
+        for _ in 0..512 {
+            assert_eq!(roll(&addresses), Some(addresses[0]), "the one answer wins");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "512 four-byte draws ride one fill"
+        );
+    }
 }
 
 /// Race the addresses the way xray's `TcpRaceDial` does: start up to `maxConcurrentTry`

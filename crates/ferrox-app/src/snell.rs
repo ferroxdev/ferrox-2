@@ -68,7 +68,7 @@ fn now_unix() -> i64 {
 }
 
 fn fill_random(out: &mut [u8]) -> io::Result<()> {
-    getrandom::fill(out).map_err(io::Error::from)
+    crate::entropy::fill(out).ok_or_else(|| io::Error::other("no entropy"))
 }
 
 #[allow(clippy::cast_possible_wrap)] // bounded lengths and counts only
@@ -96,7 +96,7 @@ const MAX_PAYLOAD_V6_I64: i64 = 0xffff;
 
 fn random_u32() -> u32 {
     let mut b = [0u8; 4];
-    let _ = getrandom::fill(&mut b);
+    let _ = crate::entropy::fill(&mut b);
     u32::from_le_bytes(b)
 }
 
@@ -399,9 +399,10 @@ impl Nonce {
         Self([0u8; NONCE_LEN])
     }
     fn increase(&mut self) {
-        for byte in &mut self.0 {
-            *byte = byte.wrapping_add(1);
-            if *byte != 0 {
+        for word in self.0.as_chunks_mut::<4>().0.iter_mut() {
+            let next = u32::from_le_bytes(*word).wrapping_add(1);
+            *word = next.to_le_bytes();
+            if next != 0 {
                 return;
             }
         }
@@ -652,6 +653,7 @@ struct Profile {
     g4: i64,
     g5: i64,
     g6: i64,
+    pad_bucket: [u8; 256],
     salt_block_len: usize,
     mix_stride_handshake: i64,
     mix_rounds_handshake: u32,
@@ -731,10 +733,16 @@ impl Profile {
             g4: pick(ns.prf_static(L_GENERATOR, 4), 0x00, 0x09),
             g5: pick(ns.prf_static(L_GENERATOR, 5), 0x01, 0x08),
             g6: pick(ns.prf_static(L_GENERATOR, 6), 0x07, 0x17),
+            pad_bucket: [0; 256],
             salt_block_len: salt_block_len as usize,
             mix_stride_handshake: mix_stride_hs,
             mix_rounds_handshake: mix_rounds_hs,
         };
+        let modulus = usize::try_from(profile.g1 + profile.g2 + profile.g3)
+            .expect("the padding modulus is positive");
+        for (value, slot) in profile.pad_bucket.iter_mut().enumerate() {
+            *slot = u8::try_from(value % modulus).expect("the bucket fits one byte");
+        }
         for i in 0..8 {
             profile.chunk_buckets[i] =
                 pick(ns.prf_static(L_CHUNK_BUCKET, i as u32), 0x1000, chunk_max);
@@ -928,7 +936,7 @@ impl Profile {
             }
             1 => {
                 for (index, value) in output.iter_mut().enumerate() {
-                    let bucket = (*value as i64) % (self.g1 + self.g2 + self.g3);
+                    let bucket = i64::from(self.pad_bucket[*value as usize]);
                     *value = if bucket < self.g1 {
                         pick(u32::from(value.wrapping_add(index as u8)), 0x20, 0x7e) as u8
                     } else if bucket < self.g1 + self.g2 {
@@ -1076,7 +1084,7 @@ impl Profile {
 
 fn random_int31() -> u32 {
     let mut b = [0u8; 4];
-    let _ = getrandom::fill(&mut b);
+    let _ = crate::entropy::fill(&mut b);
     u32::from_le_bytes(b) & 0x7fff_ffff
 }
 
@@ -1091,7 +1099,7 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
         .sum();
     let zeros = 8 * payload_cipher.len() as u64 - ones;
     let random_fill = |padding: &mut [u8]| {
-        let _ = getrandom::fill(padding);
+        let _ = crate::entropy::fill(padding);
     };
     if zeros == 0 {
         random_fill(padding);
@@ -1136,6 +1144,41 @@ fn fill_padding_v45(scratch: &mut Vec<u8>, padding: &mut [u8], payload_cipher: &
         if *bit == 1 {
             padding[index / 8] |= 1 << (index % 8);
         }
+    }
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn a_run_of_record_randomness_rides_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..256 {
+            let _ = random_u32();
+            let _ = random_int31();
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "512 four-byte draws ride one fill"
+        );
+    }
+
+    #[test]
+    fn a_run_of_salts_rides_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..128 {
+            let mut salt = [0u8; 16];
+            fill_random(&mut salt).expect("a salt draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "128 sixteen-byte salts ride one fill"
+        );
     }
 }
 
@@ -6708,5 +6751,130 @@ mod math_order11_record_cost {
             assert_eq!(out.capacity(), cap, "the buffer does not regrow");
         }
         assert_eq!(fast_probe(&wire, 3, 32), old_probe(&wire, 3, 32));
+    }
+}
+
+#[cfg(test)]
+mod math_order13_nonce_cost {
+    use super::*;
+
+    fn increase_old(bytes: &mut [u8; NONCE_LEN]) {
+        for byte in bytes {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                return;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn nonce_fast(start: [u8; NONCE_LEN], rounds: usize) -> u8 {
+        let mut nonce = Nonce(start);
+        for _ in 0..rounds {
+            nonce.increase();
+            std::hint::black_box(nonce.bytes());
+        }
+        nonce.0[0]
+    }
+
+    #[inline(never)]
+    fn nonce_old(start: [u8; NONCE_LEN], rounds: usize) -> u8 {
+        let mut bytes = start;
+        for _ in 0..rounds {
+            increase_old(&mut bytes);
+            std::hint::black_box(&bytes);
+        }
+        bytes[0]
+    }
+
+    #[test]
+    fn the_nonce_carries_in_the_same_order() {
+        for start in [
+            [0u8; NONCE_LEN],
+            [0xff; NONCE_LEN],
+            [1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 7, 8, 9, 10],
+            [
+                0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            ],
+        ] {
+            let mut fast = Nonce(start);
+            let mut old = start;
+            for _ in 0..10_000 {
+                fast.increase();
+                increase_old(&mut old);
+                assert_eq!(fast.bytes(), &old);
+            }
+        }
+        assert_eq!(
+            nonce_fast([0xff; NONCE_LEN], 16),
+            nonce_old([0xff; NONCE_LEN], 16)
+        );
+    }
+}
+
+#[cfg(test)]
+mod math_order13_padding_cost {
+    use super::*;
+
+    fn fill_padding_old(profile: &Profile, seq: u32, output: &mut [u8]) {
+        if output.is_empty() {
+            return;
+        }
+        profile.ns.prf_bytes(L_PADDING, seq, output);
+        let modulus = profile.g1 + profile.g2 + profile.g3;
+        for (index, value) in output.iter_mut().enumerate() {
+            let bucket = (*value as i64) % modulus;
+            *value = if bucket < profile.g1 {
+                pick(u32::from(value.wrapping_add(index as u8)), 0x20, 0x7e) as u8
+            } else if bucket < profile.g1 + profile.g2 {
+                pick(u32::from(*value ^ index as u8), 0x80, 0xbf) as u8
+            } else {
+                pick(u32::from(value.wrapping_add((index * 7) as u8)), 0xc0, 0xff) as u8
+            };
+        }
+    }
+
+    #[inline(never)]
+    fn padding_fast(profile: &Profile, rounds: usize) -> u8 {
+        let mut out = [0u8; 4096];
+        for seq in 0..rounds {
+            profile.fill_padding(seq as u32, &mut out);
+            std::hint::black_box(&out);
+        }
+        out[0]
+    }
+
+    #[inline(never)]
+    fn padding_old(profile: &Profile, rounds: usize) -> u8 {
+        let mut out = [0u8; 4096];
+        for seq in 0..rounds {
+            fill_padding_old(profile, seq as u32, &mut out);
+            std::hint::black_box(&out);
+        }
+        out[0]
+    }
+
+    #[test]
+    fn the_precomputed_bucket_matches_the_modulo_for_every_byte() {
+        let mut profile = Profile::new(b"probe-psk");
+        profile.generator = 1;
+        for (value, slot) in profile.pad_bucket.iter_mut().enumerate() {
+            assert_eq!(
+                usize::from(*slot),
+                value
+                    % usize::try_from(profile.g1 + profile.g2 + profile.g3)
+                        .expect("the padding modulus is positive")
+            );
+        }
+        for len in [0usize, 1, 31, 32, 255, 256, 257, 4096] {
+            let mut fast = vec![0xAAu8; len];
+            let mut old = fast.clone();
+            for seq in 0..8 {
+                profile.fill_padding(seq, &mut fast);
+                fill_padding_old(&profile, seq, &mut old);
+                assert_eq!(fast, old, "len {len}, seq {seq}");
+            }
+        }
+        assert_eq!(padding_fast(&profile, 8), padding_old(&profile, 8));
     }
 }

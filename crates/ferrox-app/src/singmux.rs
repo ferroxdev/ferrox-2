@@ -89,6 +89,8 @@ static STATUS_HEADERS: LazyLock<Vec<u8>> =
 const FLAG_UDP: u16 = 1;
 const FLAG_ADDR: u16 = 2;
 const MAX_STREAMS: usize = 1024;
+/// Aggregate queued payload bytes one session may hold across all streams (per-stream queues multiply past this without it).
+const SESSION_QUEUE_CAP: usize = 4 * 1024 * 1024;
 const RESET_QUEUE: usize = MAX_STREAMS;
 const REFUSAL_QUEUE: usize = 64;
 
@@ -145,7 +147,8 @@ fn write_request(write: &mut dyn Write, protocol: Protocol, padding: bool) -> io
 
 fn random_u16() -> io::Result<usize> {
     let mut bytes = [0u8; 2];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    crate::entropy::fill(&mut bytes)
+        .ok_or_else(|| io::Error::other("singmux random_u16: no entropy"))?;
     Ok(usize::from(u16::from_be_bytes(bytes)))
 }
 
@@ -378,6 +381,8 @@ struct Queue {
     state: Mutex<QueueState>,
     space: Condvar,
     limit: usize,
+    /// Session-wide queued-byte charge shared by every queue of one session; `None` for standalone queues.
+    session_bytes: Option<Arc<AtomicUsize>>,
 }
 
 struct QueueState {
@@ -393,8 +398,29 @@ enum Push {
     Closed,
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Bytes still queued die with the queue: hand their charge back so the session budget does not leak upward.
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = state.queued;
+        drop(state);
+        self.release(remaining);
+    }
+}
+
 impl Queue {
+    #[allow(
+        dead_code,
+        reason = "standalone queues in tests; session queues use with_session"
+    )]
     fn new(limit: usize) -> Arc<Self> {
+        Self::with_session(limit, None)
+    }
+
+    fn with_session(limit: usize, session_bytes: Option<Arc<AtomicUsize>>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(QueueState {
                 messages: VecDeque::new(),
@@ -403,7 +429,20 @@ impl Queue {
             }),
             space: Condvar::new(),
             limit,
+            session_bytes,
         })
+    }
+
+    fn charge(&self, len: usize) {
+        if let Some(counter) = &self.session_bytes {
+            counter.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&self, len: usize) {
+        if let Some(counter) = &self.session_bytes {
+            counter.fetch_sub(len, Ordering::Relaxed);
+        }
     }
 
     fn push(&self, msg: Msg) -> Push {
@@ -419,7 +458,9 @@ impl Queue {
             return Push::Full;
         }
         state.queued += msg.data.len();
+        let charged = msg.data.len();
         state.messages.push_back(msg);
+        self.charge(charged);
         drop(state);
         self.space.notify_all();
         Push::Queued
@@ -432,21 +473,29 @@ impl Queue {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // A stalled consumer must not wedge the shared demux forever: after one handshake budget the burst is shed (reset path), never queued past the session budget.
+        let deadline = std::time::Instant::now() + crate::budgets::handshake();
         loop {
             if state.closed {
                 return Push::Closed;
             }
             if state.queued.saturating_add(msg.data.len()) <= self.limit {
                 state.queued += msg.data.len();
+                let charged = msg.data.len();
                 state.messages.push_back(msg);
+                self.charge(charged);
                 drop(state);
                 self.space.notify_all();
                 return Push::Queued;
             }
-            state = self
-                .space
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Push::Full;
+            }
+            state = match self.space.wait_timeout(state, remaining) {
+                Ok((state, _)) => state,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
         }
     }
 
@@ -463,6 +512,8 @@ impl Queue {
         }
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
+        let released = msg.data.len();
+        self.release(released);
         drop(state);
         self.space.notify_all();
         Some(msg)
@@ -475,6 +526,8 @@ impl Queue {
         };
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
+        let released = msg.data.len();
+        self.release(released);
         drop(state);
         self.space.notify_all();
         Some(msg)
@@ -584,6 +637,8 @@ struct Inner {
     pending_credit: AtomicUsize,
     /// Resets queued or draining: admission counts them against the stream cap so churn cannot fill the bounded reset channel and close unrelated streams.
     pending_resets: AtomicUsize,
+    /// Queued payload bytes across every stream queue of this session, charged on push and released on pop/drop.
+    queued_bytes: Arc<AtomicUsize>,
     accept_tx: Mutex<Option<SyncSender<Stream>>>,
     accept_rx: Mutex<Receiver<Stream>>,
     next_id: AtomicU32,
@@ -622,6 +677,7 @@ impl Inner {
             credits: Mutex::new(None),
             pending_credit: AtomicUsize::new(0),
             pending_resets: AtomicUsize::new(0),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             accept_tx: Mutex::new(Some(accept_tx)),
             accept_rx: Mutex::new(accept_rx),
             next_id: AtomicU32::new(if role == Role::Client { 1 } else { 2 }),
@@ -729,11 +785,18 @@ impl Inner {
     }
 
     fn attach(&self, id: u32) -> Option<Stream> {
-        let queue = Queue::new(match self.protocol {
-            Protocol::Smux => 64 * 1024,
-            Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
-            Protocol::H2Mux => H2_WINDOW as usize,
-        });
+        // Stream id 0 is the connection id in every mux variant: peer SYNs/HEADERS naming it never attach.
+        if id == 0 {
+            return None;
+        }
+        let queue = Queue::with_session(
+            match self.protocol {
+                Protocol::Smux => 64 * 1024,
+                Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
+                Protocol::H2Mux => H2_WINDOW as usize,
+            },
+            Some(Arc::clone(&self.queued_bytes)),
+        );
         let mut sinks = match self.sinks.lock() {
             Ok(sinks) => sinks,
             Err(poisoned) => poisoned.into_inner(),
@@ -1220,6 +1283,12 @@ impl Inner {
             self.credit(id, credit);
             return;
         }
+        if self.queued_bytes.load(Ordering::Relaxed) + data.len() > SESSION_QUEUE_CAP {
+            self.defer_credit(credit);
+            self.defer_reset(id, &reset_stream);
+            self.release(id);
+            return;
+        }
         let msg = Msg {
             data: data.to_vec(),
             end,
@@ -1356,6 +1425,22 @@ impl Inner {
         true
     }
 
+    /// Read one frame payload in bounded chunks, appending only bytes actually received: a peer-declared length never pre-sizes (or zero-fills) the buffer.
+    fn read_payload(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
+        data.clear();
+        let mut scratch = [0u8; 16 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+                return false;
+            }
+            data.extend_from_slice(&scratch[..want]);
+            remaining -= want;
+        }
+        true
+    }
+
     fn smux_loop(&self, mut read: Box<dyn Read + Send>) {
         let mut head = [0u8; SMUX_FRAME];
         let mut data = Vec::new();
@@ -1368,10 +1453,7 @@ impl Inner {
             }
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
             let id = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-            if data.len() < len {
-                data.resize(len, 0);
-            }
-            if len > 0 && crate::proxy::read_exact(&mut *read, &mut data[..len]).is_err() {
+            if !Self::read_payload(&mut *read, len, &mut data) {
                 return;
             }
             if self.dead() {
@@ -1416,10 +1498,7 @@ impl Inner {
                 if len > H2_FRAME_CAP {
                     return;
                 }
-                if data.len() < len {
-                    data.resize(len, 0);
-                }
-                if len > 0 && crate::proxy::read_exact(&mut *read, &mut data[..len]).is_err() {
+                if !Self::read_payload(&mut *read, len, &mut data) {
                     return;
                 }
             }
@@ -1492,6 +1571,7 @@ impl Inner {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     fn h2_loop(&self, mut read: Box<dyn Read + Send>) {
         if self.role == Role::Server {
             let mut magic = [0u8; 24];
@@ -1511,10 +1591,7 @@ impl Inner {
             if len > H2_FRAME_CAP {
                 return;
             }
-            if body.len() < len {
-                body.resize(len, 0);
-            }
-            if len > 0 && crate::proxy::read_exact(&mut *read, &mut body[..len]).is_err() {
+            if !Self::read_payload(&mut *read, len, &mut body) {
                 return;
             }
             if self.dead() {
@@ -1530,6 +1607,10 @@ impl Inner {
             }
             match kind {
                 h2::T_SETTINGS => {
+                    if id != 0 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if flags & h2::F_ACK == 0 {
                         self.h2_settings(&body[..len]);
                         let _ =
@@ -1537,6 +1618,10 @@ impl Inner {
                     }
                 }
                 h2::T_WINDOW => {
+                    if len != 4 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if len == 4 {
                         let delta = i64::from(
                             u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff,
@@ -1579,6 +1664,10 @@ impl Inner {
                 }
                 h2::T_RST => self.release(id),
                 h2::T_PING => {
+                    if len != 8 || id != 0 {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if flags & h2::F_ACK == 0 {
                         let _ = self.write_frame(
                             &h2::frame_head(len, h2::T_PING, h2::F_ACK, 0),
@@ -2307,7 +2396,7 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     let mut flags = [0u8; 2];
     stream.read_exact(&mut flags).ok()?;
     let flags = u16::from_be_bytes(flags);
-    let target = read_destination(stream)?;
+    // Validate flags before consuming the destination: a refused request must not swallow bytes the caller may still read.
     if flags & !(FLAG_UDP | FLAG_ADDR) != 0 {
         return None;
     }
@@ -2316,6 +2405,7 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     if !udp && packet_addr {
         return None;
     }
+    let target = read_destination(stream)?;
     Some(Request {
         target,
         udp,
@@ -2346,6 +2436,9 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
         3 => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).ok()?;
+            if len[0] == 0 {
+                return None;
+            }
             let mut name = vec![0u8; usize::from(len[0])];
             stream.read_exact(&mut name).ok()?;
             let mut port = [0u8; 2];
@@ -2373,6 +2466,20 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_u16_rides_the_shared_pool() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        for _ in 0..1024 {
+            random_u16().expect("draws");
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "2048 id bytes ride one fill"
+        );
+    }
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc::{Sender, channel};
@@ -2542,6 +2649,52 @@ mod tests {
         );
     }
 
+    /// Queued payload across a session is budget-capped: deliveries past the aggregate cap release their sinks instead of multiplying per-stream queues without bound.
+    #[test]
+    fn a_session_queue_budget_bounds_aggregate_queued_bytes() {
+        let session = idle_session(Protocol::Yamux, None);
+        let chunk = vec![7u8; 256 * 1024];
+        for id in 2..34 {
+            let _stream = session.attach(id).expect("stream");
+            session.deliver(id, &chunk, false);
+        }
+        assert!(
+            session.queued_bytes.load(Ordering::Relaxed) <= SESSION_QUEUE_CAP,
+            "session queued {} bytes past the cap",
+            session.queued_bytes.load(Ordering::Relaxed)
+        );
+        assert!(
+            session.sinks.lock().expect("sinks").len() <= SESSION_QUEUE_CAP / chunk.len(),
+            "sinks past the budget were not released"
+        );
+    }
+
+    /// A smux burst against a never-draining consumer sheds after one handshake budget instead of wedging the shared demux thread forever.
+    #[test]
+    fn a_smux_burst_against_a_stalled_consumer_sheds_after_the_budget() {
+        crate::budgets::apply(&crate::config::Budgets {
+            handshake: Some(Duration::from_millis(200)),
+            ..Default::default()
+        });
+        let session = idle_session(Protocol::Smux, None);
+        let _stream = session.attach(2).expect("stream");
+        let chunk = vec![7u8; 32 * 1024];
+        session.deliver(2, &chunk, false);
+        session.deliver(2, &chunk, false);
+        let started = std::time::Instant::now();
+        session.deliver(2, &chunk, false);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the third burst delivery wedged past its budget: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !session.sinks.lock().expect("sinks").contains_key(&2),
+            "the shed stream was released"
+        );
+        crate::budgets::clear();
+    }
+
     #[test]
     fn a_smux_burst_waits_for_the_stream_instead_of_resetting_it() {
         let session = idle_session(Protocol::Smux, None);
@@ -2588,6 +2741,77 @@ mod tests {
         let mut script = prefix.to_vec();
         script.extend_from_slice(&h2_frame(h2::T_DATA, 0, 2, b"x"));
         script
+    }
+
+    /// A peer-declared maximum frame length allocates only what actually arrives: header-only scripts measure near zero.
+    #[test]
+    fn a_peer_declared_frame_length_does_not_preallocate() {
+        for protocol in [Protocol::Yamux, Protocol::H2Mux] {
+            let session = idle_session(protocol, None);
+            let script = match protocol {
+                Protocol::Yamux => yamux_head(YAMUX_DATA, 0, 1, 0x003f_ffff).to_vec(),
+                _ => h2::frame_head(0x3f_ffff, h2::T_DATA, 0, 1).to_vec(),
+            };
+            let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(script));
+            let ((), counts) = ferrox_core::alloc_count::measure(|| session.read_loop(reader));
+            assert!(
+                counts.bytes < 64 * 1024,
+                "{protocol:?}: header-only frame allocated {} bytes",
+                counts.bytes
+            );
+        }
+    }
+
+    /// Malformed h2 control frames (short/long PING, PING or SETTINGS on a stream) close the session before later DATA is delivered.
+    #[test]
+    fn malformed_h2_control_frames_are_protocol_errors() {
+        for prefix in [
+            h2_frame(h2::T_PING, 0, 0, b"abc"),
+            h2_frame(h2::T_PING, 0, 7, &[0u8; 8]),
+            h2_frame(h2::T_SETTINGS, 0, 2, &[0u8; 6]),
+            h2_frame(h2::T_WINDOW, 0, 2, &[0u8; 5]),
+        ] {
+            assert!(
+                !h2_script_delivers(h2_data_script(&prefix)),
+                "malformed control frame prefix {prefix:02x?} must close the session"
+            );
+        }
+    }
+
+    /// Stream id 0 is the connection id: a SYN naming it never attaches.
+    #[test]
+    fn a_syn_on_stream_zero_never_attaches() {
+        let session = idle_session(Protocol::Yamux, None);
+        let mut script = yamux_head(YAMUX_DATA, YAMUX_SYN, 0, 0).to_vec();
+        script.extend_from_slice(&yamux_head(YAMUX_DATA, 0, 0, 0));
+        let probe = Arc::clone(&session);
+        session.read_loop(Box::new(std::io::Cursor::new(script)));
+        assert!(
+            probe.sinks.lock().expect("sinks").is_empty(),
+            "stream 0 attached a sink"
+        );
+    }
+
+    /// Flag validation precedes destination consumption in `accept_request`, and an empty domain name refuses.
+    #[test]
+    fn accept_request_validates_flags_before_the_destination() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        session.deliver(1, &[0xff, 0xff, 3, 3, b'a', b'b', b'c', 0, 80], true);
+        assert!(accept_request(&mut stream).is_none());
+        let mut rest = [0u8; 6];
+        stream
+            .read_exact(&mut rest)
+            .expect("destination bytes remain");
+        assert_eq!(rest, [3, 3, b'a', b'b', b'c', 0]);
+
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        session.deliver(1, &[0, 0, 3, 0, 0, 80], true);
+        assert!(
+            accept_request(&mut stream).is_none(),
+            "empty domain refuses"
+        );
     }
 
     #[test]
@@ -3547,6 +3771,7 @@ mod tests {
             credits: Mutex::new(credits),
             pending_credit: AtomicUsize::new(0),
             pending_resets: AtomicUsize::new(0),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             accept_tx: Mutex::new(Some(accept_tx)),
             accept_rx: Mutex::new(accept_rx),
             next_id: AtomicU32::new(1),

@@ -418,10 +418,10 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     if payload.len() >= 8 {
         initiator_spi.copy_from_slice(&payload[..8]);
     } else {
-        let _ = getrandom::fill(&mut initiator_spi);
+        let _ = crate::entropy::fill(&mut initiator_spi);
     }
     let mut responder_spi = [0u8; 8];
-    let _ = getrandom::fill(&mut responder_spi);
+    let _ = crate::entropy::fill(&mut responder_spi);
     let payload_length = u16::try_from(payload.len()).unwrap_or(u16::MAX);
     let sa_length = 20u32.saturating_add(u32::from(payload_length));
     let total_length = 28u32.saturating_add(sa_length);
@@ -435,6 +435,31 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     header.extend_from_slice(&PROPOSAL);
     header.extend_from_slice(payload);
     header
+}
+
+#[cfg(test)]
+mod math_order18_entropy {
+    use super::*;
+
+    #[test]
+    fn the_ikev2_responder_spis_ride_one_entropy_fill() {
+        crate::entropy::drain_to_boundary();
+        let start = crate::entropy::fills();
+        let payload = [0u8; 8];
+        for _ in 0..256 {
+            let wrapped = wrap_ikev2(&payload);
+            assert_eq!(
+                &wrapped[..8],
+                &payload[..],
+                "a full initiator spi is copied"
+            );
+        }
+        assert_eq!(
+            crate::entropy::fills() - start,
+            1,
+            "256 eight-byte draws ride one fill"
+        );
+    }
 }
 
 fn sleep(duration: Duration) {

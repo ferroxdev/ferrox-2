@@ -124,9 +124,23 @@ fn public_of(private: &[u8; 32]) -> [u8; 32] {
 /// the peer point has small order, the reference's only oracle for a malformed
 /// key. `x25519_dalek::x25519` clamps the scalar itself, so the reference's
 /// manual clamp is not needed here.
+fn any_nonzero(bytes: &[u8]) -> bool {
+    let mut acc = 0u64;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        acc |= u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        i += 8;
+    }
+    while i < bytes.len() {
+        acc |= u64::from(bytes[i]);
+        i += 1;
+    }
+    acc != 0
+}
+
 fn shared(private: &[u8; 32], public: &[u8; 32]) -> Option<[u8; 32]> {
     let ss = x25519_dalek::x25519(*private, *public);
-    if ss.iter().fold(0u8, |acc, byte| acc | byte) == 0 {
+    if !any_nonzero(&ss) {
         return None;
     }
     Some(ss)
@@ -136,9 +150,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    let mut diff = 0u64;
+    let mut at = 0;
+    while at + 8 <= a.len() {
+        let x = u64::from_le_bytes(a[at..at + 8].try_into().expect("eight bytes"));
+        let y = u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"));
         diff |= x ^ y;
+        at += 8;
+    }
+    while at < a.len() {
+        diff |= u64::from(a[at] ^ b[at]);
+        at += 1;
     }
     diff == 0
 }
@@ -594,5 +616,110 @@ mod tests {
     fn a_small_order_peer_static_is_rejected_at_config() {
         let (alice_priv, _) = identity(0x11);
         assert!(Handshake::initiate(&alice_priv, &[0u8; 32], &[0u8; 32]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod math_order14_ct_cost {
+    use super::*;
+
+    fn ct_eq_old(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    #[inline(never)]
+    fn ct_fast(rounds: usize) -> usize {
+        let a = [0x5au8; 24];
+        let b = [0x5au8; 24];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(ct_eq(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ct_old(rounds: usize) -> usize {
+        let a = [0x5au8; 24];
+        let b = [0x5au8; 24];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(ct_eq_old(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_mac1_compare_folds_by_word_with_the_same_verdict() {
+        for a in [
+            b"".as_slice(),
+            b"a",
+            b"same",
+            b"a-thirty-two-byte-secret-value!!",
+        ] {
+            for b in [
+                b"".as_slice(),
+                b"b",
+                b"same",
+                b"a-thirty-two-byte-secret-value??",
+            ] {
+                assert_eq!(ct_eq(a, b), ct_eq_old(a, b));
+            }
+        }
+        assert_eq!(ct_fast(64), ct_old(64));
+    }
+}
+
+#[cfg(test)]
+mod math_order14_zero_cost {
+    use super::*;
+
+    fn zero_old_bytes(bytes: &[u8]) -> bool {
+        bytes.iter().fold(0u8, |acc, byte| acc | byte) == 0
+    }
+
+    #[inline(never)]
+    fn zero_fast(rounds: usize) -> usize {
+        let a = [0u8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(!any_nonzero(std::hint::black_box(&a))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn zero_old(rounds: usize) -> usize {
+        let a = [0u8; 32];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(zero_old_bytes(std::hint::black_box(&a))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_shared_secret_zero_check_folds_by_word_with_the_same_verdict() {
+        for a in [[0u8; 32], [0x5au8; 32], {
+            let mut a = [0u8; 32];
+            a[31] = 1;
+            a
+        }] {
+            assert_eq!(!any_nonzero(&a), zero_old_bytes(&a));
+        }
+        assert_eq!(zero_fast(64), zero_old(64));
     }
 }

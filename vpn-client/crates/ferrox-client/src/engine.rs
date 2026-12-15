@@ -249,24 +249,21 @@ pub fn start(
             ));
         }
         if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
-            // (checked again below once the ready latch is folded in)
-            if !(tun_seen || tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent)) {
-                terminate(&mut child);
-                kill_group(&mut child);
-                let _ = child.wait();
-                pump_live.store(false, Ordering::SeqCst);
-                reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
-                cleanup_run_files(&stop_path, &config_path, helper.as_ref());
-                let tail = recent_tail(&recent);
-                return Err(format!(
-                    "the TUN device failed to start{}",
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":\n{tail}")
-                    }
-                ));
-            }
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            let tail = recent_tail(&recent);
+            return Err(format!(
+                "the TUN device failed to start{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
+            ));
         }
         // Latch the ready line: the recent-log ring can evict it before the probe lands.
         tun_seen |=
@@ -335,6 +332,7 @@ pub fn start(
 
 /// Builds the engine command. A TUN lane opens a device and edits the host route table, so a GUI
 /// that runs as a normal user asks `sudo` through a graphical askpass instead of failing at `EPERM`.
+#[allow(clippy::too_many_lines)]
 fn engine_command(
     binary: &Path,
     config_path: &Path,
@@ -368,6 +366,42 @@ fn engine_command(
             .into_iter()
             .map(PathBuf::from)
             .find(|path| path.is_file());
+        let sudo_unattended = !use_askpass
+            && pkexec.is_none()
+            && Command::new(&sudo)
+                .args(["-n", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+        if !use_askpass && pkexec.is_none() && !sudo_unattended {
+            // The sudo below could only prompt on a terminal this GUI child does not have (its stdin is null): fail now naming the exact command instead of burning the ready timeout on a silent sudo. A NOPASSWD/cached-credential sudo needs no prompt and falls through.
+            let mut pairs: Vec<String> = Vec::new();
+            for key in [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "FERROX_HOME",
+                "FERROX_CLIENT_DIR",
+                "FERROX_ASSET_DIR",
+                "FERROX_CONF_DIR",
+                "AETHER_PSIPHON_SERVER_ENTRIES",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    pairs.push(format!("{}={}", key, value.to_string_lossy()));
+                }
+            }
+            pairs.push(format!("FERROX_STOP_FILE={}", stop_path.display()));
+            return Err(format!(
+                "TUN mode needs administrator rights and no graphical password prompt is available; start it from a terminal with: sudo env {} {} run -c {}",
+                pairs.join(" "),
+                binary.display(),
+                config_path.display()
+            ));
+        }
         let mut command = match (use_askpass, &pkexec) {
             (true, _) => {
                 let mut command = Command::new(&sudo);
@@ -406,7 +440,11 @@ fn engine_command(
     }
     #[cfg(not(unix))]
     {
-        Err("TUN mode needs administrator rights; restart Ferrox as administrator".to_owned())
+        Err(format!(
+            "TUN mode needs administrator rights; restart Ferrox as administrator, or run an elevated terminal: {} run -c {}",
+            binary.display(),
+            config_path.display()
+        ))
     }
 }
 
@@ -559,23 +597,28 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
     }
 }
 
-/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears an earlier failure; only a terminal line fails the start.
+/// Whether one engine log line is terminal for a TUN start: the device could not open, the routes could not install, the handler ended, the inbound was refused by config, or the generic `tun inbound: failed:` line. Everything else under `tun inbound:` is a warning that precedes a healthy up (a direct lane, an ignored queue count, a stack fallback) and must not fail the start while the device is still opening.
+fn tun_line_terminal(text: &str) -> bool {
+    text.contains("could not open the device")
+        || text.contains("could not install the routes")
+        || text.contains("tun handler ended")
+        || text.contains("tun inbound: failed:")
+        || text.contains("system tun stack is Linux-only")
+        || (text.starts_with("bad config") && text.contains("tun inbound"))
+}
+
+/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready; a terminal line sets failed (and is never cleared by a later up-line).
 fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Arc<AtomicBool>>) {
     if text.starts_with("tun inbound: interface ")
         && text.contains(" up (stack ")
         && let Some(flag) = ready
     {
         flag.store(true, Ordering::Relaxed);
-        // A ready line supersedes any earlier failure latch: the device came up, so the start must not be failed by a line that preceded it.
-        if let Some(flag) = failed {
-            flag.store(false, Ordering::Relaxed);
-        }
+        // Warnings never latch failure (see tun_line_terminal), so there is nothing to clear here: a terminal line that arrived before the up-line stays latched, because some terminal prints (queue-spawn failure) are still followed by the ready line.
     }
-    let terminal = text.starts_with("tun handler ended")
-        || text.starts_with("tun inbound: failed:")
-        || text.starts_with("tun inbound: could not open the device")
-        || text.starts_with("tun inbound: could not install the routes");
-    if terminal && let Some(flag) = failed {
+    if tun_line_terminal(text)
+        && let Some(flag) = failed
+    {
         flag.store(true, Ordering::Relaxed);
     }
 }
@@ -986,7 +1029,7 @@ mod tests {
                 .as_ref()
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
-            "a warning is not a terminal line"
+            "a pre-up warning does not latch failure"
         );
         note_tun_line(
             "tun inbound: interface ferrox0 up (stack loopback)",
@@ -1039,6 +1082,36 @@ mod tests {
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
             "a handler end after the up line fails the start"
+        );
+    }
+
+    #[test]
+    fn a_terminal_tun_line_latches_failure_and_a_direct_lane_warning_does_not() {
+        let ready = Some(Arc::new(AtomicBool::new(false)));
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        note_tun_line(
+            "tun inbound: `auto_route` captured the default route and this outbound dials destinations directly; bind its interface or exclude the servers it reaches",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            !failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "the always-on direct-lane warning does not fail a starting tunnel"
+        );
+        note_tun_line(
+            "tun inbound: could not open the device: permission denied",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        assert!(
+            failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "a terminal line latches failure"
         );
     }
 }

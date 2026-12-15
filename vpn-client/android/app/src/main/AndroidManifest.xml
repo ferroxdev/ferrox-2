@@ -72,6 +72,15 @@
         </service>
 
         <service
+            android:name=".vpn.ProxyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="proxy" />
+        </service>
+
+        <service
             android:name=".vpn.FerroxTileService"
             android:exported="true"
             android:icon="@drawable/ic_notification"

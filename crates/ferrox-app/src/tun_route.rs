@@ -487,9 +487,7 @@ pub(crate) struct Guard {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Guard {
     /// Pin every kept prefix where it already resolves, then capture the plan's
-    /// prefixes on `interface`. A prefix whose current route cannot be found rolls
-    /// the install back and returns an error, so startup fails; an operator should
-    /// check for an underlay route for that address family.
+    /// prefixes on `interface`. A pin whose family has no underlay route is skipped with one warning (dial-time binding still refuses that edge per-flow); other install failures roll back and return an error, so startup fails.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn install(interface: &str, plan: &Plan) -> io::Result<Arc<Self>> {
         let _routes = route_write();
@@ -564,12 +562,10 @@ impl Guard {
                 continue;
             }
             let Some(base) = best_underlay(&mut manager, *destination, &captures, &[]) else {
-                eprintln!("tun inbound: no route carries the server edge {destination}/{prefix}");
-                retire(&mut manager, &mut added, &mut pinned, &adopted);
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    format!("no route carries the server edge {destination}/{prefix}"),
-                ));
+                eprintln!(
+                    "tun inbound: no route carries the server edge {destination}/{prefix}; skipping its pin"
+                );
+                continue;
             };
             let pin = edge_route(&base, *destination, *prefix);
             match manager.add(&pin) {
@@ -593,7 +589,33 @@ impl Guard {
                             adopted.push(route.clone());
                             pinned.insert((*destination, *prefix), route.clone());
                         }
-                        _ => {
+                        Some(route) => {
+                            // A stale pin from a dead predecessor (its gateway is gone after a network change): replace it once, as the runtime pin path does, instead of refusing every restart until the user deletes routes by hand. If the replacement cannot be installed the original route is put back before rolling back, so a failed install never destroys a pre-existing route.
+                            if manager.delete(route).is_ok() {
+                                if manager.add(&pin).is_ok() {
+                                    added.push(pin.clone());
+                                    pinned.insert((*destination, *prefix), pin);
+                                } else {
+                                    let _ = manager.add(route);
+                                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::AlreadyExists,
+                                        format!(
+                                            "the server edge {destination}/{prefix} is already routed elsewhere"
+                                        ),
+                                    ));
+                                }
+                            } else {
+                                retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    format!(
+                                        "the server edge {destination}/{prefix} is already routed elsewhere"
+                                    ),
+                                ));
+                            }
+                        }
+                        None => {
                             retire(&mut manager, &mut added, &mut pinned, &adopted);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,

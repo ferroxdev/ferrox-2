@@ -100,6 +100,19 @@ import dev.ferrox.client.ui.theme.LocalFerroxColors
 import dev.ferrox.client.vpn.FerroxVpnService
 import kotlinx.coroutines.delay
 
+internal fun lanAddress(): String? = runCatching {
+    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+    for (network in interfaces) {
+        if (!network.isUp || network.isLoopback || network.isVirtual) continue
+        for (address in network.inetAddresses) {
+            if (address is java.net.Inet4Address && !address.isLoopbackAddress) {
+                return@runCatching address.hostAddress
+            }
+        }
+    }
+    null
+}.getOrNull()
+
 @Composable
 fun HomeScreen(
     client: FerroxClient,
