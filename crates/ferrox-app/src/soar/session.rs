@@ -695,7 +695,7 @@ impl Session {
         wire: &[u8],
         up_pn: u64,
         head: usize,
-    ) -> Option<(u64, bool, u8)> {
+    ) -> Option<(u64, bool, u8, u8)> {
         let opened = if self.client {
             packet::open_down(&self.recv, wire, up_pn, self.peer_largest)
         } else {
@@ -716,7 +716,7 @@ impl Session {
                     .any(|frame| !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping)),
                 Err(_) => true,
             };
-            return Some((pn, data, plain[0]));
+            return Some((pn, data, plain[0], if head >= 2 { plain[1] } else { 0 }));
         }
         frames::add(&mut self.peer_seen, pn, pn + 1);
         if self.peer_largest.is_none_or(|largest| pn > largest) {
@@ -803,7 +803,7 @@ impl Session {
                 self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
             }
         }
-        Some((pn, data, plain[0]))
+        Some((pn, data, plain[0], if head >= 2 { plain[1] } else { 0 }))
     }
 
     pub(super) fn abandoned(&self, pn: u64) -> bool {

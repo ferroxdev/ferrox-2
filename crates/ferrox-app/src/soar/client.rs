@@ -43,6 +43,7 @@ pub(crate) struct SoarClient {
     recv: HashMap<u64, Vec<u8>>,
     last_data: Instant,
     last_poll: Instant,
+    backlog: usize,
 }
 
 impl SoarClient {
@@ -80,6 +81,7 @@ impl SoarClient {
             recv: HashMap::new(),
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
+            backlog: 0,
         })
     }
 
@@ -370,9 +372,10 @@ impl SoarClient {
         if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
             return false;
         }
-        let Some((_, _, age)) = self.session.receive(&answer.txt, pn, 2) else {
+        let Some((_, _, age, backlog)) = self.session.receive(&answer.txt, pn, 2) else {
             return false;
         };
+        self.backlog = usize::from(backlog);
         let rtt = Instant::now().saturating_duration_since(sent);
         self.sample_rtt(rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)));
         self.inflight.remove(&answer.txn);
@@ -440,13 +443,16 @@ impl SoarClient {
                     .ids()
                     .iter()
                     .any(|&id| !self.session.finished(id));
+            if !active {
+                self.backlog = 0;
+            }
             let flowing = active || now.duration_since(self.last_data) < IDLE;
             if flowing {
                 let data = self.session.pending_data();
                 let cap = if data {
                     MAX_INFLIGHT
                 } else if active {
-                    LIVE_POLLS
+                    (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
                 } else {
                     IDLE_POLLS
                 };
@@ -598,6 +604,7 @@ mod tests {
             recv: HashMap::new(),
             last_data: Instant::now() - IDLE,
             last_poll: Instant::now() - IDLE_POLL,
+            backlog: 0,
         }
     }
 

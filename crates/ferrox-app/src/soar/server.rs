@@ -418,7 +418,7 @@ impl SoarServer {
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((up, data, head)) = session.receive(payload, 0, 1) else {
+        let Some((up, data, head, _)) = session.receive(payload, 0, 1) else {
             drop(session);
             return Reply::NoData(q);
         };
