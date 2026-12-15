@@ -36,6 +36,8 @@ pub enum ClientHandshakeError {
     Io(std::io::Error),
     KeyMethod(&'static str),
     PushReply,
+    /// The peer selected the TLS exporter, which this client does not carry.
+    UnsupportedKeyDerivation,
     Entropy(getrandom::Error),
 }
 
@@ -45,6 +47,9 @@ impl std::fmt::Display for ClientHandshakeError {
             Self::Io(error) => write!(f, "key-method-2 io: {error}"),
             Self::KeyMethod(reason) => write!(f, "key-method-2: {reason}"),
             Self::PushReply => f.write_str("push reply is malformed"),
+            Self::UnsupportedKeyDerivation => {
+                f.write_str("the peer selected the TLS exporter, which is not carried")
+            }
             Self::Entropy(error) => write!(f, "key-method-2 entropy: {error}"),
         }
     }
@@ -92,10 +97,20 @@ pub fn exchange(
         stream.write_all(b"PUSH_REQUEST\0")?;
         stream.flush()?;
         let reply = read_push_reply(stream)?;
-        Some(
-            PushedOptions::parse(&reply, config.pushed_remote_host)
-                .ok_or(ClientHandshakeError::PushReply)?,
-        )
+        let pushed = PushedOptions::parse(&reply, config.pushed_remote_host)
+            .ok_or(ClientHandshakeError::PushReply)?;
+        if pushed
+            .key_derivation
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("tls-ekm"))
+            || pushed
+                .protocol_flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("tls-ekm"))
+        {
+            return Err(ClientHandshakeError::UnsupportedKeyDerivation);
+        }
+        Some(pushed)
     } else {
         None
     };
@@ -281,6 +296,28 @@ mod tests {
             &SERVER,
         );
         assert_eq!(result.key_material, expected);
+    }
+
+    #[test]
+    fn a_server_that_selects_the_exporter_is_refused_before_a_wrong_key_is_derived() {
+        let mut stream = Duplex {
+            input: Cursor::new(server_bytes("V4", "key-derivation tls-ekm")),
+            output: Vec::new(),
+        };
+        let config = ClientHandshakeConfig {
+            client_session_id: &CLIENT,
+            server_session_id: &SERVER,
+            options_string: "V4",
+            username: "",
+            password: "",
+            peer_info: "",
+            request_push: true,
+            pushed_remote_host: None,
+        };
+        assert!(matches!(
+            exchange(&mut stream, &config),
+            Err(ClientHandshakeError::UnsupportedKeyDerivation)
+        ));
     }
 
     #[test]

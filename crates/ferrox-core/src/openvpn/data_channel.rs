@@ -34,18 +34,19 @@ impl DataChannel {
         self.key_id
     }
 
-    /// Switch to the key id the next renegotiation selected.
-    pub fn set_key_id(&mut self, key_id: u8) {
-        self.key_id = key_id;
-    }
-
-    /// Seal one inner packet, spending the next data packet id.
-    pub fn encode(&mut self, payload: &[u8]) -> Vec<u8> {
+    /// Seal one inner packet, spending the next data packet id. `None` at
+    /// `u32::MAX`, which the reference expires rather than wrapping into a
+    /// reused nonce.
+    pub fn encode(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        if self.next_packet_id == u32::MAX {
+            return None;
+        }
         let packet_id = self.next_packet_id;
-        self.next_packet_id = self.next_packet_id.wrapping_add(1);
+        self.next_packet_id += 1;
         let mut raw = self.aad_prefix();
-        raw.extend_from_slice(&self.codec.encode(packet_id, &raw, payload));
-        raw
+        let sealed = self.codec.encode(packet_id, &raw, payload);
+        raw.extend_from_slice(&sealed);
+        Some(raw)
     }
 
     fn aad_prefix(&self) -> Vec<u8> {
@@ -79,12 +80,14 @@ impl DataChannel {
             return None;
         }
         let (aad, sealed) = raw.split_at(prefix_length);
-        if opcode == Opcode::DATA_V2 {
-            let mut peer_id = [0u8; 3];
-            peer_id.copy_from_slice(&aad[1..]);
-            if self.peer_id != Some(PeerId(peer_id)) {
-                return None;
+        match (opcode, self.peer_id) {
+            (Opcode::DATA_V2, Some(peer_id)) => {
+                if aad[1..] != peer_id.0 {
+                    return None;
+                }
             }
+            (Opcode::DATA_V1, None) => {}
+            _ => return None,
         }
         let (packet_id, payload) = self.codec.decode(aad, sealed)?;
         Some(Packet {
@@ -123,7 +126,7 @@ mod tests {
     #[test]
     fn a_v2_record_round_trips_under_both_slots() {
         let (mut client, mut server) = channels();
-        let raw = client.encode(b"inner packet");
+        let raw = client.encode(b"inner packet").expect("an id");
         assert_eq!(raw[0], (Opcode::DATA_V2.0 << 3));
         assert_eq!(&raw[1..4], &[9, 8, 7]);
         let packet = server.decode(&raw).expect("the server opens it");
@@ -137,7 +140,7 @@ mod tests {
         let (mut client, mut server) = channels();
         client.peer_id = None;
         server.peer_id = None;
-        let raw = client.encode(b"v1");
+        let raw = client.encode(b"v1").expect("an id");
         assert_eq!(raw[0], (Opcode::DATA_V1.0 << 3));
         let packet = server.decode(&raw).expect("the server opens it");
         assert_eq!(packet.payload, b"v1");
@@ -146,15 +149,39 @@ mod tests {
     #[test]
     fn a_replayed_record_is_refused_after_the_tag_verifies() {
         let (mut client, mut server) = channels();
-        let raw = client.encode(b"once");
+        let raw = client.encode(b"once").expect("an id");
         assert!(server.decode(&raw).is_some());
         assert!(server.decode(&raw).is_none());
     }
 
     #[test]
+    fn the_last_packet_id_expires_instead_of_wrapping_into_a_reused_nonce() {
+        let (mut client, _server) = channels();
+        client.next_packet_id = u32::MAX;
+        assert!(client.encode(b"last").is_none());
+        assert_eq!(client.next_packet_id, u32::MAX);
+    }
+
+    #[test]
+    fn a_record_whose_version_disagrees_with_the_peer_id_is_refused() {
+        let (mut client, mut server) = channels();
+        let raw = client.encode(b"x").expect("an id");
+        let mut v1 = raw;
+        v1[0] = Opcode::DATA_V1.0 << 3;
+        v1.remove(1);
+        assert!(server.decode(&v1).is_none());
+        server.peer_id = None;
+        let (mut client, _server) = channels();
+        let raw = client.encode(b"x").expect("an id");
+        let mut v2 = raw;
+        v2.insert(1, 0);
+        assert!(server.decode(&v2).is_none());
+    }
+
+    #[test]
     fn a_foreign_peer_id_and_key_id_are_refused() {
         let (mut client, mut server) = channels();
-        let raw = client.encode(b"x");
+        let raw = client.encode(b"x").expect("an id");
         let mut foreign = raw.clone();
         foreign[3] ^= 1;
         assert!(server.decode(&foreign).is_none());

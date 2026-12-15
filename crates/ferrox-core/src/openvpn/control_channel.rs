@@ -189,6 +189,9 @@ impl ControlChannel {
         &mut self,
         now_seconds: u32,
     ) -> Result<Vec<u8>, ControlChannelError> {
+        if self.outgoing.in_flight_count() >= super::RELIABLE_SEND_BUFFER_SIZE {
+            return Err(ControlChannelError::SendBufferFull);
+        }
         let packet = self.session.new_hard_reset_client_v2_packet();
         let encoded = self.encode_packet(&packet, now_seconds)?;
         assert!(self.outgoing.insert_packet(packet));
@@ -220,7 +223,9 @@ impl ControlChannel {
             packet.opcode,
             Opcode::CONTROL_HARD_RESET_CLIENT_V2 | Opcode::CONTROL_HARD_RESET_SERVER_V2
         ) {
-            if packet.local_session_id == SessionId::default() {
+            if packet.local_session_id == SessionId::default()
+                || packet.local_session_id == self.session.local_session_id()
+            {
                 return false;
             }
             if self.session.remote_session_id() != Some(packet.local_session_id) {
@@ -353,6 +358,34 @@ mod tests {
         packet.remote_session_id = LOCAL;
         packet.id = 1;
         assert!(!channel.receive_control(packet));
+    }
+
+    #[test]
+    fn a_reflected_hard_reset_cannot_adopt_this_client_as_its_peer() {
+        let mut channel = ControlChannel::new(LOCAL, ControlProtection::None);
+        let mut packet = Packet::new(Opcode::CONTROL_HARD_RESET_SERVER_V2, 0, Vec::new());
+        packet.local_session_id = LOCAL;
+        packet.id = 0;
+        assert!(!channel.receive_control(packet));
+        assert_eq!(channel.session().remote_session_id(), None);
+    }
+
+    #[test]
+    fn a_full_send_buffer_refuses_a_hard_reset() {
+        let mut channel = ControlChannel::new(LOCAL, ControlProtection::None);
+        channel.session_mut().set_remote_session_id(REMOTE);
+        for _ in 0..super::super::RELIABLE_SEND_BUFFER_SIZE {
+            assert!(
+                channel
+                    .send_control(Opcode::CONTROL_V1, b"x", 0)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            channel.send_hard_reset_client(0),
+            Err(ControlChannelError::SendBufferFull)
+        );
     }
 
     #[test]

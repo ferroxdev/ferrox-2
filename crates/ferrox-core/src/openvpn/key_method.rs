@@ -179,8 +179,8 @@ fn platform_token() -> &'static str {
 /// The `IV_PROTO` value a client advertises.
 #[must_use]
 pub fn client_iv_proto(request_push: bool) -> u32 {
-    let mut proto =
-        TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_TLS_KEY_EXPORT | TLS_IV_PROTO_CC_EXIT_NOTIFY;
+    // The exporter is not carried yet, so this bit stays out and the peer keeps the PRF.
+    let mut proto = TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_CC_EXIT_NOTIFY;
     if request_push {
         proto |=
             TLS_IV_PROTO_REQUEST_PUSH | TLS_IV_PROTO_AUTH_PENDING_KW | TLS_IV_PROTO_AUTH_FAIL_TEMP;
@@ -336,6 +336,11 @@ mod tests {
         assert_eq!(
             client_iv_proto(true) & TLS_IV_PROTO_REQUEST_PUSH,
             TLS_IV_PROTO_REQUEST_PUSH
+        );
+        assert_eq!(
+            client_iv_proto(true) & TLS_IV_PROTO_TLS_KEY_EXPORT,
+            0,
+            "the client derives the PRF, so it must not offer the exporter"
         );
     }
 
