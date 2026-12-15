@@ -96,8 +96,12 @@ jobs:
       - name: build the engine under test
         run: cargo build --locked --release -p ferrox-app
       - name: build the harness
+        shell: bash
         working-directory: scripts/soar-parity
-        run: go build -o "$RUNNER_TEMP/soar-parity" .
+        run: |
+          OUT="$RUNNER_TEMP/soar-parity"
+          [ "$RUNNER_OS" = "Windows" ] && OUT="$OUT.exe"
+          go build -o "$OUT" .
       - name: record the machine
         shell: bash
         run: |
@@ -117,10 +121,14 @@ jobs:
           SIZES: ${{ inputs.sizes }}
         run: |
           BIN=target/release/ferrox-app
-          [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
+          SOAR="$RUNNER_TEMP/soar-parity"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="$BIN.exe"
+            SOAR="$(cygpath -u "$RUNNER_TEMP")/soar-parity.exe"
+          fi
           TRIALS=${TRIALS:-2}
           SIZES=${SIZES:-4096}
-          "$RUNNER_TEMP/soar-parity" parity -ferrox "$BIN" -trials "$TRIALS" -sizes "$SIZES" -log target/soar-parity | tee target/soar-report.md
+          "$SOAR" parity -ferrox "$BIN" -trials "$TRIALS" -sizes "$SIZES" -log target/soar-parity | tee target/soar-report.md
       - name: publish the table
         if: always()
         shell: bash
