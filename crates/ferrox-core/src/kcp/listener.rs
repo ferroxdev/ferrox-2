@@ -1188,8 +1188,7 @@ mod tests {
         assert_eq!(gso_run(&[&short], 65_507), None);
         assert_eq!(gso_run(&[&full, &full], 2_000), None);
         assert_eq!(gso_run(&[&short, &short], 99), None);
-        let many = [full; 17];
-        let refs: Vec<&[u8]> = many.iter().map(|packet| packet.as_slice()).collect();
+        let refs = vec![&full[..]; 17];
         assert_eq!(gso_run(&refs, 65_507), Some((16, 1400, 22_400)));
     }
 
