@@ -44,7 +44,9 @@ internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoole
     }
     if (
         line.startsWith("tun handler ended") ||
-            (line.startsWith("tun inbound:") && !line.contains(" up (stack "))
+            line.startsWith("tun inbound: failed:") ||
+            line.startsWith("tun inbound: could not open the device") ||
+            line.startsWith("tun inbound: could not install the routes")
     ) {
         failed.set(true)
     }

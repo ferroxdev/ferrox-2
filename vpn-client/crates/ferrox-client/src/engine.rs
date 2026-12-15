@@ -559,22 +559,23 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
     }
 }
 
-/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; any other `tun inbound:` line sets failed.
+/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears an earlier failure; only a terminal line fails the start.
 fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Arc<AtomicBool>>) {
     if text.starts_with("tun inbound: interface ")
         && text.contains(" up (stack ")
         && let Some(flag) = ready
     {
         flag.store(true, Ordering::Relaxed);
-        // A ready line supersedes any earlier warning latch (e.g. the hybrid-stack fallback notice): the device came up, so the start must not be failed by a warning that preceded it.
+        // A ready line supersedes any earlier failure latch: the device came up, so the start must not be failed by a line that preceded it.
         if let Some(flag) = failed {
             flag.store(false, Ordering::Relaxed);
         }
     }
-    if text.starts_with("tun inbound:")
-        && !text.contains(" up (stack ")
-        && let Some(flag) = failed
-    {
+    let terminal = text.starts_with("tun handler ended")
+        || text.starts_with("tun inbound: failed:")
+        || text.starts_with("tun inbound: could not open the device")
+        || text.starts_with("tun inbound: could not install the routes");
+    if terminal && let Some(flag) = failed {
         flag.store(true, Ordering::Relaxed);
     }
 }
@@ -970,7 +971,7 @@ mod tests {
         assert!(!stale, "no log line is emitted after the pump was reaped");
     }
 
-    /// A benign pre-up warning (`tun inbound: … unavailable …, using the userspace stack`) must not latch failure past the ready line that follows it.
+    /// A benign pre-up warning must not latch failure at all: the start polls the flag while the up line is still in flight.
     #[test]
     fn a_warning_before_the_up_line_does_not_fail_the_tun() {
         let ready = Some(Arc::new(AtomicBool::new(false)));
@@ -981,11 +982,11 @@ mod tests {
             failed.as_ref(),
         );
         assert!(
-            failed
+            !failed
                 .as_ref()
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
-            "the warning latches failure on its own"
+            "a warning is not a terminal line"
         );
         note_tun_line(
             "tun inbound: interface ferrox0 up (stack loopback)",
@@ -1001,7 +1002,43 @@ mod tests {
                 .as_ref()
                 .expect("failed flag")
                 .load(Ordering::Relaxed),
-            "the up line clears the earlier warning latch"
+            "the up line clears the earlier failure latch"
+        );
+    }
+
+    /// The engine's own terminal lines still fail the start, and a handler end after the up line fails it too.
+    #[test]
+    fn a_terminal_line_fails_the_tun() {
+        for line in [
+            "tun inbound: failed: could not open",
+            "tun inbound: could not open the device: permission denied",
+            "tun inbound: could not install the routes: x",
+        ] {
+            let ready = Some(Arc::new(AtomicBool::new(false)));
+            let failed = Some(Arc::new(AtomicBool::new(false)));
+            note_tun_line(line, ready.as_ref(), failed.as_ref());
+            assert!(
+                failed
+                    .as_ref()
+                    .expect("failed flag")
+                    .load(Ordering::Relaxed),
+                "{line} must fail the start"
+            );
+        }
+        let ready = Some(Arc::new(AtomicBool::new(false)));
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        note_tun_line(
+            "tun inbound: interface ferrox0 up (stack loopback)",
+            ready.as_ref(),
+            failed.as_ref(),
+        );
+        note_tun_line("tun handler ended: eof", ready.as_ref(), failed.as_ref());
+        assert!(
+            failed
+                .as_ref()
+                .expect("failed flag")
+                .load(Ordering::Relaxed),
+            "a handler end after the up line fails the start"
         );
     }
 }

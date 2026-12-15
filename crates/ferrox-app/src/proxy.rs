@@ -788,7 +788,7 @@ fn serve_inbounds_counted(
         }
     }
     if let Err(error) = tun_fd_single_owner(root) {
-        eprintln!("tun inbound: {error}");
+        eprintln!("tun inbound: failed: {error}");
         return (0, 0);
     }
     let routed =
@@ -1160,7 +1160,7 @@ fn serve_inbounds_counted(
                         let spec = match tun_spec(inbound) {
                             Ok(spec) => spec,
                             Err(error) => {
-                                eprintln!("tun inbound: {error}");
+                                eprintln!("tun inbound: failed: {error}");
                                 if fallible {
                                     bind_failed();
                                     bind_failure = true;
@@ -24743,7 +24743,7 @@ fn serve_tun_non_native(
             Some(stoppable)
         }
         Err(error) => {
-            eprintln!("tun inbound: {error}");
+            eprintln!("tun inbound: failed: {error}");
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 eprintln!(
                     "tun inbound: opening a TUN and installing routes needs root (Unix) or Administrator (Windows)"

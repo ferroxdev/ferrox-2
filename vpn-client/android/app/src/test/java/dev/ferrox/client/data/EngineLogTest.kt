@@ -13,10 +13,24 @@ class EngineLogTest {
         val ready = AtomicBoolean(false)
         val failed = AtomicBoolean(false)
         noteTunLine("tun inbound: hybrid stack unavailable, using system stack", ready, failed)
-        assertTrue(failed.get())
+        assertFalse("a warning is not a terminal line", failed.get())
         noteTunLine("tun inbound: interface utun0 up (stack system)", ready, failed)
         assertTrue(ready.get())
-        assertFalse("the up-line supersedes the earlier warning", failed.get())
+        assertFalse("the up-line supersedes the earlier failure latch", failed.get())
+    }
+
+    @Test
+    fun a_terminal_line_fails_the_tun() {
+        for (line in listOf(
+            "tun inbound: failed: could not open",
+            "tun inbound: could not open the device: permission denied",
+            "tun inbound: could not install the routes: x",
+        )) {
+            val ready = AtomicBoolean(false)
+            val failed = AtomicBoolean(false)
+            noteTunLine(line, ready, failed)
+            assertTrue("$line must fail the start", failed.get())
+        }
     }
 
     @Test
