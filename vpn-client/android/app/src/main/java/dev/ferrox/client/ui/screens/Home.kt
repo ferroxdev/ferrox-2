@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.Bolt
@@ -227,7 +228,7 @@ fun HomeScreen(
                 busy = busy,
                 heroColor = heroColor,
                 error = (state.connection as? ConnectionState.Failed)?.message
-                    ?: if (permissionDenied) t("vpn_permission_required") else null,
+                    ?: if (permissionDenied && !connected && !busy) t("vpn_permission_required") else null,
                 needsProfile = !usingLane && state.profiles.none { it.enabled } && !connected && !busy,
                 addProfileLabel = t("add_profile"),
                 onAddProfile = { onNavigate("profiles") },
@@ -239,11 +240,53 @@ fun HomeScreen(
                     }
                 },
                 latency = selected?.latencyMs,
+                latencyLabel = t("latency"),
+                uptimeLabel = t("uptime"),
                 uptimeStart = state.stats.startedMs,
                 exitIp = state.exitInfo?.ip,
                 exitCountry = state.exitInfo?.countryCode,
+                exitLabel = t("exit"),
                 onCheckExit = { client.checkExit() },
             )
+        }
+        if (connected && (state.socksPort > 0 || state.httpPort > 0)) {
+            item(key = "local-proxy") {
+                val host = if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1"
+                val endpoints = listOfNotNull(
+                    state.socksPort.takeIf { it > 0 }?.let { "SOCKS $host:$it" },
+                    state.httpPort.takeIf { it > 0 }?.let { "HTTP $host:$it" },
+                ).joinToString(" · ")
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        0.75.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            t("local_proxy"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        SelectionContainer {
+                            Text(
+                                endpoints,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
         }
         item(key = "route") {
             RouteCard(
@@ -318,6 +361,7 @@ fun HomeScreen(
                     label = t("down"),
                     value = formatSpeed(state.stats.downSpeed),
                     total = state.stats.downBytes,
+                    totalLabel = t("total"),
                     color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(1f),
                 )
@@ -325,6 +369,7 @@ fun HomeScreen(
                     label = t("up"),
                     value = formatSpeed(state.stats.upSpeed),
                     total = state.stats.upBytes,
+                    totalLabel = t("total"),
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f),
                 )
@@ -637,9 +682,12 @@ private fun StatusHero(
     onAddProfile: () -> Unit,
     onPower: () -> Unit,
     latency: Int?,
+    latencyLabel: String,
+    uptimeLabel: String,
     uptimeStart: Long,
     exitIp: String?,
     exitCountry: String?,
+    exitLabel: String,
     onCheckExit: () -> Unit,
 ) {
     val ferrox = LocalFerroxColors.current
@@ -781,11 +829,11 @@ private fun StatusHero(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                HeroMetric(Icons.Filled.Speed, "Ping", latency?.let { "$it ms" } ?: "—")
-                HeroMetric(Icons.Filled.CloudDone, "Uptime", UptimeText(uptimeStart))
+                HeroMetric(Icons.Filled.Speed, latencyLabel, latency?.let { "$it ms" } ?: "—")
+                HeroMetric(Icons.Filled.CloudDone, uptimeLabel, UptimeText(uptimeStart))
                 HeroMetric(
                     Icons.Filled.Public,
-                    if (exitCountry.isNullOrBlank()) "Exit" else "Exit · $exitCountry",
+                    if (exitCountry.isNullOrBlank()) exitLabel else "$exitLabel · $exitCountry",
                     exitIp ?: "—",
                     onClick = onCheckExit,
                 )
@@ -838,6 +886,7 @@ private fun TrafficStatCard(
     label: String,
     value: String,
     total: Long,
+    totalLabel: String,
     color: Color,
     modifier: Modifier,
 ) {
@@ -858,7 +907,7 @@ private fun TrafficStatCard(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                "Total ${formatBytes(total)}",
+                "$totalLabel ${formatBytes(total)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
