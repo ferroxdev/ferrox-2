@@ -15441,8 +15441,8 @@ fn serve_xhttp_accepted_h1(
         );
         return;
     }
-    // A packet-up GET opens before the POST that carries its header; wait off the setup lane, then serve once it lands.
-    if creader.header_ready() {
+    // A packet-up GET opens before the POST that carries its header; a fast POST keeps the transfer on this thread, and only a peer that stays silent hands the wait to a lane.
+    if creader.header_within(budgets::RELAY_IDLE) {
         serve_session_xhttp_with(creader, &cwriter, users, freedom);
         return;
     }
@@ -46847,6 +46847,12 @@ pub(crate) trait WindowRead: Read {
         true
     }
 
+    /// Wait up to `grace` for that header, so a peer whose POST is already in flight is served here
+    /// rather than paying the parked lane's hand-off.
+    fn header_within(&self, _grace: std::time::Duration) -> bool {
+        self.header_ready()
+    }
+
     /// The descriptor a waiting header read parks on until the upload or its first packet lands.
     fn header_wake(&self) -> Option<WaitFd> {
         None
@@ -46872,6 +46878,10 @@ impl<T: WindowRead + ?Sized> WindowRead for Box<T> {
 
     fn header_ready(&self) -> bool {
         (**self).header_ready()
+    }
+
+    fn header_within(&self, grace: std::time::Duration) -> bool {
+        (**self).header_within(grace)
     }
 
     fn header_wake(&self) -> Option<WaitFd> {

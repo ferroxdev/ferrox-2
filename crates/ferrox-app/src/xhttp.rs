@@ -2937,6 +2937,29 @@ impl crate::proxy::WindowRead for SessionReader {
         st.upload_attached || !st.packets.is_empty() || st.ended || st.upload_done
     }
 
+    fn header_within(&self, grace: std::time::Duration) -> bool {
+        if self.header_ready() {
+            return true;
+        }
+        let until = std::time::Instant::now() + grace;
+        let mut st = self.session.state.lock().expect("session lock");
+        loop {
+            if st.upload_attached || !st.packets.is_empty() || st.ended || st.upload_done {
+                return true;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .session
+                .cv
+                .wait_timeout(st, left)
+                .expect("session lock");
+            st = guard;
+        }
+    }
+
     fn header_wake(&self) -> Option<crate::proxy::WaitFd> {
         self.session.wake_key()
     }
