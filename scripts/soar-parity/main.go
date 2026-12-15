@@ -313,6 +313,10 @@ func runPair(p *pairConfig) (report, error) {
 	if err != nil {
 		return report{}, err
 	}
+	if os.Getenv("SOAR_PARITY_MEM") != "" {
+		printMem("idle-server-"+name, serverPeer)
+		printMem("idle-client-"+name, clientPeer)
+	}
 	defer func() {
 		closeClient()
 		clientPeer.stop()
