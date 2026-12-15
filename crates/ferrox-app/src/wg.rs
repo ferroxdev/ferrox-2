@@ -218,6 +218,28 @@ pub(crate) struct WireGuardOut {
     kernel: Option<Arc<KernelWireGuard>>,
 }
 
+/// Releases one reserved DNS route on drop, only while the table still holds this exact sender (poison-recovering).
+struct DnsRouteGuard {
+    routes: UdpRoutes,
+    port: u16,
+    sender: Arc<Sender<wg_stack::LanePacket>>,
+}
+
+impl Drop for DnsRouteGuard {
+    fn drop(&mut self) {
+        let mut table = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table
+            .get(&self.port)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.sender))
+        {
+            table.remove(&self.port);
+        }
+    }
+}
+
 impl WireGuardOut {
     /// Build a client outbound that resolves names against the reference's default DNS port.
     pub(crate) fn new(config: DeviceConfig) -> Result<Self, String> {
@@ -323,33 +345,47 @@ impl WireGuardOut {
         let io_packets = packets_tx.clone();
         let io_routes = Arc::clone(&routes);
         let io_stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            io(
-                io_config,
-                transport,
-                from_tunnel,
-                io_packets,
-                Some(io_routes),
-                Some(io_stop),
-                io_recycle,
-                recycled,
-                noise,
-            );
-        });
+        if std::thread::Builder::new()
+            .name("ferrox-wg-io".to_owned())
+            .spawn(move || {
+                io(
+                    io_config,
+                    transport,
+                    from_tunnel,
+                    io_packets,
+                    Some(io_routes),
+                    Some(io_stop),
+                    io_recycle,
+                    recycled,
+                    noise,
+                );
+            })
+            .is_err()
+        {
+            stop.store(true, Ordering::Relaxed);
+            eprintln!("wireguard: cannot start the io thread; the device stays inert");
+        }
         let stack_config = config.clone();
         let stack_tunnel = to_tunnel.clone();
         let stack_routes = Arc::clone(&routes);
-        std::thread::spawn(move || {
-            wg_stack::client(
-                stack_config,
-                stack_tunnel,
-                packets_rx,
-                flow_rx,
-                WG_HEADER_SIZE,
-                stack_routes,
-                Some(recycle),
-            );
-        });
+        if std::thread::Builder::new()
+            .name("ferrox-wg-stack".to_owned())
+            .spawn(move || {
+                wg_stack::client(
+                    stack_config,
+                    stack_tunnel,
+                    packets_rx,
+                    flow_rx,
+                    WG_HEADER_SIZE,
+                    stack_routes,
+                    Some(recycle),
+                );
+            })
+            .is_err()
+        {
+            stop.store(true, Ordering::Relaxed);
+            eprintln!("wireguard: cannot start the stack thread; the device stays inert");
+        }
         Self {
             config: Arc::new(config),
             flows,
@@ -475,6 +511,14 @@ impl WireGuardOut {
         &self,
         target: SocketAddr,
     ) -> Result<wg_stack::UdpForwarder, String> {
+        // Kernel mode has no userspace lane to carry a forwarder: refuse loudly instead of returning a live-looking handle whose thread dies on its first send.
+        #[cfg(target_os = "linux")]
+        if self.kernel.is_some() {
+            return Err(
+                "wireguard forwarder: kernel mode cannot carry a datagram forwarder; set `kernelMode: false`"
+                    .to_owned(),
+            );
+        }
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|error| format!("wireguard forwarder: cannot bind: {error}"))?;
         let local = socket
@@ -706,6 +750,18 @@ impl WireGuardOut {
                                 Some((pin, _)) if *pin != target => false,
                                 Some(_) => true,
                                 None => {
+                                    // Bound the winner map like the userspace lane: prune expired pins, then evict the oldest when full.
+                                    if slot.len() >= 256 {
+                                        slot.retain(|_, (_, at)| at.elapsed() < KERNEL_RACE_AGAIN);
+                                        if slot.len() >= 256
+                                            && let Some(oldest) = slot
+                                                .iter()
+                                                .min_by_key(|(_, (_, at))| *at)
+                                                .map(|(key, _)| key.clone())
+                                        {
+                                            slot.remove(&oldest);
+                                        }
+                                    }
                                     slot.insert(key.clone(), (target, Instant::now()));
                                     true
                                 }
@@ -1028,7 +1084,12 @@ impl WireGuardOut {
     ) -> Option<(Vec<IpAddr>, u32)> {
         let id = self.dns_id.fetch_add(1, Ordering::Relaxed);
         let query = build_query(id, name.as_bytes(), qtype, None)?;
-        let (port, replies) = self.reserve_dns_route()?;
+        let (port, dns_sender, replies) = self.reserve_dns_route()?;
+        let _dns_guard = DnsRouteGuard {
+            routes: Arc::clone(&self.routes),
+            port,
+            sender: dns_sender,
+        };
         let source_bytes = ip_bytes(source);
         let destination_bytes = ip_bytes(server);
         let header = if source.is_ipv4() {
@@ -1054,18 +1115,14 @@ impl WireGuardOut {
             )
             .then_some(packet)
         };
-        let Some(packet) = build() else {
-            self.remove_dns_route(port);
-            return None;
-        };
+        let packet = build()?;
         // The deadline is computed before the first send and every send is bounded by what remains of it: a full tunnel queue must not stretch the exchange past DNS_TIMEOUT (the route reserved above leaks with it).
         let deadline = Instant::now() + DNS_TIMEOUT;
         if !self.send_before(packet, deadline) {
-            self.remove_dns_route(port);
             return None;
         }
         let mut resend_at = Instant::now() + DNS_RETRY;
-        let result = loop {
+        loop {
             let now = Instant::now();
             if now >= deadline {
                 break None;
@@ -1115,9 +1172,7 @@ impl WireGuardOut {
                 break None;
             }
             break addresses(&answer, qtype);
-        };
-        self.remove_dns_route(port);
-        result
+        }
     }
 
     /// Ask again over a TCP flow through the same tunnel when a UDP answer is
@@ -1169,25 +1224,29 @@ impl WireGuardOut {
         addresses(&answer, qtype)
     }
 
-    fn reserve_dns_route(&self) -> Option<(u16, Receiver<wg_stack::LanePacket>)> {
-        let mut routes = self.routes.lock().ok()?;
+    fn reserve_dns_route(
+        &self,
+    ) -> Option<(
+        u16,
+        Arc<Sender<wg_stack::LanePacket>>,
+        Receiver<wg_stack::LanePacket>,
+    )> {
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let span = u32::from(DNS_PORT_LAST - DNS_PORT_FIRST);
         for _ in 0..span {
             let offset = u32::from(self.dns_port_next.fetch_add(1, Ordering::Relaxed)) % span;
             let port = DNS_PORT_FIRST + offset as u16;
             if let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(port) {
                 let (sender, receiver) = mpsc::channel();
-                entry.insert(std::sync::Arc::new(sender));
-                return Some((port, receiver));
+                let arc = Arc::new(sender);
+                entry.insert(Arc::clone(&arc));
+                return Some((port, arc, receiver));
             }
         }
         None
-    }
-
-    fn remove_dns_route(&self, port: u16) {
-        if let Ok(mut routes) = self.routes.lock() {
-            routes.remove(&port);
-        }
     }
 }
 
@@ -1319,6 +1378,7 @@ pub(crate) fn verify_endpoint(
 
 /// Open the server's UDP socket and spawn its reader and stack. Returns the
 /// port the OS bound, or a refusal the startup names.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn serve_inbound(
     inbound: &Json,
     out: &Outbound,
@@ -1377,39 +1437,68 @@ pub(crate) fn serve_inbound(
     let stack_fragment = stack_config.mtu;
     let stack_tunnel = to_tunnel;
     let stack_out = out.clone();
-    let stack = std::thread::spawn(move || {
-        wg_stack::server(
-            stack_config,
-            stack_tunnel,
-            packets_rx,
-            stack_out,
-            WG_HEADER_SIZE,
-            stack_fragment,
-            Some(recycle),
-            stack_stop,
-        );
-    });
-    std::thread::spawn(move || {
-        io(
-            io_config,
-            transport,
-            from_tunnel,
-            io_packets,
-            None,
-            io_stop,
-            io_recycle,
-            recycled,
-            crate::noize::WireGuardNoize::off(),
-        );
-        // The stack can still start relay workers from queued packets; closure covers its end.
-        let _ = stack.join();
-        if let Some(stop) = io_closed {
+    let stack = match std::thread::Builder::new()
+        .name("ferrox-wg-server-stack".to_owned())
+        .spawn(move || {
+            wg_stack::server(
+                stack_config,
+                stack_tunnel,
+                packets_rx,
+                stack_out,
+                WG_HEADER_SIZE,
+                stack_fragment,
+                Some(recycle),
+                stack_stop,
+            );
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            if let Some(stop) = &io_closed {
+                stop.mark_closed();
+            }
+            if let Some(addr) = lane_addr {
+                deregister_inbound_lane(addr);
+            }
+            return Err(format!(
+                "wireguard inbound: cannot start the stack thread: {error}"
+            ));
+        }
+    };
+    let err_closed = io_closed.clone();
+    let err_addr = lane_addr;
+    if std::thread::Builder::new()
+        .name("ferrox-wg-inbound-io".to_owned())
+        .spawn(move || {
+            io(
+                io_config,
+                transport,
+                from_tunnel,
+                io_packets,
+                None,
+                io_stop,
+                io_recycle,
+                recycled,
+                crate::noize::WireGuardNoize::off(),
+            );
+            // The stack can still start relay workers from queued packets; closure covers its end.
+            let _ = stack.join();
+            if let Some(stop) = io_closed {
+                stop.mark_closed();
+            }
+            if let Some(addr) = lane_addr {
+                deregister_inbound_lane(addr);
+            }
+        })
+        .is_err()
+    {
+        if let Some(stop) = err_closed {
             stop.mark_closed();
         }
-        if let Some(addr) = lane_addr {
+        if let Some(addr) = err_addr {
             deregister_inbound_lane(addr);
         }
-    });
+        return Err("wireguard inbound: cannot start the io thread".to_owned());
+    }
     Ok(port)
 }
 
@@ -2669,15 +2758,28 @@ fn deliver_data(
         && let Some(port) = ferrox_core::foxy::connectip::udp_from_packet(&inner[at..])
             .map(|datagram| datagram.destination_port)
     {
-        if let Ok(table) = routes.lock()
-            && let Some(lane) = table.get(&port)
-        {
+        let lane = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&port)
+            .cloned();
+        if let Some(lane) = lane {
             let packet = wg_stack::LanePacket {
                 bytes: inner.into(),
                 at,
                 recycle: recycle.filter(|_| at != 0).cloned(),
             };
-            let _ = lane.send(packet);
+            if lane.send(packet).is_err() {
+                let mut table = routes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if table
+                    .get(&port)
+                    .is_some_and(|current| Arc::ptr_eq(current, &lane))
+                {
+                    table.remove(&port);
+                }
+            }
             return;
         }
         recycle_slot(inner, at, recycle);

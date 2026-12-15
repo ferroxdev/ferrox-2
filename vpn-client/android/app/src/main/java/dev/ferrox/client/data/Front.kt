@@ -166,10 +166,10 @@ class Front private constructor(
             val flows = ConcurrentHashMap.newKeySet<Socket>()
             val threads = mutableListOf<Thread>()
             threads += acceptLoop("ferrox-front-socks", socks, stop, slots, flows, onError) { client ->
-                serveSocks(client, upstreamPort, meter, credential)
+                serveSocks(client, upstreamPort, meter, credential, onError)
             }
             threads += acceptLoop("ferrox-front-http", http, stop, slots, flows, onError) { client ->
-                serveHttp(client, upstreamPort, meter, credential)
+                serveHttp(client, upstreamPort, meter, credential, onError)
             }
             return Front(socks.localPort, http.localPort, meter, stop, socks, http, flows, threads)
         }
@@ -202,7 +202,16 @@ private fun acceptLoop(
                     client.tcpNoDelay = true
                     client.soTimeout = 30_000
                     handler(client)
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    // Ordinary disconnects (health checks, aborted preconnects, LAN scanners) end flows with EOF/reset noise; logging each one floods the log and buries real failures.
+                    val message = error.message.orEmpty()
+                    val ordinary = error is java.io.EOFException ||
+                        message.contains("unexpected end of stream") ||
+                        message.contains("Connection reset") ||
+                        message.contains("Broken pipe")
+                    if (!ordinary) {
+                        onError("flow failed: ${error.message}")
+                    }
                 } finally {
                     flows -= client
                     bestEffort { client.close() }
@@ -282,6 +291,7 @@ private fun serveSocks(
     upstreamPort: Int,
     meter: Meter,
     credential: ProxyCredential?,
+    onError: (String) -> Unit = {},
 ) {
     val input = client.getInputStream()
     val output = client.getOutputStream()
@@ -322,9 +332,12 @@ private fun serveSocks(
     }
     val upstream = try {
         socksConnect(upstreamPort, target)
-    } catch (_: IOException) {
-        output.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
-        output.flush()
+    } catch (error: IOException) {
+        onError("socks connect to ${target.label} failed: ${error.message}")
+        bestEffort {
+            output.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
+            output.flush()
+        }
         return
     }
     output.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))
@@ -624,6 +637,7 @@ private fun serveHttp(
     upstreamPort: Int,
     meter: Meter,
     credential: ProxyCredential?,
+    onError: (String) -> Unit = {},
 ) {
     val input = client.getInputStream()
     val output = client.getOutputStream()
@@ -667,7 +681,14 @@ private fun serveHttp(
         val target = parseAuthority(uri) ?: return
         val upstream = try {
             socksConnect(upstreamPort, target)
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            onError("http connect to ${target.label} failed: ${error.message}")
+            bestEffort {
+                output.write(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
+                )
+                output.flush()
+            }
             return
         }
         output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
@@ -702,7 +723,14 @@ private fun serveHttp(
 
     val upstream = try {
         socksConnect(upstreamPort, target)
-    } catch (_: IOException) {
+    } catch (error: IOException) {
+        onError("http connect to ${target.label} failed: ${error.message}")
+        bestEffort {
+            output.write(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
+            )
+            output.flush()
+        }
         return
     }
     val rewritten = StringBuilder()

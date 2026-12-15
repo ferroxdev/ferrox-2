@@ -13,10 +13,35 @@ class EngineLogTest {
         val ready = AtomicBoolean(false)
         val failed = AtomicBoolean(false)
         noteTunLine("tun inbound: hybrid stack unavailable, using system stack", ready, failed)
-        assertTrue(failed.get())
+        assertFalse("a pre-up warning does not latch failure", failed.get())
         noteTunLine("tun inbound: interface utun0 up (stack system)", ready, failed)
         assertTrue(ready.get())
         assertFalse("the up-line supersedes the earlier warning", failed.get())
+    }
+
+    @Test
+    fun a_terminal_line_latches_failure_but_the_direct_lane_warning_does_not() {
+        val ready = AtomicBoolean(false)
+        val failed = AtomicBoolean(false)
+        noteTunLine(
+            "tun inbound: `auto_route` captured the default route and this outbound dials destinations directly",
+            ready,
+            failed,
+        )
+        assertFalse(failed.get())
+        noteTunLine("tun inbound: could not open the device: permission denied", ready, failed)
+        assertTrue(failed.get())
+    }
+
+    @Test
+    fun a_terminal_line_before_the_up_line_is_not_cleared_by_it() {
+        val ready = AtomicBoolean(false)
+        val failed = AtomicBoolean(false)
+        noteTunLine("tun inbound: failed: cannot start the tun queue thread: resource exhausted", ready, failed)
+        assertTrue(failed.get())
+        noteTunLine("tun inbound: interface utun0 up (stack system)", ready, failed)
+        assertTrue(ready.get())
+        assertTrue("the up line must not clear a terminal latch", failed.get())
     }
 
     @Test

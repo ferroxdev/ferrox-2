@@ -1586,9 +1586,6 @@ impl ScanState {
         let now_unix = Self::unix_now();
         let now = Instant::now();
         for line in text.lines() {
-            if self.entries.len() >= SCAN_ENTRY_CAP {
-                break;
-            }
             let mut fields = line.split('\t');
             let Some(ip) = fields.next() else { continue };
             let Some(sni) = fields.next() else { continue };
@@ -1638,34 +1635,66 @@ impl ScanState {
                 },
             );
         }
+        // The file is chronological appends: evicting only after the whole load keeps the newest outcome per key (later lines already overwrote earlier ones above) and never resurrects entries a later record evicted.
+        while self.entries.len() > SCAN_ENTRY_CAP {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched())
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+            self.entries.remove(&oldest);
+        }
     }
 
-    fn save(&self) {
+    /// Append one outcome line: recording during a scan must not rewrite the whole state file per failed candidate. Later lines win on load.
+    fn append(&self, entry: &ScanEntry) {
+        use std::io::Write as _;
         let Some(path) = &self.path else {
             return;
         };
-        let mut text = String::new();
-        for entry in self.entries.values() {
-            let stamp = |unix: Option<u64>| unix.map_or_else(String::new, |at| at.to_string());
-            text.push_str(&entry.candidate.ip);
-            text.push('\t');
-            text.push_str(&entry.candidate.sni);
-            text.push('\t');
-            text.push_str(&stamp(entry.last_success_unix));
-            text.push('\t');
-            text.push_str(&stamp(entry.last_failure_unix));
-            text.push('\t');
-            text.push_str(&entry.success_count.to_string());
-            text.push('\t');
-            text.push_str(&entry.failure_count.to_string());
-            text.push('\n');
-        }
+        let stamp = |unix: Option<u64>| unix.map_or_else(String::new, |at| at.to_string());
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            entry.candidate.ip,
+            entry.candidate.sni,
+            stamp(entry.last_success_unix),
+            stamp(entry.last_failure_unix),
+            entry.success_count,
+            entry.failure_count,
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let temp = path.with_extension("tsv.tmp");
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, path);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+        // Appends grow the file without bound over a long scan; once it is comfortably past the entry cap's worth of lines, rewrite it from the live entries (temp + rename, as a full save would).
+        let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > 1_048_576);
+        if oversized {
+            let mut text = String::new();
+            for entry in self.entries.values() {
+                text.push_str(&entry.candidate.ip);
+                text.push('\t');
+                text.push_str(&entry.candidate.sni);
+                text.push('\t');
+                text.push_str(&stamp(entry.last_success_unix));
+                text.push('\t');
+                text.push_str(&stamp(entry.last_failure_unix));
+                text.push('\t');
+                text.push_str(&entry.success_count.to_string());
+                text.push('\t');
+                text.push_str(&entry.failure_count.to_string());
+                text.push('\n');
+            }
+            let temp = path.with_extension("tsv.tmp");
+            if std::fs::write(&temp, text).is_ok() {
+                let _ = std::fs::rename(&temp, path);
+            }
         }
     }
 
@@ -1762,7 +1791,9 @@ impl ScanState {
                 entry.failure_count += 1;
             }
         }
-        self.save();
+        if let Some(entry) = self.entries.get(self.key.as_str()) {
+            self.append(entry);
+        }
     }
 }
 

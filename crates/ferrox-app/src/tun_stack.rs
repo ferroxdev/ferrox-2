@@ -237,6 +237,7 @@ fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize, Vec<IpAddr>)> {
     target_os = "visionos",
 )))]
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build(
     spec: &Spec,
     multi: bool,
@@ -319,6 +320,19 @@ pub(crate) fn build(
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let builder = builder;
     let device = builder.build_sync()?;
+    #[cfg(windows)]
+    {
+        // tun-rs rejects mixed-family lists wholesale: apply each family separately so a dual-stack list still lands.
+        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
+            spec.dns_servers().iter().partition(|addr| addr.is_ipv4());
+        for family in [&v4, &v6] {
+            if !family.is_empty()
+                && let Err(error) = device.set_dns_servers(family)
+            {
+                eprintln!("tun inbound: could not set the interface DNS: {error}");
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     if spec.tap() {
         // The feth peer carries the I/O half and stays down until the host brings it up; `peer: "feth"` may allocate a free `fethN`, so the created device names the peer it actually paired with.

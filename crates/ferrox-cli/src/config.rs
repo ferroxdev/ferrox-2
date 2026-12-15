@@ -656,10 +656,16 @@ fn psiphon_outbound(options: &Options, paths: &Paths, udp: bool) -> Result<Value
     if !p.latency.is_empty() {
         let latency = p.latency.parse::<f64>().map_err(|_| {
             format!(
-                "--psiphon-latency wants a multiplier of at least 1, got '{}'; nothing was started.",
+                "--psiphon-latency wants a finite multiplier, got '{}'; nothing was started.",
                 p.latency
             )
         })?;
+        if !latency.is_finite() {
+            return Err(format!(
+                "--psiphon-latency wants a finite multiplier, got '{}'; nothing was started.",
+                p.latency
+            ));
+        }
         settings.insert("NetworkLatencyMultiplier".to_owned(), json!(latency));
     }
     if !p.cdn_profile.is_empty() {
@@ -676,16 +682,22 @@ fn psiphon_outbound(options: &Options, paths: &Paths, udp: bool) -> Result<Value
         }
     }
     if !p.share_port.is_empty() {
-        settings.insert(
-            "shareProxyOnNetworkSocksPort".to_owned(),
-            json!(p.share_port.parse::<u64>().unwrap_or(0)),
-        );
+        let port = p.share_port.parse::<u64>().map_err(|_| {
+            format!(
+                "--psiphon-share-port wants a port, got '{}'; nothing was started.",
+                p.share_port
+            )
+        })?;
+        settings.insert("shareProxyOnNetworkSocksPort".to_owned(), json!(port));
     }
     if !p.share_http.is_empty() {
-        settings.insert(
-            "shareProxyOnNetworkHttpPort".to_owned(),
-            json!(p.share_http.parse::<u64>().unwrap_or(0)),
-        );
+        let port = p.share_http.parse::<u64>().map_err(|_| {
+            format!(
+                "--psiphon-share-http wants a port, got '{}'; nothing was started.",
+                p.share_http
+            )
+        })?;
+        settings.insert("shareProxyOnNetworkHttpPort".to_owned(), json!(port));
     }
     if !p.geoip.is_empty() {
         settings.insert("GeoIPDatabasePath".to_owned(), json!(p.geoip));

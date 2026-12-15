@@ -96,6 +96,19 @@ import kotlinx.coroutines.delay
 @Composable
 private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
 
+internal fun lanAddress(): String? = runCatching {
+    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+    for (network in interfaces) {
+        if (!network.isUp || network.isLoopback || network.isVirtual) continue
+        for (address in network.inetAddresses) {
+            if (address is java.net.Inet4Address && !address.isLoopbackAddress) {
+                return@runCatching address.hostAddress
+            }
+        }
+    }
+    null
+}.getOrNull()
+
 @Composable
 fun HomeScreen(
     client: FerroxClient,
@@ -329,12 +342,17 @@ fun HomeScreen(
                         textAlign = TextAlign.Center,
                     )
                     if (connected && !wantsTun) {
+                        val proxyHost = if (state.settings.allowLan) {
+                            lanAddress() ?: "this device's LAN address"
+                        } else {
+                            "127.0.0.1"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
-                            LabeledValue("SOCKS", "127.0.0.1:${state.socksPort}")
-                            LabeledValue("HTTP", "127.0.0.1:${state.httpPort}")
+                            LabeledValue("SOCKS", "$proxyHost:${state.socksPort}")
+                            LabeledValue("HTTP", "$proxyHost:${state.httpPort}")
                         }
                     }
                     Row(

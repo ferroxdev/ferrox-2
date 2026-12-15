@@ -401,11 +401,13 @@ enum Push {
 impl Drop for Queue {
     fn drop(&mut self) {
         // Bytes still queued die with the queue: hand their charge back so the session budget does not leak upward.
-        if let Ok(state) = self.state.lock() {
-            let remaining = state.queued;
-            drop(state);
-            self.release(remaining);
-        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = state.queued;
+        drop(state);
+        self.release(remaining);
     }
 }
 
@@ -458,8 +460,8 @@ impl Queue {
         state.queued += msg.data.len();
         let charged = msg.data.len();
         state.messages.push_back(msg);
-        drop(state);
         self.charge(charged);
+        drop(state);
         self.space.notify_all();
         Push::Queued
     }
@@ -481,8 +483,8 @@ impl Queue {
                 state.queued += msg.data.len();
                 let charged = msg.data.len();
                 state.messages.push_back(msg);
-                drop(state);
                 self.charge(charged);
+                drop(state);
                 self.space.notify_all();
                 return Push::Queued;
             }
@@ -511,8 +513,8 @@ impl Queue {
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
         let released = msg.data.len();
-        drop(state);
         self.release(released);
+        drop(state);
         self.space.notify_all();
         Some(msg)
     }
@@ -525,8 +527,8 @@ impl Queue {
         let msg = state.messages.pop_front()?;
         state.queued -= msg.data.len();
         let released = msg.data.len();
-        drop(state);
         self.release(released);
+        drop(state);
         self.space.notify_all();
         Some(msg)
     }

@@ -109,7 +109,7 @@ private fun composeVmess(fields: ShareFields, port: Int, name: String): String {
         put("add", fields.host.trim())
         put("port", port.toString())
         put("id", fields.userinfo.trim())
-        put("aid", "0")
+        put("aid", fields.params["aid"] ?: "0")
         put("scy", fields.params["scy"] ?: "auto")
         for ((key, target) in listOf(
             "type" to "net",

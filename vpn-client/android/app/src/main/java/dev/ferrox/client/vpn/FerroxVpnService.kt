@@ -226,30 +226,40 @@ class FerroxVpnService : VpnService() {
                 .setSession("Ferrox")
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
                 .addAddress("10.0.0.2", 32)
+            if (Build.VERSION.SDK_INT >= 29) {
+                builder.setMetered(false)
+                builder.setBlocking(false)
+            }
             val ipv6 =
                 settings.tunIpv6 && runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
             applyDns(builder, settings, ipv6)?.let { message ->
+                Log.w("ferrox-vpn", message)
                 updateNotification(message)
                 stopVpn()
                 return
             }
             if (!applySplitTunnel(builder, settings)) {
+                Log.w("ferrox-vpn", "Select at least one app for include mode")
                 updateNotification("Select at least one app for include mode")
                 stopVpn()
                 return
             }
             if (!applyRoutes(builder, settings, ipv6)) {
+                Log.w("ferrox-vpn", "Cannot install the tunnel routes")
                 updateNotification("Cannot install the tunnel routes")
                 stopVpn()
                 return
             }
+            var establishError: Exception? = null
             val descriptor = try {
                 builder.establish()
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                establishError = error
+                Log.w("ferrox-vpn", "tunnel establish failed", error)
                 null
             }
             if (descriptor == null) {
-                updateNotification("VPN permission is not granted")
+                updateNotification("VPN permission is not granted or the tunnel could not be established: ${establishError?.message ?: "unknown error"}")
                 stopVpn()
                 return
             }
@@ -300,26 +310,16 @@ class FerroxVpnService : VpnService() {
             if (runCatching { builder.addDnsServer(address) }.isSuccess) added++
         }
         if (added > 0) return null
-        if (settings.dns.servers.isEmpty() &&
-            (settings.dns.dohServers.isNotEmpty() || settings.dns.dotServers.isNotEmpty())
-        ) {
-            for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
-            }
-            return null
+        // No usable literal resolver (empty settings, or hostnames only, which the engine resolves via its own DNS block): fall back to public resolvers at the Builder instead of failing the tunnel outright.
+        for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
+            bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
         }
-        if (settings.dns.servers.isEmpty()) {
-            for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
-            }
-            return null
-        }
-        return "TUN DNS needs at least one plain IPv${if (ipv6) "4 or IPv6" else "4"} resolver"
+        return null
     }
 
     private fun applyRoutes(builder: Builder, settings: Settings, ipv6: Boolean): Boolean {
-        // An IPv6 route without an address is a best-effort blackhole, not a fatal route.
-        val plan = RoutePlan.included(settings.tunExclude)
+        // With IPv6 off the route plan carries no IPv6 default at all: a best-effort v6 route into an address-less tunnel stalls rather than blackholes, so v6 stays direct.
+        val plan = RoutePlan.included(settings.tunExclude, ipv6)
         var required = 0
         var added = 0
         for (route in plan) {

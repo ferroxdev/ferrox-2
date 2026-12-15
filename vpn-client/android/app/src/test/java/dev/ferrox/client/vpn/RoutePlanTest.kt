@@ -47,9 +47,9 @@ class RoutePlanTest {
     }
 
     @Test
-    fun blackholesIPv6WhenTheTunnelDoesNotCarryIt() {
-        val routes = RoutePlan.included(emptyList())
-        assertTrue(routes.any { it.address.contains(':') && it.prefix == 0 })
+    fun leavesIPv6DirectWhenTheTunnelDoesNotCarryIt() {
+        val routes = RoutePlan.included(emptyList(), ipv6 = false)
+        assertFalse(routes.any { it.address.contains(':') })
         assertTrue(routes.any { !it.address.contains(':') && it.prefix == 0 })
     }
 

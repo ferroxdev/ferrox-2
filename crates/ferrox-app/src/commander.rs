@@ -496,6 +496,8 @@ impl Api {
         let mut flow = Flow::new();
         let mut last_id = 0u32;
         loop {
+            // Responses arm the write timeout to their own deadline; restore the idle bound so unrelated frames never inherit a leftover near-zero clock.
+            let _ = stream.set_write_timeout(Some(idle));
             let frame_deadline = std::time::Instant::now()
                 .checked_add(idle)
                 .unwrap_or_else(std::time::Instant::now);
@@ -910,11 +912,11 @@ impl Api {
         responses: &mut HashMap<u32, Response>,
         idle: Duration,
     ) -> bool {
-        let write_by = std::time::Instant::now()
-            .checked_add(idle)
-            .unwrap_or_else(std::time::Instant::now);
         flow.end_request(id);
         let Some(request) = grpc_message(&call.body) else {
+            let write_by = std::time::Instant::now()
+                .checked_add(idle)
+                .unwrap_or_else(std::time::Instant::now);
             let head = [(":status", "200"), ("content-type", "application/grpc")];
             let block = h2::block_encode(&head);
             if !arm_write_deadline(stream, write_by)
@@ -926,13 +928,15 @@ impl Api {
                 ("grpc-status", "13"),
                 ("grpc-message", "malformed unary request"),
             ]);
-            if !h2::write_frame(
-                stream,
-                h2::T_HEADERS,
-                h2::F_END_HEADERS | h2::F_END,
-                id,
-                &trailers,
-            ) {
+            if !arm_write_deadline(stream, write_by)
+                || !h2::write_frame(
+                    stream,
+                    h2::T_HEADERS,
+                    h2::F_END_HEADERS | h2::F_END,
+                    id,
+                    &trailers,
+                )
+            {
                 return false;
             }
             flow.close(id);
@@ -940,6 +944,10 @@ impl Api {
         };
         match self.dispatch(&call.path, request) {
             Ok(answer) => {
+                // The write budget starts when dispatch returns: slow handler work must not eat the peer's write window and drop a healthy connection.
+                let write_by = std::time::Instant::now()
+                    .checked_add(idle)
+                    .unwrap_or_else(std::time::Instant::now);
                 // Enforce the held-response budget on the answer's size before framing copies it: the check after allocation cannot bound peak memory.
                 let buffered: usize = responses
                     .values()
@@ -957,13 +965,15 @@ impl Api {
                         ("grpc-status", "8"),
                         ("grpc-message", "response budget exhausted"),
                     ]);
-                    if !h2::write_frame(
-                        stream,
-                        h2::T_HEADERS,
-                        h2::F_END_HEADERS | h2::F_END,
-                        id,
-                        &trailers,
-                    ) {
+                    if !arm_write_deadline(stream, write_by)
+                        || !h2::write_frame(
+                            stream,
+                            h2::T_HEADERS,
+                            h2::F_END_HEADERS | h2::F_END,
+                            id,
+                            &trailers,
+                        )
+                    {
                         return false;
                     }
                     flow.close(id);
@@ -993,6 +1003,9 @@ impl Api {
                 flush_response(stream, id, flow, responses)
             }
             Err((status, message)) => {
+                let write_by = std::time::Instant::now()
+                    .checked_add(idle)
+                    .unwrap_or_else(std::time::Instant::now);
                 let code = status.to_string();
                 let message = percent(&message);
                 let head = [(":status", "200"), ("content-type", "application/grpc")];
@@ -1006,13 +1019,15 @@ impl Api {
                     ("grpc-status", code.as_str()),
                     ("grpc-message", message.as_str()),
                 ]);
-                if !h2::write_frame(
-                    stream,
-                    h2::T_HEADERS,
-                    h2::F_END_HEADERS | h2::F_END,
-                    id,
-                    &trailers,
-                ) {
+                if !arm_write_deadline(stream, write_by)
+                    || !h2::write_frame(
+                        stream,
+                        h2::T_HEADERS,
+                        h2::F_END_HEADERS | h2::F_END,
+                        id,
+                        &trailers,
+                    )
+                {
                     return false;
                 }
                 flow.close(id);
@@ -1067,8 +1082,8 @@ impl Api {
             ("GetStatsOnlineIpList", _, true) if self.config.stats => {
                 Self::get_stats_online_ip_list(request)
             }
-            ("GetAllOnlineUsers", _, true) if self.config.stats => Ok(Self::get_all_online_users()),
-            ("GetUsersStats", _, true) if self.config.stats => Ok(Self::get_users_stats(request)),
+            ("GetAllOnlineUsers", _, true) if self.config.stats => Self::get_all_online_users(),
+            ("GetUsersStats", _, true) if self.config.stats => Self::get_users_stats(request),
             _ => Err((12, format!("{path} is not a method this server carries"))),
         }
     }
@@ -1236,20 +1251,26 @@ impl Api {
             let mut entry = Vec::new();
             field_str(&mut entry, 1, &ip);
             field_varint(&mut entry, 2, last_seen.cast_unsigned());
+            if out.len() + entry.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_bytes(&mut out, 2, &entry);
         }
         Ok(out)
     }
 
-    fn get_all_online_users() -> Vec<u8> {
+    fn get_all_online_users() -> Result<Vec<u8>, (u32, String)> {
         let mut out = Vec::new();
         for user in crate::stats::online_users() {
+            if out.len() + user.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_str(&mut out, 1, &user);
         }
-        out
+        Ok(out)
     }
 
-    fn get_users_stats(request: &[u8]) -> Vec<u8> {
+    fn get_users_stats(request: &[u8]) -> Result<Vec<u8>, (u32, String)> {
         let include_traffic = request_varint(request, 1).unwrap_or(0) != 0;
         let reset = request_varint(request, 2).unwrap_or(0) != 0;
         let mut out = Vec::new();
@@ -1276,9 +1297,12 @@ impl Api {
                 field_varint(&mut traffic, 2, downlink.cast_unsigned());
                 field_bytes(&mut row, 3, &traffic);
             }
+            if out.len() + row.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
             field_bytes(&mut out, 1, &row);
         }
-        out
+        Ok(out)
     }
 
     fn query_stats(request: &[u8]) -> Result<Vec<u8>, (u32, String)> {
@@ -1624,7 +1648,11 @@ impl Api {
             .iter()
             .filter(|user| email.is_empty() || user.email == email)
         {
-            field_bytes(&mut out, 1, &vmess_user(user));
+            let entry = vmess_user(user);
+            if out.len() + entry.len() + 16 > API_HELD {
+                return Err((8, "response budget exhausted".to_owned()));
+            }
+            field_bytes(&mut out, 1, &entry);
         }
         Ok(out)
     }
@@ -3307,12 +3335,12 @@ mod tests {
         assert_eq!(request_str(entry, 1), Some("192.0.2.10".to_owned()));
         assert!(request_varint(entry, 2).is_some_and(|seen| seen > 0));
 
-        let answer = Api::get_all_online_users();
+        let answer = Api::get_all_online_users().expect("online users");
         assert_eq!(request_strs(&answer, 1), vec![name.to_owned()]);
 
         let mut request = Vec::new();
         field_varint(&mut request, 1, 1);
-        let answer = Api::get_users_stats(&request);
+        let answer = Api::get_users_stats(&request).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         assert_eq!(request_str(row, 1), Some("alice@example".to_owned()));
         let ip = request_bytes(row, 2).expect("one source");
@@ -3324,7 +3352,7 @@ mod tests {
         let mut request = Vec::new();
         field_varint(&mut request, 1, 1);
         field_varint(&mut request, 2, 1);
-        let answer = Api::get_users_stats(&request);
+        let answer = Api::get_users_stats(&request).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         let traffic = request_bytes(row, 3).expect("the traffic block");
         assert_eq!(
@@ -3333,7 +3361,7 @@ mod tests {
             "the reference returns the value it reset"
         );
         assert_eq!(request_varint(traffic, 2), Some(7));
-        let answer = Api::get_users_stats(&[0x08, 0x01]);
+        let answer = Api::get_users_stats(&[0x08, 0x01]).expect("users stats");
         let row = request_bytes(&answer, 1).expect("one user");
         let traffic = request_bytes(row, 3).expect("the traffic block");
         assert_eq!(request_varint(traffic, 1), Some(0));

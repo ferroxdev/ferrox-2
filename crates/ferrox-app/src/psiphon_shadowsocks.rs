@@ -80,6 +80,8 @@ struct Reader {
     opened: bool,
     done: bool,
     deadline: Option<Instant>,
+    armed_at: Option<Instant>,
+    armed_deadline: Option<Instant>,
 }
 
 impl Reader {
@@ -98,22 +100,38 @@ impl Reader {
             opened: false,
             done: false,
             deadline: None,
+            armed_at: None,
+            armed_deadline: None,
         }
     }
 
     /// Re-arm the transport timeout from the establishment deadline before one socket read.
-    fn arm(&self, io: &mut impl ArmDeadline) -> io::Result<()> {
+    fn arm(&mut self, io: &mut impl ArmDeadline) -> io::Result<()> {
         let Some(deadline) = self.deadline else {
+            self.armed_at = None;
+            self.armed_deadline = None;
             return Ok(());
         };
-        let left = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "shadowsocks establishment deadline expired",
             ));
         }
-        io.arm_read_timeout(left)
+        // Reads land microseconds apart inside one exchange; re-arming the sockopt on each would only repeat the same budget. A drip peer spaces reads past this window and re-arms, so the expiry check above still bounds the whole fill.
+        if self.armed_deadline == Some(deadline)
+            && self
+                .armed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
+        {
+            return Ok(());
+        }
+        io.arm_read_timeout(left)?;
+        self.armed_at = Some(now);
+        self.armed_deadline = Some(deadline);
+        Ok(())
     }
 
     fn read(&mut self, io: &mut impl ArmDeadline, out: &mut [u8]) -> io::Result<usize> {
@@ -666,6 +684,51 @@ mod tests {
         fn arm_read_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    struct CountingArm {
+        arms: usize,
+        last: Duration,
+    }
+
+    impl Read for CountingArm {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl ArmDeadline for CountingArm {
+        fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+            self.arms += 1;
+            self.last = timeout;
+            Ok(())
+        }
+    }
+
+    /// The arm memo must key on the deadline value: shrinking, extending, or clearing and re-setting the deadline inside the memo window each re-arm with the new budget instead of riding the stale sockopt.
+    #[test]
+    fn arm_rearms_when_the_deadline_changes_inside_the_memo_window() {
+        let mut reader = Reader::new("key");
+        let mut io = CountingArm {
+            arms: 0,
+            last: Duration::ZERO,
+        };
+        let first = Instant::now() + Duration::from_secs(60);
+        reader.deadline = Some(first);
+        reader.arm(&mut io).expect("arm");
+        reader.arm(&mut io).expect("memoized");
+        assert_eq!(io.arms, 1, "same deadline inside the window arms once");
+        let shrunk = Instant::now() + Duration::from_secs(5);
+        reader.deadline = Some(shrunk);
+        reader.arm(&mut io).expect("re-arms on shrink");
+        assert_eq!(io.arms, 2, "a shrunk deadline re-arms immediately");
+        assert!(io.last <= Duration::from_secs(5));
+        reader.deadline = None;
+        reader.arm(&mut io).expect("cleared deadline arms nothing");
+        assert_eq!(io.arms, 2, "clearing the deadline arms nothing");
+        reader.deadline = Some(Instant::now() + Duration::from_secs(30));
+        reader.arm(&mut io).expect("re-arms after clear");
+        assert_eq!(io.arms, 3, "a deadline set after clearing re-arms");
     }
 
     #[test]
