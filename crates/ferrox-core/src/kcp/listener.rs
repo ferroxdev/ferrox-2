@@ -11,14 +11,9 @@ use super::hop::{Hop, HopSpec};
 use super::icmp::{Client as IcmpClient, Server as IcmpServer};
 use super::xdns::{Resolver, XdnsClient, XdnsServer};
 
-/// The room one read is received into: a KCP datagram can be 65 536 bytes, and
-/// `UDP_GRO` may hand back several datagrams coalesced, so Linux reserves twice
-/// that; every other platform reads one datagram at a time.
-const DATAGRAM_MAX: usize = if cfg!(target_os = "linux") {
-    131_072
-} else {
-    65_536
-};
+/// The room a read is received into: the largest a KCP datagram can be. A
+/// `UDP_GRO` run is a whole number of these, and the send side caps a run at two.
+const DATAGRAM_MAX: usize = 65_536;
 
 /// A socket operation may not park the shared scheduler indefinitely.
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(50);
@@ -124,7 +119,7 @@ static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"
 /// How many segments one `UDP_SEGMENT` run may carry. Kept below the send
 /// batch because a full window as one skb outran the peer on the KCP cell.
 #[cfg(target_os = "linux")]
-const GSO_BATCH: usize = 4;
+const GSO_BATCH: usize = 2;
 
 #[cfg(all(test, target_os = "linux"))]
 static GSO_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1231,7 +1226,7 @@ mod tests {
         assert_eq!(gso_run(&[&full, &full], 2_000), None);
         assert_eq!(gso_run(&[&short, &short], 99), None);
         let refs = vec![&full[..]; 17];
-        assert_eq!(gso_run(&refs, 65_507), Some((4, 1400, 5_600)));
+        assert_eq!(gso_run(&refs, 65_507), Some((2, 1400, 2_800)));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -1286,7 +1281,7 @@ mod tests {
         let remote = receiver.local_addr().expect("address");
         let payload = vec![0x5au8; 1_382];
         let mut wire = Vec::new();
-        for number in 1..=3u32 {
+        for number in 1..=2u32 {
             DataSegment {
                 conv: 7,
                 option: SegmentOption::NONE,
@@ -1299,15 +1294,15 @@ mod tests {
             }
             .serialize(&mut wire);
         }
-        assert_eq!(wire.len(), 4_200, "three full data segments");
-        let packets: [&[u8]; 3] = [&wire[..1_400], &wire[1_400..2_800], &wire[2_800..]];
+        assert_eq!(wire.len(), 2_800, "two full data segments");
+        let packets: [&[u8]; 2] = [&wire[..1_400], &wire[1_400..2_800]];
         send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
         let mut buf = vec![0u8; DATAGRAM_MAX];
         let (len, _) = receiver.recv_from(&mut buf).expect("receives");
-        assert_eq!(len, 4_200, "UDP_GRO hands the run back as one read");
+        assert_eq!(len, 2_800, "UDP_GRO hands the run back as one read");
         let mut segs = Vec::new();
         parse_segments(&buf[..len], &mut segs, &|| Vec::new());
-        assert_eq!(segs.len(), 3, "every segment in the coalesced read parses");
+        assert_eq!(segs.len(), 2, "every segment in the coalesced read parses");
         assert!(segs.iter().all(|seg| seg.byte_size() == 1_400));
     }
 

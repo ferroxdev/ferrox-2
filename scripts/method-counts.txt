@@ -636,9 +636,9 @@ kcp send-payload-staging-copies-per-segment 0 ferrox-core-kcp::window::tests::th
 kcp send-writer-calls-per-three-segment-flush 1 ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch
 kcp send-segments-per-batch 16 ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch
 kcp gso-equal-segments-per-run 3 ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail
-kcp gso-max-segments-per-run 4 ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail
+kcp gso-max-segments-per-run 2 ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail
 kcp receive-calls-per-gro-run 1 ferrox-core-kcp::listener::tests::a_gro_run_is_one_read_and_many_segments
-kcp receive-segments-per-gro-run 3 ferrox-core-kcp::listener::tests::a_gro_run_is_one_read_and_many_segments
+kcp receive-segments-per-gro-run 2 ferrox-core-kcp::listener::tests::a_gro_run_is_one_read_and_many_segments
 kcp receive-payload-reallocations-per-window 0 ferrox-core-kcp::connection::tests::the_receive_pool_serves_every_segment_without_growing
 kcp receive-window-reallocations-per-window 0 ferrox-core-kcp::window::tests::the_receive_window_indexes_a_fixed_ring
 kcp receive-window-allocations-per-segment 0 ferrox-core-kcp::window::tests::the_receive_window_does_not_allocate_per_segment
