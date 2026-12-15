@@ -3106,15 +3106,6 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     }));
     private_key_path_entry.set_placeholder_text(Some("/path/to/id_ed25519"));
     ssh_box.append(&labeled_row("Key path", &private_key_path_entry));
-    let private_key_passphrase_entry = Entry::new();
-    private_key_passphrase_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
-        fields.param("private_key_passphrase").to_owned()
-    }));
-    private_key_passphrase_entry.set_visibility(false);
-    ssh_box.append(&labeled_row(
-        "Key passphrase",
-        &private_key_passphrase_entry,
-    ));
     let host_key_entry = Entry::new();
     host_key_entry.set_text(
         &fields
@@ -3191,7 +3182,6 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let security_entry = security_entry.clone();
         let private_key_view = private_key_view.clone();
         let private_key_path_entry = private_key_path_entry.clone();
-        let private_key_passphrase_entry = private_key_passphrase_entry.clone();
         let host_key_entry = host_key_entry.clone();
         let host_key_algorithms_entry = host_key_algorithms_entry.clone();
         let client_version_entry = client_version_entry.clone();
@@ -3240,10 +3230,6 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                 let key = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
                 fields.set_param("private_key", key.trim());
                 fields.set_param("private_key_path", &private_key_path_entry.text());
-                fields.set_param(
-                    "private_key_passphrase",
-                    &private_key_passphrase_entry.text(),
-                );
                 fields.set_param("host_key", &host_key_entry.text());
                 fields.set_param("host_key_algorithms", &host_key_algorithms_entry.text());
                 fields.set_param("client_version", &client_version_entry.text());

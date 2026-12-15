@@ -31,7 +31,6 @@ export struct ProfileForm {
     security: string,
     private-key: string,
     private-key-path: string,
-    private-key-passphrase: string,
     host-key: string,
     host-key-algorithms: string,
     client-version: string,
@@ -612,7 +611,6 @@ export component AppWindow inherits Window {
     in-out property <string> edit-security: "";
     in-out property <string> edit-private-key: "";
     in-out property <string> edit-private-key-path: "";
-    in-out property <string> edit-private-key-passphrase: "";
     in-out property <string> edit-host-key: "";
     in-out property <string> edit-host-key-algorithms: "";
     in-out property <string> edit-client-version: "";
@@ -1302,8 +1300,7 @@ export component AppWindow inherits Window {
                         root.edit-security = "";
                         root.edit-private-key = "";
                         root.edit-private-key-path = "";
-                        root.edit-private-key-passphrase = "";
-                        root.edit-host-key = "";
+                                    root.edit-host-key = "";
                         root.edit-host-key-algorithms = "";
                         root.edit-client-version = "";
                         root.edit-enabled = true;
@@ -2303,11 +2300,6 @@ export component AppWindow inherits Window {
                                 FieldLabel { text: "KEY PATH"; }
                                 LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-private-key-path; placeholder-text: "/path/to/id_ed25519"; }
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "KEY PASSPHRASE"; }
-                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-private-key-passphrase; input-type: password; }
-                            }
                         }
                         HorizontalLayout {
                             spacing: 12px;
@@ -2349,8 +2341,7 @@ export component AppWindow inherits Window {
                                     security: root.edit-security,
                                     private-key: root.edit-private-key,
                                     private-key-path: root.edit-private-key-path,
-                                    private-key-passphrase: root.edit-private-key-passphrase,
-                                    host-key: root.edit-host-key,
+                                                            host-key: root.edit-host-key,
                                     host-key-algorithms: root.edit-host-key-algorithms,
                                     client-version: root.edit-client-version,
                                     enabled: root.edit-enabled,

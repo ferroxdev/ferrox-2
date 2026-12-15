@@ -1293,9 +1293,6 @@ impl Controller {
         let private_key_path_value = fields.as_ref().map_or_else(String::new, |fields| {
             fields.param("private_key_path").to_owned()
         });
-        let private_key_passphrase_value = fields.as_ref().map_or_else(String::new, |fields| {
-            fields.param("private_key_passphrase").to_owned()
-        });
         let host_key_value = fields
             .as_ref()
             .map_or_else(String::new, |fields| fields.param("host_key").to_owned());
@@ -1373,14 +1370,8 @@ impl Controller {
         private_key_path_label.setFrame(rect(0.0, 400.0, 80.0, 18.0));
         let private_key_path =
             NSTextField::textFieldWithString(&NSString::from_str(&private_key_path_value), mtm);
-        private_key_path.setFrame(rect(90.0, 394.0, 240.0, 26.0));
+        private_key_path.setFrame(rect(90.0, 394.0, 490.0, 26.0));
         private_key_path.setPlaceholderString(Some(&NSString::from_str("/path/to/id_ed25519")));
-        let private_key_passphrase_label =
-            NSTextField::labelWithString(&NSString::from_str("Passphrase"), mtm);
-        private_key_passphrase_label.setFrame(rect(340.0, 400.0, 90.0, 18.0));
-        let private_key_passphrase =
-            NSSecureTextField::initWithFrame(mtm.alloc(), rect(400.0, 394.0, 200.0, 26.0));
-        private_key_passphrase.setStringValue(&NSString::from_str(&private_key_passphrase_value));
         let host_key_label =
             NSTextField::labelWithString(&NSString::from_str("Pinned host key"), mtm);
         host_key_label.setFrame(rect(0.0, 366.0, 90.0, 18.0));
@@ -1439,8 +1430,6 @@ impl Controller {
             &private_key_scroll,
             &private_key_path_label,
             &private_key_path,
-            &private_key_passphrase_label,
-            &private_key_passphrase,
             &host_key_label,
             &host_key,
             &host_key_algorithms_label,
@@ -1526,10 +1515,6 @@ impl Controller {
             fields.set_param(
                 "private_key_path",
                 &private_key_path.stringValue().to_string(),
-            );
-            fields.set_param(
-                "private_key_passphrase",
-                &private_key_passphrase.stringValue().to_string(),
             );
             fields.set_param("host_key", &host_key.stringValue().to_string());
             fields.set_param(

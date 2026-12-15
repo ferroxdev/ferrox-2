@@ -279,7 +279,6 @@ object I18n {
         "credential_auth" to listOf("Credential (auth)", "اعتبارنامه (auth)", "凭据 (auth)", "Учётные данные (auth)", "Credencial (auth)", "بيانات الاعتماد (auth)"),
         "private_key_optional" to listOf("Private key (OpenSSH, optional)", "کلید خصوصی (OpenSSH، اختیاری)", "私钥 (OpenSSH，可选)", "Закрытый ключ (OpenSSH, необязательно)", "Clave privada (OpenSSH, opcional)", "المفتاح الخاص (OpenSSH، اختياري)"),
         "private_key_path" to listOf("Private key path", "مسیر کلید خصوصی", "私钥路径", "Путь к закрытому ключу", "Ruta de la clave privada", "مسار المفتاح الخاص"),
-        "key_passphrase" to listOf("Key passphrase", "عبارت عبور کلید", "密钥口令", "Парольная фраза ключа", "Frase de la clave", "عبارة مرور المفتاح"),
         "pinned_host_key" to listOf("Pinned host key", "کلید میزبان ثابت", "固定主机密钥", "Закреплённый ключ хоста", "Clave de host fijada", "مفتاح المضيف المثبت"),
         "host_key_algorithms" to listOf("Host key algorithms", "الگوریتم‌های کلید میزبان", "主机密钥算法", "Алгоритмы ключа хоста", "Algoritmos de clave de host", "خوارزميات مفتاح المضيف"),
         "client_version" to listOf("Client version", "نسخهٔ کلاینت", "客户端版本", "Версия клиента", "Versión del cliente", "إصدار العميل"),

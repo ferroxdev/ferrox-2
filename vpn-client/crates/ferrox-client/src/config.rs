@@ -2076,7 +2076,6 @@ fn ssh_outbound(share: &Share) -> Value {
     for key in [
         "private_key",
         "private_key_path",
-        "private_key_passphrase",
         "host_key",
         "host_key_algorithms",
         "client_version",

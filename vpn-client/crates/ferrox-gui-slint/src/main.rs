@@ -476,14 +476,6 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 })
                 .into(),
         );
-        ui.set_edit_private_key_passphrase(
-            fields
-                .as_ref()
-                .map_or_else(String::new, |fields| {
-                    fields.param("private_key_passphrase").to_owned()
-                })
-                .into(),
-        );
         ui.set_edit_host_key(
             fields
                 .as_ref()
@@ -564,7 +556,6 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         if protocol == Protocol::Ssh {
             fields.set_param("private_key", &form.private_key);
             fields.set_param("private_key_path", &form.private_key_path);
-            fields.set_param("private_key_passphrase", &form.private_key_passphrase);
             fields.set_param("host_key", &form.host_key);
             fields.set_param("host_key_algorithms", &form.host_key_algorithms);
             fields.set_param("client_version", &form.client_version);
