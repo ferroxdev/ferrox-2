@@ -74,11 +74,15 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
 }
 
 fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
-    if dial.config.insecure {
+    let mut config = if dial.config.insecure {
         crate::quic::quiche_config_insecure_alpn(None, &[wire::ALPN])
     } else {
         crate::quic::quiche_config_alpn(roots, None, &[wire::ALPN])
+    };
+    if dial.config.quic.is_none() {
+        crate::quic::apply_path_mtu(&mut config, false);
     }
+    Some(config)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -102,6 +106,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         crate::quic::apply_hysteria_quic(&mut config, params, false);
         crate::quic::apply_hysteria_pacing(&mut config, params);
     }
+    config.set_initial_congestion_window_packets(400);
     config.enable_dgram(true, 1024, 1024);
     let Ok(mut conn) = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
         Some(&dial.host),
@@ -728,20 +733,17 @@ fn server_config(
     let mut config = crate::quic::tls_config(identity)?;
     config.set_application_protos(&[wire::ALPN]).ok()?;
     crate::quic::apply_lane_congestion(&mut config, Some(cc), quic)?;
+    config.set_initial_congestion_window_packets(400);
     config.enable_dgram(true, 1024, 1024);
     // The lane reads into `RECV_ROOM`; quiche's 65527 default lets a peer overrun it and fail recv_from on Windows.
     config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM);
     config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM);
-    config.set_max_idle_timeout(30_000);
-    config.set_initial_max_data(20 * 1024 * 1024);
-    config.set_initial_max_stream_data_bidi_local(8 * 1024 * 1024);
-    config.set_initial_max_stream_data_bidi_remote(8 * 1024 * 1024);
-    config.set_initial_max_stream_data_uni(8 * 1024 * 1024);
-    config.set_initial_max_streams_bidi(crate::quic::MAX_STREAMS);
-    config.set_initial_max_streams_uni(crate::quic::MAX_STREAMS);
     if let Some(params) = quic {
         crate::quic::apply_hysteria_quic(&mut config, params, true);
         crate::quic::apply_hysteria_pacing(&mut config, params);
+    } else {
+        crate::quic::tune_transport(&mut config);
+        crate::quic::apply_path_mtu(&mut config, false);
     }
     Some(config)
 }
