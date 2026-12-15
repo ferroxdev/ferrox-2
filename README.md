@@ -87,7 +87,7 @@ printf '%s %s %s %s\n' '<doc>' '<key>' '<value>' '<checker>' >> scripts/method-c
 | Hysteria v2 | [carrier-hysteria](docs/function/carrier-hysteria.md) | 1 handshake per pooled outbound | 0 extra on datagram lane | `UNBLESSED` | not measured |
 | Evasion (noise, fake-SNI, fragment, urgent) | [obfs-evasion](docs/function/obfs-evasion.md) | 1 raw sendto per decoy; 1 `writev` for a merged SNI cut; 1 `send` for the urgent byte | 1 decoy buffer per dial | `UNBLESSED` | not measured |
 | REALITY / TLS | [reality-tls](docs/function/reality-tls.md) | per handshake | per handshake | `UNBLESSED` | `vless-tls-raw-*` arm (CI) |
-| KCP | [kcp](docs/function/kcp.md) | plain lane: 1 `UDP_SEGMENT` `sendmsg` for an two-segment run (Linux x86_64), else 1 `sendmmsg` per batch (Linux), 1 send per segment elsewhere; masked: 1 send per segment | in place, pooled | `UNBLESSED` | not measured |
+| KCP | [kcp](docs/function/kcp.md) | plain lane: 1 `UDP_SEGMENT` `sendmsg` for a two-segment run (Linux x86_64), else 1 `sendmmsg` per batch (Linux), 1 send per segment elsewhere; masked: 1 send per segment | in place, pooled | `UNBLESSED` | not measured |
 | Hex (shared encoders/decoders) | [hex](docs/function/hex.md) | 0 (in memory) | 0 (table slice) | `UNBLESSED` | not measured |
 | TLS tool (cert/hash/ping/ech) | [tls-tool](docs/function/tls-tool.md) | not measured | not measured | `UNBLESSED` | not measured |
 | dokodemo-door inbound | [front-dokodemo](docs/function/front-dokodemo.md) | 1 send + 1 recv per datagram; 1 recvmsg + 1 sendto per transparent datagram | 1 (the relay's own) + 1 reply socket per transparent `(client, original)` | `UNBLESSED` | not measured |

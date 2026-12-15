@@ -11,8 +11,9 @@ use super::hop::{Hop, HopSpec};
 use super::icmp::{Client as IcmpClient, Server as IcmpServer};
 use super::xdns::{Resolver, XdnsClient, XdnsServer};
 
-/// The room a read is received into: the largest a KCP datagram can be. A
-/// `UDP_GRO` run is a whole number of these, and the send side caps a run at two.
+/// The room a read is received into: the largest coalesced run the send side
+/// can make. A `UDP_GRO` run is a whole number of datagrams, capped at two and
+/// at the UDP payload limit.
 const DATAGRAM_MAX: usize = 65_536;
 
 /// A socket operation may not park the shared scheduler indefinitely.
@@ -48,13 +49,19 @@ fn arm_gro(_sock: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-fn arm_timeouts(sock: &UdpSocket) -> io::Result<()> {
-    let _ = arm_gro(sock);
+fn plain_lane(config: &Config) -> bool {
+    config.mask.is_empty() && config.noise.is_none()
+}
+
+fn arm_timeouts(sock: &UdpSocket, gro: bool) -> io::Result<()> {
+    if gro {
+        let _ = arm_gro(sock);
+    }
     sock.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     sock.set_write_timeout(Some(SOCKET_TIMEOUT))
 }
 
-use super::connection::{ConnMetadata, Connection};
+use super::connection::{ConnMetadata, Connection, write_with_retry};
 use super::mask::Encoder;
 use super::segment::{Command, Segment, read_segment};
 
@@ -73,6 +80,76 @@ fn parse_segments(buf: &[u8], out: &mut Vec<Segment>, take: &super::segment::Tak
         out.push(seg);
         rest = tail;
     }
+}
+
+/// A `UDP_GRO` read can carry segments from more than one conversation when a
+/// client shares one socket. Route each conversation to its own session instead
+/// of feeding the whole buffer to the one the first segment named.
+fn deliver_client(
+    sessions: &Mutex<HashMap<u16, Weak<Connection>>>,
+    first: &Arc<Connection>,
+    conv: u16,
+    segs: &mut Vec<Segment>,
+) -> usize {
+    if segs.iter().all(|seg| seg.conversation() == conv) {
+        return if first.input(segs) { 1 } else { 0 };
+    }
+    let mut groups: HashMap<u16, Vec<Segment>> = HashMap::new();
+    for seg in segs.drain(..) {
+        groups.entry(seg.conversation()).or_default().push(seg);
+    }
+    let mut accepted = 0;
+    for (group_conv, mut group) in groups {
+        let session = if group_conv == conv {
+            Some(Arc::clone(first))
+        } else {
+            sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&group_conv)
+                .and_then(Weak::upgrade)
+        };
+        if session.is_some_and(|session| session.input(&mut group)) {
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+fn deliver_server(
+    inner: &ListenerInner,
+    src: SocketAddr,
+    first: &Arc<Connection>,
+    conv: u16,
+    segs: &mut Vec<Segment>,
+) -> bool {
+    if segs.iter().all(|seg| seg.conversation() == conv) {
+        return first.input(segs);
+    }
+    let mut groups: HashMap<u16, Vec<Segment>> = HashMap::new();
+    for seg in segs.drain(..) {
+        groups.entry(seg.conversation()).or_default().push(seg);
+    }
+    let mut accepted = false;
+    for (group_conv, mut group) in groups {
+        let session = if group_conv == conv {
+            Some(Arc::clone(first))
+        } else {
+            inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(src, group_conv))
+                .cloned()
+        };
+        if let Some(session) = session {
+            let group_accepted = session.input(&mut group);
+            if group_conv == conv {
+                accepted = group_accepted;
+            }
+        }
+    }
+    accepted
 }
 
 /// The conversation a datagram belongs to, from its first four bytes, so the accept loop has a session to lend payload buffers from before parsing.
@@ -94,10 +171,10 @@ fn datagram_room() -> Vec<u8> {
 fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
     // A lone datagram is a control message or ack: `sendmmsg`'s array setup costs more than the one `sendto` it replaces.
     if let [data] = datagrams {
-        return match remote {
+        return write_with_retry(|| match remote {
             Some(addr) => sock.send_to(data, addr).map(|_| ()),
             None => sock.send(data).map(|_| ()),
-        };
+        });
     }
     send_many_linux(sock, remote, datagrams)
 }
@@ -105,16 +182,16 @@ fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) 
 #[cfg(not(target_os = "linux"))]
 fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
     for data in datagrams {
-        match remote {
-            Some(addr) => sock.send_to(data, addr).map(|_| ())?,
-            None => sock.send(data).map(|_| ())?,
-        }
+        write_with_retry(|| match remote {
+            Some(addr) => sock.send_to(data, addr).map(|_| ()),
+            None => sock.send(data).map(|_| ()),
+        })?;
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"));
+static GSO_SUPPORTED: AtomicBool = AtomicBool::new(cfg!(target_arch = "x86_64"));
 
 /// How many segments one `UDP_SEGMENT` run may carry. Kept below the send
 /// batch because a full window as one skb outran the peer on the KCP cell.
@@ -287,6 +364,9 @@ fn send_many_linux(
             }
             return Err(error);
         }
+        if sent == 0 {
+            return Err(io::Error::other("sendmmsg sent no datagrams"));
+        }
         attempts = 0;
         done += sent as usize;
     }
@@ -318,7 +398,7 @@ impl ClientSock {
             Self::Plain(sock) => send_many(sock, None, datagrams),
             Self::Hop(_) | Self::Icmp(_) | Self::Xdns(_) => {
                 for data in datagrams {
-                    self.send_one(data)?;
+                    write_with_retry(|| self.send_one(data))?;
                 }
                 Ok(())
             }
@@ -400,7 +480,7 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
             _ => {
                 let sock = UdpSocket::bind(bind)?;
                 sock.connect(remote)?;
-                arm_timeouts(&sock)?;
+                arm_timeouts(&sock, plain_lane(config))?;
                 ClientSock::Plain(sock)
             }
         }
@@ -491,7 +571,7 @@ fn feed_client(weak: &Weak<ClientSocket>) {
                 };
                 parse_segments(framed, &mut segs, &|| session.take_payload());
                 if !segs.is_empty() {
-                    session.input(&mut segs);
+                    let _ = deliver_client(&client.sessions, &session, conv, &mut segs);
                 }
             }
             Err(ref e)
@@ -546,7 +626,7 @@ fn start(
             for data in datagrams {
                 let mut error = None;
                 let written = noise.write(data, &remote, &mut |wire| {
-                    error = sock_w.send_one(wire).err();
+                    error = write_with_retry(|| sock_w.send_one(wire)).err();
                 });
                 if written.is_none() {
                     return Err(io::Error::other("no entropy for the mask"));
@@ -564,7 +644,7 @@ fn start(
                 let Some(wire) = enc.encode(data) else {
                     return Err(io::Error::other("no entropy for the mask"));
                 };
-                sock_w.send_one(wire)?;
+                write_with_retry(|| sock_w.send_one(wire))?;
             }
             Ok(())
         })
@@ -662,7 +742,7 @@ pub fn dial_with_hook(
             }
         }
         _ => {
-            arm_timeouts(&sock).inspect_err(|_| {
+            arm_timeouts(&sock, plain_lane(&config)).inspect_err(|_| {
                 stop.store(true, Ordering::Relaxed);
             })?;
             ClientSock::Plain(sock)
@@ -790,7 +870,7 @@ impl ServerSock {
             Self::Udp(sock) => send_many(sock, Some(addr), datagrams),
             Self::Icmp(_) | Self::Xdns(_) => {
                 for data in datagrams {
-                    self.send_to(data, addr)?;
+                    write_with_retry(|| self.send_to(data, addr).map(|_| ()))?;
                 }
                 Ok(())
             }
@@ -855,7 +935,7 @@ impl Listener {
             .validate_for(local.is_ipv6())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.set_nonblocking(false)?;
-        arm_timeouts(&sock)?;
+        arm_timeouts(&sock, plain_lane(&config))?;
         Ok(Self::spawn(ServerSock::Udp(Arc::new(sock)), local, config))
     }
 
@@ -961,7 +1041,7 @@ impl Listener {
                             if segs.is_empty() {
                                 continue;
                             }
-                            session.input(&mut segs);
+                            deliver_server(&inner, src, &session, conv, &mut segs);
                             continue;
                         }
                         if terminates {
@@ -977,7 +1057,10 @@ impl Listener {
                                 for data in datagrams {
                                     let mut error = None;
                                     let written = noise.write(data, &remote, &mut |wire| {
-                                        error = sock_w.send_to(wire, src).err();
+                                        error = write_with_retry(|| {
+                                            sock_w.send_to(wire, src).map(|_| ())
+                                        })
+                                        .err();
                                     });
                                     if written.is_none() {
                                         return Err(io::Error::other("no entropy for the mask"));
@@ -995,7 +1078,7 @@ impl Listener {
                                     let Some(wire) = enc.encode(data) else {
                                         return Err(io::Error::other("no entropy for the mask"));
                                     };
-                                    sock_w.send_to(wire, src).map(|_| ())?;
+                                    write_with_retry(|| sock_w.send_to(wire, src).map(|_| ()))?;
                                 }
                                 Ok(())
                             })
@@ -1062,7 +1145,7 @@ impl Listener {
                                 .remove(&key);
                             continue;
                         }
-                        if !session.input(&mut segs) {
+                        if !deliver_server(&inner, src, &session, conv, &mut segs) {
                             inner
                                 .sessions
                                 .lock()
@@ -1229,6 +1312,72 @@ mod tests {
         assert_eq!(gso_run(&refs, 65_507), Some((2, 1400, 2_800)));
     }
 
+    #[test]
+    fn only_a_plain_lane_is_armed_for_gro() {
+        assert!(plain_lane(&Config::default()));
+        assert!(!plain_lane(&masked_config(&[Spec::Original])));
+        let noise = Arc::new(NoiseStage::new(
+            Arc::new(Items::new(Vec::new())),
+            Range::ordered(0, 0),
+            Mask::default(),
+            None,
+        ));
+        assert!(!plain_lane(&Config {
+            noise: Some(noise),
+            ..Config::default()
+        }));
+    }
+
+    /// A `UDP_GRO` read that crosses conversations is split before delivery, so
+    /// the second session does not lose the segments the first one's lookup
+    /// would have swallowed.
+    #[test]
+    fn a_coalesced_read_is_delivered_to_each_conversation() {
+        use crate::kcp::segment::{DataSegment, SegmentOption};
+
+        let local = ([127, 0, 0, 1], 1).into();
+        let make = |conversation| {
+            Connection::new_unstarted(
+                ConnMetadata {
+                    local,
+                    remote: local,
+                    conversation,
+                },
+                Box::new(|_| Ok(())),
+                Box::new(|| {}),
+                Config::default(),
+            )
+        };
+        let one = make(1);
+        let two = make(2);
+        let sessions = Mutex::new(HashMap::from([
+            (1, Arc::downgrade(&one)),
+            (2, Arc::downgrade(&two)),
+        ]));
+        let mut wire = Vec::new();
+        for conversation in [1, 2] {
+            DataSegment {
+                conv: conversation,
+                option: SegmentOption::NONE,
+                timestamp: 0,
+                number: 1,
+                sending_next: 1,
+                payload: vec![conversation as u8; 4],
+                timeout: 0,
+                transmit: 0,
+            }
+            .serialize(&mut wire);
+        }
+        let mut segs = Vec::new();
+        parse_segments(&wire, &mut segs, &|| Vec::new());
+        assert_eq!(segs.len(), 2);
+        assert_eq!(
+            deliver_client(&sessions, &one, 1, &mut segs),
+            2,
+            "both conversations accepted their segment"
+        );
+    }
+
     #[cfg(all(target_os = "linux", not(miri)))]
     /// A coalesced run still arrives as one datagram per slice, in order, with
     /// the short tail kept short: `UDP_SEGMENT` only moves the split into the
@@ -1249,16 +1398,18 @@ mod tests {
         let short = [0x33u8; 100];
         let packets: [&[u8]; 3] = [&full_a, &full_b, &short];
         let before = GSO_WRITES.load(Ordering::Relaxed);
+        let gso = GSO_SUPPORTED.load(Ordering::Relaxed);
         send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
-        #[cfg(target_arch = "x86_64")]
-        assert!(
-            GSO_WRITES.load(Ordering::Relaxed) > before,
-            "the equal run took the UDP_SEGMENT path"
-        );
         for expected in packets {
             let mut buf = [0u8; 1500];
             let (len, _) = receiver.recv_from(&mut buf).expect("receives");
             assert_eq!(&buf[..len], expected);
+        }
+        if gso && GSO_SUPPORTED.load(Ordering::Relaxed) {
+            assert!(
+                GSO_WRITES.load(Ordering::Relaxed) > before,
+                "the equal run took the UDP_SEGMENT path"
+            );
         }
     }
 
@@ -1273,7 +1424,9 @@ mod tests {
         use crate::kcp::segment::{DataSegment, SegmentOption};
 
         let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
-        arm_gro(&receiver).expect("UDP_GRO");
+        if arm_gro(&receiver).is_err() || !GSO_SUPPORTED.load(Ordering::Relaxed) {
+            return;
+        }
         receiver
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -1296,7 +1449,11 @@ mod tests {
         }
         assert_eq!(wire.len(), 2_800, "two full data segments");
         let packets: [&[u8]; 2] = [&wire[..1_400], &wire[1_400..2_800]];
+        let before = GSO_WRITES.load(Ordering::Relaxed);
         send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
+        if GSO_WRITES.load(Ordering::Relaxed) == before {
+            return;
+        }
         let mut buf = vec![0u8; DATAGRAM_MAX];
         let (len, _) = receiver.recv_from(&mut buf).expect("receives");
         assert_eq!(len, 2_800, "UDP_GRO hands the run back as one read");

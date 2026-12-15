@@ -205,7 +205,7 @@ pub(crate) fn transient(e: &io::Error) -> bool {
     )
 }
 
-fn write_with_retry(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn write_with_retry(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let mut last = None;
     for _ in 0..WRITE_ATTEMPTS {
         match write() {
@@ -231,15 +231,13 @@ impl Ctx {
         })
     }
 
-    /// Sender path for a whole flush: the window hands every due segment in one batch, so a lane that takes a batched send pays one call where it paid one per segment.
+    /// Sender path for a whole flush: the window hands every due segment in one batch, so a lane that takes a batched send pays one call where it paid one per segment. The writer retries each datagram it still owes, so a transient failure after a partial batch cannot replay the whole batch.
     pub(crate) fn emit_segments(&self, segments: &[&[u8]]) -> io::Result<()> {
-        write_with_retry(|| {
-            let mut sink = self
-                .output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (sink.write)(segments)
-        })
+        let mut sink = self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (sink.write)(segments)
     }
 
     pub(crate) fn emit_ack(&self, a: &AckSegment) -> io::Result<()> {
