@@ -11095,6 +11095,75 @@ mod tests {
         }
     }
 
+    fn probe_balancer() -> Balancer {
+        Balancer {
+            tag: "probe".to_owned(),
+            selectors: vec!["lane-".to_owned()],
+            strategy: Strategy::RoundRobin,
+            fallback: Some("fallback".to_owned()),
+            index: std::sync::atomic::AtomicUsize::new(0),
+            seed: std::sync::atomic::AtomicU64::new(1),
+            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            forced: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn alive_candidates_old<'a>(
+        balancer: &Balancer,
+        candidates: &'a [String],
+        observed: Option<&[Observed]>,
+    ) -> Vec<&'a String> {
+        let Some(observed) = observed.filter(|_| balancer.fallback.is_some()) else {
+            return candidates.iter().collect();
+        };
+        candidates
+            .iter()
+            .filter(|candidate| {
+                observed
+                    .iter()
+                    .find(|status| status.tag == candidate.as_str())
+                    .is_none_or(|status| status.alive)
+            })
+            .collect()
+    }
+
+    /// The old pick: collect the alive candidates into a Vec, then index it, 4096 times.
+    #[test]
+    fn the_pick_old_path_collects_the_alive_candidates() {
+        let balancer = probe_balancer();
+        let candidates: Vec<String> = (0..16).map(|i| format!("lane-{i}")).collect();
+        let statuses: Vec<Observed> = (0..16)
+            .map(|i| observed(&format!("lane-{i}"), i % 4 != 0, i as i64))
+            .collect();
+        let mut fold = 0usize;
+        for _ in 0..4096 {
+            let alive = alive_candidates_old(&balancer, &candidates, Some(&statuses));
+            let at = balancer.index.fetch_add(1, Ordering::Relaxed) % alive.len();
+            fold = fold.wrapping_add(alive[at].len());
+        }
+        std::hint::black_box(fold);
+    }
+
+    /// The shipped pick: count, draw, then walk to the nth alive tag without a Vec, 4096 times.
+    #[test]
+    fn the_pick_costs_no_candidate_vector() {
+        let balancer = probe_balancer();
+        let candidates: Vec<String> = (0..16).map(|i| format!("lane-{i}")).collect();
+        let statuses: Vec<Observed> = (0..16)
+            .map(|i| observed(&format!("lane-{i}"), i % 4 != 0, i as i64))
+            .collect();
+        let mut fold = 0usize;
+        for _ in 0..4096 {
+            let count = balancer.alive_count(&candidates, Some(&statuses));
+            let at = balancer.index.fetch_add(1, Ordering::Relaxed) % count;
+            let tag = balancer
+                .alive_nth(&candidates, Some(&statuses), at)
+                .expect("the index names an alive tag");
+            fold = fold.wrapping_add(tag.len());
+        }
+        std::hint::black_box(fold);
+    }
+
     #[test]
     fn a_balancer_parse_refuses_the_names_it_cannot_honour() {
         let balancer = |pairs: Vec<(&str, Json)>| {

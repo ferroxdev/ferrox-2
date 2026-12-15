@@ -1381,6 +1381,30 @@ mod address_cost {
         total
     }
 
+    /// The two mutexes a disabled record took on every accepted line, 4096 times.
+    #[test]
+    fn the_disabled_record_old_path_costs_the_two_locks() {
+        let _guard = crate::stats::test_lock();
+        *super::lock() = None;
+        for _ in 0..4096 {
+            let masks = super::masks();
+            let sink = super::sink_slot();
+            std::hint::black_box((masks.is_some(), sink.is_some()));
+        }
+    }
+
+    /// The shipped disabled record: one atomic load and nothing else, 4096 times.
+    #[test]
+    fn the_disabled_record_costs_one_atomic_load() {
+        let _guard = crate::stats::test_lock();
+        *super::lock() = None;
+        super::ACCESS.store(false, std::sync::atomic::Ordering::Release);
+        for _ in 0..4096 {
+            super::record(None, true, &"example.com:443", None, "", "");
+        }
+        assert!(!super::ACCESS.load(std::sync::atomic::Ordering::Acquire));
+    }
+
     #[test]
     fn the_access_line_costs_no_config_clone() {
         let _guard = crate::stats::test_lock();
