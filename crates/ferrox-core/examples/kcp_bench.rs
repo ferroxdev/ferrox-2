@@ -28,9 +28,14 @@ fn main() {
     let ssock_w = ssock.try_clone().unwrap();
     let speer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let speer_w = Arc::clone(&speer);
-    let swriter = Box::new(move |datagram: &[u8]| -> io::Result<()> {
+    let swriter = Box::new(move |datagrams: &[&[u8]]| -> io::Result<()> {
         match *speer_w.lock().unwrap() {
-            Some(peer) => ssock_w.send_to(datagram, peer).map(|_| ()),
+            Some(peer) => {
+                for datagram in datagrams {
+                    ssock_w.send_to(datagram, peer)?;
+                }
+                Ok(())
+            }
             None => Err(io::Error::other("no peer yet")),
         }
     });
@@ -56,8 +61,12 @@ fn main() {
     csock.connect(slocal).unwrap();
     let clocal = csock.local_addr().unwrap();
     let csock_w = csock.try_clone().unwrap();
-    let cwriter =
-        Box::new(move |datagram: &[u8]| -> io::Result<()> { csock_w.send(datagram).map(|_| ()) });
+    let cwriter = Box::new(move |datagrams: &[&[u8]]| -> io::Result<()> {
+        for datagram in datagrams {
+            csock_w.send(datagram)?;
+        }
+        Ok(())
+    });
     let ccloser = Box::new(|| {});
     let cconn = Connection::new(
         ConnMetadata {

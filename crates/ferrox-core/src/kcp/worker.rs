@@ -197,8 +197,8 @@ impl SendingWorker {
                 first_unack,
                 Some(self.remote_next_number),
                 option,
-                &mut |segment| {
-                    let _ = ctx.emit_slice(segment);
+                &mut |segments: &[&[u8]]| {
+                    let _ = ctx.emit_segments(segments);
                 },
             );
             if let Some(rate) = rate {
