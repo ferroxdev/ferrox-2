@@ -5156,6 +5156,30 @@ fn pump(
                 Some((n, from)) => {
                     let info = quiche::RecvInfo { from, to: *local };
                     let _ = conn.recv(&mut buf[..n], info);
+                    #[cfg(not(target_os = "linux"))]
+                    if drain == Drain::Unbatchable {
+                        let _ = sock.refresh_read_timeout(PUMP_TAIL);
+                        let mut taken = 1usize;
+                        while taken < PUMP_BURST {
+                            match sock.recv_from(buf) {
+                                Ok((n, from)) => {
+                                    let info = quiche::RecvInfo { from, to: *local };
+                                    let _ = conn.recv(&mut buf[..n], info);
+                                    taken += 1;
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) || crate::proxy::is_udp_gone(&e) =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                 }
                 None if timed_out => conn.on_timeout(),
                 None => {}
