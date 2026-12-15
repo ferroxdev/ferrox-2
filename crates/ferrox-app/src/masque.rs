@@ -4323,7 +4323,7 @@ fn worker(
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut bytes, info);
             }
-            Ok(Arrival::Ready) => tunnel.queue.pending.store(false, Ordering::Release),
+            Ok(Arrival::Ready) => {}
             Ok(Arrival::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -4342,6 +4342,7 @@ fn worker(
                 flush_flow(&mut conn, &mut tunnel, stream);
             }
         }
+        tunnel.queue.pending.store(false, Ordering::Release);
         'packets: while let Some(mut packet) = tunnel
             .unsent
             .take()
