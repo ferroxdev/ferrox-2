@@ -215,6 +215,8 @@ fun HomeScreen(
                 heroColor = heroColor,
                 error = (state.connection as? ConnectionState.Failed)?.message
                     ?: if (permissionDenied) t("vpn_permission_required") else null,
+                needsProfile = !usingLane && state.profiles.none { it.enabled } && !connected && !busy,
+                onAddProfile = { onNavigate("profiles") },
                 onPower = {
                     when {
                         connected || busy -> client.disconnect()
@@ -616,6 +618,8 @@ private fun StatusHero(
     busy: Boolean,
     heroColor: Color,
     error: String?,
+    needsProfile: Boolean,
+    onAddProfile: () -> Unit,
     onPower: () -> Unit,
     latency: Int?,
     uptimeStart: Long,
@@ -752,8 +756,8 @@ private fun StatusHero(
                     textAlign = TextAlign.Center,
                 )
             }
-            if (!usingLane && state.profiles.none { it.enabled } && !connected && !busy) {
-                TextButton(onClick = { onNavigate("profiles") }) {
+            if (needsProfile) {
+                TextButton(onClick = onAddProfile) {
                     Text(t("add_profile"))
                 }
             }
