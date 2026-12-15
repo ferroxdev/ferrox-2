@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 const LOG_CAPACITY: usize = 1000;
 const HISTORY_CAP: usize = 72;
 
-const APP_CSS: &str = r#"
+const APP_CSS: &str = r"
 window { background: @theme_bg_color; }
 headerbar { min-height: 50px; box-shadow: none; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }
 .sidebar { background: alpha(@theme_fg_color, 0.045); border-right: 1px solid alpha(@theme_fg_color, 0.08); }
@@ -41,7 +41,7 @@ headerbar { min-height: 50px; box-shadow: none; border-bottom: 1px solid alpha(@
 .metric-card { background: alpha(@theme_fg_color, 0.045); border: 1px solid alpha(@theme_fg_color, 0.08); border-radius: 12px; padding: 10px 14px; }
 .pill { border-radius: 999px; }
 .recent { border-radius: 12px; }
-"#;
+";
 
 #[allow(dead_code)]
 struct Widgets {
