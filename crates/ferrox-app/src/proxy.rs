@@ -3546,6 +3546,20 @@ fn socks_udp(inbound: &Json) -> bool {
         .unwrap_or(true)
 }
 
+/// The accounts a socks front's HTTP-sniff side accepts: xray passes its accounts to the HTTP server only under `auth: password`, and that server then requires a credential only when the list is non-empty.
+fn socks_fallback_accounts(inbound: &Json) -> SocksAccounts {
+    let password = inbound
+        .get("settings")
+        .and_then(|s| s.get("auth"))
+        .and_then(Json::as_str)
+        .is_some_and(|auth| auth.eq_ignore_ascii_case("password"));
+    if password {
+        http_accounts(inbound)
+    } else {
+        SocksAccounts::default()
+    }
+}
+
 fn socks_http_role(protocol: &str, out: Outbound, inbound: &Json) -> Role {
     let udp = socks_udp(inbound);
     match protocol {
@@ -3556,7 +3570,8 @@ fn socks_http_role(protocol: &str, out: Outbound, inbound: &Json) -> Role {
         "socks" => Role::Socks {
             out,
             accounts: Arc::new(socks_accounts(inbound)),
-            http_accounts: Arc::new(http_accounts(inbound)),
+            // The HTTP side of a socks front authenticates only when the socks side asks for a password (the reference passes its accounts through only then); a bare accounts list under noauth stays open there.
+            http_accounts: Arc::new(socks_fallback_accounts(inbound)),
             udp,
         },
         _ => Role::Mixed {
@@ -24674,6 +24689,7 @@ fn serve_tun_inbound(
     let owned_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = stop.map_or_else(|| std::sync::Arc::clone(&owned_stop), |stop| stop.shared());
     let queue_count = devices.len();
+    let handler_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(queue_count));
     let released = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     let mut spawn_failed = false;
@@ -24707,7 +24723,7 @@ fn serve_tun_inbound(
         let close_legs = close_legs.clone();
         let close_workers = std::sync::Arc::clone(&close_workers);
         let released = std::sync::Arc::clone(&released);
-        let mut handler_failed = false;
+        let failed = std::sync::Arc::clone(&handler_failed);
         let spawn = std::thread::Builder::new()
             .name("ferrox-tun-queue".to_owned())
             .spawn(move || {
@@ -24718,7 +24734,7 @@ fn serve_tun_inbound(
                     if let Some(stop) = &closed {
                         stop.stop();
                     }
-                    handler_failed = true;
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 drop(handler);
                 if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
@@ -24738,7 +24754,7 @@ fn serve_tun_inbound(
                     drop(count);
                     drop(route_guard);
                     stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let handler_failed = handler_failed;
+                    let handler_failed = failed.load(std::sync::atomic::Ordering::Relaxed);
                     let no_stop = closed.is_none();
                     if let Some(stop) = closed {
                         stop.stop();
@@ -24761,10 +24777,46 @@ fn serve_tun_inbound(
             });
         if let Err(error) = spawn {
             spawn_failed = true;
+            handler_failed.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("tun inbound: failed: cannot start the tun queue thread: {error}");
             stopping.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(stop) = stop {
                 stop.stop();
+            }
+            // A queue that never started still owes the completion accounting its thread would have run, or the last-queue cleanup (and the run-mode exit below) can never fire.
+            {
+                let (lock, wake) = &*released;
+                let mut count = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *count += 1;
+                wake.notify_all();
+            }
+            if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                close_flows.cancel();
+                close_legs.wake();
+                close_workers.join();
+                let (lock, wake) = &*released;
+                let mut count = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while *count < queue_count.saturating_sub(1) {
+                    count = wake
+                        .wait(count)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                drop(count);
+                drop(route_guard);
+                stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+                let handler_failed = handler_failed.load(std::sync::atomic::Ordering::Relaxed);
+                let no_stop = stop.is_none();
+                if let Some(stop) = stop {
+                    stop.stop();
+                    stop.mark_closed();
+                }
+                if handler_failed && no_stop {
+                    std::process::exit(1);
+                }
             }
         }
     }

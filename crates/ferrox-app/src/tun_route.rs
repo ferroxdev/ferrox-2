@@ -487,9 +487,7 @@ pub(crate) struct Guard {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Guard {
     /// Pin every kept prefix where it already resolves, then capture the plan's
-    /// prefixes on `interface`. A prefix whose current route cannot be found rolls
-    /// the install back and returns an error, so startup fails; an operator should
-    /// check for an underlay route for that address family.
+    /// prefixes on `interface`. A pin whose family has no underlay route is skipped with one warning (dial-time binding still refuses that edge per-flow); other install failures roll back and return an error, so startup fails.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn install(interface: &str, plan: &Plan) -> io::Result<Arc<Self>> {
         let _routes = route_write();

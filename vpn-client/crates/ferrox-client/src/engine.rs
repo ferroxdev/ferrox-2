@@ -365,8 +365,17 @@ fn engine_command(
             .into_iter()
             .map(PathBuf::from)
             .find(|path| path.is_file());
-        if !use_askpass && pkexec.is_none() {
-            // The sudo below could only prompt on a terminal this GUI child does not have (its stdin is null): fail now naming the exact command instead of burning the ready timeout on a silent sudo.
+        let sudo_unattended = !use_askpass
+            && pkexec.is_none()
+            && Command::new(&sudo)
+                .args(["-n", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+        if !use_askpass && pkexec.is_none() && !sudo_unattended {
+            // The sudo below could only prompt on a terminal this GUI child does not have (its stdin is null): fail now naming the exact command instead of burning the ready timeout on a silent sudo. A NOPASSWD/cached-credential sudo needs no prompt and falls through.
             let mut pairs: Vec<String> = Vec::new();
             for key in [
                 "HOME",

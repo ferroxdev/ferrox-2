@@ -321,9 +321,16 @@ pub(crate) fn build(
     let builder = builder;
     let device = builder.build_sync()?;
     #[cfg(windows)]
-    if !spec.dns_servers().is_empty() {
-        if let Err(error) = device.set_dns_servers(spec.dns_servers()) {
-            eprintln!("tun inbound: could not set the interface DNS: {error}");
+    {
+        // tun-rs rejects mixed-family lists wholesale: apply each family separately so a dual-stack list still lands.
+        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
+            spec.dns_servers().iter().partition(|addr| addr.is_ipv4());
+        for family in [&v4, &v6] {
+            if !family.is_empty()
+                && let Err(error) = device.set_dns_servers(family)
+            {
+                eprintln!("tun inbound: could not set the interface DNS: {error}");
+            }
         }
     }
     #[cfg(target_os = "macos")]

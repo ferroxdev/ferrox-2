@@ -1622,10 +1622,6 @@ impl ScanState {
                 sni: sni.to_owned(),
             };
             let key = candidate.key();
-            // At the cap, later lines still update existing entries (they are the newest outcomes); only brand-new keys are dropped.
-            if self.entries.len() >= SCAN_ENTRY_CAP && !self.entries.contains_key(&key) {
-                continue;
-            }
             self.entries.insert(
                 key,
                 ScanEntry {
@@ -1638,6 +1634,16 @@ impl ScanState {
                     failure_count: parse(fields.next()),
                 },
             );
+        }
+        // The file is chronological appends: evicting only after the whole load keeps the newest outcome per key (later lines already overwrote earlier ones above) and never resurrects entries a later record evicted.
+        while self.entries.len() > SCAN_ENTRY_CAP {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched())
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+            self.entries.remove(&oldest);
         }
     }
 

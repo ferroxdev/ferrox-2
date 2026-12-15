@@ -293,10 +293,12 @@ fn read_secret(flag: &str, path: &str) -> String {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
+            // A final-component symlink (secret-manager layout) resolves once here, then the target itself is opened without following: the no-follow posture against a swapped-in link at open time is kept, the layout is not refused.
+            let canonical = std::fs::canonicalize(path)?;
             std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(path)
+                .open(canonical)
         }
         #[cfg(not(unix))]
         {

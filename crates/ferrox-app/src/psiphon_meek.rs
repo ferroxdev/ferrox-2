@@ -1333,6 +1333,8 @@ struct MeekFailure {
     message: String,
     rejected: bool,
     server_error: bool,
+    /// Nothing was written on this attempt (dial/budget/transform failure before the request): restoring the pre-plan snapshot is exact, unlike a failure after the origin may have consumed the frame.
+    unsent: bool,
     retry_after: Option<Duration>,
     /// The origin answered with an accepted status: it consumed our request payload (and part of its reply may already be delivered), so a retry resumes with `Range` instead of resending.
     responded: bool,
@@ -1341,6 +1343,7 @@ struct MeekFailure {
 impl MeekFailure {
     fn rejected(status: u16) -> Self {
         Self {
+            unsent: false,
             message: format!("psiphon meek status {status}"),
             // Edge-generated statuses (auth, routing, misdirection, throttling, oversized head) prove the body never reached the origin's padding cipher. 404/408 are excluded: both are classic origin responses after the padding was stripped, so an identical resend would decrypt at the wrong position. A 5xx may have been forwarded (origin advanced), so its identical resend would desync; it is retryable only for an empty poll with nothing encrypted, per the retry predicate.
             rejected: matches!(status, 400 | 403 | 405 | 407 | 421 | 429 | 431),
@@ -1367,8 +1370,19 @@ impl From<String> for MeekFailure {
             message,
             rejected: false,
             server_error: false,
+            unsent: false,
             retry_after: None,
             responded: false,
+        }
+    }
+}
+
+impl MeekFailure {
+    /// A failure before any request byte was written on this attempt.
+    fn unsent(message: String) -> Self {
+        Self {
+            unsent: true,
+            ..Self::from(message)
         }
     }
 }
@@ -1697,6 +1711,8 @@ impl MeekHttp {
                     Err(failure) => {
                         // The cumulative payload budget is spent: no Range resume can shrink a reply already delivered past the bound, so this is terminal, never retried.
                         if sink.exceeded {
+                            ever_acked |= failure.responded || sink.written > 0;
+                            drop_padding = true;
                             return Err(match max_body {
                                 Some(cap) => {
                                     format!("psiphon meek response exceeds the {cap} byte bound")
@@ -1722,7 +1738,7 @@ impl MeekHttp {
                         self.stream = None;
                         if !retry {
                             // A terminal front rejection never reached the server: restore the sender snapshot so a reused client resends identically instead of desyncing. Any other terminal failure may have been consumed by the origin, so rewinding would desync silently: drop the padding sender instead and let the next request go unpadded (a visible failure) rather than garbled.
-                            if !resume && failure.rejected {
+                            if !resume && (failure.rejected || failure.unsent) {
                                 if let (Some(sender), Some(snapshot)) =
                                     (sender.as_mut(), cipher_snapshot)
                                 {
@@ -1828,7 +1844,7 @@ impl MeekHttp {
         if self.preconnected {
             return Err("psiphon meek connection is gone".to_owned());
         }
-        let timeout = self.budget()?;
+        let timeout = self.budget().map_err(MeekFailure::unsent)?;
         let deadline = request_deadline(timeout);
         let mut last = "psiphon meek: no front to dial".to_owned();
         // A live session is bound to its handshake origin; a reconnect redials that same front first — but if the pinned front is dead, unpin and rotate through the rest in this same call instead of failing the session outright.
@@ -2123,12 +2139,12 @@ impl MeekHttp {
         max_wire_attempt: usize,
     ) -> Result<(), MeekFailure> {
         if self.stream.is_none() {
-            self.open()?;
+            self.open().map_err(MeekFailure::unsent)?;
         }
         let total = prefix.len() + filler.len() + body.len();
         if total > 0 && self.peer_closed() {
             self.stream = None;
-            self.open()?;
+            self.open().map_err(MeekFailure::unsent)?;
         }
         let cookie = self.cookie_header.as_deref();
         let mut host = self.meek.host.as_str();
@@ -2253,7 +2269,7 @@ impl MeekHttp {
         );
         if let Some(transform) = self.http_transform.as_deref().map(Vec::as_slice) {
             head = crate::psiphon_dns::apply_bytes_transform(transform, head)
-                .map_err(|error| format!("psiphon meek transform: {error}"))?;
+                .map_err(|error| MeekFailure::unsent(format!("psiphon meek transform: {error}")))?;
         }
         let deadline = request_deadline(timeout);
         let chunk = response_read_chunk(self.limit_buffer_sizes);

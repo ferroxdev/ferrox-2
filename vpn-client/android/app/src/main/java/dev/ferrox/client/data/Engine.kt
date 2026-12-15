@@ -254,6 +254,7 @@ class Engine(
         val stopFile = File(store.stateDir, "engine-${System.nanoTime()}.stop")
         stopFile.delete()
         var lastError: Exception? = null
+        var nativePid = -1
         val timeoutMs = if (tunOwned != null) 120_000L else 60_000L
         if (spawnLoaded) {
             val envPairs = arrayOf(
@@ -278,6 +279,7 @@ class Engine(
             } else {
                 -1
             }
+            nativePid = pid
             if (pid > 0) {
                 val tunReady = AtomicBoolean(false)
                 val tunFailed = AtomicBoolean(false)
@@ -303,7 +305,13 @@ class Engine(
             // Android's forkAndExec closes every fd above stdio in the child regardless of FD_CLOEXEC, so a ProcessBuilder launch can never deliver the tunnel descriptor: fail fast naming the missing shim instead of burning the ready timeout per launch variant on a dead fd.
             configFile.delete()
             stopFile.delete()
-            throw EngineException("TUN mode needs the native spawn shim (libferrox_spawn), which is unavailable or failed to spawn; Android cannot pass the tunnel descriptor through ProcessBuilder")
+            throw EngineException(
+                if (nativePid > 0) {
+                    "the spawned engine did not become ready on 127.0.0.1:$socksPort"
+                } else {
+                    "TUN mode needs the native spawn shim (libferrox_spawn), which is unavailable or failed to spawn; Android cannot pass the tunnel descriptor through ProcessBuilder"
+                },
+            )
         }
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {

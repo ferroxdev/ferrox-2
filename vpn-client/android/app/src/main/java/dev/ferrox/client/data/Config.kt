@@ -1369,7 +1369,7 @@ private fun prepareDocument(
         if (((inbound?.get("tag") as? JsonPrimitive)?.contentOrNull) == "ferrox-client-in") {
             return@filterNot true
         }
-        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) == "tun") {
+        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) in TUN_PROTOCOLS) {
             return@filterNot false
         }
         expandedPorts(inbound?.get("port")).any { it == -1 || it in frontPorts }
@@ -1378,7 +1378,7 @@ private fun prepareDocument(
     val lanAllowed = settings.allowLan && settings.proxyUsername.isNotBlank() && settings.proxyPassword.isNotEmpty()
     for (entry in imported.take(64)) {
         val inbound = entry as? JsonObject
-        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
+        if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull in TUN_PROTOCOLS) {
             if (tunFd == null || tunSeen) continue
             kept += withoutTunFd(inbound, settings)
             tunSeen = true
@@ -1399,6 +1399,11 @@ private fun prepareDocument(
                 })
             }
             copy["settings"] = JsonObject(tunSettings)
+            kept += JsonObject(copy)
+        } else if (inbound != null) {
+            // LAN mode: listeners with no credential shape to inject stay loopback-only rather than binding their listen-less 0.0.0.0 default unauthenticated.
+            val copy = inbound.toMutableMap()
+            copy["listen"] = JsonPrimitive("127.0.0.1")
             kept += JsonObject(copy)
         } else {
             kept += entry
@@ -1445,7 +1450,7 @@ private fun prepareDocument(
             val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
             val tunTags = ((document["inbounds"] as? JsonArray) ?: JsonArray(emptyList())).mapNotNull { entry ->
                 val inbound = entry as? JsonObject ?: return@mapNotNull null
-                if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) != "tun") return@mapNotNull null
+                if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) !in TUN_PROTOCOLS) return@mapNotNull null
                 (inbound["tag"] as? JsonPrimitive)?.contentOrNull
             }
             routeDns(outbounds, rules, tunTags)
@@ -1455,6 +1460,8 @@ private fun prepareDocument(
         }
     }
 }
+
+private val TUN_PROTOCOLS = setOf("tun", "utun", "wintun", "tun2socks")
 
 /// Expand an imported inbound's `port` field the way the engine reads it; `-1` marks an unresolved `env:` reference (potential collision).
 private fun expandedPorts(value: JsonElement?): List<Int> {

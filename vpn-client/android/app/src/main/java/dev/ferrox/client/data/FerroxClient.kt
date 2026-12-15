@@ -158,6 +158,7 @@ class FerroxClient(context: Context) {
         if (prepared) return
         prepared = true
         repository.clearConfigs()
+        val hadSavedStore = repository.hasSavedStore
         val loaded = repository.load()
         var migrated = loaded.settings
         if (migrated.mode == ProxyMode.MANUAL) {
@@ -165,7 +166,7 @@ class FerroxClient(context: Context) {
         }
         if (!migrated.vpnDefaultMigrated && !migrated.tun && migrated.mode == ProxyMode.SYSTEM) {
             // Only a fresh install defaults to TUN: an existing store that chose the local proxy keeps that choice instead of being flipped to a mode that demands VPN permission.
-            migrated = if (repository.hasSavedStore) {
+            migrated = if (hadSavedStore) {
                 migrated.copy(vpnDefaultMigrated = true)
             } else {
                 migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
@@ -185,7 +186,7 @@ class FerroxClient(context: Context) {
             if (normalized.localHttpPort != 0 &&
                 normalized.localHttpPort == normalized.localSocksPort
             ) {
-                normalized = normalized.copy(localHttpPort = 10809)
+                normalized = normalized.copy(localHttpPort = 0)
             }
             if (normalized.engineSocksPort != 0 &&
                 (normalized.engineSocksPort == normalized.localSocksPort ||

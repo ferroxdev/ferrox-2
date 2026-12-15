@@ -96,19 +96,18 @@ import kotlinx.coroutines.delay
 @Composable
 private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
 
-internal fun lanAddress(): String? {
-    val interfaces = runCatching { java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
-        .getOrDefault(emptyList())
+internal fun lanAddress(): String? = runCatching {
+    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
     for (network in interfaces) {
         if (!network.isUp || network.isLoopback || network.isVirtual) continue
         for (address in network.inetAddresses) {
             if (address is java.net.Inet4Address && !address.isLoopbackAddress) {
-                return address.hostAddress
+                return@runCatching address.hostAddress
             }
         }
     }
-    return null
-}
+    null
+}.getOrNull()
 
 @Composable
 fun HomeScreen(

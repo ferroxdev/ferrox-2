@@ -1238,7 +1238,7 @@ fn prepare_document(
         let tag = if let Some(existing) = fields
             .get("tag")
             .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty())
+            .filter(|tag| !tag.trim().is_empty())
         {
             existing.to_owned()
         } else {

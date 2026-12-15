@@ -2136,23 +2136,33 @@ impl Inner {
             return Ok(Arc::clone(conduit));
         }
         match self.conduit_fresh(until) {
-            Ok((conduit, ttl)) => {
+            Ok((conduit, ttl, fresh_mode)) => {
                 let expiry = Instant::now()
                     .checked_add(ttl)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-                *lock(&self.conduit) = Some((mode, expiry, Arc::clone(&conduit)));
+                *lock(&self.conduit) = Some((fresh_mode, expiry, Arc::clone(&conduit)));
                 Ok(conduit)
             }
             Err(error) => {
-                if let Some((cached_mode, _, conduit)) = &cached
+                if let Some((cached_mode, cached_expiry, conduit)) = &cached
                     && *cached_mode == mode
                 {
                     eprintln!(
                         "psiphon: conduit refresh failed ({error}); keeping the previous conduit"
                     );
-                    // Negative-cache the failure briefly so a down tactics endpoint costs one fetch per minute, not one per dial.
-                    let retry_at = Instant::now() + Duration::from_secs(60);
-                    *lock(&self.conduit) = Some((mode, retry_at, Arc::clone(conduit)));
+                    // Negative-cache the failure briefly so a down tactics endpoint costs one fetch per minute, not one per dial — but only if nobody fresher already replaced the cache while this fetch was out.
+                    let current = lock(&self.conduit).clone();
+                    let still_snapshot = match (&current, &cached) {
+                        (Some((m, e, c)), Some((m2, e2, c2))) => {
+                            m == m2 && e == e2 && Arc::ptr_eq(c, c2)
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if still_snapshot {
+                        let retry_at = Instant::now() + Duration::from_secs(60);
+                        *lock(&self.conduit) = Some((mode, retry_at, Arc::clone(conduit)));
+                    }
                     return Ok(Arc::clone(conduit));
                 }
                 Err(error)
@@ -2165,7 +2175,7 @@ impl Inner {
     fn conduit_fresh(
         &self,
         until: Instant,
-    ) -> Result<(Arc<crate::psiphon_webrtc::Conduit>, Duration), String> {
+    ) -> Result<(Arc<crate::psiphon_webrtc::Conduit>, Duration, ConduitMode), String> {
         let mode = self.conduit_mode();
         let geoip = if self.settings.reject_countries.is_empty() {
             None
@@ -2278,7 +2288,7 @@ impl Inner {
                 .unwrap_or(Duration::from_secs(3600))
                 .clamp(Duration::from_secs(60), Duration::from_hours(7 * 24))
         };
-        Ok((conduit, ttl))
+        Ok((conduit, ttl, mode))
     }
 
     fn udp(&self) -> Result<Arc<UdpGateway>, String> {
@@ -3864,12 +3874,11 @@ impl Settings {
         let meek_limit = |key: &str| {
             let max = crate::psiphon_meek::MAX_REQUEST_PAYLOAD as u64;
             // Host apps serialize unset numeric fields as 0: read that as the maximum, never as a 1-byte request limit.
-            let raw = match number(settings, key) {
-                Some(0) | None => max,
-                Some(value) => value,
-            };
+            let explicit = number(settings, key).filter(|value| *value > 0);
+            let raw = explicit.unwrap_or(max);
             let mut value = raw.clamp(1, max) as usize;
-            if key == "MeekMinLimitRequestPayloadLength" {
+            if key == "MeekMinLimitRequestPayloadLength" && explicit.is_none() {
+                // The floor rescues the unset-as-max shape; an explicit small limit is the operator's chosen distribution.
                 value = value.max(1024);
             }
             if raw != value as u64 {
@@ -7740,8 +7749,12 @@ fn broker_fronts(broker: &crate::psiphon_tactics::Broker) -> Vec<crate::psiphon_
             let bracketed_ip = address.strip_prefix('[').and_then(|rest| {
                 rest.split_once(']')
                     .filter(|(inside, after)| {
-                        inside.parse::<std::net::IpAddr>().is_ok()
-                            && (after.is_empty() || after.starts_with(':'))
+                        let ip_text = inside.split('%').next().unwrap_or(inside);
+                        ip_text.parse::<std::net::IpAddr>().is_ok()
+                            && (after.is_empty()
+                                || after
+                                    .strip_prefix(':')
+                                    .is_some_and(|port| port.parse::<u16>().is_ok()))
                     })
                     .map(|_| ())
             });
@@ -8834,16 +8847,27 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
                     );
                 }
                 for variant in folded {
-                    let failed = variant.meek.as_ref().is_some_and(|candidate| {
-                        skipped.contains(
-                            &crate::psiphon_cdn::ScanCandidate {
+                    let (candidate_key, implicit_key) = match &variant.meek {
+                        Some(candidate) => (
+                            crate::psiphon_cdn::ScanCandidate {
                                 ip: candidate.dial.clone(),
                                 sni: candidate.sni.clone(),
                             }
                             .key(),
-                        )
-                    });
-                    if !failed {
+                            crate::psiphon_cdn::ScanCandidate {
+                                ip: candidate.dial.clone(),
+                                sni: String::new(),
+                            }
+                            .key(),
+                        ),
+                        None => (String::new(), String::new()),
+                    };
+                    // A just-failed candidate must not re-enter through the raw lists (check the implicit empty-SNI slot too), and a folded duplicate of an already-queued candidate wastes a cap slot.
+                    if variant.meek.is_some()
+                        && !skipped.contains(&candidate_key)
+                        && !skipped.contains(&implicit_key)
+                        && scan_seen.insert(candidate_key)
+                    {
                         builtin.push(variant);
                     }
                 }
@@ -10834,9 +10858,12 @@ fn meek_entry(
         .unwrap_or(&host)
         .to_owned();
     let (dial, port) = split_fronting_address_with(&raw, default_port);
-    // A regex-sourced dial is a generated edge host, never the pattern itself.
+    // A regex-sourced dial is a generated edge host, never the pattern itself — and never the origin host either: an ungeneratable pattern skips the entry, like a frontless one.
     let dial = if regex.as_deref() == Some(raw.as_str()) {
-        crate::psiphon_ssh::random_hostname(&raw).unwrap_or_else(|| host.clone())
+        match crate::psiphon_ssh::random_hostname(&raw) {
+            Some(generated) => generated,
+            None => return None,
+        }
     } else {
         dial
     };

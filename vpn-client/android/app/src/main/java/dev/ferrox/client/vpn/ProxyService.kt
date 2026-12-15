@@ -63,6 +63,9 @@ class ProxyService : Service() {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
+        // A reused instance must re-derive both from the replayed state: a stale sawActive from the previous session could otherwise stop this start on the first disconnected emission.
+        sawActive = false
+        lastText = null
         // Foreground first, before any client/store IO on the main thread.
         if (!startForegroundCompat("Local proxy starting")) {
             stopSelfResult(startId)
@@ -108,7 +111,9 @@ class ProxyService : Service() {
         scope.launch {
             delay(3_000)
             val state = client.state.value
-            if (state.connection is ConnectionState.Disconnected && !state.restarting) {
+            if ((state.connection is ConnectionState.Disconnected ||
+                    state.connection is ConnectionState.Failed) && !state.restarting
+            ) {
                 stopSelfResult(latestStartId)
             }
         }
@@ -142,8 +147,7 @@ class ProxyService : Service() {
         }
     }
 
-    private fun buildNotification(text: String): android.app.Notification {
-        val locked = runCatching { client.state.value.settings.biometricLock }.getOrDefault(false)
+    private fun buildNotification(text: String, locked: Boolean): android.app.Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setVisibility(
                 if (locked) NotificationCompat.VISIBILITY_SECRET
@@ -179,7 +183,8 @@ class ProxyService : Service() {
     }
 
     private fun startForegroundCompat(text: String): Boolean {
-        val notification = buildNotification(text)
+        // The initial foreground notification must not touch the client (store load) before the deadline: visibility is refined by the first observer update.
+        val notification = buildNotification(text, locked = false)
         val attempts = mutableListOf<() -> Unit>()
         if (Build.VERSION.SDK_INT >= 34) {
             attempts += {
@@ -196,11 +201,12 @@ class ProxyService : Service() {
 
     private fun updateNotification(text: String) {
         if (text == lastText) return
-        lastText = text
-        bestEffort {
+        val locked = runCatching { client.state.value.settings.biometricLock }.getOrDefault(false)
+        val ok = runCatching {
             androidx.core.app.NotificationManagerCompat.from(this)
-                .notify(NOTIFICATION_ID, buildNotification(text))
-        }
+                .notify(NOTIFICATION_ID, buildNotification(text, locked))
+        }.isSuccess
+        if (ok) lastText = text
     }
 
     private fun acquireWakeLock() {

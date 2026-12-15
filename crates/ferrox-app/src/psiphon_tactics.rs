@@ -358,7 +358,7 @@ fn tactics_from_json(payload: &Json) -> Tactics {
 }
 
 /// Remote `Parameters` keys this build actually consumes: the broker/compartment/STUN lists read here, plus the DSL fetcher knobs applied in `psiphon.rs`. Anything else the server pushes is named once so a silently-ignored adaptation is at least visible (keys only, never values).
-const CONSUMED_PARAMETER_KEYS: [&str; 19] = [
+const CONSUMED_PARAMETER_KEYS: [&str; 18] = [
     "InproxyBrokerSpecs",
     "InproxyCommonCompartmentIDs",
     "InproxyClientSTUNServerAddresses",
@@ -377,7 +377,6 @@ const CONSUMED_PARAMETER_KEYS: [&str; 19] = [
     "DSLFetcherTunneledGetServerEntriesMaxCount",
     "DSLPrioritizeDialNewServerEntryProbability",
     "DSLPrioritizeDialExistingServerEntryProbability",
-    "DisableDSLFetcher",
 ];
 
 fn unapplied_parameter_keys(parameters: Option<&Json>) -> Vec<String> {
@@ -396,6 +395,10 @@ fn unapplied_parameter_keys(parameters: Option<&Json>) -> Vec<String> {
 }
 
 fn warn_unapplied_parameters(parameters: Option<&Json>) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let unapplied = unapplied_parameter_keys(parameters);
     if !unapplied.is_empty() {
         eprintln!(
@@ -416,8 +419,8 @@ fn stun_list(parameters: Option<&Json>, client: &str, generic: &str) -> Vec<Stri
         };
         let addresses: Vec<String> = addresses
             .iter()
-            .take(MAX_TACTICS_LIST)
             .filter_map(Json::as_str)
+            .take(MAX_TACTICS_LIST)
             .map(str::to_owned)
             .collect();
         if !addresses.is_empty() {
@@ -444,8 +447,8 @@ pub(crate) fn brokers_from(specs: Option<&Json>) -> Vec<Broker> {
     specs.map_or_default(|specs| {
         specs
             .iter()
-            .take(MAX_TACTICS_LIST)
             .filter_map(broker)
+            .take(MAX_TACTICS_LIST)
             .collect()
     })
 }
@@ -454,8 +457,8 @@ pub(crate) fn brokers_from(specs: Option<&Json>) -> Vec<Broker> {
 pub(crate) fn compartments_from(ids: Option<&Json>) -> Vec<String> {
     ids.and_then(Json::as_arr).map_or_default(|ids| {
         ids.iter()
-            .take(MAX_TACTICS_LIST)
             .filter_map(Json::as_str)
+            .take(MAX_TACTICS_LIST)
             .map(str::to_owned)
             .collect()
     })
@@ -484,8 +487,8 @@ fn broker(spec: &Json) -> Option<Broker> {
         .map_or_default(|specs| {
             specs
                 .iter()
-                .take(MAX_TACTICS_LIST)
                 .filter_map(fronting)
+                .take(MAX_TACTICS_LIST)
                 .collect()
         });
     if fronts.is_empty() {
@@ -506,8 +509,8 @@ fn fronting(spec: &Json) -> Option<Fronting> {
         .map_or_default(|addresses| {
             addresses
                 .iter()
-                .take(MAX_TACTICS_LIST)
                 .filter_map(Json::as_str)
+                .take(MAX_TACTICS_LIST)
                 .map(str::to_owned)
                 .collect()
         });

@@ -80,8 +80,9 @@ impl DeviceConfig {
                 .ok_or("wireguard: no `secretKey`")?,
         )?;
         let mut addresses = match settings.get("address") {
-            Some(value) => strings(Some(value))?,
-            None => strings(settings.get("endpoint"))?,
+            Some(value @ Json::Arr(_)) => strings(Some(value))?,
+            Some(Json::Null) | None => strings(settings.get("endpoint"))?,
+            Some(_) => return Err("wireguard: `address` is not an array".to_owned()),
         }
         .unwrap_or_else(|| DEFAULT_ADDRESSES.map(str::to_owned).to_vec());
         if addresses.is_empty() {
@@ -112,7 +113,7 @@ impl DeviceConfig {
             return Err("wireguard: no `peers`".to_owned());
         }
         let mtu = match settings.get("mtu") {
-            None => DEFAULT_MTU,
+            None | Some(Json::Null) => DEFAULT_MTU,
             Some(value) => {
                 let mtu = value
                     .as_u32()
@@ -150,7 +151,7 @@ impl DeviceConfig {
             mtu,
             reserved,
             is_client: match settings.get("isClient") {
-                None => None,
+                None | Some(Json::Null) => None,
                 Some(value) => Some(
                     value
                         .as_bool()

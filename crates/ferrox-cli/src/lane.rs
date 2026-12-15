@@ -1118,14 +1118,14 @@ fn tun_log_terminal(text: &str) -> bool {
 pub fn wait_tun(paths: &Paths) -> bool {
     for _ in 0..600 {
         let text = crate::read_tail(&paths.log, 1024 * 1024).text;
+        if tun_log_terminal(&text) {
+            return false;
+        }
         if text
             .lines()
             .any(|line| line.starts_with("tun inbound: interface ") && line.contains(" up (stack "))
         {
             return true;
-        }
-        if tun_log_terminal(&text) {
-            return false;
         }
         if !running(paths) {
             return false;
