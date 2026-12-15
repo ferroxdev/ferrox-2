@@ -1818,8 +1818,8 @@ fn unscoped(_route: &Route) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn unscoped(route: &Route) -> bool {
-    !route.if_scope()
+fn unscoped(_route: &Route) -> bool {
+    true
 }
 
 fn same_family(outer: IpAddr, inner: IpAddr) -> bool {

@@ -524,6 +524,7 @@ fn spawn_queue(
         Ok(handle) => handle,
         Err(error) => return Err(error),
     };
+    let err_failed = Arc::clone(&failed);
     let send_device = Arc::clone(&device);
     let send_stopping = stopping.clone();
     let recv_failed = Arc::clone(&failed);
@@ -547,7 +548,7 @@ fn spawn_queue(
         Ok(handle) => handle,
         Err(error) => {
             // A failed second spawn must not abandon the running stack thread: signal stop and join it before returning.
-            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            err_failed.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(flag) = &stopping {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -580,7 +581,7 @@ fn spawn_queue(
         }) {
         Ok(handle) => handle,
         Err(error) => {
-            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            err_failed.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(flag) = &err_stopping {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
