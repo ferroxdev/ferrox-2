@@ -188,6 +188,15 @@ class FerroxClient(context: Context) {
             ) {
                 normalized = normalized.copy(localHttpPort = 0)
             }
+            if (normalized.localMixedPort !in 0..65535) {
+                normalized = normalized.copy(localMixedPort = 10810)
+            }
+            if (normalized.localMixedEnabled &&
+                ((normalized.localSocksEnabled && normalized.localMixedPort == normalized.localSocksPort) ||
+                    (normalized.localHttpEnabled && normalized.localMixedPort == normalized.localHttpPort))
+            ) {
+                normalized = normalized.copy(localMixedEnabled = false)
+            }
             if (normalized.engineSocksPort != 0 &&
                 (normalized.engineSocksPort == normalized.localSocksPort ||
                     normalized.engineSocksPort == normalized.localHttpPort)
@@ -385,7 +394,7 @@ class FerroxClient(context: Context) {
             return
         }
         _state.update {
-            it.copy(connection = ConnectionState.Connecting, socksPort = 0, httpPort = 0)
+            it.copy(connection = ConnectionState.Connecting, socksPort = 0, mixedPort = 0, httpPort = 0)
         }
         val target = if (usingLane) "lane `${lane.kind.label}`" else "profile `${profile?.name}`"
         log(LogLevel.INFO, "client", "connecting to $target")
@@ -409,7 +418,7 @@ class FerroxClient(context: Context) {
                         it.copy(
                             connection = ConnectionState.Disconnected,
                             enginePid = 0,
-                            socksPort = 0,
+                            socksPort = 0, mixedPort = 0,
                             httpPort = 0,
                         )
                     } else {
@@ -428,12 +437,16 @@ class FerroxClient(context: Context) {
                     settings.proxyPassword,
                     socksEnabled = settings.localSocksEnabled,
                     httpEnabled = settings.localHttpEnabled,
+                    mixedPort = settings.localMixedPort,
+                    mixedEnabled = settings.localMixedEnabled,
                     onError = { message -> log(LogLevel.WARN, "front", message) },
                 )
             } catch (error: Exception) {
                 if (
-                    (settings.localSocksPort == 0 && settings.localHttpPort == 0) ||
-                    (!settings.localSocksEnabled && !settings.localHttpEnabled)
+                    (settings.localSocksPort == 0 && settings.localHttpPort == 0 &&
+                        !settings.localMixedEnabled) ||
+                    (!settings.localSocksEnabled && !settings.localHttpEnabled &&
+                        !settings.localMixedEnabled)
                 ) {
                     engine.stop()
                     throw error
@@ -454,6 +467,8 @@ class FerroxClient(context: Context) {
                         settings.proxyPassword,
                         socksEnabled = settings.localSocksEnabled,
                         httpEnabled = settings.localHttpEnabled,
+                        mixedPort = 0,
+                        mixedEnabled = settings.localMixedEnabled,
                         onError = { message -> log(LogLevel.WARN, "front", message) },
                     )
                 } catch (retryError: Exception) {
@@ -471,6 +486,7 @@ class FerroxClient(context: Context) {
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
                     socksPort = front?.socksPort ?: launch.socksPort,
+                    mixedPort = front?.mixedPort ?: 0,
                     httpPort = front?.httpPort ?: 0,
                     stats = Stats(startedMs = connectedAt),
                 )
@@ -502,7 +518,7 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Failed(message),
                     enginePid = 0,
-                    socksPort = 0,
+                    socksPort = 0, mixedPort = 0,
                     httpPort = 0,
                     stats = Stats(),
                 )
@@ -534,7 +550,7 @@ class FerroxClient(context: Context) {
             it.copy(
                 connection = ConnectionState.Disconnected,
                 enginePid = 0,
-                socksPort = 0,
+                socksPort = 0, mixedPort = 0,
                 httpPort = 0,
                 stats = Stats(),
             )
@@ -787,7 +803,7 @@ class FerroxClient(context: Context) {
                         it.copy(
                             connection = ConnectionState.Failed("the engine stopped"),
                             enginePid = 0,
-                            socksPort = 0,
+                            socksPort = 0, mixedPort = 0,
                             httpPort = 0,
                             stats = Stats(),
                         )
@@ -1099,6 +1115,8 @@ class FerroxClient(context: Context) {
                 previous.mode != next.mode ||
                 previous.localSocksPort != next.localSocksPort ||
                 previous.localHttpPort != next.localHttpPort ||
+                previous.localMixedPort != next.localMixedPort ||
+                previous.localMixedEnabled != next.localMixedEnabled ||
                 previous.engineSocksPort != next.engineSocksPort ||
                 previous.allowLan != next.allowLan ||
                 previous.proxyUsername != next.proxyUsername ||

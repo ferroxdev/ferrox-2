@@ -243,7 +243,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
     }
     match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Sync the directory so the rename itself survives the same power loss the file sync above covers.
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
         Err(error) => {
             let _ = fs::remove_file(&tmp);
             Err(error)

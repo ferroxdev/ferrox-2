@@ -1647,6 +1647,31 @@ impl ScanState {
         }
     }
 
+    /// Cross-process sidecar lock (the foxy-account pattern): two engines sharing one state dir must not interleave appends or race the compaction rename.
+    fn scan_lock(path: &std::path::Path) -> Option<std::fs::File> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_path);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&lock_path).ok()?;
+        for _ in 0..100 {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+        None
+    }
+
     /// Append one outcome line: recording during a scan must not rewrite the whole state file per failed candidate. Later lines win on load.
     fn append(&self, entry: &ScanEntry) {
         use std::io::Write as _;
@@ -1666,6 +1691,10 @@ impl ScanState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Held across the append and any compaction rewrite below: on lock timeout the record is skipped this once (in-memory state stays authoritative; the file is a cache).
+        let Some(_lock) = Self::scan_lock(path) else {
+            return;
+        };
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

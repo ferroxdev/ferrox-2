@@ -814,7 +814,7 @@ private fun ProfileEditorDialog(
                     path.trim() != existing?.params?.get("path").orEmpty().trim() ||
                     security.trim() != existing?.params?.get("security").orEmpty().trim()
                 val rawChanged = raw.trim() != profile?.raw.orEmpty().trim()
-                val composed = if (manual && !rawChanged && (manualChanged || !rawOnly)) {
+                val composed = if (manual && !rawChanged && (manualChanged || profile?.raw.isNullOrBlank())) {
                     composeShare(
                         ShareFields(
                             protocol = protocol,
@@ -839,6 +839,7 @@ private fun ProfileEditorDialog(
                             rawOnly && !linkChanged && !manualChanged -> null
                             composed != null -> composed
                             rawChanged -> originalLink.takeIf { it.isNotBlank() }
+                            raw.isNotBlank() && !manualChanged -> originalLink.takeIf { it.isNotBlank() }
                             raw.isNotBlank() -> null
                             link.isNotBlank() -> link.trim()
                             else -> null

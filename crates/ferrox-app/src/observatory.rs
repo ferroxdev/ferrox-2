@@ -32,7 +32,7 @@ fn unix_now() -> i64 {
 /// The latest reading for every selected outbound, shared with every route plan.
 #[derive(Debug)]
 pub(crate) struct Observatory {
-    snapshot: Mutex<Arc<[Observed]>>,
+    snapshot: Mutex<(u64, Arc<[Observed]>)>,
     /// Bumped by every spawn: a superseded probe loop stops at its next turn instead of publishing over the new loop's snapshot.
     generation: std::sync::atomic::AtomicU64,
 }
@@ -40,21 +40,24 @@ pub(crate) struct Observatory {
 impl Observatory {
     pub(crate) fn snapshot(&self) -> Arc<[Observed]> {
         match self.snapshot.lock() {
-            Ok(snapshot) => Arc::clone(&snapshot),
+            Ok(snapshot) => Arc::clone(&snapshot.1),
             Err(_) => Arc::from(Vec::new()),
         }
     }
 
-    fn publish(&self, statuses: &[Observed]) {
-        if let Ok(mut snapshot) = self.snapshot.lock() {
-            *snapshot = Arc::from(statuses.to_vec());
+    /// Publish only if this loop is still the current generation: a superseded loop's late reading must not overwrite the fresher loop's snapshot.
+    fn publish(&self, generation: u64, statuses: &[Observed]) {
+        if let Ok(mut snapshot) = self.snapshot.lock()
+            && generation >= snapshot.0
+        {
+            *snapshot = (generation, Arc::from(statuses.to_vec()));
         }
     }
 
     #[cfg(test)]
     pub(crate) fn seeded(statuses: &[Observed]) -> Arc<Self> {
         Arc::new(Self {
-            snapshot: Mutex::new(Arc::from(statuses.to_vec())),
+            snapshot: Mutex::new((0, Arc::from(statuses.to_vec()))),
             generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -66,7 +69,7 @@ impl Observatory {
 pub(crate) fn configure(root: &Json) -> Result<Option<Arc<Observatory>>, String> {
     Ok(parse(root)?.map(|_| {
         Arc::new(Observatory {
-            snapshot: Mutex::new(Arc::from(Vec::new())),
+            snapshot: Mutex::new((0, Arc::from(Vec::new()))),
             generation: std::sync::atomic::AtomicU64::new(0),
         })
     }))
@@ -401,7 +404,7 @@ fn spawn_legacy(
                             .spawn(move || {
                                 let result =
                                     probe(&outbound, &url, "GET", Duration::from_secs(5), false);
-                                update_legacy(&statuses, &observatory, &tag, &result);
+                                update_legacy(&statuses, &observatory, generation, &tag, &result);
                             })
                         {
                             workers.push(worker);
@@ -426,7 +429,7 @@ fn spawn_legacy(
                         return;
                     }
                     let result = probe(outbound, &config.url, "GET", Duration::from_secs(5), false);
-                    update_legacy_status(&mut statuses, &observatory, tag, &result);
+                    update_legacy_status(&mut statuses, &observatory, generation, tag, &result);
                     std::thread::sleep(config.interval);
                 }
             }
@@ -446,17 +449,19 @@ fn spawn_legacy(
 fn update_legacy(
     statuses: &Mutex<Vec<Observed>>,
     observatory: &Observatory,
+    generation: u64,
     tag: &str,
     result: &Result<Duration, String>,
 ) {
     if let Ok(mut statuses) = statuses.lock() {
-        update_legacy_status(&mut statuses, observatory, tag, result);
+        update_legacy_status(&mut statuses, observatory, generation, tag, result);
     }
 }
 
 fn update_legacy_status(
     statuses: &mut Vec<Observed>,
     observatory: &Observatory,
+    generation: u64,
     tag: &str,
     result: &Result<Duration, String>,
 ) {
@@ -486,7 +491,7 @@ fn update_legacy_status(
     } else {
         status.last_error = result.as_ref().err().cloned().unwrap_or_default();
     }
-    observatory.publish(statuses);
+    observatory.publish(generation, statuses);
 }
 
 fn spawn_burst(
@@ -686,10 +691,10 @@ fn burst_check(
         drop(send);
         let _ = collector.join();
     });
-    publish_burst(observatory, results);
+    publish_burst(observatory, generation, results);
 }
 
-fn publish_burst(observatory: &Observatory, results: &[(String, Ring)]) {
+fn publish_burst(observatory: &Observatory, generation: u64, results: &[(String, Ring)]) {
     let statuses: Vec<Observed> = results
         .iter()
         .map(|(tag, ring)| {
@@ -703,7 +708,7 @@ fn publish_burst(observatory: &Observatory, results: &[(String, Ring)]) {
             }
         })
         .collect();
-    observatory.publish(&statuses);
+    observatory.publish(generation, &statuses);
 }
 
 struct Ring {
@@ -1254,13 +1259,14 @@ mod tests {
     #[test]
     fn a_failed_legacy_probe_keeps_the_reference_delay() {
         let observatory = Observatory {
-            snapshot: Mutex::new(Arc::from(Vec::new())),
+            snapshot: Mutex::new((0, Arc::from(Vec::new()))),
             generation: std::sync::atomic::AtomicU64::new(0),
         };
         let mut statuses = Vec::new();
         update_legacy_status(
             &mut statuses,
             &observatory,
+            0,
             "lane",
             &Err("no answer".to_owned()),
         );
@@ -1660,7 +1666,7 @@ mod tests {
             ProbeTarget::plain(Outbound::Freedom(Arc::default())),
         )];
         let observatory = Observatory {
-            snapshot: Mutex::new(Arc::from(Vec::new())),
+            snapshot: Mutex::new((0, Arc::from(Vec::new()))),
             generation: std::sync::atomic::AtomicU64::new(0),
         };
         let mut results = Vec::new();

@@ -59,6 +59,29 @@ class EngineLogTest {
     }
 
     @Test
+    fun ephemeral_retry_regenerates_ports_once_and_fixed_ports_never_retry() {
+        val picks = mutableListOf(1111 to 2222, 3333 to 4444)
+        var attempts = 0
+        val result = retryEphemeralOnce(false, { picks.removeAt(0) }) { ports ->
+            attempts++
+            if (attempts == 1) throw IllegalStateException("bind raced")
+            ports
+        }
+        assertEquals(3333 to 4444, result)
+        assertEquals(2, attempts)
+
+        var fixedAttempts = 0
+        val fixedError = runCatching {
+            retryEphemeralOnce(true, { 1111 to 2222 }) { _ ->
+                fixedAttempts++
+                throw IllegalStateException("nope")
+            }
+        }.exceptionOrNull()
+        assertEquals(1, fixedAttempts)
+        assertEquals("nope", fixedError?.message)
+    }
+
+    @Test
     fun a_handler_end_after_the_up_line_still_fails() {
         val ready = AtomicBoolean(false)
         val failed = AtomicBoolean(false)

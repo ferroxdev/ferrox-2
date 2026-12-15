@@ -566,6 +566,7 @@ fn spawn_pumps(
     failed: &Arc<AtomicBool>,
     live: &Arc<AtomicBool>,
 ) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+    drain_pump_graveyard();
     let mut handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         handles.push(pump(
@@ -607,6 +608,26 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
             break;
         }
         thread::sleep(Duration::from_millis(10));
+    }
+    // A pump wedged on a grandchild-held pipe outlives its budget: retain the handle in a graveyard drained opportunistically at the next spawn instead of dropping it (detach-and-forget repeated per restart).
+    if !handles.is_empty() {
+        if let Ok(mut held) = pump_graveyard().lock() {
+            held.append(&mut handles);
+        }
+    }
+}
+
+static PUMP_GRAVEYARD: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
+    std::sync::OnceLock::new();
+
+fn pump_graveyard() -> &'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> {
+    PUMP_GRAVEYARD.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Drain finished graveyard pump handles left by earlier reap timeouts; still-running ones stay retained.
+fn drain_pump_graveyard() {
+    if let Ok(mut held) = pump_graveyard().lock() {
+        held.retain(|handle| !handle.is_finished());
     }
 }
 

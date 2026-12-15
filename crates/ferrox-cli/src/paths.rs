@@ -439,7 +439,7 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
         }
         let written = file
             .write_all(contents.as_bytes())
-            .and_then(|()| file.flush());
+            .and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&temp);
@@ -447,6 +447,11 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
         }
         match std::fs::rename(&temp, path) {
             Ok(()) => {
+                // Sync the directory so the rename itself is durable, matching the file sync above.
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(&parent) {
+                    let _ = dir.sync_all();
+                }
                 hand_back(path);
                 return Ok(());
             }
