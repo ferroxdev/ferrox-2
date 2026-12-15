@@ -4,7 +4,8 @@
 // pinned getlantern/soar client and server on one side, ferrox-app on the other.
 // `parity` pairs all four combinations, so both cross pairs prove the wire is
 // interoperable in both directions; `bench` drives the two same-engine pairs and
-// reports cold start, 4 KiB and 100 KiB fetch times, CPU and peak RSS.
+// reports cold start, 4 KiB and 100 KiB fetch times, CPU, resident anonymous
+// memory and query economy, with peak RSS reported beside them.
 //
 // Run: go run . parity -ferrox ../../target/release/ferrox-app
 package main

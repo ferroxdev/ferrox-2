@@ -199,7 +199,7 @@ jobs:
             nproc 2>/dev/null || echo "logical CPUs: unavailable"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: warm median, CPU and peak RSS against the reference
+      - name: warm median, CPU and resident anonymous memory against the reference
         shell: bash
         env:
           TRIALS: ${{ inputs.trials }}
