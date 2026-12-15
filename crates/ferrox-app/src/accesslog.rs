@@ -1381,15 +1381,43 @@ mod address_cost {
         total
     }
 
+    fn record_old(
+        source: Option<std::net::SocketAddr>,
+        accepted: bool,
+        destination: &dyn std::fmt::Display,
+        detour: Option<&str>,
+        reason: &str,
+        email: &str,
+    ) {
+        let Some((mask4, mask6)) = super::masks() else {
+            return;
+        };
+        if super::sink_slot().is_none() {
+            let _ = std::hint::black_box((
+                mask4,
+                mask6,
+                source,
+                accepted,
+                destination,
+                detour,
+                reason,
+                email,
+            ));
+            return;
+        }
+    }
+
+    type Record =
+        fn(Option<std::net::SocketAddr>, bool, &dyn std::fmt::Display, Option<&str>, &str, &str);
+
     /// The two mutexes a disabled record took when a config existed without an access path, 4096 times.
     #[test]
     fn the_disabled_record_old_path_costs_the_two_locks() {
         let _guard = crate::stats::test_lock();
         *super::lock() = Some(super::Config::default());
+        let rec: Record = record_old;
         for _ in 0..4096 {
-            let masks = super::masks();
-            let sink = super::sink_slot();
-            std::hint::black_box((masks.is_some(), sink.is_some()));
+            std::hint::black_box(rec(None, true, &"example.com:443", None, "", ""));
         }
     }
 
@@ -1399,8 +1427,9 @@ mod address_cost {
         let _guard = crate::stats::test_lock();
         *super::lock() = Some(super::Config::default());
         super::ACCESS.store(false, std::sync::atomic::Ordering::Release);
+        let rec: Record = super::record;
         for _ in 0..4096 {
-            super::record(None, true, &"example.com:443", None, "", "");
+            std::hint::black_box(rec(None, true, &"example.com:443", None, "", ""));
         }
         assert!(!super::ACCESS.load(std::sync::atomic::Ordering::Acquire));
         assert!(
