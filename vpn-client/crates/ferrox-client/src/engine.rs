@@ -200,6 +200,19 @@ pub fn start(
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+        // Die with the GUI process: a GUI crash/abort must not orphan an engine holding the TUN device and fronts (its TERM path releases routes via the shutdown watcher).
+        let parent_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    std::process::exit(127);
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command.spawn().map_err(|error| {
         cleanup_run_files(&stop_path, &config_path, helper.as_ref());

@@ -2263,7 +2263,7 @@ impl Connection {
     /// The socket's own peer, without a PROXY header's reported address: process ownership names a
     /// socket on this host, which a remote-reported peer cannot.
     /// The peer credential uid of a unix-socket connection (Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED`): both layouts carry the uid at byte offset 4. `None` on every other shape or platform.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     pub(crate) fn peer_uid(&self) -> Option<u32> {
         use std::os::fd::AsRawFd as _;
         let fd = match self {
@@ -2272,7 +2272,7 @@ impl Connection {
         };
         let mut buffer = [0u8; 64];
         let mut len = buffer.len() as libc::socklen_t;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let (level, optname) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
         #[cfg(target_os = "macos")]
         let (level, optname) = (0, libc::LOCAL_PEERCRED);

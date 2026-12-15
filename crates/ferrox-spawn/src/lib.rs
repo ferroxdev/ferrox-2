@@ -409,9 +409,15 @@ pub(crate) mod android {
             .map(|value| value.as_c_str().as_ptr())
             .collect();
         env_ptrs.push(std::ptr::null());
+        let parent_pid = unsafe { libc::getpid() };
         let pid = unsafe { vfork() };
         if pid == 0 {
             unsafe {
+                // Die with the host process: without PDEATHSIG an LMK/host-process kill orphans the engine holding the TUN fd and the front ports.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(127);
+                }
                 libc::close(err_read);
                 if capture {
                     libc::dup2(write_fd, 1);

@@ -125,6 +125,20 @@ impl Store {
     /// malformed document is an error rather than a silent reset: a user's
     /// profiles are not something to overwrite because one byte moved.
     pub fn load() -> io::Result<Self> {
+        Self::load_inner().inspect_err(|_| Self::quarantine_corrupt())
+    }
+
+    /// Move an unreadable store aside byte-for-byte before the caller falls back to defaults: a later save then writes a fresh document without destroying the corrupt original a recovery could still read.
+    fn quarantine_corrupt() {
+        let path = store_path();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |span| span.as_nanos());
+        let aside = path.with_extension(format!("json.corrupt-{nanos}"));
+        let _ = fs::rename(&path, &aside);
+    }
+
+    fn load_inner() -> io::Result<Self> {
         let path = store_path();
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
