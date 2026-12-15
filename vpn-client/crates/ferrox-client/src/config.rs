@@ -1099,16 +1099,22 @@ fn prepare_document(
             let protocol = inbound
                 .get("protocol")
                 .and_then(Value::as_str)
-                .unwrap_or("");
-            if !matches!(protocol, "socks" | "http" | "mixed") {
-                continue;
-            }
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let Some(fields) = inbound.as_object_mut() else {
                 continue;
             };
+            if !matches!(protocol.as_str(), "socks" | "http" | "mixed") {
+                // No credential shape to inject into this listener: it stays loopback-only even in LAN mode.
+                fields.insert("listen".to_owned(), Value::String("127.0.0.1".to_owned()));
+                continue;
+            }
             let inner = fields
                 .entry("settings".to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
+            if !inner.is_object() {
+                *inner = Value::Object(Map::new());
+            }
             if let Some(inner) = inner.as_object_mut() {
                 inner.insert("auth".to_owned(), Value::String("password".to_owned()));
                 inner.insert("accounts".to_owned(), json!([{"user": user, "pass": pass}]));
@@ -1168,19 +1174,32 @@ fn prepare_document(
                             .is_some_and(|inner| inner.contains_key(*key))
                 });
                 if stated {
-                    let auto_route = fields
-                        .get("auto_route")
-                        .or_else(|| {
-                            fields
+                    // The engine reads `settings.auto_route` before the top level, so either level saying false (or routing keys with no auto_route at all, which the engine defaults to false) must force both levels true.
+                    let top_auto = fields.get("auto_route").and_then(Value::as_bool);
+                    let inner_auto = fields
+                        .get("settings")
+                        .and_then(Value::as_object)
+                        .and_then(|inner| inner.get("auto_route"))
+                        .and_then(Value::as_bool);
+                    let routing_stated = [
+                        "route_address",
+                        "inet4_route_address",
+                        "inet6_route_address",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        fields.contains_key(*key)
+                            || fields
                                 .get("settings")
                                 .and_then(Value::as_object)
-                                .and_then(|inner| inner.get("auto_route"))
-                        })
-                        .and_then(Value::as_bool);
-                    if auto_route == Some(false) {
-                        eprintln!(
-                            "ferrox-client: the imported TUN inbound sets auto_route=false; forcing true so the app capture routes"
-                        );
+                                .is_some_and(|inner| inner.contains_key(*key))
+                    });
+                    if top_auto == Some(false) || inner_auto == Some(false) || routing_stated {
+                        if top_auto == Some(false) || inner_auto == Some(false) {
+                            eprintln!(
+                                "ferrox-client: the imported TUN inbound sets auto_route=false; forcing true so the app capture routes"
+                            );
+                        }
                         fields.insert("auto_route".to_owned(), Value::Bool(true));
                         if let Some(inner) =
                             fields.get_mut("settings").and_then(Value::as_object_mut)
@@ -1274,7 +1293,10 @@ fn prepare_document(
 }
 
 fn is_tun_inbound(inbound: &Value) -> bool {
-    inbound.get("protocol").and_then(Value::as_str) == Some("tun")
+    matches!(
+        inbound.get("protocol").and_then(Value::as_str),
+        Some("tun" | "utun" | "wintun" | "tun2socks")
+    )
 }
 
 fn tagged(mut value: Value, tag: &str) -> Value {
@@ -3227,6 +3249,58 @@ mod tests {
             singbox_document(&outbound, &settings, 1000)["inbounds"][1]["mtu"].as_u64(),
             Some(MAX_TUN_MTU.into())
         );
+    }
+
+    /// Conflicting levels: the engine reads `settings.auto_route` first, so a top-level true must not mask a settings-level false (and routing keys alone must force capture on).
+    #[test]
+    fn a_conflicting_auto_route_is_forced_true_at_both_levels() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","auto_route":true,"settings":{"auto_route":false}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["auto_route"], true);
+        assert_eq!(tun["settings"]["auto_route"], true);
+    }
+
+    /// A non-object `settings` value must not defeat LAN credential injection: it is replaced, never left to serve unauthenticated.
+    #[test]
+    fn a_lan_listener_with_non_object_settings_still_gets_credentials() {
+        let mut settings = settings();
+        settings.allow_lan = true;
+        settings.proxy_username = "lan-user".to_owned();
+        settings.proxy_password = "lan-pass".to_owned();
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820,"settings":null}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["accounts"][0]["user"], "lan-user");
     }
 
     #[test]

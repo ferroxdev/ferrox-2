@@ -2137,7 +2137,10 @@ impl Inner {
         }
         match self.conduit_fresh(until) {
             Ok((conduit, ttl)) => {
-                *lock(&self.conduit) = Some((mode, Instant::now() + ttl, Arc::clone(&conduit)));
+                let expiry = Instant::now()
+                    .checked_add(ttl)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+                *lock(&self.conduit) = Some((mode, expiry, Arc::clone(&conduit)));
                 Ok(conduit)
             }
             Err(error) => {
@@ -2147,6 +2150,9 @@ impl Inner {
                     eprintln!(
                         "psiphon: conduit refresh failed ({error}); keeping the previous conduit"
                     );
+                    // Negative-cache the failure briefly so a down tactics endpoint costs one fetch per minute, not one per dial.
+                    let retry_at = Instant::now() + Duration::from_secs(60);
+                    *lock(&self.conduit) = Some((mode, retry_at, Arc::clone(conduit)));
                     return Ok(Arc::clone(conduit));
                 }
                 Err(error)
@@ -2268,9 +2274,9 @@ impl Inner {
         let ttl = if tactics.ttl.is_empty() {
             Duration::from_secs(3600)
         } else {
-            go_duration(&tactics.ttl)
+            go_duration_composite(&tactics.ttl)
                 .unwrap_or(Duration::from_secs(3600))
-                .max(Duration::from_secs(60))
+                .clamp(Duration::from_secs(60), Duration::from_secs(7 * 24 * 3600))
         };
         Ok((conduit, ttl))
     }
@@ -6878,6 +6884,49 @@ fn light_duration(
 }
 
 /// The reference's `time.Duration` spellings that tactics use for these two knobs.
+/// Composite Go duration strings (`24h0m0s`, `1h30m`): the reference's TTL shape. Each component is checked; a bare number is not a duration.
+fn go_duration_composite(text: &str) -> Option<Duration> {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = Duration::ZERO;
+    let mut any = false;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .filter(|at| *at > 0)?;
+        let value: u64 = rest[..digits].parse().ok()?;
+        let (unit, len) = if let Some(r) = rest[digits..].strip_prefix("ns") {
+            let _ = r;
+            (Duration::from_nanos(1), digits + 2)
+        } else if let Some(r) = rest[digits..].strip_prefix("us") {
+            let _ = r;
+            (Duration::from_micros(1), digits + 2)
+        } else if rest[digits..].starts_with("\u{b5}s") || rest[digits..].starts_with("\u{3bc}s") {
+            (Duration::from_micros(1), digits + 3)
+        } else if let Some(r) = rest[digits..].strip_prefix("ms") {
+            let _ = r;
+            (Duration::from_millis(1), digits + 2)
+        } else if let Some(r) = rest[digits..].strip_prefix('s') {
+            let _ = r;
+            (Duration::from_secs(1), digits + 1)
+        } else if let Some(r) = rest[digits..].strip_prefix('m') {
+            let _ = r;
+            (Duration::from_secs(60), digits + 1)
+        } else if let Some(r) = rest[digits..].strip_prefix('h') {
+            let _ = r;
+            (Duration::from_secs(3600), digits + 1)
+        } else {
+            return None;
+        };
+        total = total.checked_add(unit.checked_mul(u32::try_from(value).ok()?)?)?;
+        any = true;
+        rest = &rest[len..];
+    }
+    any.then_some(total)
+}
+
 fn go_duration(text: &str) -> Option<Duration> {
     let text = text.trim();
     for (suffix, scale) in [
@@ -7693,11 +7742,26 @@ fn broker_fronts(broker: &crate::psiphon_tactics::Broker) -> Vec<crate::psiphon_
             front.addresses.clone()
         };
         for address in addresses {
-            // Patterned addresses (the reference's fronting specs are patterns) generate a dial host the way the transfer path does; an unparseable address is skipped without echoing it.
-            let Some((dial, port)) = split_dial(&address).or_else(|| {
+            // Patterned addresses (the reference's fronting specs are patterns) generate a dial host the way the transfer path does; an unparseable address is skipped without echoing it. Pattern metacharacters are detected before split_dial, which would otherwise happily dial a literal `[0-9]` class or truncate a leading class to a bogus host.
+            let bracketed_ip = address.strip_prefix('[').and_then(|rest| {
+                rest.split_once(']')
+                    .filter(|(inside, after)| {
+                        inside.parse::<std::net::IpAddr>().is_ok()
+                            && (after.is_empty() || after.starts_with(':'))
+                    })
+                    .map(|_| ())
+            });
+            let patterned = address.contains(['*', '+', '?', '{', '}', '|', '(', ')'])
+                || (address.contains('[') && bracketed_ip.is_none());
+            let generated = || {
                 let (pattern, port) = split_fronting_address_with(&address, 443);
                 crate::psiphon_ssh::random_hostname(&pattern).map(|host| (host, port))
-            }) else {
+            };
+            let Some((dial, port)) = if patterned {
+                generated()
+            } else {
+                split_dial(&address).or_else(generated)
+            } else {
                 eprintln!("psiphon broker: an address cannot be dialed; skipping it");
                 continue;
             };

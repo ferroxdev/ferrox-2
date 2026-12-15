@@ -1586,9 +1586,6 @@ impl ScanState {
         let now_unix = Self::unix_now();
         let now = Instant::now();
         for line in text.lines() {
-            if self.entries.len() >= SCAN_ENTRY_CAP {
-                break;
-            }
             let mut fields = line.split('\t');
             let Some(ip) = fields.next() else { continue };
             let Some(sni) = fields.next() else { continue };
@@ -1625,6 +1622,10 @@ impl ScanState {
                 sni: sni.to_owned(),
             };
             let key = candidate.key();
+            // At the cap, later lines still update existing entries (they are the newest outcomes); only brand-new keys are dropped.
+            if self.entries.len() >= SCAN_ENTRY_CAP && !self.entries.contains_key(&key) {
+                continue;
+            }
             self.entries.insert(
                 key,
                 ScanEntry {
@@ -1665,6 +1666,29 @@ impl ScanState {
             .open(path)
         {
             let _ = file.write_all(line.as_bytes());
+        }
+        // Appends grow the file without bound over a long scan; once it is comfortably past the entry cap's worth of lines, rewrite it from the live entries (temp + rename, as a full save would).
+        let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > 1_048_576);
+        if oversized {
+            let mut text = String::new();
+            for entry in self.entries.values() {
+                text.push_str(&entry.candidate.ip);
+                text.push('\t');
+                text.push_str(&entry.candidate.sni);
+                text.push('\t');
+                text.push_str(&stamp(entry.last_success_unix));
+                text.push('\t');
+                text.push_str(&stamp(entry.last_failure_unix));
+                text.push('\t');
+                text.push_str(&entry.success_count.to_string());
+                text.push('\t');
+                text.push_str(&entry.failure_count.to_string());
+                text.push('\n');
+            }
+            let temp = path.with_extension("tsv.tmp");
+            if std::fs::write(&temp, text).is_ok() {
+                let _ = std::fs::rename(&temp, path);
+            }
         }
     }
 

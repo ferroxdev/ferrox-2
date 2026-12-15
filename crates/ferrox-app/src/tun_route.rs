@@ -592,11 +592,21 @@ impl Guard {
                             pinned.insert((*destination, *prefix), route.clone());
                         }
                         Some(route) => {
-                            // A stale pin from a dead predecessor (its gateway is gone after a network change): replace it once, as the runtime pin path does, instead of refusing every restart until the user deletes routes by hand.
-                            let _ = manager.delete(route);
-                            if manager.add(&pin).is_ok() {
-                                added.push(pin.clone());
-                                pinned.insert((*destination, *prefix), pin);
+                            // A stale pin from a dead predecessor (its gateway is gone after a network change): replace it once, as the runtime pin path does, instead of refusing every restart until the user deletes routes by hand. If the replacement cannot be installed the original route is put back before rolling back, so a failed install never destroys a pre-existing route.
+                            if manager.delete(route).is_ok() {
+                                if manager.add(&pin).is_ok() {
+                                    added.push(pin.clone());
+                                    pinned.insert((*destination, *prefix), pin);
+                                } else {
+                                    let _ = manager.add(route);
+                                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::AlreadyExists,
+                                        format!(
+                                            "the server edge {destination}/{prefix} is already routed elsewhere"
+                                        ),
+                                    ));
+                                }
                             } else {
                                 retire(&mut manager, &mut added, &mut pinned, &adopted);
                                 return Err(io::Error::new(

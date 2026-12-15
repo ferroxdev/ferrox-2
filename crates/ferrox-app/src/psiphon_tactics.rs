@@ -329,6 +329,7 @@ fn tactics_from_json(payload: &Json) -> Tactics {
         .unwrap_or("")
         .to_owned();
     let parameters = tactics.get("Parameters");
+    warn_unapplied_parameters(parameters);
     let brokers =
         brokers_from(parameters.and_then(|parameters| parameters.get("InproxyBrokerSpecs")));
     let compartments = compartments_from(
@@ -353,6 +354,54 @@ fn tactics_from_json(payload: &Json) -> Tactics {
         compartments,
         stun_servers,
         parameters: parameters.cloned(),
+    }
+}
+
+/// Remote `Parameters` keys this build actually consumes: the broker/compartment/STUN lists read here, plus the DSL fetcher knobs applied in `psiphon.rs`. Anything else the server pushes is named once so a silently-ignored adaptation is at least visible (keys only, never values).
+const CONSUMED_PARAMETER_KEYS: [&str; 19] = [
+    "InproxyBrokerSpecs",
+    "InproxyCommonCompartmentIDs",
+    "InproxyClientSTUNServerAddresses",
+    "InproxySTUNServerAddresses",
+    "InproxyClientSTUNServerAddressesRFC5780",
+    "InproxySTUNServerAddressesRFC5780",
+    "EnableDSLFetcher",
+    "DSLFetcherTunneledRequestTimeout",
+    "DSLFetcherTunneledRequestRetryCount",
+    "DSLFetcherTunneledRequestRetryDelay",
+    "DSLFetcherTunneledRequestRetryDelayJitter",
+    "DSLFetcherTunneledFetchTTL",
+    "DSLFetcherTunneledDiscoverServerEntriesMinCount",
+    "DSLFetcherTunneledDiscoverServerEntriesMaxCount",
+    "DSLFetcherTunneledGetServerEntriesMinCount",
+    "DSLFetcherTunneledGetServerEntriesMaxCount",
+    "DSLPrioritizeDialNewServerEntryProbability",
+    "DSLPrioritizeDialExistingServerEntryProbability",
+    "DisableDSLFetcher",
+];
+
+fn unapplied_parameter_keys(parameters: Option<&Json>) -> Vec<String> {
+    let mut keys: Vec<String> = match parameters {
+        Some(crate::json::Json::Obj(fields)) => fields
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| !CONSUMED_PARAMETER_KEYS.contains(&key.as_str()))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn warn_unapplied_parameters(parameters: Option<&Json>) {
+    let unapplied = unapplied_parameter_keys(parameters);
+    if !unapplied.is_empty() {
+        eprintln!(
+            "psiphon tactics: Parameters key(s) not applied by this build: {}",
+            unapplied.join(", ")
+        );
     }
 }
 
@@ -687,6 +736,22 @@ mod tests {
         let before = overlong.clone();
         assert!(open_preamble(keyword, &mut overlong).is_err());
         assert_eq!(overlong, before, "bad padding leaves the reply as it was");
+    }
+
+    #[test]
+    fn unapplied_parameter_keys_names_only_unconsumed_keys() {
+        let parameters = crate::json::parse(
+            r#"{"InproxyBrokerSpecs":[],"EnableDSLFetcher":true,"InproxyClientOfferRequestTimeoutMilliseconds":1234,"SomeFutureKnob":{}}"#,
+        )
+        .expect("parameters");
+        assert_eq!(
+            unapplied_parameter_keys(Some(&parameters)),
+            vec![
+                "InproxyClientOfferRequestTimeoutMilliseconds".to_owned(),
+                "SomeFutureKnob".to_owned()
+            ]
+        );
+        assert!(unapplied_parameter_keys(None).is_empty());
     }
 
     #[test]

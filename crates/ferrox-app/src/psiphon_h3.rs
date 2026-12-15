@@ -700,7 +700,7 @@ impl H3 {
                                 }
                                 let accept = matches!(
                                     (self.response.status, range_from),
-                                    (200 | 201 | 204, None | Some(0)) | (206, Some(_))
+                                    (200, None | Some(0)) | (206, Some(_))
                                 );
                                 if !streaming || accept {
                                     sink.write_all(&slice[..read]).map_err(|error| {

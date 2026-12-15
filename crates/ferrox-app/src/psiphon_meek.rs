@@ -1342,8 +1342,8 @@ impl MeekFailure {
     fn rejected(status: u16) -> Self {
         Self {
             message: format!("psiphon meek status {status}"),
-            // Edge-generated statuses (auth, routing, misdirection, throttling, oversized head) prove the body never reached the origin's padding cipher. A 5xx may have been forwarded (origin advanced), so its identical resend would desync; it is retryable only unpadded with nothing delivered, per the retry predicate.
-            rejected: matches!(status, 400 | 403 | 404 | 405 | 407 | 408 | 421 | 429 | 431),
+            // Edge-generated statuses (auth, routing, misdirection, throttling, oversized head) prove the body never reached the origin's padding cipher. 404/408 are excluded: both are classic origin responses after the padding was stripped, so an identical resend would decrypt at the wrong position. A 5xx may have been forwarded (origin advanced), so its identical resend would desync; it is retryable only for an empty poll with nothing encrypted, per the retry predicate.
+            rejected: matches!(status, 400 | 403 | 405 | 407 | 421 | 429 | 431),
             server_error: (500..=599).contains(&status),
             retry_after: None,
             responded: false,
@@ -1605,16 +1605,19 @@ impl MeekHttp {
         max_body: usize,
     ) -> Result<Vec<u8>, String> {
         // One-shot callers get one absolute deadline for the whole logical request: without it each retry re-budgets the full timeout and a stubborn front multiplies the caller's bound by the retry count.
+        struct Restore<'a>(&'a mut Option<Instant>, Option<Instant>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                *self.0 = self.1;
+            }
+        }
         let prior = self.deadline;
-        let call_deadline = Instant::now() + self.timeout;
+        let call_deadline = request_deadline(self.timeout);
         self.deadline = Some(prior.map_or(call_deadline, |deadline| deadline.min(call_deadline)));
-        let result = (|client: &mut Self| {
-            let mut reply = Vec::new();
-            client.round_trip_into(body, &mut reply, Some(max_body))?;
-            Ok(reply)
-        })(self);
-        self.deadline = prior;
-        result
+        let _restore = Restore(&mut self.deadline, prior);
+        let mut reply = Vec::new();
+        self.round_trip_into(body, &mut reply, Some(max_body))?;
+        Ok(reply)
     }
 
     /// Send one request body and stream the response body into `sink`.
@@ -1643,6 +1646,7 @@ impl MeekHttp {
         let mut sender = self.request_padding.take();
         let padded_on = sender.is_some();
         let mut ever_acked = false;
+        let mut drop_padding = false;
         let mut last_snapshot: Option<u64> = None;
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
@@ -1706,16 +1710,23 @@ impl MeekHttp {
                             && (resume
                                 || (sink.written == 0
                                     && (failure.rejected
-                                        || (failure.server_error && !padded_on)
+                                        || (failure.server_error
+                                            && poll
+                                            && plan
+                                                .as_ref()
+                                                .is_none_or(|plan| plan.header_len == 0))
                                         || (!padded_on && (poll || self.stream.is_none())))));
                         self.stream = None;
                         if !retry {
-                            // A terminal front rejection never reached the server: restore the sender snapshot so a reused client resends identically instead of desyncing.
-                            if !resume
-                                && let (Some(sender), Some(snapshot)) =
+                            // A terminal front rejection never reached the server: restore the sender snapshot so a reused client resends identically instead of desyncing. Any other terminal failure may have been consumed by the origin, so rewinding would desync silently: drop the padding sender instead and let the next request go unpadded (a visible failure) rather than garbled.
+                            if !resume && failure.rejected {
+                                if let (Some(sender), Some(snapshot)) =
                                     (sender.as_mut(), cipher_snapshot)
-                            {
-                                let _ = sender.restore(snapshot);
+                                {
+                                    let _ = sender.restore(snapshot);
+                                }
+                            } else if !resume {
+                                drop_padding = true;
                             }
                             return Err(failure.message);
                         }
@@ -1775,6 +1786,9 @@ impl MeekHttp {
             Ok(sink.written)
         })();
         self.request_padding = sender;
+        if drop_padding {
+            self.request_padding = None;
+        }
         if result.is_err()
             && !ever_acked
             && let (Some(sender), Some(snapshot)) = (self.request_padding.as_mut(), last_snapshot)
@@ -2092,10 +2106,7 @@ impl MeekHttp {
 
     /// Whether a status carries the body slice this attempt asked for: a plain 200 only when nothing was already written, a resume only as 206. A mismatched 200/206 carries the wrong slice and must be discarded, never appended.
     fn meek_accepted(status: u16, range_from: Option<u64>) -> bool {
-        matches!(
-            (status, range_from),
-            (200 | 201 | 204, None | Some(0)) | (206, Some(_))
-        )
+        matches!((status, range_from), (200, None | Some(0)) | (206, Some(_)))
     }
 
     /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
@@ -3214,9 +3225,10 @@ mod tests {
         server.join().expect("server");
     }
 
-    /// A front rejection (404) is retried on a fresh connection from the restored sender snapshot: the resend pads from the same stream position, so the origin strips it cleanly.
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
     #[test]
-    fn a_404_front_failure_retries_without_desyncing_the_request() {
+    fn a_failed_padded_attempt_drops_padding_instead_of_desyncing() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
         let port = listener.local_addr().expect("front address").port();
         let (sent, received) = std::sync::mpsc::channel();
@@ -3255,29 +3267,28 @@ mod tests {
         }
         let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
         assert!(http.request_padding.is_some(), "padding selected");
-        let (_, cookie) = http.cookie.clone().expect("cookie");
+        let _cookie = http.cookie.clone().expect("cookie");
         let mut reply = Vec::new();
-        http.round_trip_to(b"hello", &mut reply)
-            .expect("a 404 front rejection is retried on a fresh connection");
+        assert!(
+            http.round_trip_to(b"hello", &mut reply).is_err(),
+            "a 404 is terminal: the origin may have consumed the padded frame"
+        );
         let _first_wire = received
             .recv_timeout(Duration::from_secs(2))
             .expect("first body");
-        let second_wire = received
+        assert!(
+            http.request_padding.is_none(),
+            "padding is dropped after a possibly-consumed failure"
+        );
+        http.round_trip_to(b"second", &mut reply)
+            .expect("the next request goes through unpadded");
+        let second_body = received
             .recv_timeout(Duration::from_secs(2))
-            .expect("retried body");
+            .expect("second body");
         server.join().expect("server");
-        let mut stripper = PaddingReceiver::new(
-            &http.meek.obfuscated_key,
-            &cookie,
-            b"meek-payload-padding-requests",
-        )
-        .expect("receiver");
-        let mut sink = Vec::new();
-        stripper.feed(&second_wire, &mut sink).expect("strips");
-        stripper.finish().expect("clean");
         assert_eq!(
-            sink, b"hello",
-            "the retried request pads from the restored stream"
+            second_body, b"second",
+            "the next request body arrives intact"
         );
     }
 

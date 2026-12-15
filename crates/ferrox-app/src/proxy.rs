@@ -3556,6 +3556,7 @@ fn socks_http_role(protocol: &str, out: Outbound, inbound: &Json) -> Role {
         "socks" => Role::Socks {
             out,
             accounts: Arc::new(socks_accounts(inbound)),
+            http_accounts: Arc::new(http_accounts(inbound)),
             udp,
         },
         _ => Role::Mixed {
@@ -3643,6 +3644,7 @@ enum Role {
     Socks {
         out: Outbound,
         accounts: Arc<SocksAccounts>,
+        http_accounts: Arc<SocksAccounts>,
         udp: bool,
     },
     Http {
@@ -80565,6 +80567,7 @@ mod tests {
             Role::Socks {
                 out: freedom(),
                 accounts: Arc::new(SocksAccounts::default()),
+                http_accounts: Arc::new(SocksAccounts::default()),
                 udp: true,
             }
             .tcp_mask()
@@ -89217,6 +89220,7 @@ mod tests {
         let role = Role::Socks {
             out: freedom(),
             accounts: Arc::new(SocksAccounts::default()),
+            http_accounts: Arc::new(SocksAccounts::default()),
             udp: true,
         };
         let serving = {
@@ -101527,7 +101531,12 @@ fn dispatch(stream: Connection, role: Role, account: Option<&InboundAccount>) {
             freedom,
             tls,
         } => serve_shadowsocks(stream, &accounts, &carrier, freedom, tls.as_deref()),
-        Role::Socks { out, accounts, udp } => serve_socks(stream, &out, &accounts, &accounts, udp),
+        Role::Socks {
+            out,
+            accounts,
+            http_accounts,
+            udp,
+        } => serve_socks(stream, &out, &accounts, &http_accounts, udp),
         Role::Http { out, accounts } => serve_http(stream, &out, &accounts),
         Role::Mixed {
             out,
