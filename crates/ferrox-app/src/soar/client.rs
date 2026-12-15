@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use x25519_dalek::StaticSecret;
@@ -44,6 +46,7 @@ pub(crate) struct SoarClient {
     last_data: Instant,
     last_poll: Instant,
     backlog: usize,
+    wake: Arc<AtomicBool>,
 }
 
 impl SoarClient {
@@ -82,6 +85,7 @@ impl SoarClient {
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
+            wake: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -194,6 +198,9 @@ impl SoarClient {
             if Instant::now() >= deadline {
                 return Ok(0);
             }
+            if self.wake.swap(false, Ordering::SeqCst) {
+                return Ok(0);
+            }
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
     }
@@ -202,8 +209,15 @@ impl SoarClient {
         self.session.eof(id)
     }
 
-    pub(crate) fn active(&self) -> bool {
-        Instant::now().duration_since(self.last_data) < POLL
+    pub(crate) fn waker(&self) -> Option<(UdpSocket, SocketAddr, Arc<AtomicBool>)> {
+        let socket = self.socket.try_clone().ok()?;
+        let local = self.socket.local_addr().ok()?;
+        let target = if local.ip().is_unspecified() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local.port())
+        } else {
+            local
+        };
+        Some((socket, target, Arc::clone(&self.wake)))
     }
 
     pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
@@ -497,8 +511,8 @@ impl SoarClient {
                 Ok((n, from)) => {
                     if from == self.resolver {
                         progress |= self.answer(&buf[..n]);
-                        return Ok(progress);
                     }
+                    return Ok(progress);
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -605,6 +619,7 @@ mod tests {
             last_data: Instant::now() - IDLE,
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
+            wake: Arc::new(AtomicBool::new(false)),
         }
     }
 

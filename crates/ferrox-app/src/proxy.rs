@@ -35673,6 +35673,7 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+    let waker = lock().waker();
     let Ok(mut reader) = client.try_clone() else {
         return;
     };
@@ -35682,16 +35683,24 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
+        let wake = || {
+            if let Some((socket, target, flag)) = &waker {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket.send_to(&[0u8; 1], target);
+            }
+        };
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => {
                     let _ = tx.send(None);
+                    wake();
                     return;
                 }
                 Ok(n) => {
                     if tx.send(Some(buf[..n].to_vec())).is_err() {
                         return;
                     }
+                    wake();
                 }
             }
         }
@@ -35702,25 +35711,18 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     let mut buf = [0u8; 16384];
     'bridge: {
         loop {
-            let hot = lock().active();
-            let message = if hot {
+            loop {
                 match rx.try_recv() {
-                    Ok(message) => Ok(message),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(()),
-                }
-            } else {
-                rx.recv_timeout(Duration::from_millis(20)).map_err(|_| ())
-            };
-            match message {
-                Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-                Ok(None) => {
-                    if !half_closed {
-                        let _ = lock().close_write(id);
-                        half_closed = true;
+                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if !half_closed {
+                            let _ = lock().close_write(id);
+                            half_closed = true;
+                        }
+                        break;
                     }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
-                Err(()) => {}
             }
             if !pending.is_empty() {
                 let failed = lock().flush(id, &pending).is_err();
@@ -35730,12 +35732,7 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
                     break 'bridge;
                 }
             }
-            let slice = if lock().active() {
-                Duration::from_millis(2)
-            } else {
-                Duration::from_millis(20)
-            };
-            match lock().read_timeout(id, &mut buf, slice) {
+            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
                 Ok(0) => {}
                 Ok(n) => {
                     if writer.write_all(&buf[..n]).is_err() {

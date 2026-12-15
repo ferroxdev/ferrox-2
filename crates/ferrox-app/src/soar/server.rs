@@ -431,11 +431,7 @@ impl SoarServer {
         let (ids, pumped) = advance(socket, dial, tls_port, record_wait, entry, &mut session);
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
-        let waiting = entry
-            .lanes
-            .values()
-            .any(|lane| matches!(&lane.dest, Dest::Pending(_)));
-        if !data && !pumped && !hold.is_zero() && !waiting && !session.closed() && !ids.is_empty() {
+        if !data && !pumped && !hold.is_zero() && !session.closed() && !ids.is_empty() {
             let now = Instant::now();
             return Reply::Hold(Held {
                 sid: entry.sid,
