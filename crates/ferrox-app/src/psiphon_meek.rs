@@ -1329,6 +1329,7 @@ pub(crate) struct MeekHttp {
 }
 
 /// Why one meek request failed; a front rejection never carried the body.
+#[allow(clippy::struct_excessive_bools)]
 struct MeekFailure {
     message: String,
     rejected: bool,

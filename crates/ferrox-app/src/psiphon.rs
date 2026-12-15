@@ -10860,10 +10860,7 @@ fn meek_entry(
     let (dial, port) = split_fronting_address_with(&raw, default_port);
     // A regex-sourced dial is a generated edge host, never the pattern itself — and never the origin host either: an ungeneratable pattern skips the entry, like a frontless one.
     let dial = if regex.as_deref() == Some(raw.as_str()) {
-        match crate::psiphon_ssh::random_hostname(&raw) {
-            Some(generated) => generated,
-            None => return None,
-        }
+        crate::psiphon_ssh::random_hostname(&raw)?
     } else {
         dial
     };
