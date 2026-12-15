@@ -37169,7 +37169,7 @@ pub(crate) fn relay_leg_armed(
     idle: std::time::Duration,
 ) -> std::io::Result<UdpSocket> {
     // An upstream relay is not a local address, so the socket is bound wildcard-side, as the outbound's own client socket is.
-    let leg = UdpSocket::bind(udp_bind_for(relay))?;
+    let leg = crate::sockopt::datagram_bound(udp_bind_for(relay))?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let _routes = crate::tun_route::route_read();
     #[cfg(any(unix, windows))]
@@ -37493,7 +37493,7 @@ fn socks_udp_relay(client: &mut Connection) -> Option<UdpSocket> {
         .map_or(std::net::IpAddr::V4([127, 0, 0, 1].into()), |addr| {
             addr.ip()
         });
-    let relay = UdpSocket::bind(SocketAddr::new(local_ip, 0)).ok()?;
+    let relay = crate::sockopt::datagram_bound(SocketAddr::new(local_ip, 0)).ok()?;
     let relay_addr = relay.local_addr().ok()?;
     let mut reply = vec![5, 0, 0];
     push_socks_addr(&mut reply, &relay_addr);
@@ -38330,7 +38330,7 @@ fn spawn_udp_lane_with_cancel(
     cancel: Option<Arc<AtomicBool>>,
     start: Option<LaneStart>,
 ) -> Option<UdpLane> {
-    let socket = UdpSocket::bind(SocketAddr::new(local, 0)).ok()?;
+    let socket = crate::sockopt::datagram_bound(SocketAddr::new(local, 0)).ok()?;
     let address = socket.local_addr().ok()?;
     let waker = socket.try_clone().ok()?;
     let _ = socket.set_read_timeout(Some(budgets::udp_idle()));
@@ -38428,7 +38428,7 @@ fn serve_socks_udp_client(
     if let Some(associate) = associate {
         let _ = associate.set_read_timeout(Some(budgets::SESSION_POLL));
     }
-    let Ok(upstream) = UdpSocket::bind(udp_bind_for(association.relay)) else {
+    let Ok(upstream) = crate::sockopt::datagram_bound(udp_bind_for(association.relay)) else {
         return;
     };
     if upstream.connect(association.relay).is_err() {

@@ -2402,7 +2402,7 @@ pub(crate) fn rebind_path(
             addr.scope_id(),
         )),
     };
-    let Ok(fresh) = UdpSocket::bind(at) else {
+    let Ok(fresh) = crate::sockopt::datagram_bound(at) else {
         return Rebind::Retry;
     };
     if let Some(options) = options

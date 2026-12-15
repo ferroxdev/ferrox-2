@@ -1323,6 +1323,13 @@ pub(crate) fn datagram_socket(domain: Domain) -> io::Result<Socket> {
     Ok(socket)
 }
 
+/// A bound socket of the address's own family, disarmed before the first packet: the reset a departed peer's ICMP queues is not the lane's end.
+pub(crate) fn datagram_bound(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = datagram_socket(domain_of(addr))?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
 pub(crate) fn datagram_at(
     options: Option<&SocketOptions>,
     addr: SocketAddr,
