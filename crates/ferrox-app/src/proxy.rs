@@ -20566,10 +20566,19 @@ fn serve_hysteria_v1_inbound(
         }
     };
     let owned = address.to_owned();
+    eprintln!(
+        "DIAG v1 inbound path={path} address={address} obfs={} cc={:?} users={} plan={}",
+        !config.obfs_password.is_empty(),
+        config.cc,
+        auths.len(),
+        plan.is_some()
+    );
     if !hysteria_port_free(&owned, path) {
+        eprintln!("DIAG v1 inbound port_free failed");
         return false;
     }
     let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
+    eprintln!("DIAG v1 inbound v6_only={v6_only} spawning");
     let loop_plan = plan.clone();
     let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
         serve_hysteria_v1_flow(flow, &host, port, freedom, plan.as_ref());
@@ -20589,6 +20598,10 @@ fn serve_hysteria_v1_flow(
     freedom: bool,
     plan: Option<&Arc<RoutePlan>>,
 ) {
+    eprintln!(
+        "DIAG v1 flow host={host} port={port} freedom={freedom} plan={}",
+        plan.is_some()
+    );
     if !freedom {
         return;
     }
@@ -20603,6 +20616,7 @@ fn serve_hysteria_v1_flow(
         }
     }
     let Some(target) = freedom_or_endpoint(host, port) else {
+        eprintln!("DIAG v1 flow resolve failed");
         let mut reply = Vec::with_capacity(8);
         let _ = ferrox_core::hysteria_v1::encode_server_response(
             &ferrox_core::hysteria_v1::ServerResponse {
@@ -20617,10 +20631,12 @@ fn serve_hysteria_v1_flow(
         return;
     };
     if direct_blocked(crate::router::Network::Tcp, target) {
+        eprintln!("DIAG v1 flow direct blocked {target}");
         flow.close();
         return;
     }
     let Some(uplink) = dial_or_report(&target) else {
+        eprintln!("DIAG v1 flow dial failed {target}");
         let mut reply = Vec::with_capacity(8);
         let _ = ferrox_core::hysteria_v1::encode_server_response(
             &ferrox_core::hysteria_v1::ServerResponse {
@@ -20643,9 +20659,11 @@ fn serve_hysteria_v1_flow(
         },
         &mut reply,
     );
-    if flow.write_all(&reply).is_err() {
+    if let Err(error) = flow.write_all(&reply) {
+        eprintln!("DIAG v1 flow reply write failed: {error}");
         return;
     }
+    eprintln!("DIAG v1 flow relaying to {target}");
     crate::hysteria::relay(&uplink, &flow);
 }
 

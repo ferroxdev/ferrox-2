@@ -1983,13 +1983,40 @@ fn authenticate(
                     return None;
                 }
             }
-            Err(_) => break,
+            Err(error) => {
+                diag(
+                    "auth",
+                    format_args!(
+                        "stream_recv0 err={error:?} hello_len={} finished={finished}",
+                        inbound.auth_buf.len()
+                    ),
+                );
+                break;
+            }
         }
     }
+    diag(
+        "auth",
+        format_args!(
+            "recv loop done hello_len={} finished={finished} pending={}",
+            inbound.auth_buf.len(),
+            inbound.hello_pending.len()
+        ),
+    );
     let hello = match wire::decode_client_hello(&inbound.auth_buf) {
         Ok((hello, _)) => hello,
-        Err(ferrox_core::hysteria::RequestError::Incomplete) if !finished => return None,
-        Err(_) => {
+        Err(ferrox_core::hysteria::RequestError::Incomplete) if !finished => {
+            diag(
+                "auth",
+                format_args!("hello incomplete len={}", inbound.auth_buf.len()),
+            );
+            return None;
+        }
+        Err(error) => {
+            eprintln!(
+                "DIAG auth decode failed: {error:?} len={} finished={finished}",
+                inbound.auth_buf.len()
+            );
             let _ = conn.close(false, 1, b"protocol error");
             crate::quic::flush_egress(conn, sock);
             return None;
@@ -1999,10 +2026,17 @@ fn authenticate(
     let Some((ok, pending, negotiated_recv)) =
         answer_hello(conn, &hello, auths, brutal_up, brutal_down)
     else {
+        eprintln!("DIAG auth answer_hello returned None users={}", auths.len());
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
         return None;
     };
+    eprintln!(
+        "DIAG auth answered ok={ok} pending={} negotiated_recv={negotiated_recv} users={} peer_recv_bps={}",
+        pending.len(),
+        auths.len(),
+        hello.recv_bps
+    );
     inbound.negotiated_recv_bps = negotiated_recv;
     crate::quic::flush_egress(conn, sock);
     inbound.auth_buf.clear();
@@ -2012,6 +2046,7 @@ fn authenticate(
         return None;
     }
     if !accepted(&mut inbound.authed, ok) {
+        eprintln!("DIAG auth refused ok={ok}");
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
         return None;
@@ -2061,27 +2096,35 @@ impl Router<'_> {
         initial_dcid: &[u8],
     ) {
         if self.routes.len() >= MAX_ROUTES {
+            eprintln!("DIAG accept: max routes");
             return;
         }
         let mut scid = [0u8; SCID_LEN];
         if crate::entropy::fill(&mut scid).is_none()
             || !crate::hysteria::mint_reset_token(template, true)
         {
+            eprintln!("DIAG accept: entropy/mint failed");
             return;
         }
         let cid = quiche::ConnectionId::from_ref(&scid);
         let Ok(mut conn) = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
             &cid, None, self.local, from, template,
         ) else {
+            eprintln!("DIAG accept: quiche accept failed");
             return;
         };
         let info = quiche::RecvInfo {
             from,
             to: self.local,
         };
-        if conn.recv(packet, info).is_err() {
+        if let Err(error) = conn.recv(packet, info) {
+            eprintln!("DIAG accept: first recv failed: {error:?}");
             return;
         }
+        eprintln!(
+            "DIAG accept: new route from {from} packet_len={}",
+            packet.len()
+        );
         let mut out = [0u8; crate::quic::MAX_DATAGRAM];
         crate::quic::issue_spare_scids(&mut conn, &self.sock, &mut out);
         crate::quic::flush_egress(&mut conn, &self.sock);
@@ -2141,12 +2184,22 @@ impl Router<'_> {
             let Ok(mut conn) = shared.lock() else {
                 return;
             };
-            if conn.recv(packet, info).is_err() {
+            if let Err(error) = conn.recv(packet, info) {
+                diag_packet("drive", format_args!("recv failed: {error:?}"));
                 return;
             }
             crate::quic::flush_egress(&mut conn, sock);
             inbound.send.bump();
             if !conn.is_established() || conn.is_closed() {
+                diag_packet(
+                    "drive",
+                    format_args!(
+                        "not ready established={} closed={} packet_len={}",
+                        conn.is_established(),
+                        conn.is_closed(),
+                        packet.len()
+                    ),
+                );
                 return;
             }
             if authenticate(
@@ -2159,14 +2212,17 @@ impl Router<'_> {
             )
             .is_none()
             {
+                diag_packet("drive", format_args!("authenticate pending"));
                 return;
             }
             if inbound.wakes.len() > 1024 {
                 prune_finished_wakes(&mut inbound.wakes, &mut inbound.served);
             }
+            let readable = conn.readable().collect::<Vec<_>>();
+            diag("drive", format_args!("authed readable={readable:?}"));
             let mut streams = Vec::new();
             let mut wakes = Vec::new();
-            for id in conn.readable() {
+            for id in readable {
                 if id < FIRST_FLOW_STREAM || id % 4 != 0 {
                     continue;
                 }
@@ -2302,8 +2358,16 @@ fn serve_tcp_or_udp(
     .with_send_wake(Arc::clone(send));
     let deadline = Instant::now() + crate::quic::HANDSHAKE_TIMEOUT;
     let Some((udp, host, port)) = read_request(&mut flow, deadline) else {
+        diag(
+            "flow",
+            format_args!("stream={stream} read_request returned None"),
+        );
         return;
     };
+    diag(
+        "flow",
+        format_args!("stream={stream} udp={udp} target={host}:{port}"),
+    );
     if udp {
         serve_udp_stream(flow, next_udp, lane);
     } else {
@@ -2329,12 +2393,26 @@ pub(crate) fn serve_loop(
     v6_only: bool,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
-    let Ok(sock) = bind_lane(address, v6_only) else {
-        return;
+    let sock = match bind_lane(address, v6_only) {
+        Ok(sock) => sock,
+        Err(error) => {
+            eprintln!("DIAG v1 bind_lane {address} v6_only={v6_only} failed: {error:?}");
+            return;
+        }
     };
-    let Ok(local) = sock.local_addr() else {
-        return;
+    let local = match sock.local_addr() {
+        Ok(local) => local,
+        Err(error) => {
+            eprintln!("DIAG v1 local_addr failed: {error:?}");
+            return;
+        }
     };
+    eprintln!(
+        "DIAG v1 serve_loop bound {local} obfs={} users={} cc={:?}",
+        !config.obfs_password.is_empty(),
+        auths.len(),
+        config.cc
+    );
     serve_socket(sock, local, auths, identity, serve, config, None, plan);
 }
 
@@ -2355,6 +2433,22 @@ pub(crate) fn serve_bound(
     serve_socket(sock, local, auths, identity, serve, config, ready, None);
 }
 
+fn diag(tag: &str, message: std::fmt::Arguments<'_>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 1000 {
+        eprintln!("DIAG {tag}: {message}");
+    }
+}
+
+fn diag_packet(tag: &str, message: std::fmt::Arguments<'_>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 200 {
+        eprintln!("DIAG {tag}: {message}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_socket(
     sock: UdpSocket,
@@ -2371,8 +2465,14 @@ fn serve_socket(
         return;
     };
     let sock = match XPlus::new(&config.obfs_password) {
-        Some(obfs) => crate::quic::Datagram::xplus(sock, obfs),
-        None => crate::quic::Datagram::plain(sock),
+        Some(obfs) => {
+            eprintln!("DIAG v1 datagram xplus on {local}");
+            crate::quic::Datagram::xplus(sock, obfs)
+        }
+        None => {
+            eprintln!("DIAG v1 datagram plain on {local}");
+            crate::quic::Datagram::plain(sock)
+        }
     };
     let mut router = Router {
         sock: Arc::new(sock),
@@ -2387,9 +2487,11 @@ fn serve_socket(
         by_initial_dcid: HashMap::new(),
     };
     let mut buf = Unfilled::<RECV_ROOM>::new();
-    if router.sock.set_read_timeout(Some(ROUTE_POLL)).is_err() {
+    if let Err(error) = router.sock.set_read_timeout(Some(ROUTE_POLL)) {
+        eprintln!("DIAG v1 set_read_timeout failed: {error:?}");
         return;
     }
+    eprintln!("DIAG v1 serving on {local}");
     if let Some(ready) = ready {
         ready();
     }
@@ -2418,17 +2520,23 @@ fn serve_socket(
             }
             crate::quic::Drain::Unbatchable => {}
             // A socket that coalesces must not be read one segment wide.
-            crate::quic::Drain::Unreadable => return,
+            crate::quic::Drain::Unreadable => {
+                eprintln!("DIAG v1 recv_batch unreadable");
+                return;
+            }
         }
         match router.sock.recv_from(buf.as_mut()) {
             Ok((n, from)) => {
+                diag_packet("recv", format_args!("n={n} from={from}"));
                 route_packet(&mut router, &mut template, &mut buf.as_mut()[..n], from);
                 if idle_at.elapsed() >= ROUTE_POLL {
                     router.idle();
                     idle_at = Instant::now();
                 }
             }
-            Err(ref error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(ref error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                diag_packet("recv", format_args!("invalid data ignored: {error:?}"));
+            }
             Err(ref error)
                 if matches!(
                     error.kind(),
@@ -2440,7 +2548,10 @@ fn serve_socket(
             {
                 router.idle();
             }
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("DIAG v1 recv fatal: {error:?}");
+                return;
+            }
         }
     }
 }
@@ -2468,14 +2579,23 @@ fn route_packet(
     from: SocketAddr,
 ) {
     let Ok(header) = quiche::Header::from_slice(packet, SCID_LEN) else {
+        diag_packet(
+            "route",
+            format_args!("header parse failed len={}", packet.len()),
+        );
         return;
     };
     if header.ty != quiche::Type::Short && header.version != quiche::PROTOCOL_VERSION {
+        diag_packet(
+            "route",
+            format_args!("bad type/version {:#x}", header.version),
+        );
         return;
     }
     let initial = header.ty == quiche::Type::Initial;
     let dcid = header.dcid.as_ref();
     if dcid.len() > 20 {
+        diag_packet("route", format_args!("dcid too long {}", dcid.len()));
         return;
     }
     let mut dcid_buf = [0u8; 20];
@@ -2483,13 +2603,29 @@ fn route_packet(
     let dcid = &dcid_buf[..dcid.len()];
     if initial {
         if router.routes.contains_key(dcid) {
+            diag_packet(
+                "route",
+                format_args!("initial existing len={}", packet.len()),
+            );
             router.drive(dcid, packet, from);
         } else if let Some(key) = router.initial_route(dcid, from) {
+            diag_packet(
+                "route",
+                format_args!("initial retransmit len={}", packet.len()),
+            );
             router.drive(&key, packet, from);
         } else {
+            diag_packet(
+                "route",
+                format_args!("initial new from={from} len={}", packet.len()),
+            );
             router.accept(packet, from, template, dcid);
         }
     } else {
+        diag_packet(
+            "route",
+            format_args!("short from={from} len={}", packet.len()),
+        );
         router.drive(dcid, packet, from);
     }
 }
