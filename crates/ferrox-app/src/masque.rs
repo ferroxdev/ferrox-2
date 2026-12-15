@@ -2937,8 +2937,12 @@ fn io(
             match send_datagram(&mut conn, stream, &packet) {
                 Emission::Queued => {}
                 Emission::Full => {
+                    let queued = conn.dgram_send_queue_len();
+                    quic::flush_egress(&mut conn, sock);
                     unsent = Some(packet);
-                    break;
+                    if conn.dgram_send_queue_len() >= queued {
+                        break;
+                    }
                 }
                 Emission::TooLarge(icmp) => {
                     let _ = to_stack.try_send(Packet {
@@ -4351,7 +4355,6 @@ fn worker(
             let Some(stream) = tunnel.stream else {
                 continue;
             };
-            let mut flushed = false;
             loop {
                 match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
                 {
@@ -4364,14 +4367,14 @@ fn worker(
                         });
                         break;
                     }
-                    OwnedSend::Full(again) if !flushed => {
-                        quic::flush_egress(&mut conn, &sock);
-                        flushed = true;
-                        packet = again;
-                    }
                     OwnedSend::Full(again) => {
-                        tunnel.unsent = Some(again);
-                        break 'packets;
+                        let queued = conn.dgram_send_queue_len();
+                        quic::flush_egress(&mut conn, &sock);
+                        if conn.dgram_send_queue_len() >= queued {
+                            tunnel.unsent = Some(again);
+                            break 'packets;
+                        }
+                        packet = again;
                     }
                 }
             }
