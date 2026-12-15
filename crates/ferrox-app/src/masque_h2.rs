@@ -1521,8 +1521,8 @@ impl Session {
             send_window: DEFAULT_WINDOW,
             connection_window: DEFAULT_WINDOW,
             peer_window: DEFAULT_WINDOW,
-            recv_conn: DEFAULT_WINDOW,
-            recv_stream: DEFAULT_WINDOW,
+            recv_conn: i64::from(h2::WINDOW),
+            recv_stream: i64::from(h2::WINDOW),
             granted: None,
             addrs: Vec::new(),
             udp: None,
@@ -1571,7 +1571,11 @@ impl Session {
         settings.extend_from_slice(&1u32.to_be_bytes());
         settings.extend_from_slice(&SETTINGS_ENABLE_CONNECT.to_be_bytes());
         settings.extend_from_slice(&1u32.to_be_bytes());
+        settings.extend_from_slice(&h2::S_WINDOW.to_be_bytes());
+        settings.extend_from_slice(&h2::WINDOW.to_be_bytes());
         wire.send(h2::T_SETTINGS, 0, 0, &settings);
+        let raised = h2::WINDOW - u32::try_from(DEFAULT_WINDOW).expect("a positive window");
+        wire.send(h2::T_WINDOW, 0, 0, &raised.to_be_bytes());
         while !wire.closed && !self.end {
             if self
                 .stop

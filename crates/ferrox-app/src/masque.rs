@@ -4071,7 +4071,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                             if std::time::Instant::now() < deadline =>
                         {
                             packet = p;
-                            std::thread::sleep(Duration::from_micros(100));
+                            std::thread::yield_now();
                         }
                         Err(_) => break false,
                     }
