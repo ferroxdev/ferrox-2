@@ -236,7 +236,7 @@ mod tests {
             1500,
         );
         let push =
-            "ifconfig 10.8.0.2 255.255.255.0,cipher AES-256-GCM,peer-id 5,route 0.0.0.0 0.0.0.0";
+            "ifconfig 10.8.0.2 255.255.255.255,cipher AES-256-GCM,peer-id 5,route 0.0.0.0 0.0.0.0";
         let mut stream = Duplex {
             input: Cursor::new(server_bytes(&options, push)),
             output: Vec::new(),
