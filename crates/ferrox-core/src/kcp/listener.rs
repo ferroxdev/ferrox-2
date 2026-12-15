@@ -22,6 +22,16 @@ fn arm_timeouts(sock: &UdpSocket) -> io::Result<()> {
     sock.set_write_timeout(Some(SOCKET_TIMEOUT))
 }
 
+/// An ICMP unreachable from a peer that has already gone is the next peer's turn, not the feed's end.
+fn peer_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
 use super::connection::{ConnMetadata, Connection};
 use super::mask::Encoder;
 use super::segment::{Command, Segment, read_segment};
@@ -250,7 +260,7 @@ fn feed_client(weak: &Weak<ClientSocket>) {
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+                ) || peer_gone(e) => {}
             Err(_) => break,
         }
     }
@@ -825,7 +835,7 @@ impl Listener {
                         if matches!(
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) => {}
+                        ) || peer_gone(e) => {}
                     Err(_) => break,
                 }
             }

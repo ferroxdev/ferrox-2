@@ -4325,7 +4325,7 @@ pub(crate) fn serve_prepared(
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
+                ) || crate::proxy::is_udp_gone(&e) =>
             {
                 router.idle();
             }

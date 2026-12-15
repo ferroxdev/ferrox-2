@@ -4661,6 +4661,8 @@ impl UdpLane {
                                     | std::io::ErrorKind::TimedOut
                                     | std::io::ErrorKind::Interrupted
                                     | std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
                             ) => {}
                         Err(_) => break,
                     }

@@ -1829,7 +1829,7 @@ pub(crate) fn pump_once(
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
+                ) || crate::proxy::is_udp_gone(&e) =>
             {
                 conn.on_timeout();
                 flush_egress(conn, sock);
@@ -3186,7 +3186,7 @@ impl Hopper {
         settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
         dest: SocketAddr,
     ) -> Option<UdpSocket> {
-        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        use socket2::{Domain, SockAddr};
         let (source, sockopts) = settings;
         if sockopts
             .as_ref()
@@ -3202,7 +3202,7 @@ impl Hopper {
         } else {
             Domain::IPV4
         };
-        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        let socket = crate::sockopt::datagram_socket(domain).ok()?;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let _routes = crate::tun_route::route_read();
         if let Some(options) = &sockopts {
@@ -5106,6 +5106,8 @@ fn pump(
                     timed_out = true;
                     None
                 }
+                // A peer that has already gone does not end the lane: the read is skipped and the next peer's packet still lands.
+                Err(e) if crate::proxy::is_udp_gone(&e) => None,
                 Err(_) => return,
             },
             // A socket that coalesces must not be read one segment wide.
@@ -6380,7 +6382,7 @@ pub(crate) fn serve_loop(
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+                ) || crate::proxy::is_udp_gone(&e) => {}
             Err(_) => break,
         }
         reap(serve, &sock, &mut routes, &mut scratch, &live);
