@@ -205,10 +205,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                         canMoveUp = index > 0,
                         canMoveDown = index >= 0 && index < state.profiles.lastIndex,
                         onSelect = { client.selectProfile(profile.id) },
-                        onConnect = {
-                            client.selectProfile(profile.id)
-                            client.connect()
-                        },
+                        onConnect = { client.connect(select = profile.id) },
                         onFavorite = { client.toggleFavorite(profile.id) },
                         onToggleEnabled = {
                             client.saveProfile(profile.copy(enabled = !profile.enabled))
@@ -583,9 +580,6 @@ private fun ProfileEditorDialog(
     var privateKeyPath by remember(profile) {
         mutableStateOf(existing?.params?.get("private_key_path").orEmpty())
     }
-    var privateKeyPassphrase by remember(profile) {
-        mutableStateOf(existing?.params?.get("private_key_passphrase").orEmpty())
-    }
     var hostKey by remember(profile) {
         mutableStateOf(existing?.params?.get("host_key").orEmpty())
     }
@@ -700,14 +694,6 @@ private fun ProfileEditorDialog(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
-                            value = privateKeyPassphrase,
-                            onValueChange = { privateKeyPassphrase = it },
-                            label = { Text(t("key_passphrase")) },
-                            singleLine = true,
-                            visualTransformation = passwordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
                             value = hostKey,
                             onValueChange = { hostKey = it },
                             label = { Text(t("pinned_host_key")) },
@@ -806,7 +792,6 @@ private fun ProfileEditorDialog(
                 if (protocol == Protocol.SSH) {
                     put("private_key", privateKey)
                     put("private_key_path", privateKeyPath)
-                    put("private_key_passphrase", privateKeyPassphrase)
                     put("host_key", hostKey)
                     put("host_key_algorithms", hostKeyAlgorithms)
                     put("client_version", clientVersion)

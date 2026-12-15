@@ -282,7 +282,7 @@ class FerroxClient(context: Context) {
         sessionPrefs().edit().putBoolean("user-disconnected", value).apply()
     }
 
-    fun connect(tun: ParcelFileDescriptor? = null) {
+    fun connect(tun: ParcelFileDescriptor? = null, select: Long? = null) {
         setUserDisconnected(false)
         if (tun == null && !wantsTun(_state.value.settings)) {
             startProxyService()
@@ -290,6 +290,10 @@ class FerroxClient(context: Context) {
         val generation = connectionGeneration.incrementAndGet()
         scope.launch {
             try {
+                if (select != null && persistSelection(select) && _state.value.connection.isConnected) {
+                    restartIfConnected()
+                    return@launch
+                }
                 connectMutex.withLock {
                     val active = _state.value.connection
                     if (connectionGeneration.get() != generation || active.isConnected || active.isBusy) {
@@ -633,8 +637,8 @@ class FerroxClient(context: Context) {
                         _state.update {
                             it.copy(
                                 stats = it.stats.copy(
-                                    upBytes = traffic.up,
-                                    downBytes = traffic.down,
+                                    upBytes = (traffic.up - engineBaseUp).coerceAtLeast(0),
+                                    downBytes = (traffic.down - engineBaseDown).coerceAtLeast(0),
                                     upSpeed = speedUp,
                                     downSpeed = speedDown,
                                     startedMs = if (connectedAt > 0) connectedAt else it.stats.startedMs,
@@ -893,18 +897,20 @@ class FerroxClient(context: Context) {
         _toasts.tryEmit(ToastMessage(level = level, message = message))
     }
 
+    private suspend fun persistSelection(id: Long): Boolean =
+        mutateStore { store ->
+            when {
+                store.profiles.none { it.id == id } -> false to null
+                store.settings.selectedProfile == id -> false to null
+                else -> true to store.copy(
+                    settings = store.settings.copy(selectedProfile = id),
+                )
+            }
+        } ?: false
+
     fun selectProfile(id: Long) {
         scope.launch {
-            val changed = mutateStore { store ->
-                when {
-                    store.profiles.none { it.id == id } -> false to null
-                    store.settings.selectedProfile == id -> false to null
-                    else -> true to store.copy(
-                        settings = store.settings.copy(selectedProfile = id),
-                    )
-                }
-            } ?: false
-            if (changed) restartIfConnected()
+            if (persistSelection(id)) restartIfConnected()
         }
     }
 
@@ -1699,8 +1705,8 @@ class FerroxClient(context: Context) {
                 _state.update {
                     it.copy(
                         stats = it.stats.copy(
-                            upBytes = traffic.up,
-                            downBytes = traffic.down,
+                            upBytes = (traffic.up - engineBaseUp).coerceAtLeast(0),
+                            downBytes = (traffic.down - engineBaseDown).coerceAtLeast(0),
                             startedMs = if (connectedAt > 0) connectedAt else it.stats.startedMs,
                         ),
                     )
