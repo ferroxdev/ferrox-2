@@ -3247,6 +3247,73 @@ mod tests {
         assert_eq!(sink, b"second", "the next request pads from a fresh stream");
     }
 
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
+    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
+    #[test]
+    fn a_failed_padded_attempt_drops_padding_instead_of_desyncing() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept the first dial");
+            let (_, body) = read_request(&mut first);
+            sent.send(body).expect("report the first body");
+            first
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("answer 404");
+            first.flush().expect("flush");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("accept the second dial");
+            let (_, body) = read_request(&mut second);
+            sent.send(body).expect("report the second body");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("accept");
+            second.flush().expect("flush");
+        });
+        let mut meek = entry();
+        meek.dial = "127.0.0.1".to_owned();
+        meek.port = port;
+        meek.fronts = vec![(Ipv4Addr::LOCALHOST.to_string(), port)];
+        meek.hosts = vec!["cdn.example".to_owned()];
+        meek.https = false;
+        meek.quic = false;
+        {
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.meek_payload_padding = 1.0;
+            shape.meek_payload_padding_min = 8;
+            shape.meek_payload_padding_max = 16;
+            shape.meek_payload_padding_omit = 0.0;
+        }
+        let mut http = MeekHttp::new(meek, None, Duration::from_secs(8), "/", None).expect("http");
+        assert!(http.request_padding.is_some(), "padding selected");
+        let _cookie = http.cookie.clone().expect("cookie");
+        let mut reply = Vec::new();
+        assert!(
+            http.round_trip_to(b"hello", &mut reply).is_err(),
+            "a 404 is terminal: the origin may have consumed the padded frame"
+        );
+        let _first_wire = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first body");
+        assert!(
+            http.request_padding.is_none(),
+            "padding is dropped after a possibly-consumed failure"
+        );
+        http.round_trip_to(b"second", &mut reply)
+            .expect("the next request goes through unpadded");
+        let second_body = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second body");
+        server.join().expect("server");
+        assert_eq!(
+            second_body, b"second",
+            "the next request body arrives intact"
+        );
+    }
+
     #[test]
     fn the_limited_response_chunk_is_four_kib() {
         assert_eq!(
