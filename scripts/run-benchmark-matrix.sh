@@ -911,7 +911,10 @@ matrix_stop_server() {
   local image owners owner pwsh list
   local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
   matrix_graceful_stop "$server_pid"
-  wait "$server_pid" 2>/dev/null || true
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) ;;
+    *) wait "$server_pid" 2>/dev/null || true ;;
+  esac
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
       pwsh="$(command -v powershell.exe || command -v powershell || true)"
@@ -949,6 +952,7 @@ matrix_stop_server() {
         fi
         matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
       fi
+      wait "$server_pid" 2>/dev/null || true
       {
         echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} pwsh=${pwsh:-none} images=$list owners=${owners:-}"
       } >>"${celldir:-${out:-/tmp}}/stop.log" 2>/dev/null || true
