@@ -1184,8 +1184,8 @@ pub(crate) fn connect(
         Some(options) => options.resolve(host, port)?,
         None => match literal_addr(host, port) {
             Some(addr) => addr,
-            None => match crate::dnsapp::system_deadline() {
-                Some(deadline) => {
+            None => {
+                if let Some(deadline) = crate::dnsapp::system_deadline() {
                     let budget = deadline.saturating_duration_since(std::time::Instant::now());
                     if budget.is_zero() {
                         return Err(format!("ech: resolve {host}: deadline exceeded"));
@@ -1215,8 +1215,7 @@ pub(crate) fn connect(
                         .and_then(|addrs| addrs.first().copied())
                         .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
                     }
-                }
-                None => {
+                } else {
                     let installed = crate::dnsapp::installed();
                     let resolved = installed
                         .as_ref()
@@ -1240,7 +1239,7 @@ pub(crate) fn connect(
                             .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
                     }
                 }
-            },
+            }
         },
     };
     if let Some(options) = options

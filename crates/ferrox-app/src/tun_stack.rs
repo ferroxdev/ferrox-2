@@ -465,7 +465,7 @@ pub(crate) fn tcp_only_offload(device: &SyncDevice) -> bool {
     unsafe { libc::ioctl(device.as_raw_fd(), libc::TUNSETOFFLOAD, mask.cast_signed()) == 0 }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 fn spawn_queue(
     device: Arc<SyncDevice>,
     spec: &Spec,
