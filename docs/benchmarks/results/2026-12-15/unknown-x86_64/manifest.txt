@@ -1,0 +1,39 @@
+tier: full
+date: 2026-12-15
+runner: unknown-x86_64
+host: MINGW64_NT-10.0-26100 runnervm97w80 3.6.12-d25c02bd.x86_64 2026-11-13 15:51 UTC x86_64 Msys
+cpu: AMD EPYC 7763 64-Core Processor
+memory: 16771836 kB
+load: 1.33 1.33 1.33
+kernel: MINGW64_NT-10.0-26100 3.6.12-d25c02bd.x86_64
+cpus: 4
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25) binary: rustc commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf commit-date: 2026-11-25 host: x86_64-pc-windows-msvc release: 1.100.1 LLVM version: 23.1.5 
+go: go version go1.26.11 windows/amd64
+repeats: 5
+only: anytls-tls-raw-duplex-8 snell-raw-down-8 snell-raw-up-1 snell-raw-duplex-8
+commit: 69565392d750cb518e7c7302a62d68257551b69a
+run: 49419546258
+attempt: 1
+event: workflow_dispatch
+ref: refs/heads/fix/xhttp-h1-deferred-lane
+image: win25-vs2026 20261207.335.1
+engine xray-core: target/parity-engines/xray-core.exe sha256=007b02b2682c58f8e56746385bc203fb9ec0678a9a1e733d6fa41acfaf613c73 mib=43.8
+engine ferrox: target/release/ferrox-app.exe sha256=c4ae213602ce9a6f6c4494b09f4161c6925c73dbf7e0c04d983e37df6f671396 mib=34.2
+engine ferrox-splice: target/release/ferrox-app.exe sha256=c4ae213602ce9a6f6c4494b09f4161c6925c73dbf7e0c04d983e37df6f671396 mib=34.2
+engine xray-core-rust: target/parity-engines/xray-core-rust.exe sha256=c1f6c7b1acb0cf6ceb7cd665e295e22c8f8e4da5246246bb6caf095bae044820 mib=51.9
+engine zeronet: target/parity-engines/zeronet.exe sha256=6ef8e7d0927a95e70e44435b23c3761d3ab8332603707df01718aa739b31f1ae mib=10.3
+engine sing-box: target/parity-engines/sing-box.exe sha256=6b3daa8ab7c7d7b4396c62c1abfa1e455a325e95390f624f7a21cff7a02e4236 mib=57.6
+pin xray-core: c456141815359e1d2c00dfc673f5f26adf22fae2
+pin xray-core-rust: ceb6a4879aa63920d1d4ff7ed0d4d4c5bd167905
+pin sing-box: a13dbe1f785f66c86acbf3985c33fdafea0cbfd6
+pin xray-rust: fb3a27f57595e140128e219209bc0ca2a02d51a0
+pin mihomo: af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
+pin aether: 9ebdcc945af12ea532b32119884f846bdb9c4bfc
+pin clash-rs: 6d148a58eae61fcdfb36a10bd8484538248860ab
+pin corduit: 31323cbbb63be51ad436c5ea4e2f6300129e25d6
+pin zeronet: 68308b69629578932d0217406d5c266e54abc8a6
+pin xray-rs: 8c9bacaa168e3d6bd69f4ef8d40a752dd3579d4f
+pin rxray: d18553d2118a2d8d2b28a30c84d6c94e2edb36af
+pin ours: aa76e52bee11c7f70d2151c7e45f604b259a9776
+pin aerion: de527b2ab2e1324435273e584dbe05435d97d534
+pin shar-core: 750a73490850421841f406646e0fc293315c58ba
