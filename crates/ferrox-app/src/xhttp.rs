@@ -2163,8 +2163,6 @@ pub(crate) struct Session {
     id: String,
     /// The first h3 connection to carry this sid: its death ends the session unless another connection is still reading it.
     owner: Mutex<Option<std::sync::Weak<crate::quic::ConnectionToken>>>,
-    /// A pollable wake a packet-up GET parks on while it waits for the POST that carries its header.
-    wake: std::sync::OnceLock<Option<crate::proxy::lane_pool::WakePipe>>,
 }
 
 struct DeferredResponse {
@@ -2337,7 +2335,6 @@ fn fresh_session(id: &str) -> Arc<Session> {
         cv: Condvar::new(),
         id: id.to_owned(),
         owner: Mutex::new(None),
-        wake: std::sync::OnceLock::new(),
     })
 }
 
@@ -2402,7 +2399,6 @@ fn close_session(s: &Arc<Session>) {
     let response = {
         let mut st = s.state.lock().expect("session lock");
         st.ended = true;
-        s.signal_wake();
         s.cv.notify_all();
         st.response.take()
     };
@@ -2539,37 +2535,6 @@ fn bound_session(sid: &str, stream: Option<&StreamOut>, downlink: bool) -> Optio
 }
 
 impl Session {
-    /// Creates the session's wake on first use so a later attach has somewhere to post.
-    fn ensure_wake(&self) {
-        let _ = self
-            .wake
-            .get_or_init(crate::proxy::lane_pool::WakePipe::new);
-    }
-
-    /// Names the descriptor a waiting GET parks on, creating the wake if it does not exist yet.
-    fn wake_key(&self) -> Option<crate::proxy::WaitFd> {
-        self.ensure_wake();
-        self.wake
-            .get()
-            .and_then(Option::as_ref)
-            .map(crate::proxy::lane_pool::WakePipe::key)
-    }
-
-    /// Wakes a GET parked on the header wait, called under the state lock so a post cannot race the
-    /// readiness check that precedes the park.
-    fn signal_wake(&self) {
-        if let Some(wake) = self.wake.get().and_then(Option::as_ref) {
-            wake.post();
-        }
-    }
-
-    /// Clears a stale post before the state is read, so a wake is either observed here or reposted.
-    fn drain_wake(&self) {
-        if let Some(wake) = self.wake.get().and_then(Option::as_ref) {
-            wake.drain();
-        }
-    }
-
     /// Test seam: attaches a copied reader through the windowed upload slot.
     #[cfg(test)]
     fn set_upload(&self, reader: Box<dyn Read + Send>, fd: Option<crate::proxy::WaitFd>) -> bool {
@@ -2591,7 +2556,6 @@ impl Session {
         st.upload = Some(reader);
         st.upload_fd = fd;
         st.last_seen = std::time::Instant::now();
-        self.signal_wake();
         self.cv.notify_all();
         true
     }
@@ -2609,7 +2573,6 @@ impl Session {
         }
         st.packets.insert(seq, payload);
         st.last_seen = std::time::Instant::now();
-        self.signal_wake();
         self.cv.notify_all();
         true
     }
@@ -2767,7 +2730,6 @@ fn map_upload_error(
 fn note_upload_done(session: &Session) {
     let mut st = session.state.lock().expect("session lock");
     st.upload_done = true;
-    session.signal_wake();
     session.cv.notify_all();
     drop(st);
 }
@@ -2916,29 +2878,6 @@ impl crate::proxy::WindowRead for SessionReader {
 
     fn parks_on_timeout(&self) -> bool {
         true
-    }
-
-    /// A GET holds the downlink while the upload arrives on another connection: report readiness so
-    /// the lane waits on the session's wake instead of a carried thread sitting in `read`.
-    fn header_ready(&self) -> bool {
-        if self.upload.is_some() || self.cur_at < self.cur.len() {
-            return true;
-        }
-        {
-            let st = self.session.state.lock().expect("session lock");
-            if st.upload_attached || !st.packets.is_empty() || st.ended || st.upload_done {
-                return true;
-            }
-        }
-        // Not ready: clear a stale post, then create the wake so a later attach's post is not lost.
-        self.session.drain_wake();
-        self.session.ensure_wake();
-        let st = self.session.state.lock().expect("session lock");
-        st.upload_attached || !st.packets.is_empty() || st.ended || st.upload_done
-    }
-
-    fn header_wake(&self) -> Option<crate::proxy::WaitFd> {
-        self.session.wake_key()
     }
 }
 
@@ -8178,7 +8117,6 @@ mod tests {
             cv: Condvar::new(),
             id: String::new(),
             owner: Mutex::new(None),
-            wake: std::sync::OnceLock::new(),
         });
         let mut reader = SessionReader::new(session, String::new());
         let mut byte = [0u8; 1];
@@ -8205,7 +8143,6 @@ mod tests {
             cv: Condvar::new(),
             id: String::new(),
             owner: Mutex::new(None),
-            wake: std::sync::OnceLock::new(),
         });
         let mut reader = SessionReader::new(session, String::new());
         reader.upload = Some(Box::new(crate::proxy::Copied::new(Blocked)));
@@ -8236,7 +8173,6 @@ mod tests {
             cv: Condvar::new(),
             id: String::new(),
             owner: Mutex::new(None),
-            wake: std::sync::OnceLock::new(),
         });
         let mut reader = SessionReader::new(session, String::new());
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -8270,7 +8206,6 @@ mod tests {
             cv: Condvar::new(),
             id: String::new(),
             owner: Mutex::new(None),
-            wake: std::sync::OnceLock::new(),
         });
         let packet: Vec<u8> = (0u8..64).collect();
         let base = packet.as_ptr();

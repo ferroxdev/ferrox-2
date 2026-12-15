@@ -15441,7 +15441,7 @@ fn serve_xhttp_accepted_h1(
         );
         return;
     }
-    // A packet-up GET opens before the POST that carries its header; the session is already off the setup lane, so the short wait stays on this thread and the download starts on the wake.
+    // A packet-up GET opens before the POST that carries its header; the session is already off the setup lane, so the wait stays on this carried thread and ends when the upload attaches.
     serve_session_xhttp_with(creader, &cwriter, users, freedom);
 }
 
@@ -46807,17 +46807,6 @@ pub(crate) trait WindowRead: Read {
     fn awaits_head(&self) -> bool {
         false
     }
-
-    /// Whether a header can be read now: a session's packet-up GET waits for an upload or first
-    /// packet on another connection, so its reader says so instead of blocking the lane in `read`.
-    fn header_ready(&self) -> bool {
-        true
-    }
-
-    /// The descriptor a waiting header read parks on until the upload or its first packet lands.
-    fn header_wake(&self) -> Option<WaitFd> {
-        None
-    }
 }
 
 impl<T: WindowRead + ?Sized> WindowRead for Box<T> {
@@ -46835,14 +46824,6 @@ impl<T: WindowRead + ?Sized> WindowRead for Box<T> {
 
     fn awaits_head(&self) -> bool {
         (**self).awaits_head()
-    }
-
-    fn header_ready(&self) -> bool {
-        (**self).header_ready()
-    }
-
-    fn header_wake(&self) -> Option<WaitFd> {
-        (**self).header_wake()
     }
 }
 
