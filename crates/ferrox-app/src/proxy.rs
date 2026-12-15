@@ -14314,13 +14314,13 @@ impl MuxFlowLane {
 /// A direct mux datagram socket that can reach either family, so a Keep may name a target the New
 /// did not. The IPv4 fallback is for a host without IPv6.
 fn bind_direct_mux_udp() -> std::io::Result<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::Domain;
     if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
         return flow_udp_socket(source.is_ipv6())
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
     }
     let dual = (|| -> std::io::Result<UdpSocket> {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        let socket = crate::sockopt::datagram_socket(Domain::IPV6)?;
         socket.set_only_v6(false)?;
         let bind: socket2::SockAddr =
             SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0).into();
@@ -38632,7 +38632,7 @@ fn serve_udp_answer(
 
 /// One unconnected datagram socket in the flow's family: the flow's source and socket options applied before the bind, so a lane with no destination yet still egresses where its outbound says. A configured source of the other family fails closed instead of silently widening to that family, and a dialer-proxy option refuses here (a proxied lane needs its destination, which `flow_datagram` has).
 pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use socket2::{Domain, SockAddr};
     let dial = FlowDial::capture();
     if dial
         .sockopts
@@ -38646,7 +38646,7 @@ pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
         return None;
     }
     let domain = if want_v6 { Domain::IPV6 } else { Domain::IPV4 };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    let socket = crate::sockopt::datagram_socket(domain).ok()?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let _routes = crate::tun_route::route_read();
     if let Some(options) = &dial.sockopts {
@@ -38733,7 +38733,7 @@ fn datagram_uplink(
     send_through: Option<SendThrough>,
     sockopts: Option<&crate::sockopt::SocketOptions>,
 ) -> Option<(UdpSocket, Option<Arc<AtomicBool>>)> {
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use socket2::{Domain, SockAddr};
     if let Some(options) = sockopts
         && let Some(tag) = options.dialer_proxy()
     {
@@ -38746,7 +38746,7 @@ fn datagram_uplink(
     } else {
         Domain::IPV6
     };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    let socket = crate::sockopt::datagram_socket(domain).ok()?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let _routes = crate::tun_route::route_read();
     if let Some(sockopts) = sockopts {
