@@ -2562,9 +2562,8 @@ fn pump_connection(
                     let _ = conn.recv(&mut buf[..n], quiche::RecvInfo { from, to: local });
                     #[cfg(not(target_os = "linux"))]
                     {
-                        let _ = sock.refresh_read_timeout(quic::PUMP_TAIL);
                         let mut taken = 1usize;
-                        while taken < quic::PUMP_BURST {
+                        while taken < quic::PUMP_BURST && quic::ready_now(sock) {
                             match sock.recv_from(&mut buf) {
                                 Ok((n, from)) => {
                                     let _ = conn
