@@ -245,6 +245,7 @@ mux-variants carrier-protocols-round-trip 3 ferrox-app-proxy::tests::a_vless_sin
 mux-variants absent-protocol-keeps-mux-cool 1 ferrox-app-proxy::tests::an_absent_mux_protocol_keeps_mux_cool_and_an_explicit_one_selects_singmux
 mux-variants frame-buffer-allocations-per-frame 0 ferrox-app-singmux::tests::a_mux_frame_is_read_into_the_sessions_own_buffer
 mux-variants delivered-frame-copies-per-frame 0 ferrox-app-singmux::tests::a_delivered_frame_keeps_the_buffer_the_parser_read
+mux-variants drained-frame-buffer-reused 1 ferrox-app-singmux::tests::a_drained_frame_returns_its_buffer_to_the_session
 mux-variants carrier-writes-per-frame 1 ferrox-app-singmux::tests::a_frame_reaches_a_vectored_carrier_in_one_call
 mux-variants udp-packet-buffer-allocations-per-packet 0 ferrox-app-singmux::tests::a_mux_udp_packet_is_read_into_the_sessions_own_buffer
 

@@ -650,6 +650,7 @@ struct Inner {
     finished: AtomicBool,
     close: Arc<dyn Fn() + Send + Sync>,
     decoder: Mutex<h2::Decoder>,
+    frame_pool: Mutex<Vec<Vec<u8>>>,
     self_ref: OnceLock<Weak<Inner>>,
 }
 
@@ -701,6 +702,7 @@ impl Inner {
             finished: AtomicBool::new(false),
             close,
             decoder: Mutex::new(h2::Decoder::default()),
+            frame_pool: Mutex::new(Vec::new()),
             self_ref: OnceLock::new(),
         });
         let _ = inner.self_ref.set(Arc::downgrade(&inner));
@@ -1354,6 +1356,33 @@ impl Inner {
         }
     }
 
+    fn take_frame(&self) -> Vec<u8> {
+        match self.frame_pool.lock() {
+            Ok(mut pool) => pool.pop().unwrap_or_default(),
+            Err(poisoned) => poisoned.into_inner().pop().unwrap_or_default(),
+        }
+    }
+
+    fn return_frame(&self, mut data: Vec<u8>) {
+        data.clear();
+        if data.capacity() == 0 || data.capacity() > 64 * 1024 {
+            return;
+        }
+        match self.frame_pool.lock() {
+            Ok(mut pool) => {
+                if pool.len() < 8 {
+                    pool.push(data);
+                }
+            }
+            Err(poisoned) => {
+                let mut pool = poisoned.into_inner();
+                if pool.len() < 8 {
+                    pool.push(data);
+                }
+            }
+        }
+    }
+
     fn credit(&self, id: u32, credit: usize) {
         if credit == 0 {
             return;
@@ -1459,6 +1488,9 @@ impl Inner {
             }
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
             let id = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+            if len > 0 && data.capacity() == 0 {
+                data = self.take_frame();
+            }
             if !Self::read_payload(&mut *read, len, &mut data) {
                 return;
             }
@@ -1508,6 +1540,9 @@ impl Inner {
             if kind == YAMUX_DATA {
                 if len > H2_FRAME_CAP {
                     return;
+                }
+                if len > 0 && data.capacity() == 0 {
+                    data = self.take_frame();
                 }
                 if !Self::read_payload(&mut *read, len, &mut data) {
                     return;
@@ -1606,6 +1641,9 @@ impl Inner {
             };
             if len > H2_FRAME_CAP {
                 return;
+            }
+            if len > 0 && body.capacity() == 0 {
+                body = self.take_frame();
             }
             if !Self::read_payload(&mut *read, len, &mut body) {
                 return;
@@ -1973,6 +2011,7 @@ impl Read for Stream {
                         self.read_done = true;
                     }
                     self.inner.credit(self.id, msg.credit);
+                    self.inner.return_frame(msg.data);
                     if self.read_done && state.buffer.is_empty() {
                         return Ok(0);
                     }
@@ -1992,6 +2031,7 @@ impl Read for Stream {
                         self.read_done = true;
                     }
                     self.inner.credit(self.id, msg.credit);
+                    self.inner.return_frame(msg.data);
                 }
                 return Ok(take);
             }
@@ -2027,12 +2067,16 @@ impl Drop for Stream {
                 Ok(state) => state,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            credit += state.buffer.drain(..).map(|msg| msg.credit).sum::<usize>();
+            for msg in state.buffer.drain(..) {
+                credit += msg.credit;
+                self.inner.return_frame(msg.data);
+            }
             state.at = 0;
         }
         if let Some(replies) = self.replies.take() {
             while let Some(msg) = replies.try_pop() {
                 credit += msg.credit;
+                self.inner.return_frame(msg.data);
             }
         }
         self.inner.defer_credit(credit);
@@ -3852,6 +3896,7 @@ mod tests {
             finished: AtomicBool::new(false),
             close: Arc::new(|| {}),
             decoder: Mutex::new(h2::Decoder::default()),
+            frame_pool: Mutex::new(Vec::new()),
             self_ref: OnceLock::new(),
         });
         let _ = inner.self_ref.set(Arc::downgrade(&inner));
@@ -3960,6 +4005,38 @@ mod tests {
         let mut out = [0u8; 7];
         stream.read_exact(&mut out).expect("read");
         assert_eq!(&out, b"payload");
+    }
+
+    /// Draining a delivered frame returns its allocation to the session, capacity and base intact.
+    #[test]
+    fn a_drained_frame_returns_its_buffer_to_the_session() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        let mut out = [0u8; 7];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"payload");
+        let mut reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the frame allocation was not reused");
+        assert_eq!(reused.capacity(), capacity);
+        reused.clear();
+        reused.extend_from_slice(b"another");
+        assert_eq!(reused.as_ptr(), base);
+        assert_eq!(reused.capacity(), capacity);
+        assert!(session.deliver_owned(1, reused, false, 7).is_none());
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"another");
+        let again = session.take_frame();
+        assert_eq!(
+            again.as_ptr(),
+            base,
+            "the push/drain cycle moved the buffer"
+        );
+        assert_eq!(again.capacity(), capacity);
     }
 
     /// The mux UDP reader hands every payload over byte for byte, and its datagram buffer is the
