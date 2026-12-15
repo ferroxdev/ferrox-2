@@ -478,22 +478,30 @@ impl Service {
             );
             return;
         }
-        let value: serde_json::Value = if format == "yaml" {
-            match serde_yaml_ng::from_str(text) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.fail(&format!("YAML: {error}"));
-                    return;
-                }
-            }
-        } else {
-            match serde_json::from_str(text) {
+        let value: serde_json::Value = match format {
+            "json" => match serde_json::from_str(text) {
                 Ok(value) => value,
                 Err(error) => {
                     self.fail(&format!("JSON: {error}"));
                     return;
                 }
-            }
+            },
+            "yaml" => match serde_yaml_ng::from_str(text) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(&format!("YAML: {error}"));
+                    return;
+                }
+            },
+            _ => match serde_json::from_str::<serde_json::Value>(text)
+                .or_else(|_| serde_yaml_ng::from_str::<serde_json::Value>(text))
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(&format!("config: {error}"));
+                    return;
+                }
+            },
         };
         match serde_json::to_string(&value) {
             Ok(document) => self.pending_raw = Some(document),
