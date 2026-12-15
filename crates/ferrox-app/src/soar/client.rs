@@ -414,116 +414,114 @@ impl SoarClient {
             .saturating_sub(4 + super::TAG + 1);
         let mut progress = false;
         let mut built = 0usize;
-        loop {
-            let now = Instant::now();
-            let rto = self.timeout(false);
-            let polled = self.timeout(true);
-            let mut stale = Vec::new();
-            self.inflight.retain(|_, (pn, at, poll)| {
-                let timeout = if *poll { polled } else { rto };
-                if now.duration_since(*at) < timeout {
-                    true
-                } else {
-                    stale.push(*pn);
-                    false
-                }
-            });
-            for pn in stale {
-                self.session.declare_lost(pn);
+        let now = Instant::now();
+        let rto = self.timeout(false);
+        let polled = self.timeout(true);
+        let mut stale = Vec::new();
+        self.inflight.retain(|_, (pn, at, poll)| {
+            let timeout = if *poll { polled } else { rto };
+            if now.duration_since(*at) < timeout {
+                true
+            } else {
+                stale.push(*pn);
+                false
             }
-            self.session.expire(now, polled);
-            let finished: Vec<u64> = self
+        });
+        for pn in stale {
+            self.session.declare_lost(pn);
+        }
+        self.session.expire(now, polled);
+        let finished: Vec<u64> = self
+            .session
+            .ids()
+            .into_iter()
+            .filter(|&id| {
+                self.session.finished(id)
+                    && self.session.reset_of(id).is_none()
+                    && self.recv.get(&id).is_none_or(|pending| pending.is_empty())
+            })
+            .collect();
+        for id in finished {
+            self.session.remove(id);
+            self.recv.remove(&id);
+        }
+        for message in self.take_tcp_messages() {
+            progress |= self.answer(&message);
+        }
+        let active = self.session.pending_data()
+            || self.recv.values().any(|pending| !pending.is_empty())
+            || self.session.any_read_len() > 0
+            || self
                 .session
                 .ids()
-                .into_iter()
-                .filter(|&id| {
-                    self.session.finished(id)
-                        && self.session.reset_of(id).is_none()
-                        && self.recv.get(&id).is_none_or(|pending| pending.is_empty())
-                })
-                .collect();
-            for id in finished {
-                self.session.remove(id);
-                self.recv.remove(&id);
-            }
-            for message in self.take_tcp_messages() {
-                progress |= self.answer(&message);
-            }
-            let active = self.session.pending_data()
-                || self.recv.values().any(|pending| !pending.is_empty())
-                || self.session.any_read_len() > 0
-                || self
-                    .session
-                    .ids()
-                    .iter()
-                    .any(|&id| !self.session.finished(id));
-            if !active {
-                self.backlog = 0;
-            }
-            let flowing = active || now.duration_since(self.last_data) < IDLE;
-            if flowing {
-                loop {
-                    if built >= FLOW_QUOTA || self.inflight.len() >= MAX_INFLIGHT {
+                .iter()
+                .any(|&id| !self.session.finished(id));
+        if !active {
+            self.backlog = 0;
+        }
+        let flowing = active || now.duration_since(self.last_data) < IDLE;
+        if flowing {
+            loop {
+                if built >= FLOW_QUOTA || self.inflight.len() >= MAX_INFLIGHT {
+                    break;
+                }
+                if !self.session.has_data() {
+                    let cap = if active {
+                        (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
+                    } else {
+                        0
+                    };
+                    if self.inflight.len() >= cap {
                         break;
                     }
-                    if !self.session.has_data() {
-                        let cap = if active {
-                            (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
-                        } else {
-                            0
-                        };
-                        if self.inflight.len() >= cap {
-                            break;
-                        }
-                    }
-                    self.send(budget)?;
-                    built += 1;
                 }
-                if self.inflight.is_empty() && built >= FLOW_QUOTA {
-                    return Ok(progress);
-                }
-            } else if self.inflight.len() < IDLE_POLLS {
-                if now < self.last_poll + IDLE_POLL {
-                    let wait = (self.last_poll + IDLE_POLL).saturating_duration_since(now);
-                    let wait = wait.min(deadline.saturating_duration_since(now));
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
-                    }
-                }
-                if Instant::now() < deadline {
-                    self.send(budget)?;
-                    self.last_poll = Instant::now();
-                }
+                self.send(budget)?;
+                built += 1;
             }
-            if self.session.closed() {
+            if self.inflight.is_empty() && built >= FLOW_QUOTA {
                 return Ok(progress);
             }
-            if Instant::now() >= deadline {
+        } else if self.inflight.len() < IDLE_POLLS {
+            if now < self.last_poll + IDLE_POLL {
+                let wait = (self.last_poll + IDLE_POLL).saturating_duration_since(now);
+                let wait = wait.min(deadline.saturating_duration_since(now));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+            if Instant::now() < deadline {
+                self.send(budget)?;
+                self.last_poll = Instant::now();
+            }
+        }
+        if self.session.closed() {
+            return Ok(progress);
+        }
+        if Instant::now() >= deadline {
+            return Ok(progress);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(progress);
+        }
+        let _ = self
+            .socket
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        let mut buf = [0u8; 4096];
+        match self.socket.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if from == self.resolver {
+                    progress |= self.answer(&buf[..n]);
+                }
                 return Ok(progress);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
                 return Ok(progress);
             }
-            let _ = self
-                .socket
-                .set_read_timeout(Some(left.max(Duration::from_millis(1))));
-            let mut buf = [0u8; 4096];
-            match self.socket.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    if from == self.resolver {
-                        progress |= self.answer(&buf[..n]);
-                    }
-                    return Ok(progress);
-                }
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut =>
-                {
-                    return Ok(progress);
-                }
-                Err(error) => return Err(io_string(error)),
-            }
+            Err(error) => return Err(io_string(error)),
         }
     }
 }
