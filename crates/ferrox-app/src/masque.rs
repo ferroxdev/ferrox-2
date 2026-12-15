@@ -4185,6 +4185,91 @@ fn demux(
     let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
     let live = Arc::new(AtomicUsize::new(0));
     let mut buf = vec![0u8; 65535];
+    let mut batch = quic::Batch::new();
+    let deliver = |bytes: &mut [u8], from: SocketAddr| {
+        let (kind, queued, dcid) = {
+            let Ok(head) = quiche::Header::from_slice(bytes, CID_LEN) else {
+                return;
+            };
+            let queued = routes
+                .lock()
+                .ok()
+                .and_then(|table| table.get(head.dcid.as_ref()).map(|(_, tx)| tx.clone()));
+            let dcid =
+                (queued.is_none() && head.ty == quiche::Type::Initial).then(|| head.dcid.to_vec());
+            (head.ty, queued, dcid)
+        };
+        if let Some(tx) = queued {
+            let _ = tx.try_send(Arrival::Datagram(bytes.to_vec(), from));
+            return;
+        }
+        if kind != quiche::Type::Initial {
+            return;
+        }
+        let Some(dcid) = dcid else {
+            return;
+        };
+        let mut scid = [0u8; CID_LEN];
+        if crate::entropy::fill(&mut scid).is_none() {
+            return;
+        }
+        let scid = quiche::ConnectionId::from_ref(&scid);
+        let Some(slot) = admit_worker(&live, MAX_WORKERS) else {
+            return;
+        };
+        let Ok(mut guard) = config.lock() else {
+            return;
+        };
+        if spec
+            .quic
+            .as_ref()
+            .is_some_and(|params| params.disable_stateless_reset)
+        {
+            guard.set_stateless_reset_token(None);
+        } else {
+            let mut token = [0u8; 16];
+            if crate::entropy::fill(&mut token).is_none() {
+                return;
+            }
+            guard.set_stateless_reset_token(Some(u128::from_le_bytes(token)));
+        }
+        let Ok(conn) = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &scid, None, local, from, &mut guard,
+        ) else {
+            return;
+        };
+        drop(guard);
+        let server_scid = conn.source_id().to_vec();
+        let (tx, rx) = mpsc::sync_channel(H3_INGRESS_DEPTH);
+        let worker_id = WORKERS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut table) = routes.lock() {
+            table.insert(dcid.clone(), (worker_id, tx.clone()));
+            table.insert(server_scid.clone(), (worker_id, tx.clone()));
+        }
+        let _ = tx.try_send(Arrival::Datagram(bytes.to_vec(), from));
+        let sock = Arc::clone(&sock);
+        let shared = Arc::clone(&shared);
+        let spec = Arc::clone(&spec);
+        let keys = Arc::clone(&routes);
+        let worker_tx = tx.clone();
+        std::thread::spawn(move || {
+            worker(
+                conn,
+                sock,
+                local,
+                rx,
+                worker_tx,
+                shared,
+                spec,
+                Arc::clone(&keys),
+                worker_id,
+            );
+            if let Ok(mut table) = keys.lock() {
+                table.retain(|_, (owner, _)| *owner != worker_id);
+            }
+            drop(slot);
+        });
+    };
     loop {
         if stop
             .as_ref()
@@ -4212,91 +4297,21 @@ fn demux(
             }
             return;
         }
-        let Ok((n, from)) = sock.recv_from(&mut buf) else {
-            continue;
-        };
-        let (kind, queued, dcid) = {
-            let Ok(head) = quiche::Header::from_slice(&mut buf[..n], CID_LEN) else {
-                continue;
-            };
-            let queued = routes
-                .lock()
-                .ok()
-                .and_then(|table| table.get(head.dcid.as_ref()).map(|(_, tx)| tx.clone()));
-            let dcid =
-                (queued.is_none() && head.ty == quiche::Type::Initial).then(|| head.dcid.to_vec());
-            (head.ty, queued, dcid)
-        };
-        if let Some(tx) = queued {
-            let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
-            continue;
-        }
-        if kind != quiche::Type::Initial {
-            continue;
-        }
-        let Some(dcid) = dcid else {
-            continue;
-        };
-        let mut scid = [0u8; CID_LEN];
-        if crate::entropy::fill(&mut scid).is_none() {
-            continue;
-        }
-        let scid = quiche::ConnectionId::from_ref(&scid);
-        let Some(slot) = admit_worker(&live, MAX_WORKERS) else {
-            continue;
-        };
-        let Ok(mut guard) = config.lock() else {
-            continue;
-        };
-        if spec
-            .quic
-            .as_ref()
-            .is_some_and(|params| params.disable_stateless_reset)
-        {
-            guard.set_stateless_reset_token(None);
-        } else {
-            let mut token = [0u8; 16];
-            if crate::entropy::fill(&mut token).is_none() {
-                continue;
+        match quic::recv_batch(&sock, &mut batch) {
+            quic::Drain::Read => {
+                for at in 0..batch.len() {
+                    if let Some((bytes, from)) = batch.at(at) {
+                        deliver(bytes, from);
+                    }
+                }
             }
-            guard.set_stateless_reset_token(Some(u128::from_le_bytes(token)));
-        }
-        let Ok(conn) = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
-            &scid, None, local, from, &mut guard,
-        ) else {
-            continue;
-        };
-        drop(guard);
-        let server_scid = conn.source_id().to_vec();
-        let (tx, rx) = mpsc::sync_channel(H3_INGRESS_DEPTH);
-        let worker_id = WORKERS.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut table) = routes.lock() {
-            table.insert(dcid.clone(), (worker_id, tx.clone()));
-            table.insert(server_scid.clone(), (worker_id, tx.clone()));
-        }
-        let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
-        let sock = Arc::clone(&sock);
-        let shared = Arc::clone(&shared);
-        let spec = Arc::clone(&spec);
-        let keys = Arc::clone(&routes);
-        let worker_tx = tx.clone();
-        std::thread::spawn(move || {
-            worker(
-                conn,
-                sock,
-                local,
-                rx,
-                worker_tx,
-                shared,
-                spec,
-                Arc::clone(&keys),
-                worker_id,
-            );
-            if let Ok(mut table) = keys.lock() {
-                table.retain(|_, (owner, _)| *owner != worker_id);
+            quic::Drain::Empty | quic::Drain::Unreadable => {}
+            quic::Drain::Unbatchable => {
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    deliver(&mut buf[..n], from);
+                }
             }
-            drop(slot);
-        });
+        }
     }
 }
 
