@@ -61,7 +61,8 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
             };
             let room = HEAD_CAP - head.len();
             match conn.stream_recv_buf(stream, (&mut head).limit(room)) {
-                Ok((0, _)) => return None,
+                Ok((0, true)) => return None,
+                Ok((0, false)) => false,
                 Ok((_, _)) => true,
                 Err(quiche::Error::Done) => false,
                 Err(_) => return None,
@@ -1967,10 +1968,11 @@ fn authenticate(
     let mut finished = false;
     loop {
         match conn.stream_recv(0, room.as_mut()) {
-            Ok((0, _)) => {
+            Ok((0, true)) => {
                 finished = true;
                 break;
             }
+            Ok((0, false)) => break,
             Ok((n, _)) => {
                 if !keep_chunk(&mut inbound.auth_buf, &room.as_mut()[..n]) {
                     let _ = conn.close(false, 1, b"protocol error");
@@ -2427,7 +2429,10 @@ fn serve_socket(
             Err(ref error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
                 ) =>
             {
                 router.idle();
