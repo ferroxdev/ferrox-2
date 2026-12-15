@@ -203,7 +203,15 @@ private fun acceptLoop(
                     client.soTimeout = 30_000
                     handler(client)
                 } catch (error: Exception) {
-                    onError("flow failed: ${error.message}")
+                    // Ordinary disconnects (health checks, aborted preconnects, LAN scanners) end flows with EOF/reset noise; logging each one floods the log and buries real failures.
+                    val message = error.message.orEmpty()
+                    val ordinary = error is java.io.EOFException ||
+                        message.contains("unexpected end of stream") ||
+                        message.contains("Connection reset") ||
+                        message.contains("Broken pipe")
+                    if (!ordinary) {
+                        onError("flow failed: ${error.message}")
+                    }
                 } finally {
                     flows -= client
                     bestEffort { client.close() }
@@ -326,8 +334,10 @@ private fun serveSocks(
         socksConnect(upstreamPort, target)
     } catch (error: IOException) {
         onError("socks connect to ${target.label} failed: ${error.message}")
-        output.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
-        output.flush()
+        bestEffort {
+            output.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0))
+            output.flush()
+        }
         return
     }
     output.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))

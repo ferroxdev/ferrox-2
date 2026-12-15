@@ -171,6 +171,30 @@ class FerroxClient(context: Context) {
                 migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
             }
         }
+        run {
+            var normalized = migrated
+            if (normalized.localSocksPort !in 0..65535) {
+                normalized = normalized.copy(localSocksPort = 10808)
+            }
+            if (normalized.localHttpPort !in 0..65535) {
+                normalized = normalized.copy(localHttpPort = 10809)
+            }
+            if (normalized.engineSocksPort !in 0..65535) {
+                normalized = normalized.copy(engineSocksPort = 0)
+            }
+            if (normalized.localHttpPort != 0 &&
+                normalized.localHttpPort == normalized.localSocksPort
+            ) {
+                normalized = normalized.copy(localHttpPort = 10809)
+            }
+            if (normalized.engineSocksPort != 0 &&
+                (normalized.engineSocksPort == normalized.localSocksPort ||
+                    normalized.engineSocksPort == normalized.localHttpPort)
+            ) {
+                normalized = normalized.copy(engineSocksPort = 0)
+            }
+            migrated = normalized
+        }
         val store = if (migrated != loaded.settings) {
             loaded.copy(settings = migrated).also { repository.save(it) }
         } else {
@@ -287,6 +311,9 @@ class FerroxClient(context: Context) {
 
     fun disconnect() {
         setUserDisconnected(true)
+        bestEffort {
+            appContext.stopService(Intent(appContext, dev.ferrox.client.vpn.ProxyService::class.java))
+        }
         val generation = connectionGeneration.incrementAndGet()
         val requested = ownedTun
         scope.launch {
@@ -686,23 +713,31 @@ class FerroxClient(context: Context) {
                 }
                 continue
             }
-            engine.stop()
-            currentFront?.stop()
-            currentFront = null
-            connectedAt = 0L
-            engineBaseUp = 0
-            engineBaseDown = 0
-            _state.update {
-                it.copy(
-                    connection = ConnectionState.Failed("the engine stopped"),
-                    enginePid = 0,
-                    socksPort = 0,
-                    httpPort = 0,
-                    stats = Stats(),
-                )
+            val generationAtSnapshot = connectionGeneration.get()
+            connectMutex.withLock {
+                // A restart published since the snapshot owns the successor engine/front: stopping here would kill it, so act only if this generation is still the live one and the engine is still dead.
+                if (connectionGeneration.get() == generationAtSnapshot &&
+                    _state.value.connection === snapshot.connection && !engine.isRunning()
+                ) {
+                    engine.stop()
+                    currentFront?.stop()
+                    currentFront = null
+                    connectedAt = 0L
+                    engineBaseUp = 0
+                    engineBaseDown = 0
+                    _state.update {
+                        it.copy(
+                            connection = ConnectionState.Failed("the engine stopped"),
+                            enginePid = 0,
+                            socksPort = 0,
+                            httpPort = 0,
+                            stats = Stats(),
+                        )
+                    }
+                    log(LogLevel.ERROR, "client", "the engine stopped")
+                    toast(ToastLevel.ERROR, "The engine stopped")
+                }
             }
-            log(LogLevel.ERROR, "client", "the engine stopped")
-            toast(ToastLevel.ERROR, "The engine stopped")
             if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings) && restartAttempts < 10) {
                 val generation = connectionGeneration.get()
                 val failure = _state.value.connection
@@ -858,10 +893,13 @@ class FerroxClient(context: Context) {
                 }
                 val currentSelected = store.settings.selectedProfile
                     ?.takeIf { selected -> profiles.any { it.id == selected } }
-                id to store.copy(
+                val updated = store.copy(
                     profiles = profiles,
                     settings = store.settings.copy(selectedProfile = currentSelected ?: id),
                 )
+                // Became-effective counts too: with no explicit selection the save itself assigns one, and the engine must follow the now-effective profile.
+                wasEffective = wasEffective || selectedProfile(updated)?.id == id
+                id to updated
             }
             if (_state.value.connection.isConnected && wasEffective) {
                 restartIfConnected()
@@ -1018,6 +1056,11 @@ class FerroxClient(context: Context) {
                     appContext.stopService(Intent(appContext, FerroxVpnService::class.java))
                     connectMutex.withLock { disconnectNow(notify = false) }
                 } else if (wantsTun(next) && _state.value.connection.isConnected) {
+                    bestEffort {
+                        appContext.stopService(
+                            Intent(appContext, dev.ferrox.client.vpn.ProxyService::class.java),
+                        )
+                    }
                     rebuildTunnel()
                 } else {
                     restartIfConnected()
@@ -1095,6 +1138,8 @@ class FerroxClient(context: Context) {
                     return@withLock
                 }
                 if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
+                setUserDisconnected(false)
+                startProxyService()
                 val generation = connectionGeneration.incrementAndGet()
                 if (snapshot.connection.isConnected) disconnectNow(notify = false)
                 connectNow(null, generation)

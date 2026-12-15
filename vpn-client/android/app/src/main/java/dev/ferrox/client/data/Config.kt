@@ -1394,7 +1394,7 @@ private fun prepareDocument(
             tunSettings["auth"] = JsonPrimitive("password")
             tunSettings["accounts"] = buildJsonArray {
                 add(buildJsonObject {
-                    put("user", settings.proxyUsername)
+                    put("user", settings.proxyUsername.trim())
                     put("pass", settings.proxyPassword)
                 })
             }
@@ -1465,13 +1465,16 @@ private fun expandedPorts(value: JsonElement?): List<Int> {
         val trimmed = part.trim()
         val range = trimmed.split('-')
         if (range.size == 2) {
-            val lo = range[0].trim().toIntOrNull()
-            val hi = range[1].trim().toIntOrNull()
+            val lo = range[0].trim().toLongOrNull()
+            val hi = range[1].trim().toLongOrNull()
             if (lo != null && hi != null) {
+                // Parse as Long so an over-Int range still reads as a wide range (potential collision sentinel), never as "not a range at all".
                 if (hi >= lo && hi - lo > 4096) {
                     ports += -1
-                } else {
-                    for (port in lo..hi) ports += port
+                } else if (hi >= lo) {
+                    for (port in lo..hi) {
+                        if (port in 0..Int.MAX_VALUE.toLong()) ports += port.toInt()
+                    }
                 }
                 continue
             }
@@ -1485,7 +1488,17 @@ private fun expandedPorts(value: JsonElement?): List<Int> {
 private fun withoutTunFd(inbound: JsonObject, settings: Settings): JsonObject {
     val copy = inbound.toMutableMap()
     val fdKeys = listOf("fd", "file_descriptor", "file-descriptor")
-    val excludeKeys = listOf("route_exclude_address", "inet4_route_exclude_address", "inet6_route_exclude_address")
+    // Route tables are stripped with the excludes: the engine refuses them under auto_route=false, and the Builder owns routes on Android (an auto_system_routing_table would flip the engine to installing its own).
+    val excludeKeys = listOf(
+        "route_exclude_address",
+        "inet4_route_exclude_address",
+        "inet6_route_exclude_address",
+        "route_address",
+        "inet4_route_address",
+        "inet6_route_address",
+        "auto_system_routing_table",
+        "autoSystemRoutingTable",
+    )
     for (key in fdKeys + excludeKeys) copy.remove(key)
     val tunSettings = (copy["settings"] as? JsonObject)?.toMutableMap() ?: mutableMapOf<String, JsonElement>()
     for (key in fdKeys + excludeKeys) tunSettings.remove(key)

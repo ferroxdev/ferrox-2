@@ -310,21 +310,11 @@ class FerroxVpnService : VpnService() {
             if (runCatching { builder.addDnsServer(address) }.isSuccess) added++
         }
         if (added > 0) return null
-        if (settings.dns.servers.isEmpty() &&
-            (settings.dns.dohServers.isNotEmpty() || settings.dns.dotServers.isNotEmpty())
-        ) {
-            for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
-            }
-            return null
+        // No usable literal resolver (empty settings, or hostnames only, which the engine resolves via its own DNS block): fall back to public resolvers at the Builder instead of failing the tunnel outright.
+        for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
+            bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
         }
-        if (settings.dns.servers.isEmpty()) {
-            for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
-            }
-            return null
-        }
-        return "TUN DNS needs at least one plain IPv${if (ipv6) "4 or IPv6" else "4"} resolver"
+        return null
     }
 
     private fun applyRoutes(builder: Builder, settings: Settings, ipv6: Boolean): Boolean {

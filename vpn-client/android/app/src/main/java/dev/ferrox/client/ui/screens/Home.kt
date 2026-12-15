@@ -96,7 +96,7 @@ import kotlinx.coroutines.delay
 @Composable
 private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
 
-private fun lanAddress(): String? {
+internal fun lanAddress(): String? {
     val interfaces = runCatching { java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
         .getOrDefault(emptyList())
     for (network in interfaces) {

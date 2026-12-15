@@ -16,10 +16,13 @@ import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.ProxyMode
+import dev.ferrox.client.ui.screens.lanAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -35,6 +38,9 @@ class ProxyService : Service() {
     private val client by lazy { FerroxClient.get(this) }
     private var wakeLock: PowerManager.WakeLock? = null
     private var sawActive = false
+    private var observing: Job? = null
+    private var latestStartId = 0
+    private var lastText: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -51,40 +57,67 @@ class ProxyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent?.action == ACTION_STOP) {
             client.disconnect()
-            stopSelf()
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        // Foreground first, before any client/store IO on the main thread.
+        if (!startForegroundCompat("Local proxy starting")) {
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
         val settings = client.state.value.settings
         if (settings.tun || settings.mode == ProxyMode.TUN) {
             // TUN mode is owned by FerroxVpnService; a proxy service started against those settings has nothing to keep alive.
-            stopSelf()
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        startForegroundCompat(proxyText())
         acquireWakeLock()
-        val connection = client.state.value.connection
-        if (connection is ConnectionState.Disconnected || connection is ConnectionState.Failed) {
-            client.connect()
+        // Only a boot start (explicit action) or a sticky restart (null intent) drives a connect from here: a plain start from FerroxClient.connect() already queued its own attempt, and re-calling connect() would invalidate that generation. A sticky restart after an explicit user disconnect must not resurrect the connection.
+        val shouldConnect = intent == null || intent.action == ACTION_START
+        if (shouldConnect) {
+            if (intent == null && client.userDisconnected()) {
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
+            val connection = client.state.value.connection
+            if (connection is ConnectionState.Disconnected || connection is ConnectionState.Failed) {
+                client.connect()
+            }
         }
-        scope.launch {
+        observing?.cancel()
+        observing = scope.launch {
             client.state.collect { state ->
                 val current = state.connection
-                if (current.isConnected || current.isBusy) {
+                val wantsTun = state.settings.tun || state.settings.mode == ProxyMode.TUN
+                if (wantsTun) {
+                    stopSelfResult(latestStartId)
+                } else if (current.isConnected || current.isBusy) {
                     sawActive = true
                     updateNotification(proxyText(state.socksPort, state.httpPort, state.settings.allowLan))
                 } else if (sawActive && !state.restarting &&
                     (current is ConnectionState.Disconnected || current is ConnectionState.Failed)
                 ) {
-                    stopSelf()
+                    stopSelfResult(latestStartId)
                 }
+            }
+        }
+        // A connect attempt that settles straight back to Disconnected (early return before Connecting) never sets sawActive: recheck once shortly after start so the service does not linger foreground with its wakelock held.
+        scope.launch {
+            delay(3_000)
+            val state = client.state.value
+            if (state.connection is ConnectionState.Disconnected && !state.restarting) {
+                stopSelfResult(latestStartId)
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        observing?.cancel()
+        observing = null
         releaseWakeLock()
         scope.cancel()
         super.onDestroy()
@@ -94,22 +127,28 @@ class ProxyService : Service() {
 
     private fun proxyText(socksPort: Int = 0, httpPort: Int = 0, allowLan: Boolean = false): String {
         val state = client.state.value
-        val ports = listOf(
-            state.socksPort.takeIf { it > 0 } ?: socksPort.takeIf { it > 0 },
-            state.httpPort.takeIf { it > 0 } ?: httpPort.takeIf { it > 0 },
-        ).filterNotNull()
+        val socks = state.socksPort.takeIf { it > 0 } ?: socksPort.takeIf { it > 0 }
+        val http = state.httpPort.takeIf { it > 0 } ?: httpPort.takeIf { it > 0 }
         val lan = allowLan || state.settings.allowLan
-        val where = if (lan) "LAN" else "127.0.0.1"
-        return if (ports.isEmpty()) {
+        val where = if (lan) lanAddress() ?: "this device's LAN address" else "127.0.0.1"
+        val parts = listOfNotNull(
+            socks?.let { "SOCKS $where:$it" },
+            http?.let { "HTTP $where:$it" },
+        )
+        return if (parts.isEmpty()) {
             "Local proxy starting"
         } else {
-            "Proxy $where:${ports.joinToString(", ")}"
+            "Proxy ${parts.joinToString(" · ")}"
         }
     }
 
-    private fun buildNotification(text: String) =
-        NotificationCompat.Builder(this, CHANNEL_ID)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+    private fun buildNotification(text: String): android.app.Notification {
+        val locked = runCatching { client.state.value.settings.biometricLock }.getOrDefault(false)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setVisibility(
+                if (locked) NotificationCompat.VISIBILITY_SECRET
+                else NotificationCompat.VISIBILITY_PUBLIC,
+            )
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(text)
@@ -137,8 +176,9 @@ class ProxyService : Service() {
                 ),
             )
             .build()
+    }
 
-    private fun startForegroundCompat(text: String) {
+    private fun startForegroundCompat(text: String): Boolean {
         val notification = buildNotification(text)
         val attempts = mutableListOf<() -> Unit>()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -151,12 +191,12 @@ class ProxyService : Service() {
             }
         }
         attempts += { startForeground(NOTIFICATION_ID, notification) }
-        if (attempts.none { runCatching { it() }.isSuccess }) {
-            stopSelf()
-        }
+        return attempts.any { runCatching { it() }.isSuccess }
     }
 
     private fun updateNotification(text: String) {
+        if (text == lastText) return
+        lastText = text
         bestEffort {
             androidx.core.app.NotificationManagerCompat.from(this)
                 .notify(NOTIFICATION_ID, buildNotification(text))
@@ -183,5 +223,8 @@ class ProxyService : Service() {
         private const val CHANNEL_ID = "ferrox_vpn"
         private const val NOTIFICATION_ID = 4711
         private const val ACTION_STOP = "dev.ferrox.client.vpn.ProxyService.STOP"
+
+        /** Boot-time start: the one intent (besides sticky null-intent restarts) that may drive a connect from the service. */
+        const val ACTION_START = "dev.ferrox.client.vpn.ProxyService.START"
     }
 }

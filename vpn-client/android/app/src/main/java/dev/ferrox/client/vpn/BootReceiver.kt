@@ -18,7 +18,10 @@ class BootReceiver : BroadcastReceiver() {
         if (!settings.autoConnect) return
         if (!settings.tun && settings.mode != ProxyMode.TUN) {
             bestEffort {
-                ContextCompat.startForegroundService(context, Intent(context, ProxyService::class.java))
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ProxyService::class.java).setAction(ProxyService.ACTION_START),
+                )
             }
             return
         }

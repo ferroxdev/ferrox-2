@@ -249,24 +249,21 @@ pub fn start(
             ));
         }
         if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
-            // (checked again below once the ready latch is folded in)
-            if !(tun_seen || tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent)) {
-                terminate(&mut child);
-                kill_group(&mut child);
-                let _ = child.wait();
-                pump_live.store(false, Ordering::SeqCst);
-                reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
-                cleanup_run_files(&stop_path, &config_path, helper.as_ref());
-                let tail = recent_tail(&recent);
-                return Err(format!(
-                    "the TUN device failed to start{}",
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":\n{tail}")
-                    }
-                ));
-            }
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            let tail = recent_tail(&recent);
+            return Err(format!(
+                "the TUN device failed to start{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
+            ));
         }
         // Latch the ready line: the recent-log ring can evict it before the probe lands.
         tun_seen |=
@@ -600,17 +597,14 @@ fn tun_line_terminal(text: &str) -> bool {
         || (text.starts_with("bad config") && text.contains("tun inbound"))
 }
 
-/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready and clears any earlier warning latch; a terminal line sets failed.
+/// Fold one engine log line into the TUN ready/failed latches: the up line sets ready; a terminal line sets failed (and is never cleared by a later up-line).
 fn note_tun_line(text: &str, ready: Option<&Arc<AtomicBool>>, failed: Option<&Arc<AtomicBool>>) {
     if text.starts_with("tun inbound: interface ")
         && text.contains(" up (stack ")
         && let Some(flag) = ready
     {
         flag.store(true, Ordering::Relaxed);
-        // A ready line supersedes any earlier warning latch (e.g. the hybrid-stack fallback notice): the device came up, so the start must not be failed by a warning that preceded it.
-        if let Some(flag) = failed {
-            flag.store(false, Ordering::Relaxed);
-        }
+        // Warnings never latch failure (see tun_line_terminal), so there is nothing to clear here: a terminal line that arrived before the up-line stays latched, because some terminal prints (queue-spawn failure) are still followed by the ready line.
     }
     if tun_line_terminal(text)
         && let Some(flag) = failed

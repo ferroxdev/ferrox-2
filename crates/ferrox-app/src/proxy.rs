@@ -24676,6 +24676,7 @@ fn serve_tun_inbound(
     let queue_count = devices.len();
     let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(queue_count));
     let released = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let mut spawn_failed = false;
     for device in devices {
         let route_guard = route_guard.clone();
         let outbound = out.clone();
@@ -24759,6 +24760,7 @@ fn serve_tun_inbound(
                 }
             });
         if let Err(error) = spawn {
+            spawn_failed = true;
             eprintln!("tun inbound: failed: cannot start the tun queue thread: {error}");
             stopping.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(stop) = stop {
@@ -24766,7 +24768,10 @@ fn serve_tun_inbound(
             }
         }
     }
-    tun_ready(&interface, stack);
+    // The ready line is the launchers' success evidence: a queue that never spawned must not be certified by it.
+    if !spawn_failed {
+        tun_ready(&interface, stack);
+    }
     drop(route_guard);
     Some(true)
 }

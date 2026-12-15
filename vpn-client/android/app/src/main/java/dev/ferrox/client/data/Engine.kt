@@ -54,8 +54,7 @@ internal fun tunLineTerminal(line: String): Boolean =
 internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
     if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
         ready.set(true)
-        // A warning before the up-line (e.g. the hybrid-stack fallback) must not fail the start forever: the up-line supersedes it, as the Rust twin's latch does.
-        failed.set(false)
+        // Warnings never latch failure (see tunLineTerminal), so there is nothing to clear here: a terminal line that arrived before the up-line stays latched, because the up-line that follows some terminal prints (queue-spawn failure) does not mean a handler is serving.
     }
     if (tunLineTerminal(line)) {
         failed.set(true)
@@ -303,6 +302,7 @@ class Engine(
         if (tunOwned != null) {
             // Android's forkAndExec closes every fd above stdio in the child regardless of FD_CLOEXEC, so a ProcessBuilder launch can never deliver the tunnel descriptor: fail fast naming the missing shim instead of burning the ready timeout per launch variant on a dead fd.
             configFile.delete()
+            stopFile.delete()
             throw EngineException("TUN mode needs the native spawn shim (libferrox_spawn), which is unavailable or failed to spawn; Android cannot pass the tunnel descriptor through ProcessBuilder")
         }
         val launches = resolveLaunches(settings)
@@ -320,7 +320,6 @@ class Engine(
                 File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
             builder.environment()["FERROX_STOP_FILE"] = stopFile.absolutePath
             builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
-            if (tunOwned != null) builder.environment()["FERROX_TUN_FD"] = tunOwned.fd.toString()
             val process = try {
                 builder.start()
             } catch (error: Exception) {
@@ -644,9 +643,8 @@ class Engine(
         // A restart can race a slow-dying predecessor still holding the fixed port: wait briefly for it to free instead of failing the start outright.
         val deadline = System.nanoTime() + 3_000_000_000L
         while (true) {
-            try {
-                ServerSocket(port, 0, InetAddress.getByName("127.0.0.1")).close()
-                return
+            val probe = try {
+                ServerSocket(port, 0, InetAddress.getByName("127.0.0.1"))
             } catch (error: Exception) {
                 if (System.nanoTime() >= deadline) {
                     throw EngineException("engine SOCKS port $port is already in use")
@@ -657,6 +655,15 @@ class Engine(
                     Thread.currentThread().interrupt()
                     throw EngineException("engine start was interrupted while waiting for port $port")
                 }
+                null
+            }
+            if (probe != null) {
+                // A close failure here must not read as "in use": the bind already proved the port free.
+                try {
+                    probe.close()
+                } catch (_: Exception) {
+                }
+                return
             }
         }
     }
