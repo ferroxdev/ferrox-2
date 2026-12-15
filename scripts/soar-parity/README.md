@@ -58,8 +58,8 @@ CI runs this as `.github/workflows/soar.yml`: `parity` on every platform, and
 
 ## What it does not prove
 
-- Windows has no `RssAnon` read here, so `usage_windows.go` returns zero and the
-  bench job stays on Linux.
+- The memory gate reads `RssAnon` from `/proc/<pid>/status`, so the bench job
+  stays on Linux; `usage_windows.go` returns zero.
 - The relay is a loopback recursive resolver: it measures query economy and
   round-trips, not a public resolver's latency.
 - Discovery (the reference's bundled country/range data) is not shipped;
