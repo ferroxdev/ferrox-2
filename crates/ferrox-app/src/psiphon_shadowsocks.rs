@@ -731,51 +731,6 @@ mod tests {
         assert_eq!(io.arms, 3, "a deadline set after clearing re-arms");
     }
 
-    struct CountingArm {
-        arms: usize,
-        last: Duration,
-    }
-
-    impl Read for CountingArm {
-        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            Ok(0)
-        }
-    }
-
-    impl ArmDeadline for CountingArm {
-        fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-            self.arms += 1;
-            self.last = timeout;
-            Ok(())
-        }
-    }
-
-    /// The arm memo must key on the deadline value: shrinking, extending, or clearing and re-setting the deadline inside the memo window each re-arm with the new budget instead of riding the stale sockopt.
-    #[test]
-    fn arm_rearms_when_the_deadline_changes_inside_the_memo_window() {
-        let mut reader = Reader::new("key");
-        let mut io = CountingArm {
-            arms: 0,
-            last: Duration::ZERO,
-        };
-        let first = Instant::now() + Duration::from_secs(60);
-        reader.deadline = Some(first);
-        reader.arm(&mut io).expect("arm");
-        reader.arm(&mut io).expect("memoized");
-        assert_eq!(io.arms, 1, "same deadline inside the window arms once");
-        let shrunk = Instant::now() + Duration::from_secs(5);
-        reader.deadline = Some(shrunk);
-        reader.arm(&mut io).expect("re-arms on shrink");
-        assert_eq!(io.arms, 2, "a shrunk deadline re-arms immediately");
-        assert!(io.last <= Duration::from_secs(5));
-        reader.deadline = None;
-        reader.arm(&mut io).expect("cleared deadline arms nothing");
-        assert_eq!(io.arms, 2, "clearing the deadline arms nothing");
-        reader.deadline = Some(Instant::now() + Duration::from_secs(30));
-        reader.arm(&mut io).expect("re-arms after clear");
-        assert_eq!(io.arms, 3, "a deadline set after clearing re-arms");
-    }
-
     #[test]
     fn a_zero_length_read_does_not_wait_for_the_reader_lock() {
         let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
