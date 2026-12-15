@@ -257,6 +257,8 @@ pub(crate) unsafe fn wide_blocks<V: Wide16>(
         left = tail;
     }
 
+    // SAFETY: the destination came from an initialized slice.
+    let left = unsafe { core::slice::from_raw_parts_mut(left.ptr(), left.len()) };
     blocks + rest(key, nonce, ctr, head, left)
 }
 
