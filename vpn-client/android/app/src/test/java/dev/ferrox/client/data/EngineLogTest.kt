@@ -137,7 +137,8 @@ class EngineLogTest {
             .start()
         val reader = Thread {
             try {
-                process.inputStream.readBytes()
+                while (process.inputStream.read() >= 0) {
+                }
             } catch (_: java.io.IOException) {
             }
         }
