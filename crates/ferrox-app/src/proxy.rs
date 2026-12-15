@@ -53661,6 +53661,7 @@ mod tests {
         assert!(before.allocs > 0, "the old shape cloned it a datagram");
     }
 
+    #[inline(never)]
     fn fold_two(fold: &mut u32, front: &[u8], tail: &[u8]) {
         for &byte in front {
             *fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
