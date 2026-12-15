@@ -1225,16 +1225,26 @@ impl Inner {
     }
 
     fn deliver(&self, id: u32, data: &[u8], end: bool) {
-        self.deliver_credit(id, data, end, data.len());
+        let _ = self.deliver_owned(id, data.to_vec(), end, data.len());
     }
 
     fn deliver_credit(&self, id: u32, data: &[u8], end: bool, credit: usize) {
+        let _ = self.deliver_owned(id, data.to_vec(), end, credit);
+    }
+
+    fn deliver_owned(
+        &self,
+        id: u32,
+        mut data: Vec<u8>,
+        end: bool,
+        credit: usize,
+    ) -> Option<Vec<u8>> {
         if self.protocol == Protocol::H2Mux
             && credit > 0
             && self.recv_window.take_now(credit) != credit
         {
             self.dead.store(true, Ordering::Relaxed);
-            return;
+            return Some(data);
         }
         let (queue, reset_stream, awaiting_status) = {
             let mut sinks = match self.sinks.lock() {
@@ -1244,7 +1254,7 @@ impl Inner {
             let Some(sink) = sinks.get_mut(&id) else {
                 drop(sinks);
                 self.defer_credit(credit);
-                return;
+                return Some(data);
             };
             let awaiting = sink.awaiting_status;
             if awaiting && (!data.is_empty() || end) {
@@ -1252,23 +1262,22 @@ impl Inner {
             }
             (Arc::clone(&sink.queue), Arc::clone(&sink.reset), awaiting)
         };
-        let mut data = data;
         let mut credit = if self.protocol == Protocol::Smux {
             0
         } else {
             credit
         };
         if awaiting_status {
-            match data.split_first() {
-                Some((0, rest)) => {
+            match data.first().copied() {
+                Some(0) => {
                     self.credit(id, 1);
                     credit = credit.saturating_sub(1);
-                    data = rest;
+                    data.drain(..1);
                 }
                 Some(_) => {
                     self.defer_credit(credit);
                     self.release(id);
-                    return;
+                    return Some(data);
                 }
                 None => {}
             }
@@ -1278,22 +1287,18 @@ impl Inner {
                 self.defer_credit(credit);
                 self.defer_reset(id, &reset_stream);
                 self.release(id);
-                return;
+                return Some(data);
             }
             self.credit(id, credit);
-            return;
+            return Some(data);
         }
         if self.queued_bytes.load(Ordering::Relaxed) + data.len() > SESSION_QUEUE_CAP {
             self.defer_credit(credit);
             self.defer_reset(id, &reset_stream);
             self.release(id);
-            return;
+            return Some(data);
         }
-        let msg = Msg {
-            data: data.to_vec(),
-            end,
-            credit,
-        };
+        let msg = Msg { data, end, credit };
         let pushed = if self.protocol == Protocol::Smux {
             queue.push_blocking(msg)
         } else {
@@ -1305,11 +1310,13 @@ impl Inner {
                     queue.close();
                     self.end_remote(id);
                 }
+                None
             }
             Push::Full | Push::Closed => {
                 self.defer_credit(credit);
                 self.defer_reset(id, &reset_stream);
                 self.release(id);
+                None
             }
         }
     }
@@ -1425,18 +1432,16 @@ impl Inner {
         true
     }
 
-    /// Read one frame payload in bounded chunks, appending only bytes actually received: a peer-declared length never pre-sizes (or zero-fills) the buffer.
+    /// Read one frame payload in bounded chunks, growing only as bytes arrive: a peer-declared length never pre-sizes (or zero-fills) the whole buffer.
     fn read_payload(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
         data.clear();
-        let mut scratch = [0u8; 16 * 1024];
-        let mut remaining = len;
-        while remaining > 0 {
-            let want = remaining.min(scratch.len());
-            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+        while data.len() < len {
+            let base = data.len();
+            let want = (len - base).min(16 * 1024);
+            data.resize(base + want, 0);
+            if crate::proxy::read_exact(read, &mut data[base..]).is_err() {
                 return false;
             }
-            data.extend_from_slice(&scratch[..want]);
-            remaining -= want;
         }
         true
     }
@@ -1469,7 +1474,12 @@ impl Inner {
                         self.defer_refusal(id);
                     }
                 }
-                SMUX_PSH => self.deliver(id, &data[..len], false),
+                SMUX_PSH => {
+                    let owned = std::mem::take(&mut data);
+                    if let Some(back) = self.deliver_owned(id, owned, false, len) {
+                        data = back;
+                    }
+                }
                 SMUX_FIN => self.deliver(id, &[], true),
                 SMUX_NOP => {}
                 _ => return,
@@ -1523,7 +1533,12 @@ impl Inner {
                     if flags & YAMUX_RST != 0 {
                         self.release(id);
                     } else {
-                        self.deliver(id, &data[..len], flags & YAMUX_FIN != 0);
+                        let owned = std::mem::take(&mut data);
+                        if let Some(back) =
+                            self.deliver_owned(id, owned, flags & YAMUX_FIN != 0, len)
+                        {
+                            data = back;
+                        }
                     }
                 }
                 YAMUX_WINDOW => {
@@ -1633,8 +1648,16 @@ impl Inner {
                     }
                 }
                 h2::T_DATA => {
-                    let data = h2_data(flags, &body[..len]);
-                    self.deliver_credit(id, data, flags & h2::F_END != 0, len);
+                    let end = flags & h2::F_END != 0;
+                    if flags & h2::F_PADDED == 0 {
+                        let owned = std::mem::take(&mut body);
+                        if let Some(back) = self.deliver_owned(id, owned, end, len) {
+                            body = back;
+                        }
+                    } else {
+                        let data = h2_data(flags, &body[..len]).to_vec();
+                        let _ = self.deliver_owned(id, data, end, len);
+                    }
                 }
                 h2::T_HEADERS => {
                     let block = h2_headers(flags, &body[..len]);
@@ -3870,6 +3893,31 @@ mod tests {
                 "{protocol:?}: the old shape built one vector per frame, this one none"
             );
         }
+    }
+
+    /// A queued frame is the buffer the parser read, byte for byte and address for address.
+    #[test]
+    fn a_delivered_frame_keeps_the_buffer_the_parser_read() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        let len = frame.len();
+        assert!(session.deliver_owned(1, frame, false, len).is_none());
+        {
+            let queue = stream.replies.as_ref().expect("replies");
+            let state = queue.state.lock().expect("state");
+            let front = state.messages.front().expect("queued");
+            assert_eq!(front.data.as_ptr(), base, "the frame was copied");
+            assert_eq!(front.data.len(), len);
+            assert_eq!(front.data.capacity(), capacity);
+            assert_eq!(&front.data[..], b"payload");
+        }
+        let mut out = [0u8; 7];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"payload");
     }
 
     /// The mux UDP reader hands every payload over byte for byte, and its datagram buffer is the
