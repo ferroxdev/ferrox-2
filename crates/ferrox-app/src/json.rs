@@ -1002,6 +1002,24 @@ fn priority(item: &Json) -> Option<f64> {
     }
 }
 
+/// Go's `encoding/json` keeps the last value a repeated key carries, so collapse an object to that value once here and every later reader sees it.
+fn last_key_wins(pairs: Vec<(String, Json)>) -> Vec<(String, Json)> {
+    if pairs.len() < 2 {
+        return pairs;
+    }
+    let mut out: Vec<(String, Json)> = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        if let Some(at) = out
+            .iter()
+            .position(|(held, _)| held.as_str() == key.as_str())
+        {
+            out.remove(at);
+        }
+        out.push((key, value));
+    }
+    out
+}
+
 pub(crate) fn parse(text: &str) -> Result<Json, String> {
     parse_expanded(text, true)
 }
@@ -1133,7 +1151,7 @@ impl Cursor<'_> {
         self.gap();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
-            return Ok(Json::Obj(pairs));
+            return Ok(Json::Obj(last_key_wins(pairs)));
         }
         loop {
             self.gap();
@@ -1148,7 +1166,7 @@ impl Cursor<'_> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(Json::Obj(pairs));
+                    return Ok(Json::Obj(last_key_wins(pairs)));
                 }
                 _ => return Err(format!("expected `,` or `}}` at offset {}", self.pos)),
             }
@@ -1769,6 +1787,20 @@ mod tests {
         assert_eq!(classify(b"{}\n# note"), Shape::Comments);
         assert_eq!(classify(br#"{"a":1\,}"#), Shape::Diverged);
         assert_eq!(classify(b"{'a': ','}"), Shape::Clean);
+    }
+
+    #[test]
+    fn a_repeated_key_keeps_its_last_value_as_the_reference_does() {
+        let value = super::parse(r#"{"outbounds":1,"outbounds":2}"#).expect("parses");
+        assert_eq!(value.get("outbounds"), Some(&Json::Num(2.0)));
+        let Json::Obj(pairs) = &value else {
+            panic!("the parse yields an object");
+        };
+        assert_eq!(
+            pairs.iter().filter(|(key, _)| key == "outbounds").count(),
+            1,
+            "the earlier duplicate is collapsed, not shadowed"
+        );
     }
 
     #[test]

@@ -466,12 +466,8 @@ pub fn x_seal(
     plaintext: &[u8],
     out: &mut Vec<u8>,
 ) -> Option<()> {
-    if psk.len() != 32 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(psk);
-    let sub = crate::chacha::hchacha(&key, &nonce[..16].try_into().ok()?);
+    let key: &[u8; 32] = psk.try_into().ok()?;
+    let sub = crate::chacha::hchacha(key, &nonce[..16].try_into().ok()?);
     let mut inner = [0u8; NONCE_LEN];
     inner[4..].copy_from_slice(&nonce[16..]);
     let at = out.len();
@@ -489,12 +485,8 @@ pub fn x_seal_tail(
     out: &mut Vec<u8>,
     at: usize,
 ) -> Option<()> {
-    if psk.len() != 32 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(psk);
-    let sub = crate::chacha::hchacha(&key, nonce[..16].try_into().ok()?);
+    let key: &[u8; 32] = psk.try_into().ok()?;
+    let sub = crate::chacha::hchacha(key, nonce[..16].try_into().ok()?);
     let mut inner = [0u8; NONCE_LEN];
     inner[4..].copy_from_slice(&nonce[16..]);
     let body = out.get_mut(at..)?;
@@ -505,12 +497,11 @@ pub fn x_seal_tail(
 
 #[must_use]
 pub fn x_open(psk: &[u8], nonce: &[u8; XNONCE_LEN], chunk: &mut [u8]) -> Option<usize> {
-    if psk.len() != 32 || chunk.len() < TAG_LEN {
+    if chunk.len() < TAG_LEN {
         return None;
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(psk);
-    let sub = crate::chacha::hchacha(&key, &nonce[..16].try_into().ok()?);
+    let key: &[u8; 32] = psk.try_into().ok()?;
+    let sub = crate::chacha::hchacha(key, &nonce[..16].try_into().ok()?);
     let mut inner = [0u8; NONCE_LEN];
     inner[4..].copy_from_slice(&nonce[16..]);
     let split = chunk.len() - TAG_LEN;
