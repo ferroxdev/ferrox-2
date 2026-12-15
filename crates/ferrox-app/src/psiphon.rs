@@ -2276,7 +2276,7 @@ impl Inner {
         } else {
             go_duration_composite(&tactics.ttl)
                 .unwrap_or(Duration::from_secs(3600))
-                .clamp(Duration::from_secs(60), Duration::from_secs(7 * 24 * 3600))
+                .clamp(Duration::from_secs(60), Duration::from_hours(7 * 24))
         };
         Ok((conduit, ttl))
     }
