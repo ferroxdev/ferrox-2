@@ -11,22 +11,61 @@ use super::hop::{Hop, HopSpec};
 use super::icmp::{Client as IcmpClient, Server as IcmpServer};
 use super::xdns::{Resolver, XdnsClient, XdnsServer};
 
-/// The room a datagram is received into: the largest a KCP datagram can be.
+/// The room a read is received into: the largest coalesced run the send side
+/// can make. A `UDP_GRO` run is a whole number of datagrams, capped at two and
+/// at the UDP payload limit.
 const DATAGRAM_MAX: usize = 65_536;
 
 /// A socket operation may not park the shared scheduler indefinitely.
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(50);
 
-fn arm_timeouts(sock: &UdpSocket) -> io::Result<()> {
+/// A plain lane sends equal runs with `UDP_SEGMENT`; asking the kernel to
+/// coalesce them on the way back makes the peer read the run in one call. KCP
+/// frames are self-delimiting, so a coalesced buffer parses as the segments it
+/// carries. Best effort: a kernel without the option keeps one read per datagram.
+#[cfg(target_os = "linux")]
+fn arm_gro(sock: &UdpSocket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a live `c_int` of the length the kernel reads.
+    let set = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_GRO,
+            std::ptr::addr_of!(on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_gro(_sock: &UdpSocket) -> io::Result<()> {
+    Ok(())
+}
+
+fn plain_lane(config: &Config) -> bool {
+    config.mask.is_empty() && config.noise.is_none()
+}
+
+fn arm_timeouts(sock: &UdpSocket, gro: bool) -> io::Result<()> {
+    if gro {
+        let _ = arm_gro(sock);
+    }
     sock.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     sock.set_write_timeout(Some(SOCKET_TIMEOUT))
 }
 
-use super::connection::{ConnMetadata, Connection};
+use super::connection::{ConnMetadata, Connection, write_with_retry};
 use super::mask::Encoder;
 use super::segment::{Command, Segment, read_segment};
 
-type Writer = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+type Writer = Box<dyn FnMut(&[&[u8]]) -> io::Result<()> + Send>;
 
 static NEXT_CONVERSATION: AtomicU16 = AtomicU16::new(1);
 
@@ -43,6 +82,76 @@ fn parse_segments(buf: &[u8], out: &mut Vec<Segment>, take: &super::segment::Tak
     }
 }
 
+/// A `UDP_GRO` read can carry segments from more than one conversation when a
+/// client shares one socket. Route each conversation to its own session instead
+/// of feeding the whole buffer to the one the first segment named.
+fn deliver_client(
+    sessions: &Mutex<HashMap<u16, Weak<Connection>>>,
+    first: &Arc<Connection>,
+    conv: u16,
+    segs: &mut Vec<Segment>,
+) -> usize {
+    if segs.iter().all(|seg| seg.conversation() == conv) {
+        return usize::from(first.input(segs));
+    }
+    let mut groups: HashMap<u16, Vec<Segment>> = HashMap::new();
+    for seg in segs.drain(..) {
+        groups.entry(seg.conversation()).or_default().push(seg);
+    }
+    let mut accepted = 0;
+    for (group_conv, mut group) in groups {
+        let session = if group_conv == conv {
+            Some(Arc::clone(first))
+        } else {
+            sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&group_conv)
+                .and_then(Weak::upgrade)
+        };
+        if session.is_some_and(|session| session.input(&mut group)) {
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+fn deliver_server(
+    inner: &ListenerInner,
+    src: SocketAddr,
+    first: &Arc<Connection>,
+    conv: u16,
+    segs: &mut Vec<Segment>,
+) -> bool {
+    if segs.iter().all(|seg| seg.conversation() == conv) {
+        return first.input(segs);
+    }
+    let mut groups: HashMap<u16, Vec<Segment>> = HashMap::new();
+    for seg in segs.drain(..) {
+        groups.entry(seg.conversation()).or_default().push(seg);
+    }
+    let mut accepted = false;
+    for (group_conv, mut group) in groups {
+        let session = if group_conv == conv {
+            Some(Arc::clone(first))
+        } else {
+            inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(src, group_conv))
+                .cloned()
+        };
+        if let Some(session) = session {
+            let group_accepted = session.input(&mut group);
+            if group_conv == conv {
+                accepted = group_accepted;
+            }
+        }
+    }
+    accepted
+}
+
 /// The conversation a datagram belongs to, from its first four bytes, so the accept loop has a session to lend payload buffers from before parsing.
 fn peek_conversation(buf: &[u8]) -> Option<(u16, bool)> {
     if buf.len() < 4 {
@@ -52,9 +161,216 @@ fn peek_conversation(buf: &[u8]) -> Option<(u16, bool)> {
     Some((conv, buf[2] == Command::Terminate.to_byte()))
 }
 
-/// The room a datagram is received into; the feed thread reuses it, so the zero pass is paid once.
+/// The room a read is received into; the feed thread reuses it, so the zero pass is paid once.
 fn datagram_room() -> Vec<u8> {
     vec![0u8; DATAGRAM_MAX]
+}
+
+/// Hand one flush's datagrams to the socket: Linux takes the whole batch in one `sendmmsg`, every other platform keeps one send per datagram. Each datagram stays its own wire packet, so the bytes the peer reads do not move.
+#[cfg(target_os = "linux")]
+fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
+    // A lone datagram is a control message or ack: `sendmmsg`'s array setup costs more than the one `sendto` it replaces.
+    if let [data] = datagrams {
+        return write_with_retry(|| match remote {
+            Some(addr) => sock.send_to(data, addr).map(|_| ()),
+            None => sock.send(data).map(|_| ()),
+        });
+    }
+    send_many_linux(sock, remote, datagrams)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) -> io::Result<()> {
+    for data in datagrams {
+        write_with_retry(|| match remote {
+            Some(addr) => sock.send_to(data, addr).map(|_| ()),
+            None => sock.send(data).map(|_| ()),
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+static GSO_SUPPORTED: AtomicBool = AtomicBool::new(cfg!(target_arch = "x86_64"));
+
+/// How many segments one `UDP_SEGMENT` run may carry. Kept below the send
+/// batch because a full window as one skb outran the peer on the KCP cell.
+#[cfg(target_os = "linux")]
+const GSO_BATCH: usize = 2;
+
+#[cfg(all(test, target_os = "linux"))]
+static GSO_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The longest run `UDP_SEGMENT` can coalesce: equal segments followed by at
+/// most one shorter tail. The kernel cuts the run back into the same datagrams
+/// `sendmmsg` would have written, so no byte on the wire moves.
+#[cfg(target_os = "linux")]
+fn gso_run(datagrams: &[&[u8]], max_payload: usize) -> Option<(usize, u16, usize)> {
+    let gso = datagrams.first()?.len();
+    if gso == 0 || gso > u16::MAX as usize || gso > max_payload {
+        return None;
+    }
+    let mut total = gso;
+    let mut end = 1;
+    while end < datagrams.len() && end < GSO_BATCH {
+        let len = datagrams[end].len();
+        if len > gso || total.saturating_add(len) > max_payload {
+            break;
+        }
+        total += len;
+        end += 1;
+        if len < gso {
+            break;
+        }
+    }
+    (end > 1).then_some((end, gso as u16, total))
+}
+
+/// One `sendmsg` with a `UDP_SEGMENT` control message: each datagram is its own
+/// iovec, the kernel splits and checksums every segment, and the run costs one
+/// header instead of `sendmmsg`'s one per message.
+#[cfg(target_os = "linux")]
+fn send_segments(
+    sock: &UdpSocket,
+    target: Option<&socket2::SockAddr>,
+    iovecs: &mut [libc::iovec],
+    gso: u16,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    const UDP_SEGMENT: libc::c_int = 103;
+    #[repr(align(8))]
+    struct Control([u8; 32]);
+    let space = unsafe { libc::CMSG_SPACE(2) } as usize;
+    let mut control = Control([0u8; 32]);
+    if space > control.0.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: `control` is aligned and large enough for one two-byte control message, which the calls below fill before the header names it.
+    unsafe {
+        let header = control.0.as_mut_ptr().cast::<libc::cmsghdr>();
+        (*header).cmsg_level = libc::IPPROTO_UDP;
+        (*header).cmsg_type = UDP_SEGMENT;
+        (*header).cmsg_len = libc::CMSG_LEN(2) as _;
+        std::ptr::copy_nonoverlapping(gso.to_ne_bytes().as_ptr(), libc::CMSG_DATA(header), 2);
+    }
+    let (name, name_len) = match target {
+        Some(target) => (target.as_ptr().cast_mut().cast(), target.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let message = libc::msghdr {
+        msg_name: name,
+        msg_namelen: name_len,
+        msg_iov: iovecs.as_mut_ptr(),
+        msg_iovlen: iovecs.len(),
+        msg_control: control.0.as_mut_ptr().cast(),
+        msg_controllen: space as _,
+        msg_flags: 0,
+    };
+    // SAFETY: the name, iovecs and control all outlive the call, and the kernel only reads them.
+    let sent = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const message, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    GSO_WRITES.fetch_add(1, Ordering::Relaxed);
+    Ok(sent as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn send_many_linux(
+    sock: &UdpSocket,
+    remote: Option<SocketAddr>,
+    datagrams: &[&[u8]],
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let target = remote.map(socket2::SockAddr::from);
+    let max_payload = if remote.is_some_and(|addr| addr.is_ipv6()) {
+        65_527
+    } else {
+        65_507
+    };
+    let mut done = 0usize;
+    let mut attempts = 0u32;
+    while done < datagrams.len() {
+        let rest = &datagrams[done..];
+        let rest = &rest[..rest.len().min(super::window::SEND_BATCH)];
+        if GSO_SUPPORTED.load(Ordering::Relaxed)
+            && let Some((run, gso, total)) = gso_run(rest, max_payload)
+        {
+            let mut iovs: [libc::iovec; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+            for (at, data) in rest[..run].iter().enumerate() {
+                iovs[at] = libc::iovec {
+                    iov_base: data.as_ptr().cast_mut().cast(),
+                    iov_len: data.len(),
+                };
+            }
+            match send_segments(sock, target.as_ref(), &mut iovs[..run], gso) {
+                Ok(sent) if sent >= total => {
+                    done += run;
+                    attempts = 0;
+                    continue;
+                }
+                Ok(sent) if sent >= usize::from(gso) => {
+                    done += (sent / usize::from(gso)).min(run);
+                    attempts = 0;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+                    ) {
+                        GSO_SUPPORTED.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let rest = &datagrams[done..];
+        let rest = &rest[..rest.len().min(super::window::SEND_BATCH)];
+        let count = rest.len();
+        let mut msgs: [libc::mmsghdr; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+        let mut iovs: [libc::iovec; super::window::SEND_BATCH] = unsafe { std::mem::zeroed() };
+        for at in 0..count {
+            iovs[at] = libc::iovec {
+                iov_base: rest[at].as_ptr().cast_mut().cast(),
+                iov_len: rest[at].len(),
+            };
+            let msg = &mut msgs[at].msg_hdr;
+            msg.msg_iov = std::ptr::addr_of_mut!(iovs[at]);
+            msg.msg_iovlen = 1;
+            if let Some(target) = &target {
+                msg.msg_name = target.as_ptr().cast_mut().cast();
+                msg.msg_namelen = target.len();
+            }
+        }
+        // SAFETY: every `msghdr` points at a live iovec and a live datagram for the length the kernel reads, and the destination storage outlives the call.
+        let sent = unsafe {
+            libc::sendmmsg(
+                sock.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                count as libc::c_uint,
+                0,
+            )
+        };
+        if sent < 0 {
+            let error = io::Error::last_os_error();
+            if super::connection::transient(&error) && attempts < super::connection::WRITE_ATTEMPTS
+            {
+                attempts += 1;
+                continue;
+            }
+            return Err(error);
+        }
+        if sent == 0 {
+            return Err(io::Error::other("sendmmsg sent no datagrams"));
+        }
+        attempts = 0;
+        done += sent as usize;
+    }
+    Ok(())
 }
 
 /// The socket a client dial sends and reads through: one fixed flow, a
@@ -68,12 +384,24 @@ enum ClientSock {
 }
 
 impl ClientSock {
-    fn send(&self, data: &[u8]) -> io::Result<()> {
+    fn send_one(&self, data: &[u8]) -> io::Result<()> {
         match self {
             Self::Plain(sock) => sock.send(data).map(|_| ()),
             Self::Hop(hop) => hop.send(data).map(|_| ()),
             Self::Icmp(icmp) => icmp.send(data),
             Self::Xdns(xdns) => xdns.send(data),
+        }
+    }
+
+    fn send_many(&self, datagrams: &[&[u8]]) -> io::Result<()> {
+        match self {
+            Self::Plain(sock) => send_many(sock, None, datagrams),
+            Self::Hop(_) | Self::Icmp(_) | Self::Xdns(_) => {
+                for data in datagrams {
+                    write_with_retry(|| self.send_one(data))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -152,7 +480,7 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
             _ => {
                 let sock = UdpSocket::bind(bind)?;
                 sock.connect(remote)?;
-                arm_timeouts(&sock)?;
+                arm_timeouts(&sock, plain_lane(config))?;
                 ClientSock::Plain(sock)
             }
         }
@@ -243,7 +571,7 @@ fn feed_client(weak: &Weak<ClientSocket>) {
                 };
                 parse_segments(framed, &mut segs, &|| session.take_payload());
                 if !segs.is_empty() {
-                    session.input(&mut segs);
+                    let _ = deliver_client(&client.sessions, &session, conv, &mut segs);
                 }
             }
             Err(ref e)
@@ -291,29 +619,34 @@ fn start(
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
     let noise = config.noise.as_ref().map(|noise| noise.fork());
     let writer: Writer = if config.mask.is_empty() && noise.is_none() {
-        Box::new(move |data: &[u8]| sock_w.send(data))
+        Box::new(move |datagrams: &[&[u8]]| sock_w.send_many(datagrams))
     } else if let Some(noise) = noise {
         let remote = addr.to_string();
-        Box::new(move |data: &[u8]| {
-            let mut error = None;
-            let written = noise.write(data, &remote, &mut |wire| {
-                error = sock_w.send(wire).err();
-            });
-            if written.is_none() {
-                return Err(io::Error::other("no entropy for the mask"));
-            }
-            if let Some(error) = error {
-                return Err(error);
+        Box::new(move |datagrams: &[&[u8]]| {
+            for data in datagrams {
+                let mut error = None;
+                let written = noise.write(data, &remote, &mut |wire| {
+                    error = write_with_retry(|| sock_w.send_one(wire)).err();
+                });
+                if written.is_none() {
+                    return Err(io::Error::other("no entropy for the mask"));
+                }
+                if let Some(error) = error {
+                    return Err(error);
+                }
             }
             Ok(())
         })
     } else {
         let mut enc = Encoder::new(&config.mask);
-        Box::new(move |data: &[u8]| {
-            let Some(wire) = enc.encode(data) else {
-                return Err(io::Error::other("no entropy for the mask"));
-            };
-            sock_w.send(wire)
+        Box::new(move |datagrams: &[&[u8]]| {
+            for data in datagrams {
+                let Some(wire) = enc.encode(data) else {
+                    return Err(io::Error::other("no entropy for the mask"));
+                };
+                write_with_retry(|| sock_w.send_one(wire))?;
+            }
+            Ok(())
         })
     };
     let closer_client = Arc::clone(client);
@@ -409,7 +742,7 @@ pub fn dial_with_hook(
             }
         }
         _ => {
-            arm_timeouts(&sock).inspect_err(|_| {
+            arm_timeouts(&sock, plain_lane(&config)).inspect_err(|_| {
                 stop.store(true, Ordering::Relaxed);
             })?;
             ClientSock::Plain(sock)
@@ -531,6 +864,18 @@ impl ServerSock {
             Self::Xdns(xdns) => xdns.send_to(data, addr),
         }
     }
+
+    fn send_many(&self, addr: SocketAddr, datagrams: &[&[u8]]) -> io::Result<()> {
+        match self {
+            Self::Udp(sock) => send_many(sock, Some(addr), datagrams),
+            Self::Icmp(_) | Self::Xdns(_) => {
+                for data in datagrams {
+                    write_with_retry(|| self.send_to(data, addr).map(|_| ()))?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 pub struct Listener {
@@ -590,7 +935,7 @@ impl Listener {
             .validate_for(local.is_ipv6())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.set_nonblocking(false)?;
-        arm_timeouts(&sock)?;
+        arm_timeouts(&sock, plain_lane(&config))?;
         Ok(Self::spawn(ServerSock::Udp(Arc::new(sock)), local, config))
     }
 
@@ -696,7 +1041,7 @@ impl Listener {
                             if segs.is_empty() {
                                 continue;
                             }
-                            session.input(&mut segs);
+                            deliver_server(&inner, src, &session, conv, &mut segs);
                             continue;
                         }
                         if terminates {
@@ -705,29 +1050,37 @@ impl Listener {
                         let sock_w = sock_r.clone();
                         let noise = inner.config.noise.clone();
                         let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
-                            Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
+                            Box::new(move |datagrams: &[&[u8]]| sock_w.send_many(src, datagrams))
                         } else if let Some(noise) = noise {
                             let remote = src.to_string();
-                            Box::new(move |data: &[u8]| {
-                                let mut error = None;
-                                let written = noise.write(data, &remote, &mut |wire| {
-                                    error = sock_w.send_to(wire, src).err();
-                                });
-                                if written.is_none() {
-                                    return Err(io::Error::other("no entropy for the mask"));
-                                }
-                                if let Some(error) = error {
-                                    return Err(error);
+                            Box::new(move |datagrams: &[&[u8]]| {
+                                for data in datagrams {
+                                    let mut error = None;
+                                    let written = noise.write(data, &remote, &mut |wire| {
+                                        error = write_with_retry(|| {
+                                            sock_w.send_to(wire, src).map(|_| ())
+                                        })
+                                        .err();
+                                    });
+                                    if written.is_none() {
+                                        return Err(io::Error::other("no entropy for the mask"));
+                                    }
+                                    if let Some(error) = error {
+                                        return Err(error);
+                                    }
                                 }
                                 Ok(())
                             })
                         } else {
                             let mut enc = Encoder::new(&inner.config.mask);
-                            Box::new(move |data: &[u8]| {
-                                let Some(wire) = enc.encode(data) else {
-                                    return Err(io::Error::other("no entropy for the mask"));
-                                };
-                                sock_w.send_to(wire, src).map(|_| ())
+                            Box::new(move |datagrams: &[&[u8]]| {
+                                for data in datagrams {
+                                    let Some(wire) = enc.encode(data) else {
+                                        return Err(io::Error::other("no entropy for the mask"));
+                                    };
+                                    write_with_retry(|| sock_w.send_to(wire, src).map(|_| ()))?;
+                                }
+                                Ok(())
                             })
                         };
                         let sessions_slot = Arc::downgrade(&inner);
@@ -792,7 +1145,7 @@ impl Listener {
                                 .remove(&key);
                             continue;
                         }
-                        if !session.input(&mut segs) {
+                        if !deliver_server(&inner, src, &session, conv, &mut segs) {
                             inner
                                 .sessions
                                 .lock()
@@ -932,6 +1285,210 @@ mod tests {
     use crate::kcp::connection::ConnMetadata;
     use crate::kcp::mask::{HeaderKind, Mask, Spec};
     use crate::kcp::noise::{Item, Items, NoiseStage};
+
+    #[cfg(target_os = "linux")]
+    /// A GSO run is equal segments plus at most one shorter tail; the tail
+    /// ends the run so the next packet starts one of its own.
+    #[test]
+    fn a_gso_run_is_equal_segments_and_one_short_tail() {
+        let full = [0x5au8; 1400];
+        let short = [0xa5u8; 100];
+        assert_eq!(
+            gso_run(&[&full, &full, &full], 65_507),
+            Some((2, 1400, 2_800))
+        );
+        assert_eq!(
+            gso_run(&[&full, &full, &short], 65_507),
+            Some((2, 1400, 2_800))
+        );
+        assert_eq!(
+            gso_run(&[&full, &short, &full], 65_507),
+            Some((2, 1400, 1_500))
+        );
+        assert_eq!(gso_run(&[&short], 65_507), None);
+        assert_eq!(gso_run(&[&full, &full], 2_000), None);
+        assert_eq!(gso_run(&[&short, &short], 99), None);
+        let refs = vec![&full[..]; 17];
+        assert_eq!(gso_run(&refs, 65_507), Some((2, 1400, 2_800)));
+    }
+
+    #[test]
+    fn only_a_plain_lane_is_armed_for_gro() {
+        assert!(plain_lane(&Config::default()));
+        assert!(!plain_lane(&masked_config(&[Spec::Original])));
+        let noise = Arc::new(NoiseStage::new(
+            Arc::new(Items::new(Vec::new())),
+            Range::ordered(0, 0),
+            Mask::default(),
+            None,
+        ));
+        assert!(!plain_lane(&Config {
+            noise: Some(noise),
+            ..Config::default()
+        }));
+    }
+
+    /// A `UDP_GRO` read that crosses conversations is split before delivery, so
+    /// the second session does not lose the segments the first one's lookup
+    /// would have swallowed.
+    #[test]
+    fn a_coalesced_read_is_delivered_to_each_conversation() {
+        use crate::kcp::segment::{DataSegment, SegmentOption};
+
+        let local = ([127, 0, 0, 1], 1).into();
+        let make = |conversation| {
+            Connection::new_unstarted(
+                ConnMetadata {
+                    local,
+                    remote: local,
+                    conversation,
+                },
+                Box::new(|_| Ok(())),
+                Box::new(|| {}),
+                Config::default(),
+            )
+        };
+        let one = make(1);
+        let two = make(2);
+        let sessions = Mutex::new(HashMap::from([
+            (1, Arc::downgrade(&one)),
+            (2, Arc::downgrade(&two)),
+        ]));
+        let mut wire = Vec::new();
+        for conversation in [1, 2] {
+            DataSegment {
+                conv: conversation,
+                option: SegmentOption::NONE,
+                timestamp: 0,
+                number: 1,
+                sending_next: 1,
+                payload: vec![conversation as u8; 4],
+                timeout: 0,
+                transmit: 0,
+            }
+            .serialize(&mut wire);
+        }
+        let mut segs = Vec::new();
+        parse_segments(&wire, &mut segs, &|| Vec::new());
+        assert_eq!(segs.len(), 2);
+        assert_eq!(
+            deliver_client(&sessions, &one, 1, &mut segs),
+            2,
+            "both conversations accepted their segment"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// A coalesced run still arrives as one datagram per slice, in order, with
+    /// the short tail kept short: `UDP_SEGMENT` only moves the split into the
+    /// kernel.
+    #[test]
+    fn a_coalesced_run_arrives_as_the_same_datagrams() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let full_a = [0x11u8; 1400];
+        let full_b = [0x22u8; 1400];
+        let short = [0x33u8; 100];
+        let packets: [&[u8]; 3] = [&full_a, &full_b, &short];
+        let before = GSO_WRITES.load(Ordering::Relaxed);
+        let gso = GSO_SUPPORTED.load(Ordering::Relaxed);
+        send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
+        for expected in packets {
+            let mut buf = [0u8; 1500];
+            let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+            assert_eq!(&buf[..len], expected);
+        }
+        if gso && GSO_SUPPORTED.load(Ordering::Relaxed) {
+            assert!(
+                GSO_WRITES.load(Ordering::Relaxed) > before,
+                "the equal run took the UDP_SEGMENT path"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// A `UDP_GRO` receiver reads a GSO run once and still parses every KCP
+    /// segment the run carries, so the send-side saving survives the read.
+    #[test]
+    fn a_gro_run_is_one_read_and_many_segments() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        use crate::kcp::segment::{DataSegment, SegmentOption};
+
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        if arm_gro(&receiver).is_err() || !GSO_SUPPORTED.load(Ordering::Relaxed) {
+            return;
+        }
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let payload = vec![0x5au8; 1_382];
+        let mut wire = Vec::new();
+        for number in 1..=2u32 {
+            DataSegment {
+                conv: 7,
+                option: SegmentOption::NONE,
+                timestamp: 0,
+                number,
+                sending_next: number,
+                payload: payload.clone(),
+                timeout: 0,
+                transmit: 0,
+            }
+            .serialize(&mut wire);
+        }
+        assert_eq!(wire.len(), 2_800, "two full data segments");
+        let packets: [&[u8]; 2] = [&wire[..1_400], &wire[1_400..2_800]];
+        let before = GSO_WRITES.load(Ordering::Relaxed);
+        send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
+        if GSO_WRITES.load(Ordering::Relaxed) == before {
+            return;
+        }
+        let mut buf = vec![0u8; DATAGRAM_MAX];
+        let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+        assert_eq!(len, 2_800, "UDP_GRO hands the run back as one read");
+        let mut segs = Vec::new();
+        parse_segments(&buf[..len], &mut segs, &|| Vec::new());
+        assert_eq!(segs.len(), 2, "every segment in the coalesced read parses");
+        assert!(segs.iter().all(|seg| seg.byte_size() == 1_400));
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// One `sendmmsg` carries the batch without merging it: the receiver still sees one datagram per slice, in order.
+    #[test]
+    fn a_batched_send_keeps_each_datagram_its_own_packet() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let packets: [&[u8]; 3] = [b"one", b"two", b"three"];
+        send_many(&sender, Some(remote), &packets).expect("sends a batch");
+        let mut got = Vec::new();
+        for _ in 0..packets.len() {
+            let mut buf = [0u8; 16];
+            let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+            got.push(buf[..len].to_vec());
+        }
+        assert_eq!(
+            got,
+            vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+        );
+    }
 
     struct ReleaseOnDrop(Arc<AtomicBool>);
     impl Drop for ReleaseOnDrop {
