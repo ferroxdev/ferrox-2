@@ -287,7 +287,7 @@ impl SoarClient {
     }
 
     fn send(&mut self, budget: usize) -> Res<()> {
-        let poll = !self.session.eliciting_out();
+        let poll = !self.session.has_data();
         let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
         let txn = self.next_txn();
         let message = dns::append_query(txn, &wire, &self.zone, self.qtype, 1232);
@@ -462,20 +462,22 @@ impl SoarClient {
             }
             let flowing = active || now.duration_since(self.last_data) < IDLE;
             if flowing {
-                let data = self.session.pending_data();
-                let cap = if data {
-                    MAX_INFLIGHT
-                } else if active {
-                    (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
-                } else {
-                    0
-                };
-                while self.inflight.len() < cap && built < FLOW_QUOTA {
-                    self.send(budget)?;
-                    built += 1;
-                    if data && !self.session.pending_data() {
+                loop {
+                    if built >= FLOW_QUOTA || self.inflight.len() >= MAX_INFLIGHT {
                         break;
                     }
+                    if !self.session.has_data() {
+                        let cap = if active {
+                            (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
+                        } else {
+                            0
+                        };
+                        if self.inflight.len() >= cap {
+                            break;
+                        }
+                    }
+                    self.send(budget)?;
+                    built += 1;
                 }
                 if self.inflight.is_empty() && built >= FLOW_QUOTA {
                     return Ok(progress);

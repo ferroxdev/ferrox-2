@@ -818,10 +818,6 @@ impl Session {
         (pn, packet::seal_down(&self.send, pn, up_pn, &plain))
     }
 
-    pub(super) fn eliciting_out(&self) -> bool {
-        !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
-    }
-
     pub(super) fn has_data(&self) -> bool {
         !self.ctrl_q.is_empty() || !self.lost_q.is_empty() || self.wants_send()
     }
