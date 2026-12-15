@@ -148,7 +148,6 @@ shadowsocks-tls-ws-down-8|server|0.77|1208
 shadowsocks-ws-down-8|server|0.72|1208
 shadowsocks2022-hysteria-down-8|server|0.81|1208
 trojan-httpupgrade-down-8|server|0.54|1208
-trojan-raw-udp-8|server|0.40|1208
 trojan-tls-httpupgrade-ed-down-8|server|0.74|1208
 trojan-ws-down-8|server|0.61|1208
 vless-encryption-raw-down-8|server|0.38|1213
