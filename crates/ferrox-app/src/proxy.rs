@@ -15742,6 +15742,9 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
                             let Some(carried) = carried.take() else {
                                 return Next::Done;
                             };
+                            let settings = settings.clone();
+                            let users = Arc::clone(&users);
+                            let decryption = decryption.clone();
                             carried.spawn(move || {
                                 serve_xhttp_classified(
                                     chained,
