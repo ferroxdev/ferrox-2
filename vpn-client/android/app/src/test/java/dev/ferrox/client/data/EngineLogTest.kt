@@ -122,7 +122,10 @@ class EngineLogTest {
             .redirectErrorStream(true)
             .start()
         val reader = Thread {
-            runCatching { process.inputStream.readBytes() }
+            try {
+                process.inputStream.readBytes()
+            } catch (_: java.io.IOException) {
+            }
         }
         reader.isDaemon = true
         reader.start()

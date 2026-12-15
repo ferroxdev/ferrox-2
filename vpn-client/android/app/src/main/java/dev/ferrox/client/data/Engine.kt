@@ -123,7 +123,11 @@ internal fun closeAndJoinReaders(process: Process, readers: List<Thread>, timeou
     bestEffort { process.inputStream.close() }
     bestEffort { process.errorStream.close() }
     for (reader in readers) {
-        runCatching { reader.join(timeoutMs) }
+        try {
+            reader.join(timeoutMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 }
 
@@ -390,7 +394,13 @@ class Engine(
             launch.stopFile.delete()
         }
         launch.configFile.delete()
-        logPump?.let { pump -> runCatching { pump.join(1_000) } }
+        logPump?.let { pump ->
+            try {
+                pump.join(1_000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         logPump = null
         logPumpLive = null
     }
