@@ -513,15 +513,15 @@ impl SoarClient {
                 if from == self.resolver {
                     progress |= self.answer(&buf[..n]);
                 }
-                return Ok(progress);
+                Ok(progress)
             }
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::TimedOut =>
             {
-                return Ok(progress);
+                Ok(progress)
             }
-            Err(error) => return Err(io_string(error)),
+            Err(error) => Err(io_string(error)),
         }
     }
 }
