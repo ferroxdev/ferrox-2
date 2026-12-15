@@ -1228,6 +1228,7 @@ impl Inner {
         let _ = self.deliver_owned(id, data.to_vec(), end, data.len());
     }
 
+    #[cfg(test)]
     fn deliver_credit(&self, id: u32, data: &[u8], end: bool, credit: usize) {
         let _ = self.deliver_owned(id, data.to_vec(), end, credit);
     }
