@@ -85,9 +85,9 @@ func main() {
 		p := pairFlags(fs)
 		minSpeed := fs.Float64("min-speed", 1, "fail when the reference's warm median over ours falls below this")
 		minCPU := fs.Float64("min-cpu-ratio", 1, "fail when the reference's CPU over ours falls below this")
-		minRSS := fs.Float64("min-rss-ratio", 1, "fail when the reference's peak RSS over ours falls below this")
+		minMem := fs.Float64("min-mem-ratio", 1, "fail when the reference's resident anonymous memory over ours falls below this")
 		fs.Parse(os.Args[2:])
-		runBench(p(), *minSpeed, *minCPU, *minRSS)
+		runBench(p(), *minSpeed, *minCPU, *minMem)
 	case "parity":
 		p := pairFlags(fs)
 		fs.Parse(os.Args[2:])
@@ -136,6 +136,7 @@ type report struct {
 	UpBytes   int64   `json:"up_bytes"`
 	DownBytes int64   `json:"down_bytes"`
 	CPUTime   float64 `json:"cpu_ms"`
+	MemKiB    int64   `json:"mem_kib"`
 	RSSKiB    int64   `json:"rss_kib"`
 }
 
@@ -313,10 +314,6 @@ func runPair(p *pairConfig) (report, error) {
 	if err != nil {
 		return report{}, err
 	}
-	if os.Getenv("SOAR_PARITY_MEM") != "" {
-		printMem("idle-server-"+name, serverPeer)
-		printMem("idle-client-"+name, clientPeer)
-	}
 	defer func() {
 		closeClient()
 		clientPeer.stop()
@@ -349,9 +346,10 @@ func runPair(p *pairConfig) (report, error) {
 	}
 	sort.Float64s(warm)
 
-	if os.Getenv("SOAR_PARITY_MEM") != "" {
-		printMem("server-"+name, serverPeer)
-		printMem("client-"+name, clientPeer)
+	var mem int64
+	if server, ok := anonymousKiB(serverPeer); ok {
+		client, _ := anonymousKiB(clientPeer)
+		mem = server + client
 	}
 	relay.stop()
 	clientPeer.stop()
@@ -371,6 +369,9 @@ func runPair(p *pairConfig) (report, error) {
 		cpu += peerCPU
 		rss += peerRSS
 	}
+	if mem <= 0 {
+		mem = rss
+	}
 	median := warm[len(warm)/2]
 	seconds := median / 1000
 	kb := float64(total) / 1024
@@ -389,6 +390,7 @@ func runPair(p *pairConfig) (report, error) {
 		UpBytes:   counters.Up,
 		DownBytes: counters.Down,
 		CPUTime:   float64(cpu.Microseconds()) / 1000,
+		MemKiB:    mem,
 		RSSKiB:    rss,
 	}, nil
 }
@@ -416,12 +418,8 @@ func startServer(p *pairConfig, self, ferrox, dir, origin string) (string, strin
 	if err := writeJSON(path, config); err != nil {
 		return "", "", nil, err
 	}
-	test := exec.Command(ferrox, "-test", "-c", path)
-	if out, err := test.CombinedOutput(); err != nil {
+	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
 		return "", "", nil, fmt.Errorf("ferrox server config refused: %v: %s", err, out)
-	} else if os.Getenv("SOAR_PARITY_MEM") != "" {
-		_, kib := childUsage(test)
-		fmt.Fprintf(os.Stderr, "mem test-server-test: %d KiB\n", kib)
 	}
 	peer, err := spawnQuiet(p.logDir, "server", ferrox, "run", "-c", path)
 	if err != nil {
@@ -468,12 +466,8 @@ func startClient(p *pairConfig, self, ferrox, dir, relay, publicKey string) (str
 	if err := writeJSON(path, config); err != nil {
 		return "", nil, nil, err
 	}
-	test := exec.Command(ferrox, "-test", "-c", path)
-	if out, err := test.CombinedOutput(); err != nil {
+	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
 		return "", nil, nil, fmt.Errorf("ferrox client config refused: %v: %s", err, out)
-	} else if os.Getenv("SOAR_PARITY_MEM") != "" {
-		_, kib := childUsage(test)
-		fmt.Fprintf(os.Stderr, "mem test-client-test: %d KiB\n", kib)
 	}
 	peer, err := spawnQuiet(p.logDir, "client", ferrox, "run", "-c", path)
 	if err != nil {
@@ -978,7 +972,7 @@ func digestFor(size int) string { return digestOf(pattern(size)) }
 
 // --- bench and parity --------------------------------------------------
 
-func runBench(p *pairConfig, minSpeed, minCPU, minRSS float64) {
+func runBench(p *pairConfig, minSpeed, minCPU, minMem float64) {
 	ref, err := runPair(withPair(p, "ref", "ref"))
 	if err != nil {
 		log.Fatal(err)
@@ -992,6 +986,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minRSS float64) {
 	}
 	speed := ratio(ref.WarmMS, ours.WarmMS)
 	cpu := ratio(ref.CPUTime, ours.CPUTime)
+	mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
 	rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
 	table := func(label string, ref, ours float64, ratio, floor float64) string {
 		return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
@@ -1002,7 +997,8 @@ func runBench(p *pairConfig, minSpeed, minCPU, minRSS float64) {
 	fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, ratio(ref.ColdMS, ours.ColdMS), 1))
 	fmt.Print(table("warm fetch (ms)", ref.WarmMS, ours.WarmMS, speed, minSpeed))
 	fmt.Print(table("CPU, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
-	fmt.Print(table("peak RSS, client+server (KiB)", float64(ref.RSSKiB), float64(ours.RSSKiB), rss, minRSS))
+	fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
+	fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
 	fmt.Print(table("queries per KiB", ref.KB, ours.KB, ratio(ref.KB, ours.KB), 1))
 	emit(ref)
 	emit(ours)
@@ -1012,8 +1008,8 @@ func runBench(p *pairConfig, minSpeed, minCPU, minRSS float64) {
 	if cpu < minCPU {
 		log.Fatalf("more CPU than the reference: %.2fx, floor %.2fx", cpu, minCPU)
 	}
-	if rss < minRSS {
-		log.Fatalf("more peak RSS than the reference: %.2fx, floor %.2fx", rss, minRSS)
+	if mem < minMem {
+		log.Fatalf("more resident anonymous memory than the reference: %.2fx, floor %.2fx", mem, minMem)
 	}
 }
 

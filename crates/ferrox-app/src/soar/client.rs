@@ -468,7 +468,7 @@ impl SoarClient {
                 } else if active {
                     (LIVE_POLLS + self.backlog).min(MAX_INFLIGHT)
                 } else {
-                    IDLE_POLLS
+                    0
                 };
                 while self.inflight.len() < cap && built < FLOW_QUOTA {
                     self.send(budget)?;

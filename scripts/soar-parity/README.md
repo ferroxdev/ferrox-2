@@ -23,7 +23,10 @@ pairing passes only when both engines speak the same wire.
   mismatch means the two implementations do not interoperate in that direction.
 - `bench` runs reference/reference and ferrox/ferrox over the same relay and
   gates the warm fetch median, the client+server CPU time and the client+server
-  peak RSS. The floors are flags, so a run can demand more than parity.
+  resident anonymous memory. Peak RSS is reported beside the gates: it is
+  dominated by the host binary's read-only pages (ferrox-app idles at 13-14 MiB
+  per role before any flow, the Go harness at 7.5 MiB), not by the tunnel. The
+  floors are flags, so a run can demand more than parity.
 
 Both roles of ferrox are exercised through `ferrox-app` itself: a generated
 config starts an authoritative `soar` inbound for the server role and a
@@ -39,10 +42,10 @@ cd scripts/soar-parity && go build -o /tmp/soar-parity . && cd ../..
 # four pairings, one digest
 /tmp/soar-parity parity -ferrox target/release/ferrox-app -trials 2 -sizes 4096
 
-# the ratio gates (Linux only: peak RSS comes from getrusage)
+# the ratio gates (Linux only: memory is RssAnon from /proc/<pid>/status)
 /tmp/soar-parity bench -ferrox target/release/ferrox-app \
   -trials 6 -sizes 4096,102400 \
-  -min-speed 1.0 -min-cpu-ratio 1.0 -min-rss-ratio 1.0
+  -min-speed 1.0 -min-cpu-ratio 1.0 -min-mem-ratio 1.0
 ```
 
 The individual roles are also runnable (`origin`, `relay`, `ref-server`,

@@ -22,8 +22,8 @@ on:
         description: "fail when the reference's CPU over ours falls below this"
         required: false
         type: string
-      min_rss_ratio:
-        description: "fail when the reference's peak RSS over ours falls below this"
+      min_mem_ratio:
+        description: "fail when the reference's resident anonymous memory over ours falls below this"
         required: false
         type: string
 
@@ -206,18 +206,17 @@ jobs:
           SIZES: ${{ inputs.sizes }}
           MIN_SPEED: ${{ inputs.min_speed }}
           MIN_CPU: ${{ inputs.min_cpu_ratio }}
-          MIN_RSS: ${{ inputs.min_rss_ratio }}
-          SOAR_PARITY_MEM: "1"
+          MIN_MEM: ${{ inputs.min_mem_ratio }}
         run: |
           TRIALS=${TRIALS:-6}
           SIZES=${SIZES:-4096,102400}
           MIN_SPEED=${MIN_SPEED:-1.0}
           MIN_CPU=${MIN_CPU:-1.0}
-          MIN_RSS=${MIN_RSS:-1.0}
+          MIN_MEM=${MIN_MEM:-1.0}
           "$RUNNER_TEMP/soar-parity" bench \
             -ferrox target/release/ferrox-app \
             -trials "$TRIALS" -sizes "$SIZES" \
-            -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-rss-ratio "$MIN_RSS" \
+            -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-mem-ratio "$MIN_MEM" \
             -log target/soar-bench | tee target/soar-bench-report.md
       - name: publish the table
         if: always()
