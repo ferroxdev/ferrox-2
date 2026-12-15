@@ -1,9 +1,6 @@
 name: soar
 
 on:
-  push:
-    branches:
-      - p1-soar-dns-tunnel-lantern--d101
   workflow_dispatch:
     inputs:
       trials:
