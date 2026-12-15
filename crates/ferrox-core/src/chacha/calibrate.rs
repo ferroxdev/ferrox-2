@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::{Wide, base, base_state, portable, xor_groups_impl};
+use super::{Dst, Wide, base, base_state, portable, xor_groups_impl};
 
 static ONE_BLOCK: OnceLock<bool> = OnceLock::new();
 
@@ -33,7 +33,13 @@ fn measure() -> bool {
             let mut out = [0u8; 64];
             // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
             unsafe {
-                xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut out, None)
+                xor_groups_impl::<Wide, 1, false>(
+                    &base::<Wide>(&state),
+                    ctr,
+                    &[],
+                    Dst::from_mut(&mut out),
+                    None,
+                )
             };
             core::hint::black_box(&out);
             ctr = u32::from_le_bytes(out[..4].try_into().expect("four bytes"));
@@ -62,7 +68,7 @@ fn measure() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ONE_BLOCK, Wide, base, base_state, portable, verdict, xor_groups_impl};
+    use super::{Dst, ONE_BLOCK, Wide, base, base_state, portable, verdict, xor_groups_impl};
     use crate::chacha::one_block_impl;
 
     #[test]
@@ -84,7 +90,10 @@ mod tests {
         let nonce = [0x44u8; 12];
         let state = base_state(&key, &nonce);
         let mut chosen = [0u8; 64];
-        assert_eq!(one_block_impl::<false>(&state, 9, &[], &mut chosen), 1);
+        assert_eq!(
+            one_block_impl::<false>(&state, 9, &[], Dst::from_mut(&mut chosen)),
+            1
+        );
         let mut scalar = [0u8; 64];
         portable::xor_block(&state, 9, &mut scalar);
         assert_eq!(chosen, scalar, "the chosen core wrote something else");
@@ -100,7 +109,13 @@ mod tests {
             let mut scalar = [0u8; 64];
             // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
             unsafe {
-                xor_groups_impl::<Wide, 1, false>(&base::<Wide>(&state), ctr, &[], &mut lanes, None)
+                xor_groups_impl::<Wide, 1, false>(
+                    &base::<Wide>(&state),
+                    ctr,
+                    &[],
+                    Dst::from_mut(&mut lanes),
+                    None,
+                )
             };
             portable::xor_block(&state, ctr, &mut scalar);
             assert_eq!(lanes, scalar, "counter {ctr}: the two cores disagree");

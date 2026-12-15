@@ -1,6 +1,6 @@
 //! Eight blocks per pass, one state word per register with the blocks in the lanes: the pass's sixteen registers are the whole file, so shorter lengths and remainders go to the ladder.
 
-use super::{Lanes, as_i32_bits, base, base_state, xor_tail, xor_tail_from};
+use super::{Dst, Lanes, as_i32_bits, base, base_state, xor_tail, xor_tail_from};
 #[allow(
     clippy::wildcard_imports,
     reason = "arch intrinsics: the module's whole API is register operations"
@@ -121,20 +121,20 @@ impl Lanes for A8 {
     }
 
     #[inline]
-    fn xor_chunk(self, c: usize, dst: &mut [u8; 16]) {
+    unsafe fn xor_chunk(self, c: usize, dst: *mut u8) {
         unsafe {
-            let cur = _mm_loadu_si128(dst.as_mut_ptr().cast());
+            let cur = _mm_loadu_si128(dst.cast());
             let ours = if c == 0 {
                 _mm256_castsi256_si128(self.0)
             } else {
                 _mm256_extracti128_si256::<1>(self.0)
             };
-            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_xor_si128(cur, ours));
+            _mm_storeu_si128(dst.cast(), _mm_xor_si128(cur, ours));
         }
     }
 
     #[inline]
-    fn xor_chunk_from(self, c: usize, src: &[u8; 16], dst: &mut [u8; 16]) {
+    unsafe fn xor_chunk_from(self, c: usize, src: &[u8; 16], dst: *mut u8) {
         unsafe {
             let cur = _mm_loadu_si128(src.as_ptr().cast());
             let ours = if c == 0 {
@@ -142,7 +142,7 @@ impl Lanes for A8 {
             } else {
                 _mm256_extracti128_si256::<1>(self.0)
             };
-            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_xor_si128(cur, ours));
+            _mm_storeu_si128(dst.cast(), _mm_xor_si128(cur, ours));
         }
     }
 }
@@ -249,21 +249,20 @@ fn store_y(dst: &mut [u8], v: __m256i) {
 
 /// Xor thirty-two bytes of keystream into thirty-two output bytes.
 #[inline(always)]
-fn xor_y(dst: &mut [u8], v: __m256i) {
-    debug_assert_eq!(dst.len(), 32, "a ymm row is two sixteen-byte rows");
+unsafe fn xor_y(dst: *mut u8, v: __m256i) {
     unsafe {
-        let p = dst.as_mut_ptr();
-        _mm256_storeu_si256(p.cast(), _mm256_xor_si256(_mm256_loadu_si256(p.cast()), v));
+        _mm256_storeu_si256(
+            dst.cast(),
+            _mm256_xor_si256(_mm256_loadu_si256(dst.cast()), v),
+        );
     }
 }
 
 #[inline(always)]
-fn xor_y_from(src: &[u8], dst: &mut [u8], v: __m256i) {
-    debug_assert_eq!(src.len(), 32, "half a block");
-    debug_assert_eq!(dst.len(), 32, "half a block");
+unsafe fn xor_y_from(src: &[u8], dst: *mut u8, v: __m256i) {
     unsafe {
         let s = _mm256_loadu_si256(src.as_ptr().cast());
-        _mm256_storeu_si256(dst.as_mut_ptr().cast(), _mm256_xor_si256(s, v));
+        _mm256_storeu_si256(dst.cast(), _mm256_xor_si256(s, v));
     }
 }
 
@@ -278,7 +277,7 @@ fn pass_impl<const FROM: bool>(
     ctr: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    out: &mut [u8],
+    out: Dst,
 ) {
     debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
     debug_assert_eq!(
@@ -375,12 +374,17 @@ fn pass_impl<const FROM: bool>(
                 join_hi(rows[2][pair], rows[3][pair]),
             )
         };
+        let p = unsafe { out.ptr().add(at) };
         if FROM {
-            xor_y_from(&src[at..at + 32], &mut out[at..at + 32], lo);
-            xor_y_from(&src[at + 32..at + 64], &mut out[at + 32..at + 64], hi);
+            unsafe {
+                xor_y_from(&src[at..at + 32], p, lo);
+                xor_y_from(&src[at + 32..at + 64], p.add(32), hi);
+            }
         } else {
-            xor_y(&mut out[at..at + 32], lo);
-            xor_y(&mut out[at + 32..at + 64], hi);
+            unsafe {
+                xor_y(p, lo);
+                xor_y(p.add(32), hi);
+            }
         }
         at += 64;
     }
@@ -398,7 +402,7 @@ pub(crate) unsafe fn xor_blocks(
     // The ladder's group loop is unreachable: the pass loop breaks below a pass, which is that loop's own budget, so the tail needs no second `base_state`.
     let rows = unsafe { base::<A8>(&state) };
     let mut ctr = start;
-    let mut rest = buf;
+    let mut rest = Dst::from_mut(buf);
     let mut blocks = 0u32;
 
     loop {
@@ -411,7 +415,7 @@ pub(crate) unsafe fn xor_blocks(
         if rest.len() < take {
             break;
         }
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         pass(&state, ctr, head.take(), chunk);
         blocks += PASS_BLOCKS;
         ctr = ctr.wrapping_add(PASS_BLOCKS);
@@ -422,18 +426,18 @@ pub(crate) unsafe fn xor_blocks(
 }
 
 #[inline(always)]
-fn pass(state: &[u32; 16], ctr: u32, head: Option<&mut [u8; 32]>, out: &mut [u8]) {
+fn pass(state: &[u32; 16], ctr: u32, head: Option<&mut [u8; 32]>, out: Dst) {
     pass_impl::<false>(state, ctr, head, &[], out);
 }
 
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn xor_blocks_from(
+pub(crate) unsafe fn xor_blocks_from_dst(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
     mut head: Option<&mut [u8; 32]>,
     src: &[u8],
-    dst: &mut [u8],
+    dst: Dst,
 ) -> u32 {
     let state = base_state(key, nonce);
     let rows = unsafe { base::<A8>(&state) };
@@ -451,7 +455,7 @@ pub(crate) unsafe fn xor_blocks_from(
         if rest.len() < take {
             break;
         }
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         let (chunk_src, tail_src) = src.split_at(take);
         pass_impl::<true>(&state, ctr, head.take(), chunk_src, chunk);
         blocks += PASS_BLOCKS;

@@ -1,6 +1,6 @@
 //! Eight blocks per pass as two sets of four, one state word per register with the blocks in the lanes: a diagonal round is a register rename, and the second set supplies the eight chains a half round's barrier needs to fill.
 
-use super::{Wide, base, base_state, xor_tail, xor_tail_from};
+use super::{Dst, Wide, base, base_state, xor_tail, xor_tail_from};
 #[allow(
     clippy::wildcard_imports,
     reason = "arch intrinsics: the module's whole API is register operations"
@@ -112,43 +112,25 @@ fn store_row(dst: &mut [u8; 16], row: uint32x4_t) {
     unsafe { vst1q_u8(dst.as_mut_ptr(), vreinterpretq_u8_u32(row)) };
 }
 
-/// Xor one sixteen-byte row of a block's keystream into sixteen output bytes.
-#[inline(always)]
-fn xor_row(dst: &mut [u8; 16], row: uint32x4_t) {
-    unsafe {
-        let p = dst.as_mut_ptr();
-        vst1q_u8(p, veorq_u8(vld1q_u8(p), vreinterpretq_u8_u32(row)));
-    }
-}
-
 /// Xor one block's keystream, four rows in order, into sixty-four output bytes.
 #[inline(always)]
-fn store_block(dst: &mut [u8], rows: [uint32x4_t; 4]) {
-    for (chunk, row) in dst.as_chunks_mut::<16>().0.iter_mut().zip(rows) {
-        xor_row(chunk, row);
+unsafe fn store_block(dst: *mut u8, rows: [uint32x4_t; 4]) {
+    for (i, row) in rows.into_iter().enumerate() {
+        unsafe {
+            let p = dst.add(i * 16);
+            vst1q_u8(p, veorq_u8(vld1q_u8(p), vreinterpretq_u8_u32(row)));
+        }
     }
 }
 
 #[inline(always)]
-fn xor_row_from(dst: &mut [u8; 16], src: &[u8; 16], row: uint32x4_t) {
-    unsafe {
-        vst1q_u8(
-            dst.as_mut_ptr(),
-            veorq_u8(vld1q_u8(src.as_ptr()), vreinterpretq_u8_u32(row)),
-        );
-    }
-}
-
-#[inline(always)]
-fn store_block_from(dst: &mut [u8], src: &[u8], rows: [uint32x4_t; 4]) {
-    for ((chunk, src), row) in dst
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<16>().0)
-        .zip(rows)
-    {
-        xor_row_from(chunk, src, row);
+unsafe fn store_block_from(src: &[u8], dst: *mut u8, rows: [uint32x4_t; 4]) {
+    for (i, row) in rows.into_iter().enumerate() {
+        unsafe {
+            let s = src.as_ptr().add(i * 16);
+            let p = dst.add(i * 16);
+            vst1q_u8(p, veorq_u8(vld1q_u8(s), vreinterpretq_u8_u32(row)));
+        }
     }
 }
 
@@ -162,7 +144,7 @@ fn pass_impl<const FROM: bool>(
     ctr: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    out: &mut [u8],
+    out: Dst,
 ) {
     debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
     debug_assert_eq!(
@@ -287,23 +269,18 @@ fn pass_impl<const FROM: bool>(
         store_row(&mut key_rows[1], slots[0][1]);
         skip = 1;
     }
-    for (i, (block, slot)) in out
-        .as_chunks_mut::<64>()
-        .0
-        .iter_mut()
-        .zip(slots.into_iter().chain(later).skip(skip))
-        .enumerate()
-    {
+    for (i, slot) in slots.into_iter().chain(later).skip(skip).enumerate() {
+        let dst = unsafe { out.ptr().add(i * 64) };
         if FROM {
-            store_block_from(block, &src[i * 64..i * 64 + 64], slot);
+            unsafe { store_block_from(&src[i * 64..i * 64 + 64], dst, slot) };
         } else {
-            store_block(block, slot);
+            unsafe { store_block(dst, slot) };
         }
     }
 }
 
 #[inline(always)]
-fn pass(state: &[u32; 16], ctr: u32, head: Option<&mut [u8; 32]>, out: &mut [u8]) {
+fn pass(state: &[u32; 16], ctr: u32, head: Option<&mut [u8; 32]>, out: Dst) {
     pass_impl::<false>(state, ctr, head, &[], out);
 }
 
@@ -319,7 +296,7 @@ pub(crate) fn xor_blocks(
     // `Wide` is `N4` (NEON, baseline on aarch64).
     let rows = unsafe { base::<Wide>(&state) };
     let mut ctr = start;
-    let mut rest = buf;
+    let mut rest = Dst::from_mut(buf);
     let mut blocks = 0u32;
 
     loop {
@@ -332,7 +309,7 @@ pub(crate) fn xor_blocks(
         if rest.len() < take {
             break;
         }
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         pass(&state, ctr, head.take(), chunk);
         blocks += PASS_BLOCKS;
         ctr = ctr.wrapping_add(PASS_BLOCKS);
@@ -347,9 +324,21 @@ pub(crate) fn xor_blocks_from(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
-    mut head: Option<&mut [u8; 32]>,
+    head: Option<&mut [u8; 32]>,
     src: &[u8],
     dst: &mut [u8],
+) -> u32 {
+    xor_blocks_from_dst(key, nonce, start, head, src, Dst::from_mut(dst))
+}
+
+#[inline]
+pub(crate) fn xor_blocks_from_dst(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    mut head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: Dst,
 ) -> u32 {
     let state = base_state(key, nonce);
     // `Wide` is `N4` (NEON, baseline on aarch64).
@@ -368,7 +357,7 @@ pub(crate) fn xor_blocks_from(
         if rest.len() < take {
             break;
         }
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         let (chunk_src, tail_src) = src.split_at(take);
         pass_impl::<true>(&state, ctr, head.take(), chunk_src, chunk);
         blocks += PASS_BLOCKS;

@@ -5,6 +5,8 @@
     reason = "the pass is only sound inlined into its caller's target_feature function"
 )]
 
+use super::Dst;
+
 /// Blocks one pass covers: sixteen lanes of one word each.
 pub(crate) const PASS_BLOCKS: u32 = 16;
 
@@ -58,10 +60,16 @@ pub(crate) trait Wide16: Copy {
     fn store_lo32(self, dst: &mut [u8; 32]);
 
     /// Xor sixty-four bytes: one whole block.
-    fn xor_store(self, dst: &mut [u8; 64]);
+    ///
+    /// # Safety
+    /// `dst` must point to sixty-four writable, initialized bytes.
+    unsafe fn xor_store(self, dst: *mut u8);
 
     /// Xor a whole block's keystream with the source and write the destination.
-    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]);
+    ///
+    /// # Safety
+    /// `dst` must point to sixty-four writable bytes that do not overlap `src`.
+    unsafe fn xor_store_from(self, src: &[u8; 64], dst: *mut u8);
 }
 
 #[inline(always)]
@@ -119,7 +127,7 @@ pub(crate) unsafe fn pass<V: Wide16>(
     state: &[u32; 16],
     ctr: u32,
     head: Option<&mut [u8; 32]>,
-    out: &mut [u8],
+    out: Dst,
 ) {
     unsafe { pass_impl::<V, false>(state, ctr, head, &[], out) };
 }
@@ -134,7 +142,7 @@ pub(crate) unsafe fn pass_impl<V: Wide16, const FROM: bool>(
     ctr: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    out: &mut [u8],
+    out: Dst,
 ) {
     unsafe {
         debug_assert_eq!(state[12], 0, "the counter register is only a base at zero");
@@ -203,17 +211,15 @@ pub(crate) unsafe fn pass_impl<V: Wide16, const FROM: bool>(
             m[0].store_lo32(one_time);
             skip = 1;
         }
-        for (i, (block, word)) in out
-            .as_chunks_mut::<64>()
-            .0
-            .iter_mut()
-            .zip(m.into_iter().skip(skip))
-            .enumerate()
-        {
+        for (i, word) in m.into_iter().skip(skip).enumerate() {
+            let dst = out.ptr().add(i * 64);
             if FROM {
-                word.xor_store_from(&src.as_chunks::<64>().0[i], block);
+                let block: &[u8; 64] = src[i * 64..i * 64 + 64]
+                    .try_into()
+                    .expect("a block is sixty-four bytes");
+                word.xor_store_from(block, dst);
             } else {
-                word.xor_store(block);
+                word.xor_store(dst);
             }
         }
     }
@@ -231,7 +237,7 @@ pub(crate) unsafe fn wide_blocks<V: Wide16>(
 ) -> u32 {
     let state = crate::chacha::base_state(key, nonce);
     let mut ctr = start;
-    let mut left = buf;
+    let mut left = Dst::from_mut(buf);
     let mut blocks = 0u32;
 
     loop {
@@ -244,7 +250,7 @@ pub(crate) unsafe fn wide_blocks<V: Wide16>(
         if left.len() < take {
             break;
         }
-        let (chunk, tail) = left.split_at_mut(take);
+        let (chunk, tail) = left.split_at(take);
         unsafe { pass::<V>(&state, ctr, head.take(), chunk) };
         blocks += PASS_BLOCKS;
         ctr = ctr.wrapping_add(PASS_BLOCKS);
@@ -255,22 +261,50 @@ pub(crate) unsafe fn wide_blocks<V: Wide16>(
 }
 
 /// The same pass loop reading a source and writing a destination; the remainder handler is the destination's own fused tail.
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    allow(
-        dead_code,
-        reason = "AVX-512 is the only caller; the portable checker uses it under test"
-    )
-)]
+#[cfg(test)]
 #[inline(always)]
 pub(crate) unsafe fn wide_blocks_from<V: Wide16>(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
-    mut head: Option<&mut [u8; 32]>,
+    head: Option<&mut [u8; 32]>,
     src: &[u8],
     dst: &mut [u8],
     rest: impl FnOnce(&[u8; 32], &[u8; 12], u32, Option<&mut [u8; 32]>, &[u8], &mut [u8]) -> u32,
+) -> u32 {
+    unsafe {
+        wide_blocks_from_dst::<V>(
+            key,
+            nonce,
+            start,
+            head,
+            src,
+            Dst::from_mut(dst),
+            |k, n, c, h, s, d| {
+                // SAFETY: the destination came from an initialized slice and every pass before the remainder wrote its bytes.
+                rest(
+                    k,
+                    n,
+                    c,
+                    h,
+                    s,
+                    core::slice::from_raw_parts_mut(d.ptr(), d.len()),
+                )
+            },
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+pub(crate) unsafe fn wide_blocks_from_dst<V: Wide16>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    mut head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: Dst,
+    rest: impl FnOnce(&[u8; 32], &[u8; 12], u32, Option<&mut [u8; 32]>, &[u8], Dst) -> u32,
 ) -> u32 {
     let state = crate::chacha::base_state(key, nonce);
     let mut ctr = start;
@@ -287,7 +321,7 @@ pub(crate) unsafe fn wide_blocks_from<V: Wide16>(
         if left.len() < take {
             break;
         }
-        let (chunk, tail) = left.split_at_mut(take);
+        let (chunk, tail) = left.split_at(take);
         let (chunk_src, tail_src) = src.split_at(take);
         unsafe { pass_impl::<V, true>(&state, ctr, head.take(), chunk_src, chunk) };
         blocks += PASS_BLOCKS;
@@ -364,28 +398,25 @@ impl Wide16 for P16 {
     }
 
     #[inline]
-    fn xor_store(self, dst: &mut [u8; 64]) {
+    unsafe fn xor_store(self, dst: *mut u8) {
         xor_words(&self.0, dst);
     }
 
     #[inline]
-    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]) {
-        for (word, (src, dst)) in self.0.iter().zip(
-            src.as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<4>().0),
-        ) {
-            *dst = (u32::from_le_bytes(*src) ^ word).to_le_bytes();
+    unsafe fn xor_store_from(self, src: &[u8; 64], dst: *mut u8) {
+        for (i, (word, src)) in self.0.iter().zip(src.as_chunks::<4>().0).enumerate() {
+            let out = (u32::from_le_bytes(*src) ^ word).to_le_bytes();
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), dst.add(i * 4), 4) };
         }
     }
 }
 
 #[cfg(test)]
-fn xor_words(words: &[u32; 16], dst: &mut [u8]) {
-    for (word, bytes) in words.iter().zip(dst.as_chunks_mut::<4>().0) {
-        for (b, v) in bytes.iter_mut().zip(word.to_le_bytes()) {
-            *b ^= v;
+fn xor_words(words: &[u32; 16], dst: *mut u8) {
+    for (i, word) in words.iter().enumerate() {
+        for (j, byte) in word.to_le_bytes().into_iter().enumerate() {
+            let at = unsafe { dst.add(i * 4 + j) };
+            unsafe { at.write(at.read() ^ byte) };
         }
     }
 }

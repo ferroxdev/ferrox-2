@@ -1,5 +1,6 @@
 //! Sixteen blocks over `__m512i`: `vprold` makes each of the four rotations one instruction, and the transpose one gather per register per stage — sixty-four for sixteen blocks.
 
+use super::Dst;
 use super::wide::{IDX, Wide16, wide_blocks};
 #[allow(
     clippy::wildcard_imports,
@@ -73,19 +74,18 @@ impl Wide16 for Z16 {
     }
 
     #[inline]
-    fn xor_store(self, dst: &mut [u8; 64]) {
+    unsafe fn xor_store(self, dst: *mut u8) {
         unsafe {
-            let p: *mut __m512i = dst.as_mut_ptr().cast();
+            let p: *mut __m512i = dst.cast();
             _mm512_storeu_si512(p, _mm512_xor_si512(_mm512_loadu_si512(p), self.0));
         }
     }
 
     #[inline]
-    fn xor_store_from(self, src: &[u8; 64], dst: &mut [u8; 64]) {
+    unsafe fn xor_store_from(self, src: &[u8; 64], dst: *mut u8) {
         unsafe {
             let s = _mm512_loadu_si512(src.as_ptr().cast());
-            let p: *mut __m512i = dst.as_mut_ptr().cast();
-            _mm512_storeu_si512(p, _mm512_xor_si512(s, self.0));
+            _mm512_storeu_si512(dst.cast(), _mm512_xor_si512(s, self.0));
         }
     }
 }
@@ -107,23 +107,23 @@ pub(crate) unsafe fn xor_blocks(
 }
 
 #[target_feature(enable = "avx512f,avx2")]
-pub(crate) unsafe fn xor_blocks_from(
+pub(crate) unsafe fn xor_blocks_from_dst(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    dst: &mut [u8],
+    dst: Dst,
 ) -> u32 {
     unsafe {
-        super::wide::wide_blocks_from::<Z16>(
+        super::wide::wide_blocks_from_dst::<Z16>(
             key,
             nonce,
             start,
             head,
             src,
             dst,
-            |k, n, ctr, head, src, dst| super::avx2::xor_blocks_from(k, n, ctr, head, src, dst),
+            |k, n, ctr, head, src, dst| super::avx2::xor_blocks_from_dst(k, n, ctr, head, src, dst),
         )
     }
 }

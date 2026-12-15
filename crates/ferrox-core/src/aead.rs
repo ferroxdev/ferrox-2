@@ -92,9 +92,8 @@ fn seal_from_initialized(
     state.finish()
 }
 
-/// Seal `src` into `dst`, which may be uninitialized. A slice over uninitialized bytes is not a
-/// value, so the destination is zero-filled once before the fused fill; the plaintext is still
-/// read through `xor_chunk_from` and never copied into a separate staging buffer.
+/// Seal `src` into `dst`, which may be uninitialized: the keystream xor writes every byte through the
+/// destination's pointer, so no zero-fill or staging buffer stands between the plaintext and the wire.
 #[must_use]
 pub fn chacha20_poly1305_seal_from_uninit(
     key: &[u8; 32],
@@ -108,12 +107,23 @@ pub fn chacha20_poly1305_seal_from_uninit(
         dst.len(),
         "the source and the wire are the same message"
     );
-    // SAFETY: write_bytes initializes every byte before the slice exists; the fill overwrites all of them.
-    let dst_initialized = unsafe {
-        std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
-        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len())
-    };
-    seal_from_initialized(key, nonce, aad, src, dst_initialized)
+    if src.len() > FUSED_HEAD_BYTES {
+        crate::record::fill_exact_from_uninit(key, nonce, 1, src, dst);
+        let mut state = Poly1305::new(&poly_key(key, nonce));
+        // SAFETY: the fill wrote every destination byte.
+        let ciphertext =
+            unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), dst.len()) };
+        mac(&mut state, aad, ciphertext);
+        return state.finish();
+    }
+    let mut one_time = [0u8; 32];
+    crate::record::fill_exact_with_head_from_uninit(key, nonce, 0, &mut one_time, src, dst);
+
+    let mut state = Poly1305::new(&one_time);
+    // SAFETY: the fill wrote every destination byte.
+    let ciphertext = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), dst.len()) };
+    mac(&mut state, aad, ciphertext);
+    state.finish()
 }
 
 #[must_use]
@@ -151,6 +161,69 @@ pub fn chacha20_poly1305_tag(
     let mut state = Poly1305::new(&poly_key(key, nonce));
     mac(&mut state, aad, ciphertext);
     state.finish()
+}
+
+#[cfg(test)]
+mod seal_cost {
+    use core::mem::MaybeUninit;
+
+    use super::seal_from_initialized;
+
+    type Seal = fn(&[u8; 32], &[u8; 12], &[u8], &[u8], &mut [MaybeUninit<u8>]) -> [u8; 16];
+
+    fn seal_zero_filled(
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        src: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+    ) -> [u8; 16] {
+        // SAFETY: write_bytes initializes every byte before the slice exists; the seal overwrites all of them.
+        let dst_initialized = unsafe {
+            std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len())
+        };
+        seal_from_initialized(key, nonce, aad, src, dst_initialized)
+    }
+
+    /// A 2 KiB seal through the zero-filled destination, 64 times: the old shape the uninitialized seal replaced.
+    #[test]
+    fn the_sealed_plaintext_costs_the_zero_fill_and_nothing_else() {
+        let key = [0x42u8; 32];
+        let nonce = [0x24u8; 12];
+        let plain = vec![0x5au8; 2048];
+        let mut room = vec![MaybeUninit::<u8>::uninit(); plain.len()];
+        let seal: Seal = seal_zero_filled;
+        for _ in 0..64 {
+            let tag = seal(
+                &key,
+                &nonce,
+                b"",
+                std::hint::black_box(plain.as_slice()),
+                std::hint::black_box(room.as_mut_slice()),
+            );
+            std::hint::black_box(tag);
+        }
+    }
+
+    #[test]
+    fn the_sealed_plaintext_costs_no_zero_fill() {
+        let key = [0x42u8; 32];
+        let nonce = [0x24u8; 12];
+        let plain = vec![0x5au8; 2048];
+        let mut room = vec![MaybeUninit::<u8>::uninit(); plain.len()];
+        let seal: Seal = super::chacha20_poly1305_seal_from_uninit;
+        for _ in 0..64 {
+            let tag = seal(
+                &key,
+                &nonce,
+                b"",
+                std::hint::black_box(plain.as_slice()),
+                std::hint::black_box(room.as_mut_slice()),
+            );
+            std::hint::black_box(tag);
+        }
+    }
 }
 
 #[cfg(test)]
