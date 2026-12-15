@@ -909,6 +909,71 @@ mod tests {
         );
     }
 
+    /// A stream that answers every read with the same body, so a fill's copies are the frame.
+    struct ProbeStream(Vec<u8>);
+
+    impl Read for ProbeStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            Ok(n)
+        }
+    }
+
+    impl Write for ProbeStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn probe_body() -> Vec<u8> {
+        (0..READ_ROOM).map(|i| (i as u8).wrapping_mul(41)).collect()
+    }
+
+    /// The staging read the wire no longer takes: a 16 KiB read, then a copy into pending.
+    #[test]
+    fn the_staged_read_costs_the_staging_copy_and_nothing_else() {
+        let mut stream: Box<dyn Read + Send> = Box::new(ProbeStream(probe_body()));
+        let mut staging = vec![0u8; READ_ROOM];
+        let mut pending = Vec::with_capacity(READ_ROOM);
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            pending.clear();
+            let n = stream.read(&mut staging).expect("a read");
+            pending.extend_from_slice(&staging[..n]);
+            for &byte in &pending {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+        }
+        assert_eq!(fold, 1_342_701_568, "64 staged reads of one 16 KiB body");
+    }
+
+    /// The tail read that replaces it: one 16 KiB read into pending's own room, same fold.
+    #[test]
+    fn the_tail_read_costs_the_read_and_nothing_else() {
+        let mut wire = Wire {
+            stream: Box::new(ProbeStream(probe_body())),
+            pending: Vec::with_capacity(READ_ROOM),
+            init: 0,
+            scanned: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            assert!(wire.fill());
+            for &byte in &wire.pending {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+            wire.pending.clear();
+        }
+        assert_eq!(fold, 1_342_701_568, "the tail folds the same 16 KiB body");
+    }
+
     #[test]
     fn a_pump_keeps_the_read_buffer_room_for_the_next_fill() {
         let mut client = bare_client();

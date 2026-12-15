@@ -53661,6 +53661,49 @@ mod tests {
         assert!(before.allocs > 0, "the old shape cloned it a datagram");
     }
 
+    #[inline(never)]
+    fn fold_two(fold: &mut u32, front: &[u8], tail: &[u8]) {
+        for &byte in front {
+            *fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+        }
+        for &byte in tail {
+            *fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+        }
+    }
+
+    /// The frame build that copies the payload: 64 heads and one 1400-byte payload, folded.
+    #[test]
+    fn the_udp_frame_build_costs_the_copy_and_nothing_else() {
+        let dest: SocketAddr = "127.0.0.1:5353".parse().expect("addr");
+        let payload: Vec<u8> = (0..1400).map(|i| (i as u8).wrapping_mul(37)).collect();
+        let mut frame = Vec::with_capacity(HEAD + payload.len());
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            frame.clear();
+            let wire = socks_udp_frame(&mut frame, &dest, &payload);
+            let head = wire.len() - payload.len();
+            fold_two(&mut fold, &wire[..head], &wire[head..]);
+        }
+        assert_eq!(fold, 554_187_008, "64 frames of one head and one payload");
+    }
+
+    /// The parts build that hands the payload back where it lies, folded over the same bytes.
+    #[test]
+    fn the_udp_parts_build_costs_the_head_and_nothing_else() {
+        let dest: SocketAddr = "127.0.0.1:5353".parse().expect("addr");
+        let payload: Vec<u8> = (0..1400).map(|i| (i as u8).wrapping_mul(37)).collect();
+        let mut head = Vec::with_capacity(HEAD);
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            let (front, tail) = socks_udp_parts(&mut head, &dest, &payload);
+            fold_two(&mut fold, front, tail);
+        }
+        assert_eq!(
+            fold, 554_187_008,
+            "the parts fold the same head and payload"
+        );
+    }
+
     impl Mux {
         /// The mux a config with only `enabled: true` folds to: the 128 concurrency floor and the shared datagram carrier.
         fn on() -> Mux {
