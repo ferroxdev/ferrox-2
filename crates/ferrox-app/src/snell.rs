@@ -6377,7 +6377,7 @@ mod tests {
         assert_eq!(packet.as_ptr(), base, "and holds its base pointer");
         assert_eq!(packet.capacity(), capacity, "and its capacity");
         let parsed = proxy::parse_socks_udp(&packet).expect("a SOCKS frame");
-        assert_eq!(parsed.0, Destination::Address(source));
+        assert_eq!(parsed.0, source);
         assert_eq!(parsed.1, payload);
     }
 }
