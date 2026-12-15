@@ -42685,8 +42685,8 @@ fn dial_http_outbound(
 pub(crate) const UDP_BUF: usize = 65535;
 
 /// The datagram slot a UDP relay loop hands every receive: every user reads back only what the receive reported, so the fill `vec![0u8; n]` pays for is work thrown away.
-pub(crate) fn udp_buffer() -> Vec<u8> {
-    RelayBuf::with_len(UDP_BUF).into_vec()
+pub(crate) fn udp_buffer() -> RelayBuf {
+    RelayBuf::with_len(UDP_BUF)
 }
 
 /// The largest SOCKS5 UDP request header: the three-byte opening plus the longest address this tree frames.
@@ -42784,7 +42784,7 @@ struct UdpFrames<R> {
     carried_at: usize,
     head: [u8; 2],
     head_len: usize,
-    payload: Vec<u8>,
+    payload: RelayBuf,
     filled: usize,
 }
 
@@ -43166,6 +43166,7 @@ pub(crate) const RELAY_SMALL_BUFFER: usize = 16 * 1024;
 struct RelaySpare {
     small: Vec<Vec<u8>>,
     large: Vec<Vec<u8>>,
+    datagram: Vec<Vec<u8>>,
 }
 
 impl Drop for RelaySpare {
@@ -43176,28 +43177,39 @@ impl Drop for RelaySpare {
         for bytes in std::mem::take(&mut self.large) {
             give_relay_shared(RELAY_BUFFER, bytes);
         }
+        for bytes in std::mem::take(&mut self.datagram) {
+            give_relay_shared(UDP_BUF, bytes);
+        }
     }
 }
 
 thread_local! {
-    static RELAY_SPARE: std::cell::RefCell<RelaySpare> =
-        const { std::cell::RefCell::new(RelaySpare { small: Vec::new(), large: Vec::new() }) };
+    static RELAY_SPARE: std::cell::RefCell<RelaySpare> = const {
+        std::cell::RefCell::new(RelaySpare {
+            small: Vec::new(),
+            large: Vec::new(),
+            datagram: Vec::new(),
+        })
+    };
 }
 
 static RELAY_SHARED_SMALL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static RELAY_SHARED_LARGE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static RELAY_SHARED_DATAGRAM: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 const RELAY_SPARE_MAX: usize = 4;
 const RELAY_SHARED_SMALL_MAX: usize = 128;
 const RELAY_SHARED_LARGE_MAX: usize = 64;
+const RELAY_SHARED_DATAGRAM_MAX: usize = 32;
 
 fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
     let local = RELAY_SPARE.try_with(|spare| {
         let mut spare = spare.borrow_mut();
-        if quantum == RELAY_SMALL_BUFFER {
-            spare.small.pop()
-        } else {
-            spare.large.pop()
+        match quantum {
+            RELAY_SMALL_BUFFER => spare.small.pop(),
+            RELAY_BUFFER => spare.large.pop(),
+            UDP_BUF => spare.datagram.pop(),
+            _ => None,
         }
     });
     local
@@ -43208,17 +43220,16 @@ fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
 
 fn give_relay_window(bytes: Vec<u8>) {
     let len = bytes.len();
-    if len != RELAY_SMALL_BUFFER && len != RELAY_BUFFER {
+    if len != RELAY_SMALL_BUFFER && len != RELAY_BUFFER && len != UDP_BUF {
         return;
     }
-    let is_small = len == RELAY_SMALL_BUFFER;
     let mut slot = Some(bytes);
     let _ = RELAY_SPARE.try_with(|spare| {
         let mut spare = spare.borrow_mut();
-        let pool = if is_small {
-            &mut spare.small
-        } else {
-            &mut spare.large
+        let pool = match len {
+            RELAY_SMALL_BUFFER => &mut spare.small,
+            RELAY_BUFFER => &mut spare.large,
+            _ => &mut spare.datagram,
         };
         if pool.len() < RELAY_SPARE_MAX {
             pool.push(slot.take().unwrap());
@@ -43231,10 +43242,11 @@ fn give_relay_window(bytes: Vec<u8>) {
 
 fn give_relay_shared(quantum: usize, bytes: Vec<u8>) {
     let shared = shared_relay_pool(quantum);
-    let cap = if quantum == RELAY_SMALL_BUFFER {
-        RELAY_SHARED_SMALL_MAX
-    } else {
-        RELAY_SHARED_LARGE_MAX
+    let cap = match quantum {
+        RELAY_SMALL_BUFFER => RELAY_SHARED_SMALL_MAX,
+        RELAY_BUFFER => RELAY_SHARED_LARGE_MAX,
+        UDP_BUF => RELAY_SHARED_DATAGRAM_MAX,
+        _ => return,
     };
     let Ok(mut pool) = shared.lock() else { return };
     if pool.len() < cap {
@@ -43243,10 +43255,10 @@ fn give_relay_shared(quantum: usize, bytes: Vec<u8>) {
 }
 
 fn shared_relay_pool(quantum: usize) -> &'static Mutex<Vec<Vec<u8>>> {
-    if quantum == RELAY_SMALL_BUFFER {
-        &RELAY_SHARED_SMALL
-    } else {
-        &RELAY_SHARED_LARGE
+    match quantum {
+        RELAY_SMALL_BUFFER => &RELAY_SHARED_SMALL,
+        RELAY_BUFFER => &RELAY_SHARED_LARGE,
+        _ => &RELAY_SHARED_DATAGRAM,
     }
 }
 
@@ -43269,7 +43281,7 @@ impl RelayBuf {
     #[must_use]
     pub fn with_len(len: usize) -> Self {
         let bytes = match len {
-            RELAY_SMALL_BUFFER | RELAY_BUFFER => {
+            RELAY_SMALL_BUFFER | RELAY_BUFFER | UDP_BUF => {
                 take_relay_window(len).unwrap_or_else(|| vec![0u8; len])
             }
             _ => vec![0u8; len],
@@ -43318,7 +43330,8 @@ impl RelayBuf {
     /// the read clock, and the bytes it would read are not there, so it can hold no allocation. The
     /// next step takes one again, and `held` is the witness that the park kept none.
     pub fn release(&mut self) {
-        if self.bytes.len() == RELAY_SMALL_BUFFER || self.bytes.len() == RELAY_BUFFER {
+        let len = self.bytes.len();
+        if len == RELAY_SMALL_BUFFER || len == RELAY_BUFFER || len == UDP_BUF {
             give_relay_window(std::mem::take(&mut self.bytes));
         }
     }
@@ -43390,9 +43403,25 @@ impl RelayBuf {
 
 impl Drop for RelayBuf {
     fn drop(&mut self) {
-        if self.bytes.len() == RELAY_SMALL_BUFFER || self.bytes.len() == RELAY_BUFFER {
+        let len = self.bytes.len();
+        if len == RELAY_SMALL_BUFFER || len == RELAY_BUFFER || len == UDP_BUF {
             give_relay_window(std::mem::take(&mut self.bytes));
         }
+    }
+}
+
+impl std::ops::Deref for RelayBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.bytes.len().min(self.window).min(self.limit)]
+    }
+}
+
+impl std::ops::DerefMut for RelayBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.ensure();
+        &mut self.bytes[..self.window.min(self.limit)]
     }
 }
 
@@ -60576,6 +60605,21 @@ mod tests {
         });
         assert_eq!(counts.zeroed, 0, "the promotion is zeroed: {counts:?}");
         assert_eq!(buffer.size(), RELAY_BUFFER, "the promotion kept its window");
+    }
+
+    /// A UDP relay slot comes back to the pool rather than freeing: the next flow takes the same 65 535-byte allocation, paying no zeroing pass.
+    #[test]
+    fn a_udp_buffer_returns_to_the_relay_pool() {
+        drop(udp_buffer());
+        let first = udp_buffer();
+        let base = first.as_ptr();
+        let capacity = first.capacity();
+        drop(first);
+        let (second, counts) = ferrox_core::alloc_count::measure(udp_buffer);
+        assert_eq!(second.as_ptr(), base, "the UDP slot was a new allocation");
+        assert_eq!(second.capacity(), capacity, "the UDP slot reallocated");
+        assert_eq!(counts.allocs, 0, "the UDP slot allocated: {counts:?}");
+        assert_eq!(counts.zeroed, 0, "the UDP slot was zeroed: {counts:?}");
     }
 
     /// A park hands the window back and the next step takes one again: the parked direction holds no
@@ -98891,7 +98935,7 @@ mod poll_relay {
         up_pending: Vec<u8>,
         out: Vec<u8>,
         out_at: usize,
-        buf: Vec<u8>,
+        buf: super::RelayBuf,
         uplink_ended: bool,
         forward_done: bool,
         reply_done: bool,

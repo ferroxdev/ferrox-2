@@ -1566,7 +1566,11 @@ fn fragment_ipv4(
     Ok(fragments)
 }
 
-fn fragment_ipv6(packet: Vec<u8>, headroom: usize, limit: usize) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+fn fragment_ipv6(
+    mut packet: Vec<u8>,
+    headroom: usize,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, Vec<u8>> {
     let Some(length) = packet
         .get(headroom + 4..headroom + 6)
         .and_then(|bytes| bytes.try_into().ok())
@@ -1584,8 +1588,9 @@ fn fragment_ipv6(packet: Vec<u8>, headroom: usize, limit: usize) -> Result<Vec<V
     }
     let piece = (limit.saturating_sub(IPV6_HEADER + 8) & !7).max(8);
     let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
+    let next = packet[headroom + 6];
     let mut fragments = Vec::with_capacity(payload_len.div_ceil(piece));
-    let mut at = 0;
+    let mut at = piece.min(payload_len);
     while at < payload_len {
         let body = piece.min(payload_len - at);
         let more = at + body < payload_len;
@@ -1596,7 +1601,7 @@ fn fragment_ipv6(packet: Vec<u8>, headroom: usize, limit: usize) -> Result<Vec<V
         fragment[headroom + 4..headroom + 6].copy_from_slice(&length.to_be_bytes());
         fragment[headroom + 6] = 44;
         let fields = ((at / 8) as u16) << 3 | u16::from(more);
-        fragment.extend_from_slice(&[packet[headroom + 6], 0, (fields >> 8) as u8, fields as u8]);
+        fragment.extend_from_slice(&[next, 0, (fields >> 8) as u8, fields as u8]);
         fragment.extend_from_slice(&id.to_be_bytes());
         fragment.extend_from_slice(
             &packet[headroom + IPV6_HEADER + at..headroom + IPV6_HEADER + at + body],
@@ -1604,6 +1609,35 @@ fn fragment_ipv6(packet: Vec<u8>, headroom: usize, limit: usize) -> Result<Vec<V
         fragments.push(fragment);
         at += body;
     }
+    let body = piece.min(payload_len);
+    let more = body < payload_len;
+    let fields = u16::from(more);
+    let payload_at = headroom + IPV6_HEADER;
+    let first = if packet.len() >= payload_at + 8 + body {
+        packet.copy_within(payload_at..payload_at + body, payload_at + 8);
+        packet[..headroom].fill(0);
+        let length = (8 + body) as u16;
+        packet[headroom + 4..headroom + 6].copy_from_slice(&length.to_be_bytes());
+        packet[headroom + 6] = 44;
+        packet[payload_at] = next;
+        packet[payload_at + 1] = 0;
+        packet[payload_at + 2..payload_at + 4].copy_from_slice(&fields.to_be_bytes());
+        packet[payload_at + 4..payload_at + 8].copy_from_slice(&id.to_be_bytes());
+        packet.truncate(payload_at + 8 + body);
+        packet
+    } else {
+        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + WG_TAG_SIZE);
+        fragment.resize(headroom, 0);
+        fragment.extend_from_slice(&packet[headroom..headroom + IPV6_HEADER]);
+        let length = (8 + body) as u16;
+        fragment[headroom + 4..headroom + 6].copy_from_slice(&length.to_be_bytes());
+        fragment[headroom + 6] = 44;
+        fragment.extend_from_slice(&[next, 0, (fields >> 8) as u8, fields as u8]);
+        fragment.extend_from_slice(&id.to_be_bytes());
+        fragment.extend_from_slice(&packet[payload_at..payload_at + body]);
+        fragment
+    };
+    fragments.insert(0, first);
     Ok(fragments)
 }
 
@@ -6070,6 +6104,19 @@ mod tests {
             }
         }
         assert_eq!(complete.as_deref(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn an_ipv6_fragmented_packet_keeps_its_first_buffer() {
+        let source = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let destination = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let original = tcp6_data(source, destination, &[0x6b; 5000]);
+        let pointer = original.as_ptr();
+        let capacity = original.capacity();
+        let fragments = fragment_packet_owned(original, 0, TUNNEL_FRAGMENT).expect("fragments");
+        assert!(fragments.len() > 1);
+        assert_eq!(fragments[0].as_ptr(), pointer);
+        assert_eq!(fragments[0].capacity(), capacity);
     }
 
     #[test]

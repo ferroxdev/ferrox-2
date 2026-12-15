@@ -176,6 +176,7 @@ struct PaddedReader {
     count: u8,
     data_left: usize,
     padding_left: usize,
+    scratch: [u8; 256],
 }
 
 impl PaddedReader {
@@ -185,6 +186,7 @@ impl PaddedReader {
             count: 0,
             data_left: 0,
             padding_left: 0,
+            scratch: [0u8; 256],
         }
     }
 }
@@ -202,9 +204,8 @@ impl Read for PaddedReader {
                 return Ok(take);
             }
             if self.padding_left > 0 {
-                let mut scratch = [0u8; 256];
-                let take = self.padding_left.min(scratch.len());
-                crate::proxy::read_exact(&mut *self.inner, &mut scratch[..take])?;
+                let take = self.padding_left.min(self.scratch.len());
+                crate::proxy::read_exact(&mut *self.inner, &mut self.scratch[..take])?;
                 self.padding_left -= take;
                 continue;
             }
@@ -223,11 +224,16 @@ impl Read for PaddedReader {
 struct PaddedWriter {
     inner: Box<dyn Write + Send>,
     count: u8,
+    frame: Vec<u8>,
 }
 
 impl PaddedWriter {
     fn new(inner: Box<dyn Write + Send>) -> Self {
-        Self { inner, count: 0 }
+        Self {
+            inner,
+            count: 0,
+            frame: Vec::new(),
+        }
     }
 }
 
@@ -238,12 +244,17 @@ impl Write for PaddedWriter {
         }
         let take = data.len().min(u16::MAX as usize);
         let padding_len = 256 + random_u16()? % 512;
-        let mut frame = Vec::with_capacity(4 + take + padding_len);
-        frame.extend_from_slice(&(take as u16).to_be_bytes());
-        frame.extend_from_slice(&(padding_len as u16).to_be_bytes());
-        frame.extend_from_slice(&data[..take]);
-        frame.resize(4 + take + padding_len, 0);
-        self.inner.write_all(&frame)?;
+        let cap = 4 + take + 256 + 511;
+        if self.frame.capacity() < cap {
+            self.frame.reserve(cap);
+        }
+        self.frame.clear();
+        self.frame.extend_from_slice(&(take as u16).to_be_bytes());
+        self.frame
+            .extend_from_slice(&(padding_len as u16).to_be_bytes());
+        self.frame.extend_from_slice(&data[..take]);
+        self.frame.resize(4 + take + padding_len, 0);
+        self.inner.write_all(&self.frame)?;
         self.count += 1;
         Ok(take)
     }
@@ -3779,6 +3790,23 @@ mod tests {
         for protocol in [Protocol::Smux, Protocol::Yamux, Protocol::H2Mux] {
             round_trip(protocol, true);
         }
+    }
+
+    #[test]
+    fn a_padded_write_reuses_its_frame() {
+        let mut writer = PaddedWriter::new(Box::new(std::io::sink()));
+        let payload = vec![0x5a; 4096];
+        writer.write_all(&payload).expect("warmup");
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            for _ in 0..16 {
+                writer.write_all(&payload).expect("padded write");
+            }
+        });
+        assert_eq!(counts.allocs, 0, "the padded frame reallocated: {counts:?}");
+        assert_eq!(
+            counts.zeroed, 0,
+            "the padded frame hit the zeroed allocator: {counts:?}"
+        );
     }
 
     #[test]
