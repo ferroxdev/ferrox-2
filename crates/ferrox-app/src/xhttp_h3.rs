@@ -2552,10 +2552,34 @@ fn pump_connection(
             }
         }
         let _ = sock.set_read_timeout(Some(wait));
+        let mut fatal = false;
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if let Ok(mut conn) = conn.lock() {
                     let _ = conn.recv(&mut buf[..n], quiche::RecvInfo { from, to: local });
+                    let _ = sock.refresh_read_timeout(quic::PUMP_TAIL);
+                    let mut taken = 1usize;
+                    while taken < quic::PUMP_BURST {
+                        match sock.recv_from(&mut buf) {
+                            Ok((n, from)) => {
+                                let _ =
+                                    conn.recv(&mut buf[..n], quiche::RecvInfo { from, to: local });
+                                taken += 1;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) || crate::proxy::is_udp_gone(&error) =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                fatal = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             Err(error)
@@ -2565,7 +2589,7 @@ fn pump_connection(
                 ) || crate::proxy::is_udp_gone(&error) => {}
             Err(_) => break,
         }
-        if !sweep(conn, sock, local, moved, &mut control, draining, goaway) {
+        if fatal || !sweep(conn, sock, local, moved, &mut control, draining, goaway) {
             break;
         }
     }
