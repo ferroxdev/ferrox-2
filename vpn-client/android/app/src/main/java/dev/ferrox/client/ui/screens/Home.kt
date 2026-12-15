@@ -8,6 +8,17 @@ import android.net.VpnService
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -71,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -81,6 +93,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.model.AppState
@@ -117,9 +130,9 @@ internal fun lanAddress(): String? = runCatching {
 @Composable
 fun HomeScreen(
     client: FerroxClient,
-    state: AppState,
     onNavigate: (String) -> Unit,
 ) {
+    val state by client.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val settings = state.settings
@@ -251,7 +264,9 @@ fun HomeScreen(
         }
         if (connected && (state.socksPort > 0 || state.httpPort > 0)) {
             item(key = "local-proxy") {
-                val host = if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1"
+                val host = remember(state.settings.allowLan, connected) {
+                    if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1"
+                }
                 val endpoints = listOfNotNull(
                     state.socksPort.takeIf { it > 0 }?.let { "SOCKS $host:$it" },
                     state.httpPort.takeIf { it > 0 }?.let { "HTTP $host:$it" },
@@ -691,6 +706,15 @@ private fun StatusHero(
     onCheckExit: () -> Unit,
 ) {
     val ferrox = LocalFerroxColors.current
+    val glow by animateColorAsState(heroColor, tween(360), label = "hero-glow")
+    val accent by animateColorAsState(statusColor, tween(260), label = "hero-status")
+    val powerInteraction = remember { MutableInteractionSource() }
+    val pressed by powerInteraction.collectIsPressedAsState()
+    val powerScale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessHigh),
+        label = "power-scale",
+    )
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -703,7 +727,7 @@ private fun StatusHero(
                 .drawBehind {
                     drawRect(
                         Brush.verticalGradient(
-                            listOf(heroColor.copy(alpha = 0.12f), Color.Transparent),
+                            listOf(glow.copy(alpha = 0.16f), Color.Transparent),
                         ),
                     )
                 }
@@ -717,15 +741,15 @@ private fun StatusHero(
             ) {
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = statusColor.copy(alpha = 0.14f),
+                    color = accent.copy(alpha = 0.14f),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Box(Modifier.size(7.dp).background(statusColor, CircleShape))
-                        Text(statusText, style = MaterialTheme.typography.labelMedium, color = statusColor)
+                        Box(Modifier.size(7.dp).background(accent, CircleShape))
+                        Text(statusText, style = MaterialTheme.typography.labelMedium, color = accent)
                     }
                 }
                 Surface(
@@ -744,13 +768,13 @@ private fun StatusHero(
             VSpacer(8)
             Box(contentAlignment = Alignment.Center) {
                 Box(
-                    Modifier.size(150.dp).background(
-                        Brush.radialGradient(listOf(heroColor.copy(alpha = 0.22f), Color.Transparent)),
+                    Modifier.size(160.dp).background(
+                        Brush.radialGradient(listOf(glow.copy(alpha = 0.26f), Color.Transparent)),
                         CircleShape,
                     ),
                 )
                 Box(
-                    Modifier.size(136.dp).border(1.dp, heroColor.copy(alpha = 0.22f), CircleShape),
+                    Modifier.size(138.dp).border(1.dp, glow.copy(alpha = 0.28f), CircleShape),
                 )
                 if (busy) {
                     val transition = rememberInfiniteTransition(label = "ring")
@@ -772,10 +796,16 @@ private fun StatusHero(
                 }
                 Button(
                     onClick = onPower,
-                    modifier = Modifier.size(118.dp),
+                    modifier = Modifier
+                        .size(118.dp)
+                        .graphicsLayer {
+                            scaleX = powerScale
+                            scaleY = powerScale
+                        },
                     shape = CircleShape,
                     contentPadding = PaddingValues(0.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = heroColor),
+                    interactionSource = powerInteraction,
+                    colors = ButtonDefaults.buttonColors(containerColor = glow),
                 ) {
                     if (busy) {
                         CircularProgressIndicator(
@@ -810,16 +840,24 @@ private fun StatusHero(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (error != null) {
-                VSpacer(4)
+            AnimatedVisibility(
+                visible = error != null,
+                enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
+            ) {
                 Text(
-                    error,
+                    error.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            if (needsProfile) {
+            AnimatedVisibility(
+                visible = needsProfile,
+                enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
+            ) {
                 TextButton(onClick = onAddProfile) {
                     Text(addProfileLabel)
                 }

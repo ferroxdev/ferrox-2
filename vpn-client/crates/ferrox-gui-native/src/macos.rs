@@ -4995,7 +4995,7 @@ fn card(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSBox> {
     card.setBoxType(NSBoxType::Custom);
     card.setTitlePosition(NSTitlePosition::NoTitle);
     card.setBorderWidth(1.0);
-    card.setCornerRadius(12.0);
+    card.setCornerRadius(16.0);
     card.setFillColor(&NSColor::controlBackgroundColor());
     card.setBorderColor(&NSColor::separatorColor());
     card

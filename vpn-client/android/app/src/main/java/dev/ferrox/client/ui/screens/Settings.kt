@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +59,7 @@ import dev.ferrox.client.data.I18n
 import dev.ferrox.client.data.ImportHint
 import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.Language
+import dev.ferrox.client.model.LogEntry
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.Settings
@@ -79,7 +81,8 @@ private enum class BackupExport { CLIPBOARD, SHARE, FILE }
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
 
 @Composable
-fun SettingsScreen(client: FerroxClient, state: AppState) {
+fun SettingsScreen(client: FerroxClient) {
+    val state by client.coreState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val ioScope = rememberCoroutineScope()
     val language = state.settings.language
@@ -636,7 +639,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
 
         SectionCard(title = t("diagnostics")) {
             OutlinedButton(onClick = {
-                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
+                copySensitive(context, "Ferrox diagnostics", diagnostics(state, client.state.value.logs, version))
                 Toast.makeText(context, t("diagnostics_copied"), Toast.LENGTH_SHORT).show()
             }) { Text(t("copy_diagnostics")) }
             Text(
@@ -957,7 +960,7 @@ private fun FoxyDialog(
     )
 }
 
-private fun diagnostics(state: AppState, version: String): String = buildString {
+private fun diagnostics(state: AppState, logs: List<LogEntry>, version: String): String = buildString {
     appendLine("Ferrox Android $version")
     appendLine("state: ${state.connection.label}")
     appendLine("mode: ${state.settings.mode}")
@@ -968,7 +971,7 @@ private fun diagnostics(state: AppState, version: String): String = buildString 
     appendLine("engine: ${state.settings.enginePath ?: "bundled"}")
     appendLine("engine pid: ${state.enginePid}")
     appendLine("socks: ${state.socksPort} http: ${state.httpPort}")
-    val notable = state.logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
+    val notable = logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
     if (notable.isNotEmpty()) {
         appendLine("recent warnings:")
         notable.takeLast(12).forEach { appendLine("${it.level.name} ${it.message}") }

@@ -60,9 +60,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -108,6 +112,10 @@ class FerroxClient(context: Context) {
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
+    val coreState: StateFlow<AppState> = state
+        .map { it.copy(stats = Stats(), logs = emptyList()) }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, _state.value)
 
     private val _toasts = MutableSharedFlow<ToastMessage>(extraBufferCapacity = 64)
     val toasts: SharedFlow<ToastMessage> = _toasts.asSharedFlow()

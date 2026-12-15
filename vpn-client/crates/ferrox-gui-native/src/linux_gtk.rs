@@ -13,9 +13,9 @@ use ferrox_client::share::{LinkFields, compose, decompose, default_port};
 use ferrox_client::{format_bytes, format_latency, format_speed};
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, DrawingArea, Entry,
-    HeaderBar, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow, SearchEntry,
-    SelectionMode, SpinButton, Stack, StackSidebar, Switch, TextView, Window,
+    Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, CssProvider, DrawingArea,
+    Entry, HeaderBar, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow,
+    SearchEntry, SelectionMode, SpinButton, Stack, StackSidebar, Switch, TextView, Window,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -25,6 +25,23 @@ use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 1000;
 const HISTORY_CAP: usize = 72;
+
+const APP_CSS: &str = r#"
+window { background: @theme_bg_color; }
+headerbar { min-height: 50px; box-shadow: none; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }
+.sidebar { background: alpha(@theme_fg_color, 0.045); border-right: 1px solid alpha(@theme_fg_color, 0.08); }
+.sidebar row { border-radius: 9px; min-height: 36px; margin: 2px 8px; padding: 0 8px; }
+.sidebar row:selected { background: alpha(@theme_selected_bg_color, 0.18); color: @theme_selected_bg_color; font-weight: 700; }
+.brand-box { padding: 16px 18px 10px; }
+.brand { font-size: 19px; font-weight: 800; }
+.brand-sub { font-size: 11px; opacity: 0.6; }
+.hero { background: alpha(@theme_selected_bg_color, 0.09); border: 1px solid alpha(@theme_selected_bg_color, 0.20); border-radius: 18px; padding: 18px; }
+.hero-title { font-size: 26px; font-weight: 800; }
+.status-pill { border-radius: 999px; padding: 2px 10px; background: alpha(@theme_fg_color, 0.06); font-weight: 700; font-size: 12px; }
+.metric-card { background: alpha(@theme_fg_color, 0.045); border: 1px solid alpha(@theme_fg_color, 0.08); border-radius: 12px; padding: 10px 14px; }
+.pill { border-radius: 999px; }
+.recent { border-radius: 12px; }
+"#;
 
 #[allow(dead_code)]
 struct Widgets {
@@ -153,6 +170,7 @@ struct GuiState {
     traffic_dirty: bool,
     traffic_visible: bool,
     home_dirty: bool,
+    connections_sig: Option<(usize, u64, u64, u64)>,
     last_rebuild: Instant,
     edit_window: Option<Window>,
     sub_window: Option<Window>,
@@ -269,7 +287,6 @@ impl GuiState {
                 push_history(&mut self.down_history, snapshot.down_speed);
                 self.stats = *snapshot;
                 self.traffic_dirty = true;
-                self.home_dirty = true;
             }
             Event::Log(entry) => {
                 self.push_log(entry);
@@ -429,6 +446,7 @@ pub fn run() {
         traffic_dirty: false,
         traffic_visible: false,
         home_dirty: false,
+        connections_sig: None,
         last_rebuild: Instant::now(),
         edit_window: None,
         sub_window: None,
@@ -446,6 +464,7 @@ pub fn run() {
 }
 
 fn build_ui(app: &Application, state: &Shared) {
+    install_css();
     let geometry = state.borrow().settings.window;
     let width = if geometry.width >= 480.0 {
         geometry.width as i32
@@ -490,7 +509,8 @@ fn build_ui(app: &Application, state: &Shared) {
     window.set_titlebar(Some(&header));
 
     let stack = Stack::new();
-    stack.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
+    stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+    stack.set_transition_duration(180);
     {
         let state = Rc::clone(state);
         stack.connect_visible_child_name_notify(move |stack| {
@@ -501,10 +521,25 @@ fn build_ui(app: &Application, state: &Shared) {
     }
     let sidebar = StackSidebar::new();
     sidebar.set_stack(&stack);
+    sidebar.add_css_class("sidebar");
+
+    let brand_box = GtkBox::new(Orientation::Vertical, 0);
+    brand_box.add_css_class("brand-box");
+    let brand_name = Label::new(Some("Ferrox"));
+    brand_name.set_halign(gtk4::Align::Start);
+    brand_name.add_css_class("brand");
+    let brand_sub = Label::new(Some("VPN client"));
+    brand_sub.set_halign(gtk4::Align::Start);
+    brand_sub.add_css_class("brand-sub");
+    brand_box.append(&brand_name);
+    brand_box.append(&brand_sub);
+    let sidebar_column = GtkBox::new(Orientation::Vertical, 0);
+    sidebar_column.append(&brand_box);
+    sidebar_column.append(&sidebar);
 
     let widgets = build_pages(state, &window, &stack, &header_connect);
     let main_box = GtkBox::new(Orientation::Horizontal, 0);
-    main_box.append(&sidebar);
+    main_box.append(&sidebar_column);
     main_box.append(&stack);
     window.set_child(Some(&main_box));
 
@@ -530,6 +565,14 @@ fn build_ui(app: &Application, state: &Shared) {
         });
     }
     window.present();
+}
+
+fn install_css() {
+    let provider = CssProvider::new();
+    provider.load_from_data(APP_CSS);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(&display, &provider, 600);
+    }
 }
 
 fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
@@ -777,8 +820,11 @@ fn protocol_at(index: u32) -> Protocol {
 #[allow(clippy::too_many_lines)]
 fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidgets) {
     let page = page_box();
+    let hero = GtkBox::new(Orientation::Vertical, 9);
+    hero.add_css_class("hero");
     let header_status = Label::new(Some("Disconnected"));
     header_status.set_halign(gtk4::Align::Start);
+    header_status.add_css_class("status-pill");
     let header_engine = Label::new(None::<&str>);
     header_engine.set_halign(gtk4::Align::Start);
     let connect_btn = Button::with_label("Connect");
@@ -794,33 +840,34 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     status_row.append(&header_status);
     status_row.append(&connect_btn);
     status_row.append(&header_engine);
-    page.append(&status_row);
+    hero.append(&status_row);
 
     let home_name = Label::new(Some("No profile selected"));
-    home_name.add_css_class("title-1");
+    home_name.add_css_class("hero-title");
     home_name.set_halign(gtk4::Align::Start);
-    page.append(&home_name);
+    hero.append(&home_name);
     let home_sub = Label::new(Some("Import a profile or pick a free lane to begin."));
     home_sub.set_halign(gtk4::Align::Start);
-    page.append(&home_sub);
+    home_sub.add_css_class("brand-sub");
+    hero.append(&home_sub);
     let home_failed = Label::new(None::<&str>);
     home_failed.set_halign(gtk4::Align::Start);
     home_failed.add_css_class("error");
-    page.append(&home_failed);
+    hero.append(&home_failed);
     let home_diag = Label::new(None::<&str>);
     home_diag.set_halign(gtk4::Align::Start);
     home_diag.set_wrap(true);
-    page.append(&home_diag);
+    hero.append(&home_diag);
     let home_exit = Label::new(None::<&str>);
     home_exit.set_halign(gtk4::Align::Start);
-    page.append(&home_exit);
+    hero.append(&home_exit);
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
     let check_exit = Button::with_label("Check exit IP");
     actions.append(&check_exit);
     let copy_diag = Button::with_label("Copy diagnostics");
     actions.append(&copy_diag);
-    page.append(&actions);
+    hero.append(&actions);
     {
         let state = Rc::clone(state);
         check_exit.connect_clicked(move |_| state.borrow().send(Command::CheckExit));
@@ -850,9 +897,14 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     }
 
     let home_rates = Label::new(Some("↑ 0 B/s   ↓ 0 B/s"));
-    page.append(&home_rates);
+    home_rates.add_css_class("metric-card");
     let home_uptime = Label::new(Some("Ready to connect"));
-    page.append(&home_uptime);
+    home_uptime.add_css_class("metric-card");
+    let metrics = GtkBox::new(Orientation::Horizontal, 10);
+    metrics.append(&home_rates);
+    metrics.append(&home_uptime);
+    hero.append(&metrics);
+    page.append(&hero);
 
     page.append(&section_title("Free lanes"));
     let lanes_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -864,6 +916,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
         LaneKind::Foxy,
     ] {
         let button = Button::with_label(kind.label());
+        button.add_css_class("pill");
         let state = Rc::clone(state);
         button.connect_clicked(move |_| {
             state.borrow_mut().quick_lane(kind);
@@ -875,6 +928,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     page.append(&section_title("Recent activity"));
     let recent_list = ListBox::new();
     recent_list.set_selection_mode(SelectionMode::None);
+    recent_list.add_css_class("recent");
     let scroll = ScrolledWindow::builder()
         .vexpand(true)
         .child(&recent_list)
@@ -2416,13 +2470,23 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         widgets.up_area.queue_draw();
         widgets.down_area.queue_draw();
         if state.traffic_visible {
-            rebuild_connections(&state, widgets);
+            let signature = (
+                state.stats.connections.len(),
+                state.stats.up_bytes,
+                state.stats.down_bytes,
+                state.stats.total_connections,
+            );
+            if state.connections_sig != Some(signature) {
+                state.connections_sig = Some(signature);
+                rebuild_connections(&state, widgets);
+            }
         }
         state.traffic_dirty = false;
     }
     if state.logs_dirty && state.last_rebuild.elapsed() > Duration::from_millis(500) {
         state.last_rebuild = Instant::now();
         rebuild_logs(&state, widgets);
+        rebuild_recent(&state, widgets);
         state.logs_dirty = false;
     }
     drop(state);

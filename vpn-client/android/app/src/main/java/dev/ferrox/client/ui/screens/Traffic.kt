@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -31,6 +32,7 @@ import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.ConnectionStat
 import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.nowMs
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.ferrox.client.ui.components.LabeledValue
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.Sparkline
@@ -41,7 +43,8 @@ import dev.ferrox.client.ui.formatDuration
 import dev.ferrox.client.ui.formatSpeed
 
 @Composable
-fun TrafficScreen(client: FerroxClient, state: AppState) {
+fun TrafficScreen(client: FerroxClient) {
+    val state by client.state.collectAsStateWithLifecycle()
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }

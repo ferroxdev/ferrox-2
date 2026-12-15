@@ -76,6 +76,7 @@ struct State {
     sort: Shared<i32>,
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
+    last_stats: Shared<Option<(u64, u64, u64, u64, usize, u64, u64, u64)>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
     connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
@@ -96,6 +97,7 @@ impl State {
             sort: Arc::new(Mutex::new(0)),
             down_history: Arc::new(Mutex::new(Vec::new())),
             up_history: Arc::new(Mutex::new(Vec::new())),
+            last_stats: Arc::new(Mutex::new(None)),
             history_models: Arc::new(Mutex::new(None)),
             connections_sig: Arc::new(Mutex::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1359,18 +1361,39 @@ fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
 }
 
 fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
-    ui.set_down_speed(format_speed(snapshot.down_speed).into());
-    ui.set_up_speed(format_speed(snapshot.up_speed).into());
-    ui.set_down_total(format_bytes(snapshot.down_bytes).into());
-    ui.set_up_total(format_bytes(snapshot.up_bytes).into());
-    ui.set_connections(snapshot.active_connections.to_string().into());
-    ui.set_total_connections(snapshot.total_connections.to_string().into());
-    let uptime = if snapshot.started_ms == 0 {
-        "0s".to_owned()
-    } else {
-        format_duration(now_ms().saturating_sub(snapshot.started_ms))
+    let key = (
+        snapshot.down_speed,
+        snapshot.up_speed,
+        snapshot.down_bytes,
+        snapshot.up_bytes,
+        snapshot.active_connections,
+        snapshot.total_connections,
+        snapshot.started_ms,
+        now_ms() / 1000,
+    );
+    let changed = {
+        let mut last = state.last_stats.lock().expect("stats signature lock");
+        if last.as_ref() == Some(&key) {
+            false
+        } else {
+            *last = Some(key);
+            true
+        }
     };
-    ui.set_uptime(uptime.into());
+    if changed {
+        ui.set_down_speed(format_speed(snapshot.down_speed).into());
+        ui.set_up_speed(format_speed(snapshot.up_speed).into());
+        ui.set_down_total(format_bytes(snapshot.down_bytes).into());
+        ui.set_up_total(format_bytes(snapshot.up_bytes).into());
+        ui.set_connections(snapshot.active_connections.to_string().into());
+        ui.set_total_connections(snapshot.total_connections.to_string().into());
+        let uptime = if snapshot.started_ms == 0 {
+            "0s".to_owned()
+        } else {
+            format_duration(now_ms().saturating_sub(snapshot.started_ms))
+        };
+        ui.set_uptime(uptime.into());
+    }
     push_history(&state.down_history, snapshot.down_speed);
     push_history(&state.up_history, snapshot.up_speed);
     if ui.get_page() == 0 {

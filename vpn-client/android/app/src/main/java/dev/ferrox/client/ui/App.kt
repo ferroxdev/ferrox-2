@@ -1,6 +1,12 @@
 package dev.ferrox.client.ui
 
 import android.app.Activity
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -80,7 +86,7 @@ private val destinations = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FerroxApp(client: FerroxClient) {
-    val state by client.state.collectAsStateWithLifecycle()
+    val state by client.coreState.collectAsStateWithLifecycle()
     val dark = when (state.settings.theme) {
         Theme.LIGHT -> false
         Theme.DARK -> true
@@ -156,7 +162,11 @@ fun FerroxApp(client: FerroxClient) {
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shadowElevation = 10.dp,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                ),
+                                shadowElevation = 14.dp,
                             ) {
                                 NavigationBar(
                                     containerColor = Color.Transparent,
@@ -183,15 +193,27 @@ fun FerroxApp(client: FerroxClient) {
                         navController = nav,
                         startDestination = "home",
                         modifier = Modifier.padding(padding),
+                        enterTransition = {
+                            fadeIn(tween(160)) + slideInHorizontally(tween(220)) { it / 24 }
+                        },
+                        exitTransition = {
+                            fadeOut(tween(110)) + slideOutHorizontally(tween(160)) { -it / 32 }
+                        },
+                        popEnterTransition = {
+                            fadeIn(tween(160)) + slideInHorizontally(tween(220)) { -it / 24 }
+                        },
+                        popExitTransition = {
+                            fadeOut(tween(110)) + slideOutHorizontally(tween(160)) { it / 32 }
+                        },
                     ) {
                         composable("home") {
-                            HomeScreen(client, state, onNavigate = go)
+                            HomeScreen(client, onNavigate = go)
                         }
                         composable("servers") {
                             ServersScreen(client, state)
                         }
                         composable("traffic") {
-                            TrafficScreen(client, state)
+                            TrafficScreen(client)
                         }
                         composable("tools") {
                             ToolsScreen(client, state, onNavigate = go)
@@ -203,14 +225,10 @@ fun FerroxApp(client: FerroxClient) {
                             DnsScreen(client, state)
                         }
                         composable("logs") {
-                            LogsScreen(
-                                client = client,
-                                state = state,
-                                onHome = { go("home") },
-                            )
+                            LogsScreen(client = client, onHome = { go("home") })
                         }
                         composable("settings") {
-                            SettingsScreen(client, state)
+                            SettingsScreen(client)
                         }
                     }
                 }

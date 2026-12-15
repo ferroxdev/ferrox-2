@@ -1,5 +1,7 @@
 package dev.ferrox.client.model
 
+import androidx.compose.runtime.Immutable
+
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.concurrent.atomic.AtomicLong
@@ -420,6 +422,7 @@ data class ExitInfo(
     val latencyMs: Int = 0,
 )
 
+@Immutable
 data class AppState(
     val ready: Boolean = false,
     val store: Store = Store(),

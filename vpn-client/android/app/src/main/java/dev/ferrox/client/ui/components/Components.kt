@@ -288,10 +288,15 @@ fun TrafficChart(
         }
         fun line(values: List<Long>): Path {
             val path = Path()
-            values.forEachIndexed { index, value ->
-                val x = index * step
-                val y = size.height - (value / max) * size.height
-                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            val points = values.mapIndexed { index, value ->
+                Offset(index * step, size.height - (value / max) * size.height)
+            }
+            points.firstOrNull()?.let { path.moveTo(it.x, it.y) }
+            for (index in 1 until points.size) {
+                val previous = points[index - 1]
+                val current = points[index]
+                val mid = (previous.x + current.x) / 2f
+                path.cubicTo(mid, previous.y, mid, current.y, current.x, current.y)
             }
             return path
         }
@@ -336,10 +341,15 @@ fun Sparkline(
         val max = (values.maxOrNull() ?: 0L).coerceAtLeast(1L).toFloat()
         val step = size.width / (values.size - 1)
         val path = Path()
-        values.forEachIndexed { index, value ->
-            val x = index * step
-            val y = size.height - (value / max) * size.height
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        val points = values.mapIndexed { index, value ->
+            Offset(index * step, size.height - (value / max) * size.height)
+        }
+        points.firstOrNull()?.let { path.moveTo(it.x, it.y) }
+        for (index in 1 until points.size) {
+            val previous = points[index - 1]
+            val current = points[index]
+            val mid = (previous.x + current.x) / 2f
+            path.cubicTo(mid, previous.y, mid, current.y, current.x, current.y)
         }
         drawPath(
             path = path,
