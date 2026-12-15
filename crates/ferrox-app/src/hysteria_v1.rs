@@ -730,6 +730,9 @@ fn server_config(
     config.set_application_protos(&[wire::ALPN]).ok()?;
     crate::quic::apply_lane_congestion(&mut config, Some(cc), quic)?;
     config.enable_dgram(true, 1024, 1024);
+    // The lane reads into `RECV_ROOM`; quiche's 65527 default lets a peer overrun it and fail recv_from on Windows.
+    config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM);
+    config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM);
     config.set_max_idle_timeout(30_000);
     config.set_initial_max_data(20 * 1024 * 1024);
     config.set_initial_max_stream_data_bidi_local(8 * 1024 * 1024);
@@ -3147,12 +3150,9 @@ mod tests {
         assert_eq!(&buf[..n], b"valid");
     }
 
-    fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
+    fn minted_identity() -> (ferrox_core::tls::TlsServerConfig, Vec<Vec<u8>>) {
         let minted =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("mints");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
         let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
         let identity = ferrox_core::tls::TlsServerConfig {
             certs: vec![ferrox_core::tls::CertEntry {
@@ -3176,6 +3176,14 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         };
+        (identity, roots)
+    }
+
+    fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let (identity, roots) = minted_identity();
         let address = format!("127.0.0.1:{port}");
         let serve: Serve = Arc::new(|_, _, _| {});
         std::thread::spawn(move || {
@@ -3248,6 +3256,82 @@ mod tests {
             socket2::SockRef::from(&sock)
                 .only_v6()
                 .expect("reads the option")
+        );
+    }
+
+    #[test]
+    fn a_v1_server_advertises_the_room_it_reads() {
+        let (identity, _) = minted_identity();
+        let mut server = server_config(&identity, ferrox_core::hysteria::Congestion::Bbr, None)
+            .expect("a server config");
+        let mut client_config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        client_config.verify_peer(false);
+        client_config
+            .set_application_protos(&[wire::ALPN])
+            .expect("negotiates");
+        client_config.set_max_send_udp_payload_size(1452);
+        let client_addr = "127.0.0.1:50002".parse().expect("addr");
+        let server_addr = "127.0.0.1:443".parse().expect("addr");
+        let client_cid = [9u8; SCID_LEN];
+        let server_cid = [10u8; SCID_LEN];
+        let mut client = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &quiche::ConnectionId::from_ref(&client_cid),
+            client_addr,
+            server_addr,
+            &mut client_config,
+        )
+        .expect("connects");
+        let mut server = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &quiche::ConnectionId::from_ref(&server_cid),
+            None,
+            server_addr,
+            client_addr,
+            &mut server,
+        )
+        .expect("accepts");
+        let mut up = Unfilled::<crate::quic::MAX_DATAGRAM>::new();
+        let mut down = Unfilled::<crate::quic::MAX_DATAGRAM>::new();
+        for _ in 0..8 {
+            while let Ok((n, _)) = client.send(up.as_mut()) {
+                server
+                    .recv(
+                        &mut up.as_mut()[..n],
+                        quiche::RecvInfo {
+                            from: client_addr,
+                            to: server_addr,
+                        },
+                    )
+                    .expect("drives the server");
+            }
+            while let Ok((n, _)) = server.send(down.as_mut()) {
+                client
+                    .recv(
+                        &mut down.as_mut()[..n],
+                        quiche::RecvInfo {
+                            from: server_addr,
+                            to: client_addr,
+                        },
+                    )
+                    .expect("drives the client");
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(client.is_established() && server.is_established());
+        let params = client
+            .peer_transport_params()
+            .expect("the server's shape arrived");
+        assert_eq!(
+            params.max_udp_payload_size,
+            crate::quic::MAX_DATAGRAM as u64,
+            "the server advertises the payload room its reader keeps"
+        );
+        assert_eq!(
+            server.max_send_udp_payload_size(),
+            crate::quic::MAX_DATAGRAM,
+            "the server sends within that same room"
         );
     }
 
