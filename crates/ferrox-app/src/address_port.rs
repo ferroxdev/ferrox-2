@@ -334,15 +334,15 @@ fn ask_udp(
             Err(_) => return None,
         }
     };
-    let packet = answer[..read].to_vec();
-    let parsed = ferrox_core::dns::parse_answer(&packet)?;
+    answer.truncate(read);
+    let parsed = ferrox_core::dns::parse_answer(&answer)?;
     if parsed.id != id {
         return None;
     }
     if parsed.truncated {
         return None;
     }
-    Some((parsed, packet))
+    Some((parsed, answer))
 }
 
 fn ask_tcp(

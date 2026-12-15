@@ -930,22 +930,22 @@ impl Balancer {
         }
         match &self.strategy {
             Strategy::RoundRobin => {
-                let alive = self.alive_candidates(candidates, observed);
-                let count = alive.len();
+                let count = self.alive_count(candidates, observed);
                 if count == 0 {
                     return None;
                 }
                 let at = self.index.fetch_add(1, Ordering::Relaxed) % count;
-                Some(Cow::Borrowed(alive[at].as_str()))
+                self.alive_nth(candidates, observed, at)
+                    .map(|tag| Cow::Borrowed(tag.as_str()))
             }
             Strategy::Random => {
-                let alive = self.alive_candidates(candidates, observed);
-                let count = alive.len();
+                let count = self.alive_count(candidates, observed);
                 if count == 0 {
                     return None;
                 }
                 let at = self.random_index(count);
-                Some(Cow::Borrowed(alive[at].as_str()))
+                self.alive_nth(candidates, observed, at)
+                    .map(|tag| Cow::Borrowed(tag.as_str()))
             }
             Strategy::LeastPing => least_ping(candidates, observed).map(Cow::Borrowed),
             Strategy::LeastLoad(settings) => {
@@ -959,13 +959,15 @@ impl Balancer {
         }
     }
 
-    fn alive_candidates<'a>(
-        &self,
-        candidates: &'a [String],
-        observed: Option<&[Observed]>,
-    ) -> Vec<&'a String> {
-        let Some(observed) = observed.filter(|_| self.fallback.is_some()) else {
-            return candidates.iter().collect();
+    /// The observatory statuses that can veto a candidate: only a `fallbackTag` makes the
+    /// reference inject the observatory into `random`/`roundRobin`, as without one it names none.
+    fn alive_status<'o>(&self, observed: Option<&'o [Observed]>) -> Option<&'o [Observed]> {
+        observed.filter(|_| self.fallback.is_some())
+    }
+
+    fn alive_count(&self, candidates: &[String], observed: Option<&[Observed]>) -> usize {
+        let Some(observed) = self.alive_status(observed) else {
+            return candidates.len();
         };
         candidates
             .iter()
@@ -975,7 +977,31 @@ impl Balancer {
                     .find(|status| status.tag == candidate.as_str())
                     .is_none_or(|status| status.alive)
             })
-            .collect()
+            .count()
+    }
+
+    fn alive_nth<'a>(
+        &self,
+        candidates: &'a [String],
+        observed: Option<&[Observed]>,
+        mut at: usize,
+    ) -> Option<&'a String> {
+        let Some(observed) = self.alive_status(observed) else {
+            return candidates.get(at);
+        };
+        for candidate in candidates {
+            if observed
+                .iter()
+                .find(|status| status.tag == candidate.as_str())
+                .is_none_or(|status| status.alive)
+            {
+                if at == 0 {
+                    return Some(candidate);
+                }
+                at -= 1;
+            }
+        }
+        None
     }
 
     fn random_index(&self, count: usize) -> usize {

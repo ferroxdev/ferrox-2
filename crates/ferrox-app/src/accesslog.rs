@@ -99,6 +99,9 @@ impl Default for Config {
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
+/// True once an install names an access path; the record path reads it before the two locks so a disabled log costs one atomic load.
+static ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[allow(
     dead_code,
     reason = "Barrier is constructed only by the test flush barrier"
@@ -453,6 +456,7 @@ pub(crate) fn shutdown() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sink_slot().take()
     };
+    ACCESS.store(false, std::sync::atomic::Ordering::Release);
     if let Some(worker) = worker {
         worker.shutdown();
     }
@@ -572,6 +576,10 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
             std::mem::replace(&mut *slot, worker)
         };
         *lock() = Some(config.clone());
+        ACCESS.store(
+            config.access.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
         old
     };
     if let Some(old) = old {
@@ -773,6 +781,9 @@ pub(crate) fn record(
     reason: &str,
     email: &str,
 ) {
+    if !ACCESS.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let Some((mask4, mask6)) = masks() else {
         return;
     };
