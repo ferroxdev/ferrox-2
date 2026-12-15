@@ -158,8 +158,10 @@ fn source_addr(target: ferrox_core::mux::Target<'_>) -> Option<std::net::SocketA
 /// A tunnel reader that can hand a lane its wait back: the plain box never polls, and a
 /// protocol carrier exposes the descriptor its own step parks on.
 pub(crate) trait TunnelRead: Read + Send {
+    #[cfg(target_os = "linux")]
     fn arm_relay_poll(&mut self) {}
 
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
         None
     }
@@ -168,10 +170,12 @@ pub(crate) trait TunnelRead: Read + Send {
         self.read(buf)
     }
 
+    #[cfg(target_os = "linux")]
     fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.read(buf)
     }
 
+    #[cfg(target_os = "linux")]
     fn has_buffered(&self) -> bool {
         false
     }
@@ -206,12 +210,14 @@ impl Read for TunnelReader {
 }
 
 impl TunnelRead for TunnelReader {
+    #[cfg(target_os = "linux")]
     fn arm_relay_poll(&mut self) {
         if let Ok(mut reader) = self.0.lock() {
             reader.arm_relay_poll();
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
         self.0.lock().ok().and_then(|reader| reader.wait_fd())
     }
@@ -224,6 +230,7 @@ impl TunnelRead for TunnelReader {
         reader.read_plain(buf)
     }
 
+    #[cfg(target_os = "linux")]
     fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut reader = self
             .0
@@ -232,6 +239,7 @@ impl TunnelRead for TunnelReader {
         reader.read_step(buf)
     }
 
+    #[cfg(target_os = "linux")]
     fn has_buffered(&self) -> bool {
         self.0.lock().is_ok_and(|reader| reader.has_buffered())
     }

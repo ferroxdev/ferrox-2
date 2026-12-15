@@ -9781,6 +9781,7 @@ pub(crate) trait RelayPoll {
     fn arm_relay_poll(&mut self);
 
     /// The descriptor a poll-timed lane parks on when its read has nothing ready.
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<WaitFd> {
         None
     }
@@ -9804,6 +9805,7 @@ impl RelayPoll for Connection {
         let _ = self.set_read_timeout(Some(RELAY_POLL));
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<WaitFd> {
         Some(wait_key(self))
     }
@@ -12904,10 +12906,12 @@ impl MuxWire {
 }
 
 impl crate::reverse::TunnelRead for Connection {
+    #[cfg(target_os = "linux")]
     fn arm_relay_poll(&mut self) {
         RelayPoll::arm_relay_poll(self);
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<WaitFd> {
         RelayPoll::wait_fd(self)
     }
@@ -14072,6 +14076,7 @@ impl MuxSession {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn read_step(&mut self) -> std::io::Result<usize> {
         let base = self.buf.len();
         // SAFETY: `self.read_init` describes `self.buf`, whose tail this loop owns.

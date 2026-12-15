@@ -1491,18 +1491,22 @@ impl<R: Read> Read for CarriedReader<R> {
 }
 
 impl<R: Read + Send + crate::proxy::RelayPoll> crate::reverse::TunnelRead for CarriedReader<R> {
+    #[cfg(target_os = "linux")]
     fn arm_relay_poll(&mut self) {
         crate::proxy::RelayPoll::arm_relay_poll(&mut self.wire.carrier);
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
         crate::proxy::RelayPoll::wait_fd(&self.wire.carrier)
     }
 
+    #[cfg(target_os = "linux")]
     fn has_buffered(&self) -> bool {
         self.at < self.pending.len() || self.wire.buffered() > 0
     }
 
+    #[cfg(target_os = "linux")]
     fn read_step(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
