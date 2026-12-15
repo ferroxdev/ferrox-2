@@ -14,6 +14,7 @@ mod compression;
 mod control;
 mod fragments;
 mod keepalive;
+mod key_method;
 mod pushed;
 mod reliable;
 mod session;
@@ -31,6 +32,13 @@ pub use fragments::{
 pub use keepalive::{
     DATA_CHANNEL_PING, OCC_EXIT, OCC_MAGIC, OCC_REPLY, OCC_REQUEST, occ_exit, occ_opcode,
     occ_reply, occ_request,
+};
+pub use key_method::{
+    DEFAULT_DATA_CIPHERS, TLS_ADVERTISED_VERSION, TLS_IV_PROTO_AUTH_FAIL_TEMP,
+    TLS_IV_PROTO_AUTH_PENDING_KW, TLS_IV_PROTO_CC_EXIT_NOTIFY, TLS_IV_PROTO_DATA_V2,
+    TLS_IV_PROTO_NCP_P2P, TLS_IV_PROTO_REQUEST_PUSH, TLS_IV_PROTO_TLS_KEY_EXPORT, TlsProtocol,
+    advertised_data_ciphers, cipher_key_bits, client_allow_compression, client_iv_proto,
+    client_peer_info, server_peer_info, supports_ncp_v2, tls_options_string,
 };
 pub use pushed::{
     ExcludedRoute, IpPrefix, PushedKind, PushedLocalAddress, PushedOptionError, PushedOptions,

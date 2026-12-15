@@ -6,8 +6,9 @@ long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
 reassembler, the keepalive ping and OCC payloads, the typed options a
-`PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, and
-the session manager behind them. A config that names
+`PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, the
+session manager behind them, and the key-method-2 option string and peer-info a
+TLS client or server advertises. A config that names
 `protocol: openvpn` is recognised and refused by name with the open half stated;
 it is no longer an unknown outbound protocol.
 
@@ -46,8 +47,14 @@ user, password, peer-info); a reader tolerates a message that ends after the
 option string. The PRF is the OpenVPN TLS-1 shape — MD5 over the first secret
 half XOR SHA-1 over the second — with the master-secret and key-expansion
 labels, and the 256-byte result splits into the two static-key slots the data
-channel reads. A `PUSH_REPLY` or a `PUSH_UPDATE` is split into its
-comma-separated options, and the typed parser in
+channel reads. `crates/ferrox-core/src/openvpn/key_method.rs` writes the option
+string (`V4,dev-type tun,link-mtu`, `tun-mtu`, `proto`, `comp-lzo` when the
+framing is active, the cipher and auth names, `keysize`, `tls-auth`, and
+`key-method 2` with the role) and the client or server `IV_*` peer-info lines;
+the client bitmask asks for a push and advertises `IV_SSO` only then, and the
+default `data-ciphers` order is AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305.
+A `PUSH_REPLY` or a `PUSH_UPDATE` is split into its comma-separated options,
+and the typed parser in
 `crates/ferrox-core/src/openvpn/pushed.rs` reads them with the reference's
 quoting, comment and `positive_atoi` rules: `topology` and `ifconfig` become
 address prefixes with their peers, `route` and `route-ipv6` become prefixes,
@@ -157,6 +164,7 @@ that would dial it is the open half of this row.
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/openvpn/mod.rs
 - paths: crates/ferrox-core/src/openvpn/challenge.rs
+- paths: crates/ferrox-core/src/openvpn/key_method.rs
 - paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
 - paths: crates/ferrox-core/src/openvpn/reliable.rs
