@@ -33064,7 +33064,7 @@ fn wait_trojan_replies(
     {
         use std::os::windows::io::AsRawSocket as _;
         use windows_sys::Win32::Networking::WinSock::{
-            POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+            POLLIN, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
         };
         let (udp6_fd, len) = match udp6 {
             Some(socket) => (socket.as_raw_socket() as SOCKET, 2u32),
@@ -33085,7 +33085,9 @@ fn wait_trojan_replies(
         let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         let ready = unsafe { WSAPoll(rows.as_mut_ptr(), len, millis) };
         if ready < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError()
+            }));
         }
         Ok(())
     }
