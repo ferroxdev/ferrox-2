@@ -7418,7 +7418,7 @@ pub(crate) fn broker_offer(
                 .filter(|timeout| !timeout.is_zero());
             // Tactics overlay first (configured wins), then the per-front cap: remote parameters can never raise a front's ceiling.
             let offer_base = overlay_millis(
-                settings,
+                &settings,
                 tactics.parameters.as_ref(),
                 "InproxyClientOfferRequestTimeoutMilliseconds",
                 20_000,
@@ -7426,7 +7426,7 @@ pub(crate) fn broker_offer(
                 settings.inproxy_offer_timeout,
             );
             let offer_personal_base = overlay_millis(
-                settings,
+                &settings,
                 tactics.parameters.as_ref(),
                 "InproxyClientOfferRequestPersonalTimeoutMilliseconds",
                 15_000,
@@ -7449,7 +7449,7 @@ pub(crate) fn broker_offer(
                 offer_timeout,
                 offer_personal_timeout,
                 overlay_millis(
-                    settings,
+                    &settings,
                     tactics.parameters.as_ref(),
                     "InproxyClientRelayedPacketRequestTimeoutMilliseconds",
                     35_000,

@@ -610,10 +610,10 @@ fn reap_pumps(mut handles: Vec<std::thread::JoinHandle<()>>, budget: Duration) {
         thread::sleep(Duration::from_millis(10));
     }
     // A pump wedged on a grandchild-held pipe outlives its budget: retain the handle in a graveyard drained opportunistically at the next spawn instead of dropping it (detach-and-forget repeated per restart).
-    if !handles.is_empty() {
-        if let Ok(mut held) = pump_graveyard().lock() {
-            held.append(&mut handles);
-        }
+    if !handles.is_empty()
+        && let Ok(mut held) = pump_graveyard().lock()
+    {
+        held.append(&mut handles);
     }
 }
 

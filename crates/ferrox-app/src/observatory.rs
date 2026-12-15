@@ -529,6 +529,7 @@ fn spawn_burst(
             let mut results: Vec<(String, Ring)> = Vec::new();
             burst_check(
                 &observatory,
+                generation,
                 &targets,
                 &config.settings,
                 &mut results,
@@ -546,6 +547,7 @@ fn spawn_burst(
                 std::thread::sleep(window);
                 burst_check(
                     &observatory,
+                    generation,
                     &targets,
                     &config.settings,
                     &mut results,
@@ -603,6 +605,7 @@ fn burst_probe_once(job: &BurstJob) -> i64 {
 
 fn burst_check(
     observatory: &Observatory,
+    generation: u64,
     targets: &[(String, ProbeTarget)],
     settings: &BurstSettings,
     results: &mut Vec<(String, Ring)>,
@@ -1672,6 +1675,7 @@ mod tests {
         let mut results = Vec::new();
         burst_check(
             &observatory,
+            0,
             &targets,
             &settings,
             &mut results,

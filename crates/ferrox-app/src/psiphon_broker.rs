@@ -1345,11 +1345,11 @@ fn obfuscate(record: &[u8], key: &Aes256Gcm, timestamped: bool) -> Result<Vec<u8
     plain.extend_from_slice(record);
     // Seal in place: the encrypt() form allocates a second copy of every record only to copy it again into the output.
     {
-        use aes_gcm::aead::AeadInPlace as _;
+        use aes_gcm::aead::AeadInOut as _;
         key.encrypt_in_place(
             &Nonce::try_from(&nonce[..]).map_err(|_| "psiphon broker: nonce".to_owned())?,
             b"",
-            &mut plain,
+            (&mut plain[..]).into(),
         )
         .map_err(|_| "psiphon broker: encrypt".to_owned())?;
     }
