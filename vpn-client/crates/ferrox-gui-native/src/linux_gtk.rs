@@ -31,6 +31,7 @@ struct Widgets {
     window: gtk4::glib::object::WeakRef<ApplicationWindow>,
     header_status: Label,
     header_engine: Label,
+    header_connect: Button,
     connect_btn: Button,
     home_name: Label,
     home_sub: Label,
@@ -143,6 +144,7 @@ struct GuiState {
     subs_dirty: bool,
     routing_dirty: bool,
     traffic_dirty: bool,
+    traffic_visible: bool,
     home_dirty: bool,
     last_rebuild: Instant,
     edit_window: Option<Window>,
@@ -240,6 +242,7 @@ impl GuiState {
             Event::Settings(settings) => {
                 self.settings = *settings;
                 self.settings_dirty = true;
+                self.routing_dirty = true;
             }
             Event::State(state) => {
                 match &state {
@@ -340,6 +343,8 @@ impl GuiState {
                     "tools",
                     &format!("{title}: {text}"),
                 ));
+                // The generate buttons exist to hand the value to another field, so the clipboard is where it goes.
+                copy_text(&text);
                 self.diagnostics = format!("{title}: {text}");
                 self.home_dirty = true;
             }
@@ -413,8 +418,9 @@ pub fn run() {
         logs_dirty: false,
         profiles_dirty: false,
         subs_dirty: false,
-        routing_dirty: false,
+        routing_dirty: true,
         traffic_dirty: false,
+        traffic_visible: false,
         home_dirty: false,
         last_rebuild: Instant::now(),
         edit_window: None,
@@ -433,13 +439,47 @@ pub fn run() {
 }
 
 fn build_ui(app: &Application, state: &Shared) {
+    let geometry = state.borrow().settings.window;
+    let width = if geometry.width >= 480.0 {
+        geometry.width as i32
+    } else {
+        1180
+    };
+    let height = if geometry.height >= 360.0 {
+        geometry.height as i32
+    } else {
+        780
+    };
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Ferrox")
-        .default_width(1180)
-        .default_height(780)
+        .default_width(width)
+        .default_height(height)
         .build();
+    if geometry.maximized {
+        window.maximize();
+    }
+    {
+        let state = Rc::clone(state);
+        window.connect_close_request(move |window| {
+            state.borrow().send(Command::SetWindow {
+                width: f64::from(window.default_width()) as f32,
+                height: f64::from(window.default_height()) as f32,
+                maximized: window.is_maximized(),
+            });
+            gtk4::glib::Propagation::Proceed
+        });
+    }
     let header = HeaderBar::new();
+    let header_connect = Button::with_label("Connect");
+    header_connect.add_css_class("suggested-action");
+    {
+        let state = Rc::clone(state);
+        header_connect.connect_clicked(move |_| {
+            state.borrow_mut().connect_clicked();
+        });
+    }
+    header.pack_end(&header_connect);
     window.set_titlebar(Some(&header));
 
     let stack = Stack::new();
@@ -448,13 +488,14 @@ fn build_ui(app: &Application, state: &Shared) {
         let state = Rc::clone(state);
         stack.connect_visible_child_name_notify(move |stack| {
             let detail = stack.visible_child_name().as_deref() == Some("traffic");
+            state.borrow_mut().traffic_visible = detail;
             state.borrow().send(Command::SetStatsDetail(detail));
         });
     }
     let sidebar = StackSidebar::new();
     sidebar.set_stack(&stack);
 
-    let widgets = build_pages(state, &window, &stack);
+    let widgets = build_pages(state, &window, &stack, &header_connect);
     let main_box = GtkBox::new(Orientation::Horizontal, 0);
     main_box.append(&sidebar);
     main_box.append(&stack);
@@ -509,7 +550,12 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<Widgets> {
+fn build_pages(
+    state: &Shared,
+    window: &ApplicationWindow,
+    stack: &Stack,
+    header_connect: &Button,
+) -> Rc<Widgets> {
     let (home, home_w) = home_page(state, window);
     stack.add_titled(&home, Some("home"), "Home");
     let (profiles, prof_w) = profiles_page(state, window);
@@ -536,6 +582,7 @@ fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<
         window: window.downgrade(),
         header_status: home_w.header_status,
         header_engine: home_w.header_engine,
+        header_connect: header_connect.clone(),
         connect_btn: home_w.connect_btn,
         home_name: home_w.home_name,
         home_sub: home_w.home_sub,
@@ -680,7 +727,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
-const PROTOCOLS: [Protocol; 15] = [
+const PROTOCOLS: [Protocol; 16] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -694,6 +741,7 @@ const PROTOCOLS: [Protocol; 15] = [
     Protocol::Snell,
     Protocol::Naive,
     Protocol::Wireguard,
+    Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
 ];
@@ -730,6 +778,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
 
     let status_row = GtkBox::new(Orientation::Horizontal, 8);
     status_row.append(&header_status);
+    status_row.append(&connect_btn);
     status_row.append(&header_engine);
     page.append(&status_row);
 
@@ -753,7 +802,6 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     page.append(&home_exit);
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
-    actions.append(&connect_btn);
     let check_exit = Button::with_label("Check exit IP");
     actions.append(&check_exit);
     let copy_diag = Button::with_label("Copy diagnostics");
@@ -910,11 +958,13 @@ fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, Profile
     import_path.set_hexpand(true);
     let import_file_btn = Button::with_label("Import file");
     let validate_btn = Button::with_label("Validate");
+    let launch_btn = Button::with_label("Launch config");
     import_row.append(&import_text_btn);
     import_row.append(&paste_btn);
     import_row.append(&import_path);
     import_row.append(&import_file_btn);
     import_row.append(&validate_btn);
+    import_row.append(&launch_btn);
     page.append(&import_row);
     let config_status = Label::new(None::<&str>);
     config_status.set_halign(gtk4::Align::Start);
@@ -961,6 +1011,19 @@ fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, Profile
             let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ValidateConfig {
+                    text,
+                    format: "auto".to_owned(),
+                });
+            }
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        let import_text = import_text.clone();
+        launch_btn.connect_clicked(move |_| {
+            let text = buffer_text(&import_text);
+            if !text.trim().is_empty() {
+                state.borrow().send(Command::ConnectRaw {
                     text,
                     format: "auto".to_owned(),
                 });
@@ -2161,19 +2224,21 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         populate_settings(widgets, &state.settings.clone());
         state.syncing = false;
         state.settings_dirty = false;
+        apply_theme(&state, state.settings.theme);
     }
     if state.home_dirty {
-        let (status_text, color) = match &state.state {
-            ConnectionState::Connected => ("● Connected", "#16a34a"),
-            ConnectionState::Connecting => ("● Connecting…", "#3b82f6"),
-            ConnectionState::Disconnecting => ("● Disconnecting…", "#3b82f6"),
-            ConnectionState::Failed(_) => ("● Failed", "#dc2626"),
-            ConnectionState::Disconnected => ("● Disconnected", "#6b7280"),
+        let (status_text, status_class) = match &state.state {
+            ConnectionState::Connected => ("● Connected", "success"),
+            ConnectionState::Connecting => ("● Connecting…", "warning"),
+            ConnectionState::Disconnecting => ("● Disconnecting…", "warning"),
+            ConnectionState::Failed(_) => ("● Failed", "error"),
+            ConnectionState::Disconnected => ("● Disconnected", "dim-label"),
         };
-        widgets.header_status.set_markup(&format!(
-            "<span foreground=\"{color}\">{}</span>",
-            escape_markup(status_text)
-        ));
+        for class in ["success", "warning", "error", "dim-label"] {
+            widgets.header_status.remove_css_class(class);
+        }
+        widgets.header_status.add_css_class(status_class);
+        widgets.header_status.set_text(status_text);
         widgets.header_engine.set_text(&state.engine_line);
         let heading = if state.settings.lane.kind.is_off() {
             state
@@ -2183,15 +2248,22 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
             state.settings.lane.kind.label().to_owned()
         };
         widgets.home_name.set_text(&heading);
+        let mode = mode_label(state.settings.mode);
         let subline = if state.settings.lane.kind.is_off() {
             state.selected_profile().map_or_else(
                 || "Import a profile or pick a free lane to begin.".to_owned(),
-                |p| format!("{} · {}", p.endpoint(), format_latency(p.latency_ms)),
+                |p| {
+                    format!(
+                        "{mode} · {} · {}",
+                        p.endpoint(),
+                        format_latency(p.latency_ms)
+                    )
+                },
             )
         } else if state.settings.lane.chain_warp {
-            "Chained through WARP".to_owned()
+            format!("{mode} · Chained through WARP")
         } else {
-            "Direct lane".to_owned()
+            format!("{mode} · Direct lane")
         };
         widgets.home_sub.set_text(&subline);
         widgets.home_failed.set_text(&state.failed_message);
@@ -2202,33 +2274,25 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
             format!("Exit {}", state.exit_info)
         };
         widgets.home_exit.set_text(&exit_text);
-        widgets
-            .connect_btn
-            .set_label(if state.state.is_connected() || state.state.is_busy() {
-                "Disconnect"
-            } else {
-                "Connect"
-            });
+        let action_label = if state.state.is_connected() || state.state.is_busy() {
+            "Disconnect"
+        } else {
+            "Connect"
+        };
+        widgets.connect_btn.set_label(action_label);
+        widgets.header_connect.set_label(action_label);
         let can_connect = state.state.is_connected()
             || state.state.is_busy()
             || !state.settings.lane.kind.is_off()
             || state.selected_profile().is_some();
         widgets.connect_btn.set_sensitive(can_connect);
+        widgets.header_connect.set_sensitive(can_connect);
         rebuild_recent(&state, widgets);
         state.home_dirty = false;
     }
-    if state.profiles_dirty {
-        rebuild_profiles(shared, widgets);
-        state.profiles_dirty = false;
-    }
-    if state.subs_dirty {
-        rebuild_subscriptions(shared, widgets);
-        state.subs_dirty = false;
-    }
-    if state.routing_dirty {
-        rebuild_routing(shared, widgets);
-        state.routing_dirty = false;
-    }
+    let profiles_dirty = std::mem::take(&mut state.profiles_dirty);
+    let subs_dirty = std::mem::take(&mut state.subs_dirty);
+    let routing_dirty = std::mem::take(&mut state.routing_dirty);
     if state.traffic_dirty {
         widgets.traffic_totals.set_text(&format!(
             "{} uploaded · {} downloaded · {} connections",
@@ -2263,7 +2327,9 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         widgets.home_uptime.set_text(&uptime_text);
         widgets.up_area.queue_draw();
         widgets.down_area.queue_draw();
-        rebuild_connections(&state, widgets);
+        if state.traffic_visible {
+            rebuild_connections(&state, widgets);
+        }
         state.traffic_dirty = false;
     }
     if state.logs_dirty && state.last_rebuild.elapsed() > Duration::from_millis(500) {
@@ -2271,12 +2337,16 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         rebuild_logs(&state, widgets);
         state.logs_dirty = false;
     }
-}
-
-fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    drop(state);
+    if profiles_dirty {
+        rebuild_profiles(shared, widgets);
+    }
+    if subs_dirty {
+        rebuild_subscriptions(shared, widgets);
+    }
+    if routing_dirty {
+        rebuild_routing(shared, widgets);
+    }
 }
 
 fn clear_list(list: &ListBox) {
@@ -3018,6 +3088,52 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             .map_or_else(String::new, |fields| fields.param("security").to_owned()),
     );
     security_entry.set_placeholder_text(Some("tls, reality, none"));
+    let ssh_box = GtkBox::new(Orientation::Vertical, 8);
+    let private_key_view = TextView::new();
+    private_key_view.buffer().set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("private_key").to_owned()),
+    );
+    private_key_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let private_key_scroll = ScrolledWindow::new();
+    private_key_scroll.set_child(Some(&private_key_view));
+    private_key_scroll.set_min_content_height(96);
+    ssh_box.append(&labeled_row("Private key", &private_key_scroll));
+    let private_key_path_entry = Entry::new();
+    private_key_path_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("private_key_path").to_owned()
+    }));
+    private_key_path_entry.set_placeholder_text(Some("/path/to/id_ed25519"));
+    ssh_box.append(&labeled_row("Key path", &private_key_path_entry));
+    let host_key_entry = Entry::new();
+    host_key_entry.set_text(
+        &fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("host_key").to_owned()),
+    );
+    host_key_entry.set_placeholder_text(Some("SHA256:..."));
+    ssh_box.append(&labeled_row("Pinned host key", &host_key_entry));
+    let host_key_algorithms_entry = Entry::new();
+    host_key_algorithms_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("host_key_algorithms").to_owned()
+    }));
+    ssh_box.append(&labeled_row(
+        "Host key algorithms",
+        &host_key_algorithms_entry,
+    ));
+    let client_version_entry = Entry::new();
+    client_version_entry.set_text(&fields.as_ref().map_or_else(String::new, |fields| {
+        fields.param("client_version").to_owned()
+    }));
+    ssh_box.append(&labeled_row("Client version", &client_version_entry));
+    ssh_box.set_visible(protocol == Protocol::Ssh);
+    {
+        let ssh_box = ssh_box.clone();
+        protocol_combo.connect_changed(move |combo| {
+            ssh_box.set_visible(protocol_at(combo.active().unwrap_or(0)) == Protocol::Ssh);
+        });
+    }
     let enabled_sw = Switch::new();
     enabled_sw.set_active(existing.as_ref().is_none_or(|profile| profile.enabled));
     content.append(&labeled_row("Name", &name_entry));
@@ -3032,6 +3148,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     content.append(&labeled_row("Transport", &transport_entry));
     content.append(&labeled_row("Path", &path_entry));
     content.append(&labeled_row("Security", &security_entry));
+    content.append(&ssh_box);
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
@@ -3063,6 +3180,11 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let transport_entry = transport_entry.clone();
         let path_entry = path_entry.clone();
         let security_entry = security_entry.clone();
+        let private_key_view = private_key_view.clone();
+        let private_key_path_entry = private_key_path_entry.clone();
+        let host_key_entry = host_key_entry.clone();
+        let host_key_algorithms_entry = host_key_algorithms_entry.clone();
+        let client_version_entry = client_version_entry.clone();
         let enabled_sw = enabled_sw.clone();
         let existing = existing.clone();
         save.connect_clicked(move |_| {
@@ -3103,6 +3225,15 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             fields.set_param("type", &transport_entry.text());
             fields.set_param("path", &path_entry.text());
             fields.set_param("security", &security_entry.text());
+            if protocol == Protocol::Ssh {
+                let buffer = private_key_view.buffer();
+                let key = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                fields.set_param("private_key", key.trim());
+                fields.set_param("private_key_path", &private_key_path_entry.text());
+                fields.set_param("host_key", &host_key_entry.text());
+                fields.set_param("host_key_algorithms", &host_key_algorithms_entry.text());
+                fields.set_param("client_version", &client_version_entry.text());
+            }
             let link = match compose(&fields) {
                 Ok(link) => link,
                 Err(error) => {
@@ -3276,10 +3407,15 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
 
 fn apply_theme(_state: &GuiState, theme: Theme) {
     if let Some(settings) = gtk4::Settings::default() {
-        settings.set_property(
-            "gtk-application-prefer-dark-theme",
-            matches!(theme, Theme::Dark),
-        );
+        static SYSTEM_PREFER_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let system_dark = *SYSTEM_PREFER_DARK
+            .get_or_init(|| settings.property("gtk-application-prefer-dark-theme"));
+        let prefer_dark = match theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => system_dark,
+        };
+        settings.set_property("gtk-application-prefer-dark-theme", prefer_dark);
     }
 }
 

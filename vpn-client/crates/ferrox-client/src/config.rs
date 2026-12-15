@@ -71,6 +71,31 @@ pub fn build(
     })
 }
 
+/// Builds a connection from a full engine document the config editor handed over: the same preparation a raw profile gets, so the loopback inbound and the TUN capture are the app's, not the document's.
+pub fn from_document(
+    text: &str,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<EngineConfig, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("config is not JSON: {error}"))?;
+    if value
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|outbounds| {
+            outbounds
+                .iter()
+                .any(|outbound| outbound.get("type").is_some())
+        })
+    {
+        return Err(
+            "a sing-box document cannot be launched from the editor; import it as a profile instead"
+                .to_owned(),
+        );
+    }
+    build_raw(text, Protocol::Vless, settings, socks_port, None)
+}
+
 /// Builds the engine document for a lane. A lane is a connection type the
 /// engine carries itself, so it does not need a profile or a share link.
 pub fn build_lane(
@@ -1658,6 +1683,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Trojan => Ok(trojan_outbound(&share)),
         Protocol::Shadowsocks | Protocol::Shadowsocks2022 => shadowsocks_outbound(&share),
         Protocol::Socks => Ok(server_outbound("socks", &share)),
+        Protocol::Ssh => Ok(ssh_outbound(&share)),
         Protocol::Http => Ok(server_outbound("http", &share)),
         Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
         Protocol::Tuic => Ok(tuic_outbound(&share)),
@@ -2033,6 +2059,32 @@ fn pin_tls(tls: &mut Value, share: &Share) {
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
     }
+}
+
+fn ssh_outbound(share: &Share) -> Value {
+    let (user, pass) = userinfo(share);
+    let mut server = json!({
+        "address": &share.host,
+        "port": if share.port == 0 { 22 } else { share.port }
+    });
+    if !user.is_empty() {
+        server["user"] = Value::String(user.to_owned());
+    }
+    if let Some(pass) = pass.filter(|value| !value.is_empty()) {
+        server["password"] = Value::String(pass.to_owned());
+    }
+    for key in [
+        "private_key",
+        "private_key_path",
+        "host_key",
+        "host_key_algorithms",
+        "client_version",
+    ] {
+        if let Some(value) = get(share, key) {
+            server[key] = Value::String(value.to_owned());
+        }
+    }
+    json!({"protocol": "ssh", "settings": {"servers": [server]}})
 }
 
 fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {

@@ -134,7 +134,11 @@ internal fun closeAndJoinReaders(process: Process, readers: List<Thread>, timeou
     bestEffort { process.inputStream.close() }
     bestEffort { process.errorStream.close() }
     for (reader in readers) {
-        runCatching { reader.join(timeoutMs) }
+        try {
+            reader.join(timeoutMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 }
 
@@ -149,6 +153,25 @@ class Engine(
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val tunnelStartLock = Any()
+
+    // The last engine lines, so a failed start names the reason the engine printed instead of only a timeout.
+    private val recentEngineLines = java.util.ArrayDeque<String>(64)
+
+    private fun remember(line: String) {
+        synchronized(recentEngineLines) {
+            if (recentEngineLines.size >= 48) recentEngineLines.removeFirst()
+            recentEngineLines.addLast(line)
+        }
+    }
+
+    private fun engineFailureDetail(): String? = synchronized(recentEngineLines) {
+        recentEngineLines.lastOrNull { line ->
+            (line.startsWith("tun inbound:") && !line.contains(" up (stack ")) ||
+                line.contains("refused", true) ||
+                line.contains("failed", true) ||
+                line.contains("error", true)
+        }
+    }
 
     // Serializes staged-file publication (geo assets, extracted binary) so concurrent starts/commands cannot interleave copies into one target.
     private val extractLock = Any()
@@ -374,7 +397,11 @@ class Engine(
         }
         configFile.delete()
         stopFile.delete()
-        throw EngineException(lastError?.message ?: "cannot start ferrox-app")
+        val base = lastError?.message ?: "cannot start ferrox-app"
+        val detail = engineFailureDetail()
+        throw EngineException(
+            if (detail != null && !base.contains(detail)) "$base: $detail" else base,
+        )
     }
 
     fun stop() {
@@ -438,6 +465,7 @@ class Engine(
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
+                        remember(line)
                         if (live.get()) onLog(line)
                     }
                 }
@@ -491,14 +519,29 @@ class Engine(
         val response = runCatching { readMetrics(port) }.getOrNull() ?: return null
         val body = response.substringAfter("\r\n\r\n", response)
         val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
-        val inbound = (root["stats"] as? JsonObject)?.get("inbound") as? JsonObject ?: return null
+        val stats = root["stats"] as? JsonObject ?: return null
         var up = 0L
         var down = 0L
-        for ((tag, value) in inbound) {
-            if (tag != "ferrox-client-in" && tag != "tun-in") continue
-            val row = value as? JsonObject ?: continue
-            up += counter(row["uplink"])
-            down += counter(row["downlink"])
+        val inbound = stats["inbound"] as? JsonObject
+        if (inbound != null) {
+            for ((tag, value) in inbound) {
+                if (tag != "ferrox-client-in" && tag != "tun-in") continue
+                val row = value as? JsonObject ?: continue
+                up += counter(row["uplink"])
+                down += counter(row["downlink"])
+            }
+        }
+        // A TUN inbound registers no row of its own, so the lane's outbound counters are the tunnel's traffic.
+        if (up == 0L && down == 0L) {
+            val outbound = stats["outbound"] as? JsonObject
+            if (outbound != null) {
+                for ((tag, value) in outbound) {
+                    if (tag != "proxy" && tag != "direct") continue
+                    val row = value as? JsonObject ?: continue
+                    up += counter(row["uplink"])
+                    down += counter(row["downlink"])
+                }
+            }
         }
         return EngineTraffic(up, down)
     }
@@ -684,6 +727,7 @@ class Engine(
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
+                        remember(line)
                         if (live.get()) onLog(line)
                     }
                 }

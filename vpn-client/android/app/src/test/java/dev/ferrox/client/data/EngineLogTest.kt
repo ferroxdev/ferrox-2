@@ -16,7 +16,21 @@ class EngineLogTest {
         assertFalse("a pre-up warning does not latch failure", failed.get())
         noteTunLine("tun inbound: interface utun0 up (stack system)", ready, failed)
         assertTrue(ready.get())
-        assertFalse("the up-line supersedes the earlier warning", failed.get())
+        assertFalse("the up line leaves no failure latch", failed.get())
+    }
+
+    @Test
+    fun a_terminal_line_fails_the_tun() {
+        for (line in listOf(
+            "tun inbound: failed: could not open",
+            "tun inbound: could not open the device: permission denied",
+            "tun inbound: could not install the routes: x",
+        )) {
+            val ready = AtomicBoolean(false)
+            val failed = AtomicBoolean(false)
+            noteTunLine(line, ready, failed)
+            assertTrue("$line must fail the start", failed.get())
+        }
     }
 
     @Test
@@ -147,7 +161,11 @@ class EngineLogTest {
             .redirectErrorStream(true)
             .start()
         val reader = Thread {
-            runCatching { process.inputStream.readBytes() }
+            try {
+                while (process.inputStream.read() >= 0) {
+                }
+            } catch (_: java.io.IOException) {
+            }
         }
         reader.isDaemon = true
         reader.start()

@@ -4,6 +4,7 @@ import dev.ferrox.client.ui.copySensitive
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
@@ -47,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,12 +63,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,15 +87,16 @@ import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.EmptyState
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.ToggleRow
+import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.formatTime
 
-private enum class ProfileSort(val label: String) {
-    MANUAL("Manual"),
-    NAME("Name"),
-    LATENCY("Latency"),
-    PROTOCOL("Protocol"),
-    RECENT("Recently used"),
-    FAVORITE("Favorites first"),
+private enum class ProfileSort(val key: String) {
+    MANUAL("sort_manual"),
+    NAME("name"),
+    LATENCY("latency"),
+    PROTOCOL("protocol"),
+    RECENT("sort_recent"),
+    FAVORITE("sort_favorite"),
 }
 
 @Composable
@@ -158,7 +158,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
             OutlinedButton(onClick = {
                 val options = ScanOptions().apply {
                     setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    setPrompt("Scan a Ferrox profile")
+                    setPrompt(t("scan_profile"))
                     setBeepEnabled(false)
                     setOrientationLocked(false)
                 }
@@ -172,7 +172,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
         DropdownField(
             label = "Sort",
             value = sort,
-            options = ProfileSort.entries.map { it.label to it },
+            options = ProfileSort.entries.map { t(it.key) to it },
             onSelect = { sort = it },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -205,6 +205,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                         canMoveUp = index > 0,
                         canMoveDown = index >= 0 && index < state.profiles.lastIndex,
                         onSelect = { client.selectProfile(profile.id) },
+                        onConnect = { client.connect(select = profile.id) },
                         onFavorite = { client.toggleFavorite(profile.id) },
                         onToggleEnabled = {
                             client.saveProfile(profile.copy(enabled = !profile.enabled))
@@ -294,6 +295,7 @@ private fun ProfileRow(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onSelect: () -> Unit,
+    onConnect: () -> Unit,
     onFavorite: () -> Unit,
     onToggleEnabled: () -> Unit,
     onEdit: () -> Unit,
@@ -309,8 +311,14 @@ private fun ProfileRow(
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     Card(
+        onClick = onSelect,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = if (selected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        },
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(10.dp),
@@ -336,19 +344,54 @@ private fun ProfileRow(
                         )
                     }
                 }
-                Text(
-                    "${profile.protocol.label} · ${profile.endpoint()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        contentColor = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Text(
+                            profile.protocol.label,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text(
-                        profile.latencyMs?.let { "$it ms" } ?: "—",
-                        style = MaterialTheme.typography.labelSmall,
+                        profile.endpoint(),
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val latency = profile.latencyMs
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = when {
+                            latency == null -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            latency <= 150 -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
+                            latency <= 400 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            else -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                        },
+                    ) {
+                        Text(
+                            latency?.let { "$it ms" } ?: "—",
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                latency == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                latency <= 150 -> MaterialTheme.colorScheme.tertiary
+                                latency <= 400 -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.error
+                            },
+                        )
+                    }
                     if (!profile.enabled) {
                         Text(
                             "disabled",
@@ -390,6 +433,14 @@ private fun ProfileRow(
                         onClick = {
                             menu = false
                             onEdit()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("connect")) },
+                        leadingIcon = { Icon(Icons.Filled.PowerSettingsNew, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onConnect()
                         },
                     )
                     DropdownMenuItem(
@@ -445,7 +496,7 @@ private fun ProfileRow(
                                 copySensitive(context, profile.name, text)
                                 android.widget.Toast.makeText(
                                     context,
-                                    "Link copied",
+                                    t("link_copied"),
                                     android.widget.Toast.LENGTH_SHORT,
                                 ).show()
                             }
@@ -473,22 +524,17 @@ private fun ProfileRow(
     }
 }
 
-private fun credentialLabel(protocol: Protocol): String = when (protocol) {
-    Protocol.VLESS, Protocol.VMESS -> "Credential (UUID)"
-    Protocol.SHADOWSOCKS -> "Credential (method:password)"
-    Protocol.SHADOWSOCKS2022 -> "Credential (method:key)"
-    Protocol.TUIC -> "Credential (uuid:password)"
-    Protocol.ANYTLS, Protocol.NAIVE -> "Credential (user:password)"
-    Protocol.SOCKS, Protocol.HTTP -> "Credential (user:password, optional)"
-    Protocol.SNELL -> "Credential (PSK)"
-    Protocol.HYSTERIA, Protocol.HYSTERIA2 -> "Credential (auth)"
-    else -> "Credential"
-}
-
-/// Masks a credential with one bullet per character; the deprecated `PasswordVisualTransformation` points to `BasicSecureTextField`, which this form does not use.
-private val PasswordMask = object : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(AnnotatedString("\u2022".repeat(text.text.length)), OffsetMapping.Identity)
+private fun credentialLabel(t: (String) -> String, protocol: Protocol): String = when (protocol) {
+    Protocol.VLESS, Protocol.VMESS -> t("credential_uuid")
+    Protocol.SHADOWSOCKS -> t("credential_method_password")
+    Protocol.SHADOWSOCKS2022 -> t("credential_method_key")
+    Protocol.TUIC -> t("credential_uuid_password")
+    Protocol.ANYTLS, Protocol.NAIVE -> t("credential_user_password")
+    Protocol.SOCKS, Protocol.HTTP -> t("credential_user_password_optional")
+    Protocol.SSH -> t("credential_user_password_optional")
+    Protocol.SNELL -> t("credential_psk")
+    Protocol.HYSTERIA, Protocol.HYSTERIA2 -> t("credential_auth")
+    else -> t("credential")
 }
 
 @Composable
@@ -528,6 +574,21 @@ private fun ProfileEditorDialog(
     var security by remember(profile) {
         mutableStateOf(existing?.params?.get("security").orEmpty())
     }
+    var privateKey by remember(profile) {
+        mutableStateOf(existing?.params?.get("private_key").orEmpty())
+    }
+    var privateKeyPath by remember(profile) {
+        mutableStateOf(existing?.params?.get("private_key_path").orEmpty())
+    }
+    var hostKey by remember(profile) {
+        mutableStateOf(existing?.params?.get("host_key").orEmpty())
+    }
+    var hostKeyAlgorithms by remember(profile) {
+        mutableStateOf(existing?.params?.get("host_key_algorithms").orEmpty())
+    }
+    var clientVersion by remember(profile) {
+        mutableStateOf(existing?.params?.get("client_version").orEmpty())
+    }
     var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
     var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
     var favorite by remember(profile) { mutableStateOf(profile?.favorite ?: false) }
@@ -549,9 +610,11 @@ private fun ProfileEditorDialog(
         Protocol.NAIVE,
     )
     val manual = protocol != Protocol.WIREGUARD && protocol != Protocol.UNKNOWN
+    val sshAuthValid = protocol != Protocol.SSH ||
+        userinfo.isNotBlank() || privateKey.isNotBlank() || privateKeyPath.isNotBlank()
     val manualValid = manual && address.isNotBlank() &&
         portValue != null && portValue in 1..65535 &&
-        (!credentialNeeded || userinfo.isNotBlank())
+        (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
     val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -610,39 +673,77 @@ private fun ProfileEditorDialog(
                     OutlinedTextField(
                         value = userinfo,
                         onValueChange = { userinfo = it },
-                        label = { Text(credentialLabel(protocol)) },
+                        label = { Text(credentialLabel(t, protocol)) },
                         singleLine = true,
-                        visualTransformation = PasswordMask,
+                        visualTransformation = passwordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = sni,
-                        onValueChange = { sni = it },
-                        label = { Text("SNI") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = transport,
-                        onValueChange = { transport = it },
-                        label = { Text("Transport (ws, grpc, h2, kcp, quic)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text("Path") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = security,
-                        onValueChange = { security = it },
-                        label = { Text("Security (tls, reality, none)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (protocol == Protocol.SSH) {
+                        OutlinedTextField(
+                            value = privateKey,
+                            onValueChange = { privateKey = it },
+                            label = { Text(t("private_key_optional")) },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 5,
+                        )
+                        OutlinedTextField(
+                            value = privateKeyPath,
+                            onValueChange = { privateKeyPath = it },
+                            label = { Text(t("private_key_path")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = hostKey,
+                            onValueChange = { hostKey = it },
+                            label = { Text(t("pinned_host_key")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = hostKeyAlgorithms,
+                            onValueChange = { hostKeyAlgorithms = it },
+                            label = { Text(t("host_key_algorithms")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = clientVersion,
+                            onValueChange = { clientVersion = it },
+                            label = { Text(t("client_version")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = sni,
+                            onValueChange = { sni = it },
+                            label = { Text("SNI") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = transport,
+                            onValueChange = { transport = it },
+                            label = { Text(t("transport_label")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = path,
+                            onValueChange = { path = it },
+                            label = { Text(t("path_label")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = security,
+                            onValueChange = { security = it },
+                            label = { Text(t("security_label")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = link,
@@ -670,7 +771,7 @@ private fun ProfileEditorDialog(
                 )
                 if (!sourceValid) {
                     Text(
-                        "Enter a share link or raw config, or fill the address, port and credential to build one",
+                        t("source_required"),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -688,6 +789,13 @@ private fun ProfileEditorDialog(
                 put("type", transport)
                 put("path", path)
                 put("security", security)
+                if (protocol == Protocol.SSH) {
+                    put("private_key", privateKey)
+                    put("private_key_path", privateKeyPath)
+                    put("host_key", hostKey)
+                    put("host_key_algorithms", hostKeyAlgorithms)
+                    put("client_version", clientVersion)
+                }
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
                 val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()
@@ -858,7 +966,7 @@ private fun ConfigPreviewDialog(profile: Profile, config: String, language: Lang
                 modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
             ) {
                 Text(
-                    "TUN descriptors are added when the VPN starts.",
+                    t("tun_descriptors_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -918,7 +1026,7 @@ private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit
                             putExtra(android.content.Intent.EXTRA_TEXT, text)
                         }
                         context.startActivity(
-                            android.content.Intent.createChooser(send, "Share profile"),
+                            android.content.Intent.createChooser(send, t("share_profile")),
                         )
                     }) { Text(t("share")) }
                 }

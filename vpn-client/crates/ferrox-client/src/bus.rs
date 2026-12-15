@@ -62,6 +62,10 @@ pub enum Command {
         text: String,
         format: String,
     },
+    ConnectRaw {
+        text: String,
+        format: String,
+    },
     Backup(String),
     Restore(String),
     ExportProfiles(String),
@@ -69,6 +73,11 @@ pub enum Command {
     RefreshStats,
     ResetStats,
     SetStatsDetail(bool),
+    SetWindow {
+        width: f32,
+        height: f32,
+        maximized: bool,
+    },
     CheckUpdate,
     CheckExit,
     GenerateUuid,

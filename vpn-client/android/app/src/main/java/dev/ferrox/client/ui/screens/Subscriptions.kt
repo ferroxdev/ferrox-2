@@ -88,7 +88,7 @@ fun SubscriptionsScreen(client: FerroxClient, state: AppState) {
             EmptyState(
                 icon = Icons.Filled.Cloud,
                 title = t("no_subscriptions"),
-                body = "Add a subscription URL to refresh profiles automatically.",
+                body = t("subs_empty_hint"),
             )
         } else {
             LazyColumn(

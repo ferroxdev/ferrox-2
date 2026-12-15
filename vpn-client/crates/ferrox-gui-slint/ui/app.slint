@@ -29,6 +29,11 @@ export struct ProfileForm {
     transport: string,
     path: string,
     security: string,
+    private-key: string,
+    private-key-path: string,
+    host-key: string,
+    host-key-algorithms: string,
+    client-version: string,
     enabled: bool,
 }
 
@@ -136,7 +141,7 @@ export global Theme {
     out property <color> success: dark ? #63e3c3 : #0a7a63;
     out property <color> warning: dark ? #ffc66e : #9a6400;
     out property <color> danger: dark ? #ff7e85 : #b3261e;
-    out property <color> border: dark ? #1e2230 : #e3e6ef;
+    out property <color> border: dark ? #4a5268 : #e3e6ef;
     out property <color> hover: dark ? #151824 : #eceff7;
     out property <color> selected: dark ? #1a2040 : #e2e3ff;
     out property <color> shadow: dark ? #00000066 : #1d2b4412;
@@ -604,13 +609,19 @@ export component AppWindow inherits Window {
     in-out property <string> edit-transport: "";
     in-out property <string> edit-path: "";
     in-out property <string> edit-security: "";
+    in-out property <string> edit-private-key: "";
+    in-out property <string> edit-private-key-path: "";
+    in-out property <string> edit-host-key: "";
+    in-out property <string> edit-host-key-algorithms: "";
+    in-out property <string> edit-client-version: "";
     in-out property <bool> edit-enabled: true;
 
     pure function default_port(protocol: int) -> int {
         if (protocol == 3 || protocol == 4 || protocol == 10) { return 8388; }
         if (protocol == 12) { return 51820; }
-        if (protocol == 13) { return 1080; }
-        if (protocol == 14) { return 8080; }
+        if (protocol == 13) { return 22; }
+        if (protocol == 14) { return 1080; }
+        if (protocol == 15) { return 8080; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -623,6 +634,7 @@ export component AppWindow inherits Window {
     in-out property <string> selected-endpoint: "";
     in-out property <string> selected-latency: "—";
     in-out property <color> selected-latency-color: Theme.muted;
+    in-out property <string> mode-label: "";
     in-out property <string> uptime: "0s";
     in-out property <[float]> down-history;
     in-out property <[float]> up-history;
@@ -778,6 +790,7 @@ export component AppWindow inherits Window {
     callback toggle-route(int);
     callback move-route(int, int);
     callback validate-config(string, string);
+    callback connect-raw(string, string);
     callback backup();
     callback restore(string);
     callback clear-logs();
@@ -1006,21 +1019,35 @@ export component AppWindow inherits Window {
                         padding: 22px; spacing: 22px;
                         VerticalLayout {
                             min-width: 280px; horizontal-stretch: 1; spacing: 8px;
-                            Rectangle {
-                                height: 24px; width: status-row.preferred-width + 20px;
-                                border-radius: 12px;
-                                background: root.connected ? (Theme.dark ? #102c23 : #e4f8ef) : root.connecting ? (Theme.dark ? #352b12 : #fdf4dd) : root.failed-message != "" ? (Theme.dark ? #35151d : #fde8ec) : Theme.panel-alt;
-                                status-row := HorizontalLayout {
-                                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center; cross-axis-alignment: center;
-                                    Rectangle {
-                                        width: 7px; height: 7px; border-radius: 4px;
-                                        background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
-                                        animate background { duration: 200ms; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    height: 24px; width: status-row.preferred-width + 20px;
+                                    border-radius: 12px;
+                                    background: root.connected ? (Theme.dark ? #102c23 : #e4f8ef) : root.connecting ? (Theme.dark ? #352b12 : #fdf4dd) : root.failed-message != "" ? (Theme.dark ? #35151d : #fde8ec) : Theme.panel-alt;
+                                    status-row := HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center; cross-axis-alignment: center;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 4px;
+                                            background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                                            animate background { duration: 200ms; }
+                                        }
+                                        Text {
+                                            text: root.connected ? root.label-protected : root.connecting ? root.label-connecting : root.failed-message != "" ? root.label-failed : root.label-not-protected;
+                                            color: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                                            font-size: 11px; font-weight: 750; letter-spacing: 0.8px;
+                                        }
                                     }
-                                    Text {
-                                        text: root.connected ? root.label-protected : root.connecting ? root.label-connecting : root.failed-message != "" ? root.label-failed : root.label-not-protected;
-                                        color: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
-                                        font-size: 11px; font-weight: 750; letter-spacing: 0.8px;
+                                }
+                                if root.mode-label != "" : Rectangle {
+                                    height: 24px; width: mode-row.preferred-width + 20px;
+                                    border-radius: 12px; background: Theme.panel-alt;
+                                    mode-row := HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px; alignment: center;
+                                        Text {
+                                            text: root.mode-label; color: Theme.muted;
+                                            font-size: 11px; font-weight: 700;
+                                        }
                                     }
                                 }
                             }
@@ -1271,6 +1298,11 @@ export component AppWindow inherits Window {
                         root.edit-transport = "";
                         root.edit-path = "";
                         root.edit-security = "";
+                        root.edit-private-key = "";
+                        root.edit-private-key-path = "";
+                                    root.edit-host-key = "";
+                        root.edit-host-key-algorithms = "";
+                        root.edit-client-version = "";
                         root.edit-enabled = true;
                         root.show-profile = true;
                     }
@@ -1579,13 +1611,6 @@ export component AppWindow inherits Window {
                     FieldLabel { text: "ACTION"; }
                     ComboBox { vertical-stretch: 0; model: ["Proxy", "Direct", "Block"]; current-index <=> root.route-action; }
                     PrimaryButton { text: "Add rule"; icon: Icons.plus; clicked => { root.add-route({ kind: root.route-kind, value: root.route-value, action: root.route-action }); root.route-value = ""; } }
-                    FieldLabel { text: "PRESETS"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        GhostButton { text: "Block ads"; height: 28px; tooltip: "Block the geosite ads category"; clicked => { root.add-route({ kind: 5, value: "category-ads-all", action: 2 }); } }
-                        GhostButton { text: "Private"; height: 28px; tooltip: "Send private addresses direct"; clicked => { root.add-route({ kind: 4, value: "private", action: 1 }); } }
-                        GhostButton { text: "CN direct"; height: 28px; tooltip: "Send the CN geosite direct"; clicked => { root.add-route({ kind: 5, value: "cn", action: 1 }); } }
-                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                 }
             }
@@ -1821,11 +1846,6 @@ export component AppWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
-                                    FieldLabel { text: "MIXED PORT"; }
-                                    SpinBox { width: 100%; value <=> root.mixed-port; minimum: 0; maximum: 65535; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
                                     FieldLabel { text: "ENGINE PORT (0 = AUTO)"; }
                                     SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
                                 }
@@ -1836,9 +1856,6 @@ export component AppWindow inherits Window {
                             Toggle { text: "Allow LAN"; checked <=> root.allow-lan; }
                             Toggle { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
                             Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
-                            Toggle { text: "SOCKS listener"; checked <=> root.socks-enabled; }
-                            Toggle { text: "HTTP listener"; checked <=> root.http-enabled; }
-                            Toggle { text: "Mixed listener"; checked <=> root.mixed-enabled; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                         HorizontalLayout {
@@ -2171,6 +2188,7 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         GhostButton { text: "Cancel"; clicked => { root.show-config = false; } }
                         GhostButton { text: "Validate"; clicked => { root.validate-config(root.config-text, root.config-format-index == 1 ? "yaml" : "json"); } }
+                        PrimaryButton { text: "Launch"; clicked => { root.connect-raw(root.config-text, root.config-format-index == 1 ? "yaml" : "json"); root.show-config = false; } }
                     }
                 }
             }
@@ -2216,7 +2234,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SOCKS", "HTTP"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {
@@ -2271,6 +2289,36 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-security; placeholder-text: "tls, reality, none"; }
                         }
                     }
+                    if (root.edit-protocol == 13) : VerticalLayout {
+                        spacing: 8px;
+                        FieldLabel { text: "PRIVATE KEY (OPENSSH, OPTIONAL)"; }
+                        TextEdit { height: 84px; vertical-stretch: 0; text <=> root.edit-private-key; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "KEY PATH"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-private-key-path; placeholder-text: "/path/to/id_ed25519"; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "PINNED HOST KEY"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-host-key; placeholder-text: "SHA256:..."; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "HOST KEY ALGORITHMS"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-host-key-algorithms; }
+                            }
+                        }
+                        VerticalLayout {
+                            FieldLabel { text: "CLIENT VERSION"; }
+                            LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-client-version; }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -2291,6 +2339,11 @@ export component AppWindow inherits Window {
                                     transport: root.edit-transport,
                                     path: root.edit-path,
                                     security: root.edit-security,
+                                    private-key: root.edit-private-key,
+                                    private-key-path: root.edit-private-key-path,
+                                                            host-key: root.edit-host-key,
+                                    host-key-algorithms: root.edit-host-key-algorithms,
+                                    client-version: root.edit-client-version,
                                     enabled: root.edit-enabled,
                                 })) {
                                     root.show-profile = false;

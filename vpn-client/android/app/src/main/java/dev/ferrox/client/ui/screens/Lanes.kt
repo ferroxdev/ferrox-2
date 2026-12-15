@@ -33,15 +33,17 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
     val language = state.settings.language
     val t: (String) -> String = { I18n.t(language, it) }
     var draft by remember(state.settings.lane) { mutableStateOf(state.settings.lane) }
+    var persisted by remember(state.settings.lane) { mutableStateOf(state.settings.lane) }
 
     fun persist(next: dev.ferrox.client.model.LaneSettings) {
         draft = next
-        client.updateLane(next)
     }
 
     LaunchedEffect(draft) {
-        delay(600)
+        if (draft == persisted) return@LaunchedEffect
+        delay(400)
         client.updateLane(draft)
+        persisted = draft
     }
     LaunchedEffect(draft.kind) {
         if (draft.kind.needsRegion) client.fetchLaneRegions(draft.kind)
@@ -55,12 +57,12 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
     ) {
         SectionCard(title = t("lanes")) {
             Text(
-                "Lane connections are carried by ferrox-app. Changes apply immediately.",
+                t("lane_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             DropdownField(
-                label = "Lane",
+                label = t("lane"),
                 value = draft.kind,
                 options = LaneKind.ALL.map { it.label to it },
                 onSelect = { persist(draft.copy(kind = it)) },
@@ -70,7 +72,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                     DropdownField(
                         label = "Region",
                         value = draft.region,
-                        options = listOf("Automatic" to "") + state.laneRegions.map {
+                        options = listOf(t("automatic") to "") + state.laneRegions.map {
                             (if (it.name == it.code) it.code else "${it.name} (${it.code})") to it.code
                         },
                         onSelect = { persist(draft.copy(region = it)) },
@@ -94,7 +96,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 DropdownField(
-                    label = "Carrier",
+                    label = t("carrier"),
                     value = draft.carrier,
                     options = listOf(
                         "Auto" to "auto",
@@ -109,19 +111,19 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 OutlinedTextField(
                     value = draft.psiphonProtocol,
                     onValueChange = { persist(draft.copy(psiphonProtocol = it)) },
-                    label = { Text("Psiphon protocol") },
+                    label = { Text(t("lane_psiphon_protocol")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    "Blank keeps the lane default; direct or cdn_fronting selects the Psiphon tunnel protocol.",
+                    t("lane_psiphon_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (draft.kind == LaneKind.WARP) {
                 DropdownField(
-                    label = "WARP mode",
+                    label = t("warp_mode"),
                     value = draft.warpMode,
                     options = listOf(
                         "Auto" to "auto",
@@ -134,7 +136,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                     onSelect = { persist(draft.copy(warpMode = it)) },
                 )
                 Text(
-                    "WARP is the connection itself; it cannot be chained through another lane.",
+                    t("warp_is_connection"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -147,10 +149,10 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                     subtitle = t("route_warp_first"),
                 )
                 DropdownField(
-                    label = "UDP via",
+                    label = t("udp_via"),
                     value = draft.udpVia,
                     options = listOf(
-                        "Lane default" to "",
+                        t("lane_default") to "",
                         "direct" to "direct",
                         "block" to "block",
                         "warp" to "warp",
@@ -161,13 +163,13 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 )
             }
         }
-        SectionCard(title = "Foxy") {
+        SectionCard(title = t("foxy_account")) {
             Text(
-                if (state.foxyEmail.isBlank()) "Not signed in" else state.foxyEmail,
+                if (state.foxyEmail.isBlank()) t("not_signed_in") else state.foxyEmail,
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                "Sign in from Settings to keep the account ready for the Foxy lane.",
+                t("foxy_card_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

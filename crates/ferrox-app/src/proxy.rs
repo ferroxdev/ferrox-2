@@ -24424,7 +24424,6 @@ fn tun_dns_hijack(
 pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
-    let stack = tun_stack(inbound);
     // xray spells this field `MTU`; read its casing beside this build's lowercase name. A mistyped lowercase value falls back to a valid uppercase spelling, but a solely mistyped field still refuses the parse.
     let mtu = match tun_u32(inbound, "mtu") {
         Ok(found) => found.or_else(|| tun_u32(inbound, "MTU").ok().flatten()),
@@ -24531,10 +24530,21 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     if spec.tap() && spec.fd().is_some() {
         return Err("`tap` and an inherited fd cannot share one inbound".to_owned());
     }
-    if spec.fd().is_some() && !(tun_native(stack) || spec.tap()) {
-        return Err(format!(
-            "an inherited fd needs the native engine; the `{stack}` stack opens its own device"
-        ));
+    // On a desktop the userspace stack opens its own device and would drop an explicit `fd`; a mobile host has no device to open by name, so every stack adopts the host's descriptor there.
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+    )))]
+    {
+        let stack = tun_stack(inbound);
+        if spec.fd().is_some() && !(tun_native(stack) || spec.tap()) {
+            return Err(format!(
+                "an inherited fd needs the native engine; the `{stack}` stack opens its own device"
+            ));
+        }
     }
     Ok(spec)
 }

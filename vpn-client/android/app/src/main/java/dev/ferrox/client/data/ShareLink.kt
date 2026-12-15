@@ -24,6 +24,7 @@ private val shareJson = Json { ignoreUnknownKeys = true }
 fun defaultSharePort(protocol: Protocol): Int = when (protocol) {
     Protocol.SHADOWSOCKS, Protocol.SHADOWSOCKS2022, Protocol.SNELL -> 8388
     Protocol.WIREGUARD -> 51820
+    Protocol.SSH -> 22
     Protocol.SOCKS -> 1080
     Protocol.HTTP -> 8080
     else -> 443
@@ -43,6 +44,7 @@ private fun schemeOf(protocol: Protocol): String? = when (protocol) {
     Protocol.SNELL -> "snell"
     Protocol.NAIVE -> "naive"
     Protocol.WIREGUARD -> "wireguard"
+    Protocol.SSH -> "ssh"
     Protocol.SOCKS -> "socks"
     Protocol.HTTP -> "http"
     Protocol.UNKNOWN -> null
@@ -62,6 +64,7 @@ private fun protocolOf(scheme: String): Protocol? = when (scheme) {
     "snell" -> Protocol.SNELL
     "naive", "naive+https", "naive+http" -> Protocol.NAIVE
     "wireguard", "wg" -> Protocol.WIREGUARD
+    "ssh" -> Protocol.SSH
     "socks", "socks5", "socks5h" -> Protocol.SOCKS
     "http", "https" -> Protocol.HTTP
     else -> null

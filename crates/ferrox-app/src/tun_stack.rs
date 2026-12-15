@@ -375,10 +375,11 @@ pub(crate) fn build(
     _offload: bool,
 ) -> io::Result<(SyncDevice, bool, bool, Vec<IpAddr>)> {
     spec.validate()?;
-    let fd = spec.fd().ok_or_else(|| {
+    // A mobile host hands its device over through `FERROX_TUN_FD`, not a config `fd`; the userspace stack adopts it the same way the native handler does.
+    let fd = spec.fd().or_else(crate::tun::inherited_fd).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "the userspace stack needs the host's `fd` on this platform",
+            "the userspace stack needs the host's `fd` or `FERROX_TUN_FD` on this platform",
         )
     })?;
     // SAFETY: `F_DUPFD_CLOEXEC` duplicates a live descriptor close-on-exec in one syscall (no dup→fcntl window for another thread's exec to inherit the TUN fd).

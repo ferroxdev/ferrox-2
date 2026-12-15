@@ -11,6 +11,7 @@ use ferrox_client::{
 };
 use slint::{Color, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,7 @@ struct State {
     settings: Shared<Settings>,
     raw_profiles: Shared<Vec<Profile>>,
     raw_subscriptions: Shared<Vec<Subscription>>,
-    logs: Shared<Vec<LogItem>>,
+    logs: Shared<VecDeque<LogItem>>,
     profile_filter: Shared<String>,
     log_filter: Shared<String>,
     log_level: Shared<i32>,
@@ -76,6 +77,7 @@ struct State {
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
+    connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
@@ -87,7 +89,7 @@ impl State {
             settings: Arc::new(Mutex::new(Settings::default())),
             raw_profiles: Arc::new(Mutex::new(Vec::new())),
             raw_subscriptions: Arc::new(Mutex::new(Vec::new())),
-            logs: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
             profile_filter: Arc::new(Mutex::new(String::new())),
             log_filter: Arc::new(Mutex::new(String::new())),
             log_level: Arc::new(Mutex::new(0)),
@@ -95,6 +97,7 @@ impl State {
             down_history: Arc::new(Mutex::new(Vec::new())),
             up_history: Arc::new(Mutex::new(Vec::new())),
             history_models: Arc::new(Mutex::new(None)),
+            connections_sig: Arc::new(Mutex::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             toast_seq: Arc::new(AtomicU64::new(0)),
@@ -248,10 +251,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = State::new();
     ui.window()
         .set_position(slint::PhysicalPosition::new(120, 80));
-    let start_minimized = match ferrox_client::storage::Store::load() {
-        Ok(store) => store.settings.start_minimized,
-        Err(_) => false,
+    let (start_minimized, geometry) = match ferrox_client::storage::Store::load() {
+        Ok(store) => (store.settings.start_minimized, store.settings.window),
+        Err(_) => (false, ferrox_client::model::WindowState::default()),
     };
+    if geometry.width >= 480.0 && geometry.height >= 360.0 {
+        ui.window()
+            .set_size(slint::LogicalSize::new(geometry.width, geometry.height));
+    }
     if !start_minimized {
         ui.show()?;
     }
@@ -357,6 +364,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     ui.run()?;
     if let Some(client) = client_slot.borrow_mut().take() {
+        let window = ui.window();
+        let scale = f64::from(window.scale_factor());
+        let size = window.size();
+        client.handle().post(Command::SetWindow {
+            width: (f64::from(size.width) / scale) as f32,
+            height: (f64::from(size.height) / scale) as f32,
+            maximized: window.is_maximized(),
+        });
         client.shutdown();
     }
     drop(tray_slot.borrow_mut().take());
@@ -447,6 +462,42 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 .map_or_else(String::new, |fields| fields.param("security").to_owned())
                 .into(),
         );
+        ui.set_edit_private_key(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("private_key").to_owned())
+                .into(),
+        );
+        ui.set_edit_private_key_path(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("private_key_path").to_owned()
+                })
+                .into(),
+        );
+        ui.set_edit_host_key(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("host_key").to_owned())
+                .into(),
+        );
+        ui.set_edit_host_key_algorithms(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("host_key_algorithms").to_owned()
+                })
+                .into(),
+        );
+        ui.set_edit_client_version(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| {
+                    fields.param("client_version").to_owned()
+                })
+                .into(),
+        );
         ui.set_edit_enabled(profile.enabled);
         ui.set_show_profile(true);
     });
@@ -502,6 +553,13 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         fields.set_param("type", &form.transport);
         fields.set_param("path", &form.path);
         fields.set_param("security", &form.security);
+        if protocol == Protocol::Ssh {
+            fields.set_param("private_key", &form.private_key);
+            fields.set_param("private_key_path", &form.private_key_path);
+            fields.set_param("host_key", &form.host_key);
+            fields.set_param("host_key_algorithms", &form.host_key_algorithms);
+            fields.set_param("client_version", &form.client_version);
+        }
         let link = match compose(&fields) {
             Ok(link) => link,
             Err(error) => {
@@ -1005,6 +1063,13 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         });
     });
     let h = handle.clone();
+    ui.on_connect_raw(move |text, format| {
+        h.post(Command::ConnectRaw {
+            text: text.to_string(),
+            format: format.to_string(),
+        });
+    });
+    let h = handle.clone();
     ui.on_backup(move || h.post(Command::Backup(String::new())));
     let h = handle.clone();
     ui.on_restore(move |path| h.post(Command::Restore(path.to_string())));
@@ -1016,9 +1081,15 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let weak = ui.as_weak();
     ui.on_copy_logs(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let query = s.log_filter.lock().expect("log filter lock").to_lowercase();
+        let level = *s.log_level.lock().expect("log level lock");
         let text = {
             let logs = s.logs.lock().expect("logs lock");
             logs.iter()
+                .filter(|item| {
+                    level_matches(level, &item.row.level)
+                        && (query.is_empty() || item.search.contains(&query))
+                })
                 .map(|item| {
                     format!(
                         "{} {} {}: {}",
@@ -1124,17 +1195,16 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
         Event::Stats(snapshot) => apply_stats(ui, &snapshot, state),
         Event::Log(entry) => {
             let mut logs = state.logs.lock().expect("logs lock");
-            logs.push(log_item(&entry));
-            if logs.len() > 600 {
-                logs.remove(0);
+            logs.push_back(log_item(&entry));
+            while logs.len() > 600 {
+                logs.pop_front();
             }
             logs_changed = true;
         }
         Event::Logs(list) => {
-            let mut rows: Vec<LogItem> = list.iter().map(log_item).collect();
-            if rows.len() > 600 {
-                rows.drain(..rows.len() - 600);
-            }
+            let mut rows: VecDeque<LogItem> = list.iter().map(log_item).collect();
+            let excess = rows.len().saturating_sub(600);
+            rows.drain(..excess);
             *state.logs.lock().expect("logs lock") = rows;
             logs_changed = true;
         }
@@ -1310,8 +1380,23 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
         }
     }
     if ui.get_page() == 3 {
-        let rows: Vec<ConnectionRow> = snapshot.connections.iter().map(connection_row).collect();
-        ui.set_connections_model(ModelRc::new(VecModel::from(rows)));
+        let signature = (
+            snapshot.connections.len(),
+            snapshot.up_bytes,
+            snapshot.down_bytes,
+            snapshot.total_connections,
+        );
+        let mut cached = state
+            .connections_sig
+            .lock()
+            .expect("connections signature lock");
+        if cached.as_ref() != Some(&signature) {
+            *cached = Some(signature);
+            drop(cached);
+            let rows: Vec<ConnectionRow> =
+                snapshot.connections.iter().map(connection_row).collect();
+            ui.set_connections_model(ModelRc::new(VecModel::from(rows)));
+        }
     }
 }
 
@@ -1407,6 +1492,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_language_index(language_index(settings.language));
     ui.set_theme_index(theme_index(settings.theme));
     ui.set_mode_index(mode_index(settings.mode));
+    ui.set_mode_label(mode_name(settings.mode).into());
     ui.set_system_proxy(settings.system_proxy);
     ui.set_tun(settings.tun);
     ui.set_tun_exclude(settings.tun_exclude.join(", ").into());
@@ -1685,7 +1771,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 15] = [
+const PROTOCOLS: [Protocol; 16] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -1699,6 +1785,7 @@ const PROTOCOLS: [Protocol; 15] = [
     Protocol::Snell,
     Protocol::Naive,
     Protocol::Wireguard,
+    Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
 ];
@@ -1793,6 +1880,14 @@ fn mode_index(mode: ProxyMode) -> i32 {
         ProxyMode::System => 0,
         ProxyMode::Tun => 1,
         ProxyMode::Manual => 2,
+    }
+}
+
+fn mode_name(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::System => "Local proxy",
+        ProxyMode::Tun => "TUN",
+        ProxyMode::Manual => "Manual",
     }
 }
 

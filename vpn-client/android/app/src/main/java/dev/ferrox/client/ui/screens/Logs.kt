@@ -2,6 +2,7 @@ package dev.ferrox.client.ui.screens
 
 import dev.ferrox.client.ui.copySensitive
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import android.content.Intent
 import android.widget.Toast
@@ -76,9 +78,9 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
             runCatching {
                 context.contentResolver.openOutputStream(uri)?.use { it.write(exportText.toByteArray()) }
             }.onSuccess {
-                Toast.makeText(context, "Logs exported", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, t("logs_exported"), Toast.LENGTH_SHORT).show()
             }.onFailure {
-                Toast.makeText(context, it.message ?: "Export failed", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, it.message ?: t("export_failed"), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -102,27 +104,27 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             IconButton(onClick = onHome) {
-                Icon(Icons.Filled.Home, contentDescription = "Home")
+                Icon(Icons.Filled.Home, contentDescription = t("home"))
             }
             IconButton(onClick = { follow = !follow }) {
                 Icon(
                     if (follow) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (follow) "Pause live scrolling" else "Resume live scrolling",
+                    contentDescription = if (follow) t("pause_scroll") else t("resume_scroll"),
                 )
             }
             IconButton(onClick = {
                 copySensitive(context, "Ferrox logs", logsText(filtered))
             }) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy")
+                Icon(Icons.Filled.ContentCopy, contentDescription = t("copy"))
             }
             IconButton(onClick = {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, logsText(filtered))
                 }
-                context.startActivity(Intent.createChooser(send, "Share logs"))
+                context.startActivity(Intent.createChooser(send, t("share")))
             }) {
-                Icon(Icons.Filled.Share, contentDescription = "Share")
+                Icon(Icons.Filled.Share, contentDescription = t("share"))
             }
             IconButton(onClick = {
                 exportText = logsText(filtered)
@@ -137,7 +139,7 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
         SearchField(query, { query = it }, t("search"))
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         ) {
             FilterChip(
                 selected = level == null,

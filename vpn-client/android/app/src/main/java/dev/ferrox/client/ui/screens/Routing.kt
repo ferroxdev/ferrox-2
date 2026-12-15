@@ -54,18 +54,18 @@ import dev.ferrox.client.ui.components.EmptyState
 import dev.ferrox.client.ui.components.ToggleRow
 
 private val ROUTING_PRESETS = listOf(
-    "Block ads and trackers" to listOf(
+    "preset_ads" to listOf(
         RoutingRule.create(RouteKind.GEOSITE, "category-ads-all", RouteAction.BLOCK),
     ),
-    "Bypass private networks" to listOf(
+    "preset_private" to listOf(
         RoutingRule.create(RouteKind.GEOSITE, "private", RouteAction.DIRECT),
         RoutingRule.create(RouteKind.GEO_IP, "private", RouteAction.DIRECT),
     ),
-    "Bypass local hostnames" to listOf(
+    "preset_local" to listOf(
         RoutingRule.create(RouteKind.DOMAIN_SUFFIX, "local", RouteAction.DIRECT),
         RoutingRule.create(RouteKind.DOMAIN_SUFFIX, "lan", RouteAction.DIRECT),
     ),
-    "Block common ad domains" to listOf(
+    "preset_ad_domains" to listOf(
         RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "doubleclick", RouteAction.BLOCK),
         RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "googlesyndication", RouteAction.BLOCK),
         RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "adservice", RouteAction.BLOCK),
@@ -111,7 +111,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         }
         if (state.settings.routing.any { it.kind == RouteKind.PROCESS }) {
             Text(
-                "Process rules are not applied in TUN mode. Use per-app split tunnel instead.",
+                t("process_rules_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -120,7 +120,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
             EmptyState(
                 icon = Icons.AutoMirrored.Filled.AltRoute,
                 title = t("no_rules"),
-                body = "Add a rule to route domains, addresses, or ports.",
+                body = t("routing_empty_body"),
             )
         } else {
             LazyColumn(
@@ -187,10 +187,10 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
                                 modifier = Modifier.fillMaxWidth().padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text(t(name), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     rules.joinToString(" · ") { rule ->
-                                        "${kindLabel(rule.kind)}: ${rule.value} → ${actionLabel(rule.action)}"
+                                        "${kindLabel(t, rule.kind)}: ${rule.value} → ${actionLabel(rule.action)}"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -229,7 +229,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(t("delete")) },
-            text = { Text(t("remove") + " `${kindLabel(rule.kind)}`?") },
+            text = { Text(t("remove") + " `${kindLabel(t, rule.kind)}`?") },
             confirmButton = {
                 TextButton(onClick = {
                     client.deleteRoutingRule(rule.id)
@@ -255,6 +255,7 @@ private fun RuleCard(
     onDelete: () -> Unit,
     onEnabled: (Boolean) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -265,7 +266,7 @@ private fun RuleCard(
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
-                    kindLabel(rule.kind),
+                    kindLabel(t, rule.kind),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -286,10 +287,10 @@ private fun RuleCard(
             }
             Switch(checked = rule.enabled, onCheckedChange = onEnabled)
             IconButton(onClick = onMoveUp, enabled = canMoveUp) {
-                Icon(Icons.Filled.ArrowUpward, contentDescription = "Move rule up")
+                Icon(Icons.Filled.ArrowUpward, contentDescription = I18n.t(language, "move_rule_up"))
             }
             IconButton(onClick = onMoveDown, enabled = canMoveDown) {
-                Icon(Icons.Filled.ArrowDownward, contentDescription = "Move rule down")
+                Icon(Icons.Filled.ArrowDownward, contentDescription = I18n.t(language, "move_rule_down"))
             }
             IconButton(onClick = onEdit) {
                 Icon(Icons.Filled.Edit, contentDescription = I18n.t(language, "edit"))
@@ -334,7 +335,7 @@ private fun RuleDialog(
                     value = kind,
                     options = RouteKind.entries
                         .filter { it != RouteKind.PROCESS }
-                        .map { kindLabel(it) to it },
+                        .map { kindLabel(t, it) to it },
                     onSelect = { kind = it },
                 )
                 OutlinedTextField(
@@ -379,16 +380,16 @@ private fun RuleDialog(
     )
 }
 
-private fun kindLabel(kind: RouteKind): String = when (kind) {
-    RouteKind.DOMAIN -> "Domain"
-    RouteKind.DOMAIN_SUFFIX -> "Domain suffix"
-    RouteKind.DOMAIN_KEYWORD -> "Domain keyword"
+private fun kindLabel(t: (String) -> String, kind: RouteKind): String = when (kind) {
+    RouteKind.DOMAIN -> t("kind_domain")
+    RouteKind.DOMAIN_SUFFIX -> t("kind_domain_suffix")
+    RouteKind.DOMAIN_KEYWORD -> t("kind_domain_keyword")
     RouteKind.IP -> "IP"
     RouteKind.GEO_IP -> "GeoIP"
-    RouteKind.GEOSITE -> "Geosite"
-    RouteKind.PORT -> "Port"
-    RouteKind.PROCESS -> "Process"
-    RouteKind.NETWORK -> "Network"
+    RouteKind.GEOSITE -> t("kind_geosite")
+    RouteKind.PORT -> t("kind_port")
+    RouteKind.PROCESS -> t("kind_process")
+    RouteKind.NETWORK -> t("kind_network")
 }
 
 private fun actionLabel(action: RouteAction): String = when (action) {

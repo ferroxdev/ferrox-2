@@ -50,8 +50,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.ferrox.client.data.bestEffort
@@ -64,10 +62,12 @@ import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.Settings
 import dev.ferrox.client.model.Theme
+import dev.ferrox.client.ui.components.ChoiceChip
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
+import dev.ferrox.client.ui.components.passwordVisualTransformation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,11 +78,6 @@ private data class AppEntry(val packageName: String, val label: String)
 private enum class BackupExport { CLIPBOARD, SHARE, FILE }
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
 
-// Value-based fields keep PasswordVisualTransformation until they migrate to SecureTextField.
-@Suppress("DEPRECATION")
-@Composable
-private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
-
 @Composable
 fun SettingsScreen(client: FerroxClient, state: AppState) {
     val context = LocalContext.current
@@ -90,6 +85,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     val language = state.settings.language
     val t: (String) -> String = { I18n.t(language, it) }
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
+    var persisted by remember(state.settings) { mutableStateOf(state.settings) }
     var excludeText by remember(state.settings.tunExclude) {
         mutableStateOf(state.settings.tunExclude.joinToString(", "))
     }
@@ -100,24 +96,37 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     var pendingRestore by remember { mutableStateOf<String?>(null) }
     val connected = state.connection.isConnected || state.connection.isBusy
 
-    fun persist(next: Settings) {
-        draft = next
-        client.updateSettings(next)
-    }
-
-    fun portsValid(value: Settings): Boolean =
-        value.localSocksPort in 1..65535 && value.localHttpPort in 1..65535 &&
-            value.localSocksPort != value.localHttpPort && value.engineSocksPort in 0..65535 &&
+    fun portsValid(value: Settings): Boolean {
+        val socksOk = !value.localSocksEnabled || value.localSocksPort in 1..65535
+        val httpOk = !value.localHttpEnabled || value.localHttpPort in 1..65535
+        val listeners = value.localSocksEnabled || value.localHttpEnabled
+        val distinct = !(value.localSocksEnabled && value.localHttpEnabled) ||
+            value.localSocksPort != value.localHttpPort
+        val engineClear = value.engineSocksPort in 0..65535 &&
             (value.engineSocksPort == 0 ||
-                (value.engineSocksPort != value.localSocksPort &&
-                    value.engineSocksPort != value.localHttpPort))
+                ((!value.localSocksEnabled || value.engineSocksPort != value.localSocksPort) &&
+                    (!value.localHttpEnabled || value.engineSocksPort != value.localHttpPort)))
+        return socksOk && httpOk && listeners && distinct && engineClear
+    }
 
     fun authValid(value: Settings): Boolean =
         !value.allowLan || (value.proxyUsername.isNotBlank() && value.proxyPassword.isNotEmpty())
 
+    fun persist(next: Settings) {
+        draft = next
+        if (portsValid(next) && authValid(next)) {
+            client.updateSettings(next)
+            persisted = next
+        }
+    }
+
     LaunchedEffect(draft) {
-        delay(600)
-        if (portsValid(draft) && authValid(draft)) client.updateSettings(draft)
+        if (draft == persisted) return@LaunchedEffect
+        delay(500)
+        if (portsValid(draft) && authValid(draft)) {
+            client.updateSettings(draft)
+            persisted = draft
+        }
     }
     val version = remember {
         runCatching {
@@ -134,12 +143,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         val text = client.exportBackup()
                         context.contentResolver.openOutputStream(uri)?.use {
                             it.write(text.toByteArray())
-                        } ?: error("Cannot open the destination")
+                        } ?: error(t("destination_error"))
                     }
                 }
                 Toast.makeText(
                     context,
-                    result.exceptionOrNull()?.message ?: "Backup exported",
+                    result.exceptionOrNull()?.message ?: t("backup_exported"),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -153,12 +162,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 val text = withContext(Dispatchers.IO) {
                     runCatching {
                         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
-                            readLimited(it, MAX_BACKUP_BYTES)
+                            readLimited(it, MAX_BACKUP_BYTES, t)
                         }
                     }.getOrNull()
                 }
                 if (text.isNullOrBlank()) {
-                    Toast.makeText(context, "Could not read the backup", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, t("backup_unreadable"), Toast.LENGTH_SHORT).show()
                 } else {
                     pendingRestore = text
                 }
@@ -202,12 +211,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         val text = client.exportProfiles()
                         context.contentResolver.openOutputStream(uri)?.use {
                             it.write(text.toByteArray())
-                        } ?: error("Cannot open the destination")
+                        } ?: error(t("destination_error"))
                     }
                 }
                 Toast.makeText(
                     context,
-                    result.exceptionOrNull()?.message ?: "Profiles exported",
+                    result.exceptionOrNull()?.message ?: t("profiles_exported"),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -220,6 +229,11 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Text(
+            t("changes_apply"),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         SectionCard(title = t("appearance")) {
             DropdownField(
                 label = t("language"),
@@ -240,29 +254,28 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
         }
 
         SectionCard(title = t("connection")) {
-            DropdownField(
-                label = t("mode"),
-                value = draft.mode,
-                options = listOf(
-                    "System (local proxy)" to ProxyMode.SYSTEM,
-                    "TUN" to ProxyMode.TUN,
-                ),
-                onSelect = { persist(draft.copy(mode = it, tun = it == ProxyMode.TUN)) },
-                enabled = !connected,
+            val wantsTun = draft.tun || draft.mode == ProxyMode.TUN
+            Text(
+                t("mode"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            ToggleRow(
-                title = t("tun_mode"),
-                checked = draft.tun || draft.mode == ProxyMode.TUN,
-                onCheckedChange = { checked ->
-                    persist(
-                        draft.copy(
-                            tun = checked,
-                            mode = if (checked) ProxyMode.TUN else ProxyMode.SYSTEM,
-                        ),
-                    )
-                },
-                enabled = !connected,
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip(
+                    t("local_proxy"),
+                    !wantsTun,
+                    { persist(draft.copy(tun = false, mode = ProxyMode.SYSTEM)) },
+                    Modifier.weight(1f),
+                    !connected,
+                )
+                ChoiceChip(
+                    t("tun_mode"),
+                    wantsTun,
+                    { persist(draft.copy(tun = true, mode = ProxyMode.TUN)) },
+                    Modifier.weight(1f),
+                    !connected,
+                )
+            }
             ToggleRow(
                 title = t("allow_lan"),
                 checked = draft.allowLan,
@@ -282,15 +295,15 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     onValueChange = { draft = draft.copy(proxyPassword = it) },
                     label = { Text(t("proxy_password")) },
                     singleLine = true,
-                    visualTransformation = passwordTransformation(),
+                    visualTransformation = passwordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val authMissing = draft.proxyUsername.isBlank() || draft.proxyPassword.isEmpty()
                 Text(
                     if (authMissing) {
-                        "Set both the proxy username and password."
+                        t("lan_auth_missing")
                     } else {
-                        "Devices on your network must sign in to the local proxy."
+                        t("lan_auth_hint")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (authMissing) {
@@ -300,6 +313,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     },
                 )
             }
+            ToggleRow(
+                title = t("local_socks"),
+                checked = draft.localSocksEnabled,
+                onCheckedChange = { persist(draft.copy(localSocksEnabled = it)) },
+                enabled = !connected && !(draft.localSocksEnabled && !draft.localHttpEnabled),
+            )
+            ToggleRow(
+                title = t("local_http"),
+                checked = draft.localHttpEnabled,
+                onCheckedChange = { persist(draft.copy(localHttpEnabled = it)) },
+                enabled = !connected && !(draft.localHttpEnabled && !draft.localSocksEnabled),
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = draft.localSocksPort.toString(),
@@ -310,7 +335,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    enabled = !connected,
+                    enabled = !connected && draft.localSocksEnabled,
                 )
                 OutlinedTextField(
                     value = draft.localHttpPort.toString(),
@@ -321,7 +346,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    enabled = !connected,
+                    enabled = !connected && draft.localHttpEnabled,
                 )
             }
             OutlinedTextField(
@@ -337,6 +362,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !connected,
             )
+            if (!portsValid(draft)) {
+                Text(
+                    t("ports_invalid_hint"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             OutlinedTextField(
                 value = draft.tunMtu.toString(),
                 onValueChange = { value ->
@@ -368,13 +400,23 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 enabled = !connected,
             )
             Text(
-                "CIDRs routed outside the tunnel.",
+                t("excluded_routes_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (connected) {
+                Text(
+                    t("disconnect_before_ports"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        SectionCard(title = t("permissions")) {
             if (!vpnGranted) {
                 Text(
-                    "VPN permission is required for TUN mode.",
+                    t("vpn_permission_required"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -383,7 +425,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 }) { Text(t("grant_vpn_permission")) }
             } else {
                 Text(
-                    "VPN permission granted.",
+                    t("permission_granted"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -395,7 +437,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }) { Text(t("open_vpn_settings")) }
             if (!batteryIgnored) {
                 Text(
-                    "Battery optimization can suspend the engine while the screen is off.",
+                    t("battery_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -415,7 +457,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
             if (!notifGranted) {
                 Text(
-                    "Notifications show the tunnel status while the VPN runs.",
+                    t("notifications_hint"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -426,9 +468,29 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     )
                 }) { Text(t("allow_notifications")) }
             }
-            if (connected) {
+        }
+
+        SectionCard(title = t("split_tunneling")) {
+            ToggleRow(
+                title = t("per_app_split"),
+                checked = draft.perApp,
+                onCheckedChange = { persist(draft.copy(perApp = it)) },
+                subtitle = t("per_app_hint"),
+                enabled = !connected,
+            )
+            DropdownField(
+                label = t("mode"),
+                value = draft.perAppMode,
+                options = listOf(t("exclude_apps") to "exclude", t("include_apps") to "include"),
+                onSelect = { persist(draft.copy(perAppMode = it)) },
+                enabled = draft.perApp && !connected,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
+                    Text(t("choose_apps"))
+                }
                 Text(
-                    "Disconnect before changing the mode or ports.",
+                    "  ${draft.perAppPackages.size} " + t("selected_count"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -437,7 +499,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
 
         SectionCard(title = t("automation")) {
             ToggleRow(
-                title = t("autostart"),
+                title = t("auto_connect"),
                 checked = draft.autoConnect,
                 onCheckedChange = { persist(draft.copy(autoConnect = it)) },
                 subtitle = t("autostart_hint"),
@@ -462,42 +524,6 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        SectionCard(title = t("split_tunneling")) {
-            ToggleRow(
-                title = t("per_app_split"),
-                checked = draft.perApp,
-                onCheckedChange = { persist(draft.copy(perApp = it)) },
-                subtitle = t("per_app_hint"),
-                enabled = !connected,
-            )
-            DropdownField(
-                label = t("mode"),
-                value = draft.perAppMode,
-                options = listOf("Exclude apps" to "exclude", "Include apps" to "include"),
-                onSelect = { persist(draft.copy(perAppMode = it)) },
-                enabled = draft.perApp && !connected,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
-                    Text(t("choose_apps"))
-                }
-                Text(
-                    "  ${draft.perAppPackages.size} selected",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        SectionCard(title = t("security")) {
-            ToggleRow(
-                title = t("biometric_lock"),
-                checked = draft.biometricLock,
-                onCheckedChange = { persist(draft.copy(biometricLock = it)) },
-                subtitle = t("biometric_hint"),
             )
         }
 
@@ -540,7 +566,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
             state.update?.let { update ->
                 Text(
-                    "Current ${update.current} · Latest ${update.latest}",
+                    "${t("update_status")} ${update.current} · ${t("update_latest")} ${update.latest}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -569,6 +595,15 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
+        SectionCard(title = t("security")) {
+            ToggleRow(
+                title = t("biometric_lock"),
+                checked = draft.biometricLock,
+                onCheckedChange = { persist(draft.copy(biometricLock = it)) },
+                subtitle = t("biometric_hint"),
+            )
+        }
+
         SectionCard(title = t("backup")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { pendingExport = BackupExport.CLIPBOARD }) {
@@ -577,7 +612,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 OutlinedButton(onClick = {
                     val text = readClipboard(context)
                     if (text.isBlank()) {
-                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, t("clipboard_empty"), Toast.LENGTH_SHORT).show()
                     } else {
                         pendingRestore = text
                     }
@@ -599,15 +634,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
-        SectionCard(title = t("tools")) {
-            OutlinedButton(onClick = { client.generateUuid() }, modifier = Modifier.fillMaxWidth()) {
-                Text(t("new_uuid"))
-            }
-            OutlinedButton(onClick = { client.generateWgKeys() }, modifier = Modifier.fillMaxWidth()) {
-                Text(t("new_wg_keypair"))
-            }
+        SectionCard(title = t("diagnostics")) {
+            OutlinedButton(onClick = {
+                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
+                Toast.makeText(context, t("diagnostics_copied"), Toast.LENGTH_SHORT).show()
+            }) { Text(t("copy_diagnostics")) }
             Text(
-                "Generated with the bundled engine and copied to the clipboard.",
+                t("diagnostics_hint"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -620,17 +653,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedButton(onClick = {
-                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
-                Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-            }) { Text(t("copy_diagnostics")) }
         }
-
-        Text(
-            "Changes apply automatically.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
     if (showApps) {
         AppPickerDialog(
@@ -660,14 +683,14 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     when (kind) {
                         BackupExport.CLIPBOARD -> {
                             copySensitive(context, "Ferrox backup", client.exportBackup())
-                            Toast.makeText(context, "Backup copied", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, t("backup_copied"), Toast.LENGTH_SHORT).show()
                         }
                         BackupExport.SHARE -> {
                             val send = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_TEXT, client.exportBackup())
                             }
-                            context.startActivity(Intent.createChooser(send, "Share backup"))
+                            context.startActivity(Intent.createChooser(send, t("share_backup")))
                         }
                         BackupExport.FILE -> exportBackupFile.launch("ferrox-backup.json")
                     }
@@ -684,8 +707,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             title = { Text(t("restore_backup")) },
             text = {
                 Text(
-                    "This replaces profiles, subscriptions, routing, DNS and settings, " +
-                        "and disconnects the current VPN.",
+                    t("restore_confirm"),
                 )
             },
             confirmButton = {
@@ -829,7 +851,7 @@ private fun AppPickerDialog(
         title = { Text(t("split_tunneling_apps")) },
         text = {
             Column(Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SearchField(query, { query = it }, "Search apps")
+                SearchField(query, { query = it }, t("search_apps"))
                 LazyColumn(Modifier.weight(1f)) {
                     items(filtered, key = { it.packageName }) { app ->
                         val checked = app.packageName in picked
@@ -911,7 +933,7 @@ private fun FoxyDialog(
                     onValueChange = { password = it },
                     label = { Text(t("password")) },
                     singleLine = true,
-                    visualTransformation = passwordTransformation(),
+                    visualTransformation = passwordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -946,18 +968,23 @@ private fun diagnostics(state: AppState, version: String): String = buildString 
     appendLine("engine: ${state.settings.enginePath ?: "bundled"}")
     appendLine("engine pid: ${state.enginePid}")
     appendLine("socks: ${state.socksPort} http: ${state.httpPort}")
+    val notable = state.logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
+    if (notable.isNotEmpty()) {
+        appendLine("recent warnings:")
+        notable.takeLast(12).forEach { appendLine("${it.level.name} ${it.message}") }
+    }
 }
 
 private fun splitList(value: String): List<String> =
     value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
-private fun readLimited(reader: java.io.Reader, limit: Int): String {
+private fun readLimited(reader: java.io.Reader, limit: Int, t: (String) -> String): String {
     val output = StringBuilder()
     val buffer = CharArray(8192)
     while (true) {
         val read = reader.read(buffer)
         if (read < 0) break
-        if (output.length + read > limit) error("The backup is too large")
+        if (output.length + read > limit) error(t("backup_too_large"))
         output.append(buffer, 0, read)
     }
     return output.toString()

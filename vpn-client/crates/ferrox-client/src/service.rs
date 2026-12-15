@@ -132,6 +132,7 @@ struct Service {
     subscription_results: Option<Receiver<SubscriptionResult>>,
     subscription_sender: Option<Sender<SubscriptionResult>>,
     stats_detail: bool,
+    pending_raw: Option<String>,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
     stall_total: u64,
@@ -167,6 +168,7 @@ impl Service {
             subscription_results: None,
             subscription_sender: None,
             stats_detail: false,
+            pending_raw: None,
             reconnect_at: None,
             reconnect_delay: Duration::from_secs(1),
             stall_total: 0,
@@ -258,6 +260,16 @@ impl Service {
                 self.save();
                 self.publish_settings();
             }
+            Command::SetWindow {
+                width,
+                height,
+                maximized,
+            } => {
+                self.store.settings.window.width = width;
+                self.store.settings.window.height = height;
+                self.store.settings.window.maximized = maximized;
+                self.save();
+            }
             Command::SetMode(mode) => self.set_mode(mode),
             Command::SetSystemProxy(on) => self.set_system_proxy(on),
             Command::SetTun(on) => self.set_tun(on),
@@ -268,6 +280,7 @@ impl Service {
             Command::ConnectFoxy(account) => self.connect_foxy(*account),
             Command::ConnectFoxyText(text) => self.connect_foxy_text(&text),
             Command::ValidateConfig { text, format } => self.validate_config(&text, &format),
+            Command::ConnectRaw { text, format } => self.connect_raw(&text, &format),
             Command::Backup(path) => self.backup(path),
             Command::Restore(path) => self.restore(path),
             Command::ExportProfiles(path) => self.export_profiles(path),
@@ -457,18 +470,65 @@ impl Service {
         ))));
     }
 
+    fn connect_raw(&mut self, text: &str, format: &str) {
+        if self.state.is_connected() || self.state.is_busy() {
+            self.toast(
+                ToastLevel::Error,
+                "disconnect before launching a raw config",
+            );
+            return;
+        }
+        let value: serde_json::Value = match format {
+            "json" => match serde_json::from_str(text) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(&format!("JSON: {error}"));
+                    return;
+                }
+            },
+            "yaml" => match serde_yaml_ng::from_str(text) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(&format!("YAML: {error}"));
+                    return;
+                }
+            },
+            _ => match serde_json::from_str::<serde_json::Value>(text)
+                .or_else(|_| serde_yaml_ng::from_str::<serde_json::Value>(text))
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(&format!("config: {error}"));
+                    return;
+                }
+            },
+        };
+        match serde_json::to_string(&value) {
+            Ok(document) => self.pending_raw = Some(document),
+            Err(error) => self.fail(&format!("config: {error}")),
+        }
+        if self.pending_raw.is_some() {
+            self.connect();
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn connect(&mut self) {
         if self.state.is_connected() || self.state.is_busy() {
             return;
         }
+        let raw = self.pending_raw.take();
         if self.store.settings.allow_lan && front_credentials(&self.store.settings).is_none() {
             self.fail("LAN mode requires both a proxy username and password");
             return;
         }
         let lane = !self.store.settings.lane.kind.is_off();
-        let profile = if lane { None } else { self.selected_profile() };
-        if !lane && profile.is_none() {
+        let profile = if lane || raw.is_some() {
+            None
+        } else {
+            self.selected_profile()
+        };
+        if raw.is_none() && !lane && profile.is_none() {
             self.toast(ToastLevel::Error, "select a profile first");
             return;
         }
@@ -479,7 +539,9 @@ impl Service {
         } else {
             self.store.settings.engine_socks_port
         };
-        let built = if lane {
+        let built = if let Some(document) = raw.as_deref() {
+            config::from_document(document, &self.store.settings, port)
+        } else if lane {
             config::build_lane(&self.store.settings.lane, &self.store.settings, port)
         } else {
             config::build(
@@ -531,7 +593,9 @@ impl Service {
             ));
             return;
         }
-        let target = if lane {
+        let target = if raw.is_some() {
+            "the raw config".to_owned()
+        } else if lane {
             format!("lane `{}`", self.store.settings.lane.kind.label())
         } else {
             format!(

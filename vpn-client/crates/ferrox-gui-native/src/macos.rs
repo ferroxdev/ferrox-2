@@ -16,16 +16,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAppearance,
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
-    NSSavePanel, NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar, NSStatusItem,
-    NSTextAlignment, NSTextField, NSTextView, NSTitlePosition, NSVariableStatusItemLength, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBox, NSBoxType,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString,
+    NSPopUpButton, NSSavePanel, NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar,
+    NSStatusItem, NSTextAlignment, NSTextField, NSTextView, NSTitlePosition,
+    NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -77,9 +77,11 @@ struct ControllerIvars {
     home_rates: Retained<NSTextField>,
     home_uptime: Retained<NSTextField>,
     home_log: Retained<NSTextField>,
+    home_exit: Retained<NSTextField>,
     home_activity: Retained<NSTextView>,
     home_connect: Retained<NSButton>,
     home_test: Retained<NSButton>,
+    home_check_exit: Retained<NSButton>,
     home_import: Retained<NSButton>,
     home_proxy: Retained<NSButton>,
     home_tun: Retained<NSButton>,
@@ -352,6 +354,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(checkExit:))]
+        fn check_exit(&self, _sender: &AnyObject) {
+            let _ = self.ivars().handle.send(Command::CheckExit);
+        }
+
         #[unsafe(method(resetStats:))]
         fn reset_stats(&self, _sender: &AnyObject) {
             let _ = self.ivars().handle.send(Command::ResetStats);
@@ -547,15 +554,6 @@ define_class!(
             settings.system_proxy =
                 self.ivars().proxy.state() == NSControlStateValueOn;
             settings.tun = self.ivars().tun.state() == NSControlStateValueOn;
-            if let Ok(port) = self
-                .ivars()
-                .engine_port
-                .stringValue()
-                .to_string()
-                .parse()
-            {
-                settings.engine_socks_port = port;
-            }
             let engine_path = self.ivars().engine_path.stringValue().to_string();
             settings.engine_path = (!engine_path.trim().is_empty()).then_some(engine_path);
             let singbox_path = self.ivars().singbox_path.stringValue().to_string();
@@ -993,11 +991,12 @@ define_class!(
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str("Raw config"));
             alert.setInformativeText(&NSString::from_str(
-                "Paste a JSON or YAML config. Validate before importing.",
+                "Paste a JSON or YAML config, then validate it, import it as a profile, or connect through it.",
             ));
             alert.setAccessoryView(Some(&accessory));
             alert.addButtonWithTitle(&NSString::from_str("Validate"));
             alert.addButtonWithTitle(&NSString::from_str("Import"));
+            alert.addButtonWithTitle(&NSString::from_str("Connect"));
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));
             let response = alert.runModal();
             let text = text_view.string().to_string();
@@ -1018,6 +1017,16 @@ define_class!(
                 let _ = self.ivars().handle.send(Command::ImportText {
                     text,
                     subscription: None,
+                });
+            } else if response == NSAlertThirdButtonReturn {
+                let format = if text.trim_start().starts_with(['{', '[']) {
+                    "json"
+                } else {
+                    "yaml"
+                };
+                let _ = self.ivars().handle.send(Command::ConnectRaw {
+                    text,
+                    format: format.to_owned(),
                 });
             }
         }
@@ -1281,8 +1290,20 @@ impl Controller {
         let security_value = fields
             .as_ref()
             .map_or_else(String::new, |fields| fields.param("security").to_owned());
+        let private_key_path_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("private_key_path").to_owned()
+        });
+        let host_key_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("host_key").to_owned());
+        let host_key_algorithms_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("host_key_algorithms").to_owned()
+        });
+        let client_version_value = fields.as_ref().map_or_else(String::new, |fields| {
+            fields.param("client_version").to_owned()
+        });
 
-        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 330.0));
+        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 560.0));
         let name_label = NSTextField::labelWithString(&NSString::from_str("Name"), mtm);
         name_label.setFrame(rect(0.0, 304.0, 80.0, 18.0));
         let name = NSTextField::textFieldWithString(&NSString::from_str(&name_value), mtm);
@@ -1332,6 +1353,43 @@ impl Controller {
         let security = NSTextField::textFieldWithString(&NSString::from_str(&security_value), mtm);
         security.setFrame(rect(400.0, 120.0, 200.0, 26.0));
         security.setPlaceholderString(Some(&NSString::from_str("tls, reality, none")));
+        let ssh_label = NSTextField::labelWithString(&NSString::from_str("SSH private key"), mtm);
+        ssh_label.setFrame(rect(0.0, 532.0, 160.0, 18.0));
+        let private_key_scroll =
+            NSScrollView::initWithFrame(mtm.alloc(), rect(90.0, 430.0, 510.0, 96.0));
+        private_key_scroll.setHasVerticalScroller(true);
+        let private_key_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 510.0, 96.0));
+        private_key_view.setEditable(true);
+        private_key_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        if let Some(fields) = &fields {
+            private_key_view.setString(&NSString::from_str(fields.param("private_key")));
+        }
+        private_key_scroll.setDocumentView(Some(&private_key_view));
+        let private_key_path_label =
+            NSTextField::labelWithString(&NSString::from_str("Key path"), mtm);
+        private_key_path_label.setFrame(rect(0.0, 400.0, 80.0, 18.0));
+        let private_key_path =
+            NSTextField::textFieldWithString(&NSString::from_str(&private_key_path_value), mtm);
+        private_key_path.setFrame(rect(90.0, 394.0, 490.0, 26.0));
+        private_key_path.setPlaceholderString(Some(&NSString::from_str("/path/to/id_ed25519")));
+        let host_key_label =
+            NSTextField::labelWithString(&NSString::from_str("Pinned host key"), mtm);
+        host_key_label.setFrame(rect(0.0, 366.0, 90.0, 18.0));
+        let host_key = NSTextField::textFieldWithString(&NSString::from_str(&host_key_value), mtm);
+        host_key.setFrame(rect(90.0, 360.0, 240.0, 26.0));
+        host_key.setPlaceholderString(Some(&NSString::from_str("SHA256:...")));
+        let host_key_algorithms_label =
+            NSTextField::labelWithString(&NSString::from_str("Host key algorithms"), mtm);
+        host_key_algorithms_label.setFrame(rect(340.0, 366.0, 140.0, 18.0));
+        let host_key_algorithms =
+            NSTextField::textFieldWithString(&NSString::from_str(&host_key_algorithms_value), mtm);
+        host_key_algorithms.setFrame(rect(400.0, 360.0, 200.0, 26.0));
+        let client_version_label =
+            NSTextField::labelWithString(&NSString::from_str("Client version"), mtm);
+        client_version_label.setFrame(rect(0.0, 332.0, 90.0, 18.0));
+        let client_version =
+            NSTextField::textFieldWithString(&NSString::from_str(&client_version_value), mtm);
+        client_version.setFrame(rect(90.0, 326.0, 510.0, 26.0));
         let enabled = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Enabled"), None, None, mtm)
         };
@@ -1368,6 +1426,16 @@ impl Controller {
             &path,
             &security_label,
             &security,
+            &ssh_label,
+            &private_key_scroll,
+            &private_key_path_label,
+            &private_key_path,
+            &host_key_label,
+            &host_key,
+            &host_key_algorithms_label,
+            &host_key_algorithms,
+            &client_version_label,
+            &client_version,
             &enabled,
             &hint,
         ] {
@@ -1442,6 +1510,19 @@ impl Controller {
         fields.set_param("type", &transport.stringValue().to_string());
         fields.set_param("path", &path.stringValue().to_string());
         fields.set_param("security", &security.stringValue().to_string());
+        if protocol == Protocol::Ssh {
+            fields.set_param("private_key", &private_key_view.string().to_string());
+            fields.set_param(
+                "private_key_path",
+                &private_key_path.stringValue().to_string(),
+            );
+            fields.set_param("host_key", &host_key.stringValue().to_string());
+            fields.set_param(
+                "host_key_algorithms",
+                &host_key_algorithms.stringValue().to_string(),
+            );
+            fields.set_param("client_version", &client_version.stringValue().to_string());
+        }
         let link = match compose(&fields) {
             Ok(link) => link,
             Err(error) => {
@@ -2472,6 +2553,13 @@ impl Controller {
         home_status.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
         home_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
+        let home_exit = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        home_exit.setFrame(rect(600.0, 486.0, 280.0, 18.0));
+        home_exit.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
+        home_exit.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        home_exit.setAlignment(NSTextAlignment::Right);
+        anchor_right(&home_exit);
+
         let home_profile =
             NSTextField::labelWithString(&NSString::from_str("No profile selected"), mtm);
         home_profile.setFrame(rect(20.0, 452.0, 880.0, 32.0));
@@ -2598,6 +2686,16 @@ impl Controller {
         home_tun.setButtonType(NSButtonType::Switch);
         home_tun.setFrame(rect(700.0, 218.0, 140.0, 24.0));
 
+        let home_check_exit = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Check exit"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        home_check_exit.setFrame(rect(360.0, 218.0, 140.0, 24.0));
+
         let subscription_label =
             NSTextField::labelWithString(&NSString::from_str("ADD SUBSCRIPTION URL"), mtm);
         subscription_label.setFrame(rect(20.0, 476.0, 300.0, 16.0));
@@ -2653,6 +2751,7 @@ impl Controller {
         }
 
         home_panel.addSubview(&home_status);
+        home_panel.addSubview(&home_exit);
         home_panel.addSubview(&home_profile);
         home_panel.addSubview(&home_endpoint);
         home_panel.addSubview(&home_diagnostics);
@@ -2664,6 +2763,7 @@ impl Controller {
         home_panel.addSubview(&home_activity_scroll);
         home_panel.addSubview(&home_connect);
         home_panel.addSubview(&home_test);
+        home_panel.addSubview(&home_check_exit);
         home_panel.addSubview(&home_import);
         home_panel.addSubview(&home_proxy);
         home_panel.addSubview(&home_tun);
@@ -2871,9 +2971,11 @@ impl Controller {
             home_rates,
             home_uptime,
             home_log,
+            home_exit,
             home_activity,
             home_connect,
             home_test,
+            home_check_exit,
             home_import,
             home_proxy,
             home_tun,
@@ -3015,6 +3117,10 @@ impl Controller {
             self.ivars().home_connect.setAction(Some(sel!(connect:)));
             self.ivars().home_test.setTarget(Some(target));
             self.ivars().home_test.setAction(Some(sel!(test:)));
+            self.ivars().home_check_exit.setTarget(Some(target));
+            self.ivars()
+                .home_check_exit
+                .setAction(Some(sel!(checkExit:)));
             self.ivars().home_import.setTarget(Some(target));
             self.ivars().home_import.setAction(Some(sel!(openFile:)));
             self.ivars().home_proxy.setTarget(Some(target));
@@ -3326,11 +3432,7 @@ impl Controller {
             } else {
                 NSControlStateValueOff
             });
-            let tint = if active {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::labelColor()
-            };
+            let tint = NSColor::labelColor();
             button.setContentTintColor(Some(&tint));
             let font = if active {
                 NSFont::boldSystemFontOfSize(13.0)
@@ -3657,9 +3759,8 @@ impl Controller {
                     ),
                 };
                 let tint = match &state {
-                    ConnectionState::Connected => NSColor::systemGreenColor(),
-                    ConnectionState::Failed(_) => NSColor::systemRedColor(),
-                    _ => NSColor::secondaryLabelColor(),
+                    ConnectionState::Disconnected => NSColor::secondaryLabelColor(),
+                    _ => NSColor::labelColor(),
                 };
                 self.ivars()
                     .connection
@@ -3714,19 +3815,6 @@ impl Controller {
                 self.ivars()
                     .stats
                     .setStringValue(&NSString::from_str(&header));
-                let spark = {
-                    let mut down = self.ivars().down_history.borrow_mut();
-                    if down.len() == 72 {
-                        down.pop_front();
-                    }
-                    down.push_back(snapshot.down_speed);
-                    let mut up = self.ivars().up_history.borrow_mut();
-                    if up.len() == 72 {
-                        up.pop_front();
-                    }
-                    up.push_back(snapshot.up_speed);
-                    format!("{}\n{}", sparkline("UP  ", &up), sparkline("DOWN", &down))
-                };
                 if self.ivars().active_panel.get() == 0 {
                     let home = format!(
                         "↑ {}   ↓ {}      {} active / {} total",
@@ -3750,21 +3838,34 @@ impl Controller {
                         .home_uptime
                         .setStringValue(&NSString::from_str(&uptime));
                 }
-                let totals = format!(
-                    "{} uploaded   ·   {} downloaded   ·   {} connections",
-                    format_bytes(snapshot.up_bytes),
-                    format_bytes(snapshot.down_bytes),
-                    snapshot.total_connections,
-                );
-                self.ivars()
-                    .traffic_totals
-                    .setStringValue(&NSString::from_str(&totals));
-                self.ivars()
-                    .traffic_spark
-                    .setStringValue(&NSString::from_str(&spark));
                 if self.ivars().active_panel.get() == 3 {
+                    let spark = {
+                        let mut down = self.ivars().down_history.borrow_mut();
+                        if down.len() == 72 {
+                            down.pop_front();
+                        }
+                        down.push_back(snapshot.down_speed);
+                        let mut up = self.ivars().up_history.borrow_mut();
+                        if up.len() == 72 {
+                            up.pop_front();
+                        }
+                        up.push_back(snapshot.up_speed);
+                        format!("{}\n{}", sparkline("UP  ", &up), sparkline("DOWN", &down))
+                    };
+                    let totals = format!(
+                        "{} uploaded   ·   {} downloaded   ·   {} connections",
+                        format_bytes(snapshot.up_bytes),
+                        format_bytes(snapshot.down_bytes),
+                        snapshot.total_connections,
+                    );
+                    self.ivars()
+                        .traffic_totals
+                        .setStringValue(&NSString::from_str(&totals));
+                    self.ivars()
+                        .traffic_spark
+                        .setStringValue(&NSString::from_str(&spark));
                     let mut text = String::new();
-                    for connection in &snapshot.connections {
+                    for connection in snapshot.connections.iter().take(200) {
                         let _ = writeln!(
                             text,
                             "{:<52} {:>8}  ↑ {:>10}  ↓ {:>10}",
@@ -3942,6 +4043,17 @@ impl Controller {
                     },
                     if warp { " · WARP" } else { "" }
                 ));
+                self.ivars()
+                    .home_exit
+                    .setStringValue(&NSString::from_str(&format!(
+                        "Exit {ip}{}{} · {latency_ms} ms",
+                        if country.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {country}")
+                        },
+                        if warp { " · WARP" } else { "" }
+                    )));
             }
             Event::Shutdown => {}
         }
@@ -4064,9 +4176,9 @@ impl Controller {
         if !settings.lane.kind.is_off() {
             let name = settings.lane.kind.label().to_owned();
             let endpoint = if settings.lane.chain_warp {
-                "Chained through WARP".to_owned()
+                format!("{mode} · Chained through WARP")
             } else {
-                "Direct lane".to_owned()
+                format!("{mode} · Direct lane")
             };
             drop(settings);
             drop(profiles);
@@ -4089,7 +4201,12 @@ impl Controller {
                     "Import a profile to begin.".to_owned(),
                 )
             },
-            |profile| (profile.name.clone(), profile.endpoint()),
+            |profile| {
+                (
+                    profile.name.clone(),
+                    format!("{mode} · {}", profile.endpoint()),
+                )
+            },
         );
         drop(settings);
         drop(profiles);
@@ -4497,7 +4614,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 15] = [
+const PROTOCOLS: [Protocol; 16] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -4511,6 +4628,7 @@ const PROTOCOLS: [Protocol; 15] = [
     Protocol::Snell,
     Protocol::Naive,
     Protocol::Wireguard,
+    Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
 ];
@@ -4978,11 +5096,25 @@ pub fn run() {
     let started = Instant::now();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let geometry = ferrox_client::storage::Store::load().map_or_else(
+        |_| ferrox_client::model::WindowState::default(),
+        |store| store.settings.window,
+    );
+    let width = if geometry.width >= 480.0 {
+        f64::from(geometry.width)
+    } else {
+        1120.0
+    };
+    let height = if geometry.height >= 360.0 {
+        f64::from(geometry.height)
+    } else {
+        680.0
+    };
 
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
-            rect(100.0, 100.0, 1120.0, 680.0),
+            rect(100.0, 100.0, width, height),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
@@ -5017,6 +5149,9 @@ pub fn run() {
         )
     };
 
+    if geometry.maximized {
+        window.zoom(None);
+    }
     window.center();
     window.makeKeyAndOrderFront(None);
     app.activate();
@@ -5027,6 +5162,14 @@ pub fn run() {
     );
     app.run();
     if let Some(client) = launcher.ivars().client.borrow_mut().take() {
+        let size = window
+            .contentView()
+            .map_or(NSSize::new(width, height), |view| view.frame().size);
+        client.handle().post(Command::SetWindow {
+            width: size.width as f32,
+            height: size.height as f32,
+            maximized: window.isZoomed(),
+        });
         client.shutdown();
     }
     if let Some(worker) = launcher.ivars().worker.borrow_mut().take() {

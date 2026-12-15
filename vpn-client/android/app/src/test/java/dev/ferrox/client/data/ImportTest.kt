@@ -254,8 +254,9 @@ class ImportTest {
         val profile = (result as ImportResult.Profiles).profiles.single()
         assertEquals("proxy", profile.name)
         assertEquals("edge.example", profile.address)
-        assertTrue(profile.raw!!.contains("\"balancers\""))
-        assertTrue(profile.raw!!.contains("\"routing\""))
+        val raw = profile.raw.orEmpty()
+        assertTrue(raw.contains("\"balancers\""))
+        assertTrue(raw.contains("\"routing\""))
     }
 
     @Test

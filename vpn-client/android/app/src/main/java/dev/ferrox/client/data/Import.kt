@@ -182,6 +182,7 @@ fun parseLink(rawLink: String): Profile? {
         "naive+https", "naive+http", "naive" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
         "wireguard", "wg" -> Protocol.WIREGUARD
+        "ssh" -> Protocol.SSH
         "socks", "socks5" -> Protocol.SOCKS
         "http", "https" -> Protocol.HTTP
         "ss", "ss2022", "shadowsocks" -> Protocol.SHADOWSOCKS
@@ -406,6 +407,7 @@ private fun defaultPort(protocol: Protocol, scheme: String): Int = when {
     protocol == Protocol.SHADOWSOCKS || protocol == Protocol.SHADOWSOCKS2022 -> 8388
     protocol == Protocol.SNELL -> 8388
     protocol == Protocol.WIREGUARD -> 51820
+    protocol == Protocol.SSH -> 22
     protocol == Protocol.SOCKS -> 1080
     protocol == Protocol.HTTP -> 8080
     protocol == Protocol.UNKNOWN -> 0
@@ -464,6 +466,7 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "naive" -> Protocol.NAIVE
     "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
+    "ssh" -> Protocol.SSH
     "socks", "socks5" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
     else -> null
@@ -547,6 +550,7 @@ private fun xrayProtocol(name: String): Protocol? = when (name) {
     "shadowsocks" -> Protocol.SHADOWSOCKS
     "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
+    "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
     else -> null
@@ -648,6 +652,7 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     "naive" -> Protocol.NAIVE
     "snell" -> Protocol.SNELL
     "wireguard" -> Protocol.WIREGUARD
+    "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
     else -> null
