@@ -2864,6 +2864,12 @@ struct Held {
 /// drained by the next sweep, so a peer this far behind is not coming back.
 const HELD_LIMIT: usize = 256;
 
+/// The out-of-buffer code is a Winsock error on Windows, not the C runtime's `ENOBUFS`.
+#[cfg(not(windows))]
+const NO_BUFFER: i32 = libc::ENOBUFS;
+#[cfg(windows)]
+const NO_BUFFER: i32 = 10055;
+
 /// A write the kernel refused for a reason that clears: a non-blocking socket with a
 /// full path, or a full queue on the far side. Any other error is the path ending.
 fn refused(error: &std::io::Error) -> bool {
@@ -2872,7 +2878,7 @@ fn refused(error: &std::io::Error) -> bool {
         std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::Interrupted
             | std::io::ErrorKind::TimedOut
-    ) || error.raw_os_error() == Some(libc::ENOBUFS)
+    ) || error.raw_os_error() == Some(NO_BUFFER)
 }
 
 /// One datagram send that cannot wait in the kernel: a relay lane parks on a full send buffer
@@ -7168,7 +7174,7 @@ mod tests {
         for clears in [
             std::io::Error::from(std::io::ErrorKind::WouldBlock),
             std::io::Error::from(std::io::ErrorKind::Interrupted),
-            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            std::io::Error::from_raw_os_error(NO_BUFFER),
         ] {
             assert!(refused(&clears), "{clears} clears");
         }
