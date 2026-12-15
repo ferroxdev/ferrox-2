@@ -35702,7 +35702,8 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     let mut buf = [0u8; 16384];
     'bridge: {
         loop {
-            let message = if lock().active() {
+            let hot = lock().active();
+            let message = if hot {
                 match rx.try_recv() {
                     Ok(message) => Ok(message),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
@@ -35729,7 +35730,12 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
                     break 'bridge;
                 }
             }
-            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
+            let slice = if lock().active() {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(20)
+            };
+            match lock().read_timeout(id, &mut buf, slice) {
                 Ok(0) => {}
                 Ok(n) => {
                     if writer.write_all(&buf[..n]).is_err() {
