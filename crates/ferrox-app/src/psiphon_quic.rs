@@ -1353,6 +1353,7 @@ struct Engine {
     stream_data: Vec<u8>,
     stream_sent: u64,
     recv_map: BTreeMap<u64, Vec<u8>>,
+    recv_buffered: usize,
     recv_next: u64,
     recv_delivered: u64,
     recv_fin_at: u64,
@@ -1491,6 +1492,7 @@ impl Engine {
             stream_data: Vec::new(),
             stream_sent: 0,
             recv_map: BTreeMap::new(),
+            recv_buffered: 0,
             recv_next: 0,
             recv_delivered: 0,
             recv_fin_at: 0,
@@ -2724,10 +2726,15 @@ impl Engine {
         } else if offset < self.recv_next {
             let skip = usize::try_from(self.recv_next - offset).unwrap_or(usize::MAX);
             if skip < data.len() {
-                Self::buffer_stream(&mut self.recv_map, self.recv_next, &data[skip..]);
+                let added = self.buffer_stream(self.recv_next, &data[skip..]);
+                self.recv_buffered = self.recv_buffered.saturating_add(added);
             }
         } else {
-            Self::buffer_stream(&mut self.recv_map, offset, data);
+            let added = self.buffer_stream(offset, data);
+            self.recv_buffered = self.recv_buffered.saturating_add(added);
+        }
+        if self.recv_buffered > STREAM_WINDOW as usize {
+            return Err("psiphon quic: stream buffer exceeds its window".to_owned());
         }
         loop {
             let next = self.recv_next;
@@ -2740,6 +2747,7 @@ impl Engine {
             let Some(data) = self.recv_map.remove(&offset) else {
                 break;
             };
+            self.recv_buffered = self.recv_buffered.saturating_sub(data.len());
             let skip = usize::try_from(next.saturating_sub(offset)).unwrap_or(0);
             if skip >= data.len() {
                 continue;
@@ -2753,15 +2761,17 @@ impl Engine {
         Ok(())
     }
 
-    fn buffer_stream(map: &mut BTreeMap<u64, Vec<u8>>, offset: u64, data: &[u8]) {
-        match map.get_mut(&offset) {
+    fn buffer_stream(&mut self, offset: u64, data: &[u8]) -> usize {
+        match self.recv_map.get_mut(&offset) {
             Some(have) if data.len() > have.len() && data.starts_with(have) => {
                 let from = have.len();
                 have.extend_from_slice(&data[from..]);
+                have.len() - from
             }
-            Some(_) => {}
+            Some(_) => 0,
             None => {
-                map.insert(offset, data.to_vec());
+                self.recv_map.insert(offset, data.to_vec());
+                data.len()
             }
         }
     }

@@ -433,9 +433,12 @@ fn spawn_legacy(
         })
         .is_err()
     {
-        restore
-            .generation
-            .store(generation - 1, std::sync::atomic::Ordering::Relaxed);
+        let _ = restore.generation.compare_exchange(
+            generation,
+            generation.saturating_sub(1),
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         eprintln!("observatory: probe thread spawn refused");
     }
 }
@@ -548,9 +551,12 @@ fn spawn_burst(
         });
     if spawned.is_err() {
         // The bumped generation already retired the old loop: restore it so a refused spawn leaves probing running (the next probe call retries).
-        restore
-            .generation
-            .store(generation - 1, std::sync::atomic::Ordering::Relaxed);
+        let _ = restore.generation.compare_exchange(
+            generation,
+            generation.saturating_sub(1),
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         eprintln!("observatory: burst probe thread spawn refused");
     }
 }

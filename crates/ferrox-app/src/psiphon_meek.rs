@@ -1109,9 +1109,14 @@ impl MeekStream {
     fn set_timeout(&mut self, timeout: Duration) -> Result<(), String> {
         match self {
             Self::Plain(stream) => MeekHttp::set_timeouts(stream, timeout),
-            Self::Fragment(stream) => MeekHttp::set_timeouts(stream.get_ref(), timeout),
+            Self::Fragment(stream) => {
+                // The fragmentor's pauses sleep in-thread, where SO_SNDTIMEO cannot interrupt them: arm its own deadline so a pause is bounded by the same budget.
+                stream.set_deadline(Some(request_deadline(timeout)));
+                MeekHttp::set_timeouts(stream.get_ref(), timeout)
+            }
             Self::Tls(stream) => MeekHttp::set_timeouts(stream.get_ref().inner(), timeout),
             Self::TlsFragment(stream) => {
+                stream.set_deadline(Some(request_deadline(timeout)));
                 MeekHttp::set_timeouts(stream.get_ref().inner().get_ref(), timeout)
             }
             Self::WebRtc(stream) => {
@@ -1956,7 +1961,7 @@ impl MeekHttp {
         let connect = timeout.min(MAX_CONNECT_ATTEMPT);
         let stream = match &self.proxy {
             Some(proxy) => proxy.connect_host(&self.meek.dial, self.meek.port, deadline)?,
-            None => TcpStream::connect_timeout(&address, connect).map_err(|error| {
+            None => crate::conn::dial_tcp_stream(&address, connect).map_err(|error| {
                 format!(
                     "psiphon meek connect {} ({address}): {error}",
                     self.meek.dial
@@ -2143,7 +2148,8 @@ impl MeekHttp {
             self.open().map_err(MeekFailure::unsent)?;
         }
         let total = prefix.len() + filler.len() + body.len();
-        if total > 0 && self.peer_closed() {
+        // An empty poll is still a request on this stream: skipping the FIN check for omitted-padding polls made peer-close survival coin-flip-dependent on the padding draw.
+        if self.peer_closed() {
             self.stream = None;
             self.open().map_err(MeekFailure::unsent)?;
         }
@@ -2293,12 +2299,18 @@ impl MeekHttp {
                 return Err(format!("psiphon meek request: {error}").into());
             }
             let mut reader = BufReader::with_capacity(1024, &mut stream);
-            reply = crate::foxy_account::read_head(&mut reader)
-                .map_err(|_| "psiphon meek response".to_owned())?;
+            reply = crate::foxy_account::read_head_limited(
+                &mut reader,
+                crate::foxy_account::MAX_HEADER_BLOCK,
+            )
+            .map_err(|_| "psiphon meek response".to_owned())?;
             // Interim 1xx heads (100 Continue, 103 Early Hints) precede the final response; only 101 is terminal.
             while (100..200).contains(&reply.status) && reply.status != 101 {
-                reply = crate::foxy_account::read_head(&mut reader)
-                    .map_err(|_| "psiphon meek response".to_owned())?;
+                reply = crate::foxy_account::read_head_limited(
+                    &mut reader,
+                    crate::foxy_account::MAX_HEADER_BLOCK,
+                )
+                .map_err(|_| "psiphon meek response".to_owned())?;
             }
             let accepted = Self::meek_accepted(reply.status, range_from);
             if !accepted {

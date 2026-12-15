@@ -4475,7 +4475,7 @@ fn duration(value: &Json, key: &str) -> Result<Duration, String> {
     }
     count
         .checked_mul(scale)
-        .map(Duration::from_millis)
+        .map(|millis| Duration::from_millis(millis).min(Duration::from_hours(1)))
         .ok_or_else(|| reject(format!("{text:?} is past a measurable wait")))
 }
 

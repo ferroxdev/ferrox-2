@@ -16,7 +16,7 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const USER_AGENT: &str = "MozillaVPN/2.35.0 (sys:linux; iap:true)";
 pub(crate) const JSON_ACCEPT: &str = "application/json";
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_HEADER_BLOCK: usize = 262_144;
+pub(crate) const MAX_HEADER_BLOCK: usize = 262_144;
 const TOKEN_FILE_CAP: usize = 64 * 1024;
 /// The one-shot reply body cap; the relay streams its body instead.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
@@ -560,6 +560,11 @@ pub(crate) fn read_reply_limited<S: Read>(
 
 /// Read the status line and headers and leave the body unread, for a HEAD or a streamed GET.
 pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
+    read_head_limited(io, MAX_HEAD)
+}
+
+/// The same head read under an explicit byte budget: meek fronts on large-head CDNs answer well past the general 16 KiB head cap, and refusing there would kill an otherwise healthy lane.
+pub(crate) fn read_head_limited<S: BufRead>(io: &mut S, max_head: usize) -> Result<Reply, Failure> {
     let mut line = String::new();
     let mut total = 0usize;
     let mut status = None;
@@ -567,7 +572,7 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
     let mut headers = Vec::with_capacity(12);
     loop {
         line.clear();
-        let budget = MAX_HEAD.saturating_sub(total).saturating_add(1);
+        let budget = max_head.saturating_sub(total).saturating_add(1);
         let read = (&mut *io)
             .take(budget as u64)
             .read_line(&mut line)
@@ -576,7 +581,7 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
             return Err(Failure::Frame);
         }
         total += read;
-        if total > MAX_HEAD {
+        if total > max_head {
             return Err(Failure::Frame);
         }
         if line == "\r\n" || line == "\n" {

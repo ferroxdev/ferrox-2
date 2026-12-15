@@ -3646,6 +3646,11 @@ impl Iterator for Incoming<'_> {
 /// same arguments, so the dial it issues (and its budget) is byte-for-byte what the TCP path
 /// did before the transport seam — the transport type changed, the syscall did not.
 pub(crate) fn dial_tcp(addr: &SocketAddr, timeout: Duration) -> io::Result<Connection> {
+    Ok(Connection::Tcp(dial_tcp_stream(addr, timeout)?))
+}
+
+/// The same underlay-bound dial as [`dial_tcp`], returning the plain stream the Psiphon transports carry: front/server dials must not bypass the underlay pinning (or the capture check) just because they predated the Connection seam.
+pub(crate) fn dial_tcp_stream(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     static WARNED: std::sync::Once = std::sync::Once::new();
     let domain = if addr.is_ipv4() {
@@ -3675,7 +3680,7 @@ pub(crate) fn dial_tcp(addr: &SocketAddr, timeout: Duration) -> io::Result<Conne
     connect_bounded(&socket, &SockAddr::from(*addr), timeout)?;
     let stream = TcpStream::from(socket);
     let _ = stream.set_nodelay(true);
-    Ok(Connection::Tcp(stream))
+    Ok(stream)
 }
 
 #[cfg(test)]

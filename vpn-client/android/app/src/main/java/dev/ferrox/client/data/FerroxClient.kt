@@ -2234,7 +2234,20 @@ class FerroxClient(context: Context) {
                 .header("User-Agent", "ferrox-android/$versionName")
                 .header("Accept", "*/*")
                 .build()
-            httpClient.newCall(request).execute().use { response ->
+            // While connected, fetches ride the local front instead of the app UID's VPN exclusion: subscription/VeePN hosts must not learn the real IP or leak through the underlying resolver. The front port is the actually-bound one from state.
+            val frontPort = if (_state.value.connection.isConnected) {
+                _state.value.socksPort.takeIf { it > 0 }
+            } else {
+                null
+            }
+            val client = if (frontPort != null) {
+                httpClient.newBuilder()
+                    .proxy(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", frontPort)))
+                    .build()
+            } else {
+                httpClient
+            }
+            client.newCall(request).execute().use { response ->
                 val code = response.code
                 if (code in 300..399) {
                     val location = response.header("Location")
@@ -2258,6 +2271,10 @@ class FerroxClient(context: Context) {
     private inner class ValidatingDns : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val bare = hostname.trim('[', ']')
+            // The local front proxy is our own loopback listener, never a subscription target: resolving it is not the guarded path (requirePublicHost still vets the target host).
+            runCatching { java.net.InetAddress.getByName(bare) }.getOrNull()
+                ?.takeIf { it.isLoopbackAddress && bare.any { ch -> ch.isDigit() || ch == '.' } }
+                ?.let { return listOf(it) }
             if (bare.equals("localhost", ignoreCase = true) || bare.endsWith(".localhost")) {
                 throw UnknownHostException("Refusing a subscription host on a local address")
             }

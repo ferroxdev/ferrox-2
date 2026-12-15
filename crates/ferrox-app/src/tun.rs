@@ -211,6 +211,7 @@ pub(crate) struct Spec {
     endpoint_independent_nat: bool,
     gso: bool,
     auto_route: bool,
+    strict_route: bool,
     route_address: Vec<(IpAddr, u8)>,
     route_exclude: Vec<(IpAddr, u8)>,
     dns_hijack_v4: Option<Ipv4Addr>,
@@ -262,6 +263,7 @@ impl Spec {
             endpoint_independent_nat: false,
             gso: true,
             auto_route: false,
+            strict_route: false,
             route_address: Vec::new(),
             route_exclude: Vec::new(),
             dns_hijack_v4: None,
@@ -347,6 +349,15 @@ impl Spec {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
+    }
+
+    pub(crate) fn with_strict_route(mut self, strict_route: bool) -> Self {
+        self.strict_route = strict_route;
+        self
+    }
+
+    pub(crate) fn strict_route(&self) -> bool {
+        self.strict_route
     }
 
     pub(crate) fn auto_route(&self) -> bool {

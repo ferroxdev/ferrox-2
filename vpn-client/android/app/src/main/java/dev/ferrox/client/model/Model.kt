@@ -140,7 +140,7 @@ data class RoutingRule(
 
 @Serializable
 data class DnsSettings(
-    val servers: List<String> = listOf("1.1.1.1", "8.8.8.8"),
+    val servers: List<String> = emptyList(),
     @SerialName("doh_servers") val dohServers: List<String> = listOf("https://cloudflare-dns.com/dns-query"),
     @SerialName("dot_servers") val dotServers: List<String> = emptyList(),
     @SerialName("fake_dns") val fakeDns: Boolean = false,
@@ -303,7 +303,7 @@ data class Settings(
     @SerialName("per_app_packages") val perAppPackages: List<String> = emptyList(),
     @SerialName("biometric_lock") val biometricLock: Boolean = false,
     @SerialName("tun_mtu") val tunMtu: Int = 1500,
-    @SerialName("tun_ipv6") val tunIpv6: Boolean = false,
+    @SerialName("tun_ipv6") val tunIpv6: Boolean = true,
     val notify: Boolean = true,
     @SerialName("vpn_default_migrated") val vpnDefaultMigrated: Boolean = false,
 )

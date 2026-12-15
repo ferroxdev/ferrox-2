@@ -695,17 +695,19 @@ fn run(
     root: &Json,
 ) -> Result<(), String> {
     retry_pending_restores()?;
-    let remote = route.map_or_else(std::collections::HashMap::new, |_| {
-        crate::router::Routing::prefetch_remote_sets(root)
-    });
-    if assets.is_empty() {
-        return reload(route, root, &remote);
-    }
-    let outbound = match route {
+    let outbound_opt = match route {
         Some(route) => route.outbound_for(tag),
         None => default.cloned(),
     };
-    let outbound = outbound.ok_or_else(|| format!("geodata outbound `{tag}` is not found"))?;
+    // Prefetch through the same outbound the assets will use: a direct rule-set fetch would tell its host the real IP (and SNI) on every scheduled reload.
+    let remote = match route {
+        Some(_) => crate::router::Routing::prefetch_remote_sets(root, outbound_opt.as_ref()),
+        None => std::collections::HashMap::new(),
+    };
+    if assets.is_empty() {
+        return reload(route, root, &remote);
+    }
+    let outbound = outbound_opt.ok_or_else(|| format!("geodata outbound `{tag}` is not found"))?;
     let staged = download_all(assets, &outbound)?;
     // One directory entry can be named twice; both spellings publish the last download, so the candidate matches the file that lands.
     let mut final_temp = std::collections::HashMap::with_capacity(staged.len());
@@ -1252,6 +1254,15 @@ impl Transaction {
         }
         (!failures.is_empty()).then(|| failures.join("; "))
     }
+}
+
+/// `fetch` for callers that already hold a byte sink (rule-set prefetch through the asset outbound).
+pub(crate) fn fetch_via(
+    url: &str,
+    outbound: &Outbound,
+    writer: &mut Vec<u8>,
+) -> Result<(), String> {
+    fetch(url, outbound, writer)
 }
 
 fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), String> {

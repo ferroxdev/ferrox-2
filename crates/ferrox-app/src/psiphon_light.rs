@@ -657,7 +657,7 @@ fn connect_one(
             }
             proxy.connect(address, Instant::now() + timeout)
         }
-        None => TcpStream::connect_timeout(&address, timeout)
+        None => crate::conn::dial_tcp_stream(&address, timeout)
             .map_err(|error| format!("psiphon light: connect {address}: {error}")),
     }
 }

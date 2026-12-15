@@ -1469,7 +1469,7 @@ fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
     let dns = dns_block(&settings.dns, udp_lane);
     if settings.tun && dns.is_none() {
         return Some(json!({
-            "servers": [{"address": "1.1.1.1"}],
+            "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
             "queryStrategy": "UseIP",
             "disableCache": true
         }));
@@ -1496,11 +1496,7 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
         servers.push(json!({"address": "fakedns"}));
     }
     let encrypted = !dns.doh_servers.is_empty() || !dns.dot_servers.is_empty();
-    if udp_lane || !encrypted {
-        for server in &dns.servers {
-            servers.push(json!({"address": server}));
-        }
-    }
+    // Encrypted transports first: the engine tries servers serially, so a plain server listed first downgrades every lookup to cleartext UDP/53 even when DoH works.
     for server in &dns.doh_servers {
         let address = if server.starts_with("https://") {
             server.clone()
@@ -1516,6 +1512,11 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
             format!("tls://{server}")
         };
         servers.push(json!({"address": address}));
+    }
+    if udp_lane || !encrypted {
+        for server in &dns.servers {
+            servers.push(json!({"address": server}));
+        }
     }
     Some(json!({
         "servers": servers,
@@ -2739,7 +2740,10 @@ mod tests {
         };
         let config = build(&profile, &settings, 9999).expect("config");
         let value: Value = serde_json::from_str(&config.json).expect("json");
-        assert_eq!(value["dns"]["servers"][0]["address"], "1.1.1.1");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
         let outbounds = value["outbounds"].as_array().expect("outbounds");
         assert!(
             outbounds.iter().any(|o| o["tag"] == "dns-out"),

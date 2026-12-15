@@ -68,8 +68,9 @@ impl Fragmentor {
             max_total,
             min_write: min_write.max(1).min(max_write.max(1)),
             max_write: max_write.max(1),
-            min_delay: min_delay.min(max_delay),
-            max_delay,
+            // Tactics-supplied delays are attacker-adjacent (fetched config): an unclamped max would park a dial thread in thread::sleep effectively forever on the paths that never arm a deadline.
+            min_delay: min_delay.min(max_delay.min(Duration::from_secs(60))),
+            max_delay: max_delay.min(Duration::from_secs(60)),
             allow_with_prefix,
         }
     }

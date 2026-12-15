@@ -2137,6 +2137,18 @@ impl Inner {
         }
         match self.conduit_fresh(until) {
             Ok((conduit, ttl, fresh_mode)) => {
+                // A slower concurrent fetch must not overwrite a fresher install with its older payload (fronts rotate precisely during refresh storms).
+                let current = lock(&self.conduit).clone();
+                let fresher = match (&current, &cached) {
+                    (Some((m, e, c)), Some((m2, e2, c2))) => {
+                        !(m == m2 && e == e2 && Arc::ptr_eq(c, c2)) && *e > *e2
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if fresher && let Some((_, _, existing)) = &current {
+                    return Ok(Arc::clone(existing));
+                }
                 let expiry = Instant::now()
                     .checked_add(ttl)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -2351,8 +2363,8 @@ impl Inner {
                 Ok(channel) => return Ok(channel),
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried, and an unconfirmed open retires it the same way.
                 Err(why)
-                    if !session.is_closed() && !why.ends_with("timed out")
-                        || why.contains("refused the channel") =>
+                    if !session.is_closed()
+                        && (!why.ends_with("timed out") || why.contains("refused the channel")) =>
                 {
                     return Err(why);
                 }
@@ -2380,8 +2392,8 @@ impl Inner {
                 }
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried.
                 Err(why)
-                    if !session.is_closed() && !why.ends_with("timed out")
-                        || why.contains("refused the channel") =>
+                    if !session.is_closed()
+                        && (!why.ends_with("timed out") || why.contains("refused the channel")) =>
                 {
                     return Err(why);
                 }
