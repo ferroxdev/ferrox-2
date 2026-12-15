@@ -92,7 +92,7 @@ fn deliver_client(
     segs: &mut Vec<Segment>,
 ) -> usize {
     if segs.iter().all(|seg| seg.conversation() == conv) {
-        return if first.input(segs) { 1 } else { 0 };
+        return usize::from(first.input(segs));
     }
     let mut groups: HashMap<u16, Vec<Segment>> = HashMap::new();
     for seg in segs.drain(..) {
