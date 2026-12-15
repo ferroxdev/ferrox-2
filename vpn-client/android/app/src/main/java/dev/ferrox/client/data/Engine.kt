@@ -179,6 +179,7 @@ class Engine(
     // The live process log pump and its gate: cleared in stop() so a wedged grandchild-held pipe cannot log into a successor session.
     @Volatile private var logPump: Thread? = null
     @Volatile private var logPumpLive: AtomicBoolean? = null
+    @Volatile private var logPumpStream: java.io.Closeable? = null
 
     private var spawnLoaded: Boolean = false
 
@@ -420,6 +421,9 @@ class Engine(
             }
             launch.configFile.delete()
         }
+        // Close the pump stream first: a reader wedged on a grandchild-held pipe blocks in read() even after the engine dies, and dropping the thread reference would leak thread+fd per restart.
+        bestEffort { logPumpStream?.close() }
+        logPumpStream = null
         logPump?.let { pump ->
             if (pump !== Thread.currentThread()) {
                 try {
@@ -460,9 +464,11 @@ class Engine(
         }
         val live = AtomicBoolean(true)
         logPumpLive = live
+        val pumpStream = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+        logPumpStream = pumpStream
         val thread = Thread {
             runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
+                pumpStream.bufferedReader().use { reader ->
                     forEachBoundedLine(reader) { line ->
                         noteTunLine(line, ready, failed)
                         remember(line)
@@ -722,6 +728,7 @@ class Engine(
     private fun startLogPump(process: Process, ready: AtomicBoolean, failed: AtomicBoolean) {
         val live = AtomicBoolean(true)
         logPumpLive = live
+        logPumpStream = process.inputStream
         val thread = Thread {
             runCatching {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->

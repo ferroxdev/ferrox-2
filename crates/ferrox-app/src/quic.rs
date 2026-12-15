@@ -687,8 +687,11 @@ pub(crate) fn parse_ca_pem(pem: &[u8]) -> Vec<Vec<u8>> {
 
 // create_new is O_EXCL, so a name already in a shared tmp fails instead of being followed or truncated.
 fn stage_trust_file(bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
+    let mut random = [0u8; 8];
+    let _ = crate::entropy::fill(&mut random);
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let name = format!(
-        "ferrox-quic-roots-{}-{}.pem",
+        "ferrox-quic-roots-{}-{}-{suffix}.pem",
         std::process::id(),
         TRUST_SEQ.fetch_add(1, Ordering::Relaxed)
     );
@@ -703,11 +706,14 @@ thread_local! {
 fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     let text = path.to_str()?.to_owned();
     let mut cleanup = StageCleanup { path, armed: false };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).ok()?;
     cleanup.armed = true;
     #[cfg(test)]
     if STAGE_FAIL_AFTER_OPEN.with(std::cell::Cell::get) {

@@ -278,7 +278,7 @@ class FerroxVpnService : VpnService() {
             observe()
             watchNetworks()
             reported?.let { bestEffort { setUnderlyingNetworks(arrayOf(it)) } }
-            anchor = reported ?: connectivity?.activeNetwork
+            anchor = reported
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
                 var disconnectedPolls = 0

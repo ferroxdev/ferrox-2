@@ -1166,6 +1166,23 @@ pub(crate) fn hysteria_tls_roots(
     Ok(Some(ferrox_core::tls::Anchors::from(roots)))
 }
 
+/// The roots a QUIC/hysteria carrier dials with: a `pinnedPeerCertSha256` cannot apply there (carrier verification is roots-based, and the direct lane refuses pins outright for the same reason), so a pinned carrier outbound yields no roots — which every carrier config builder treats as a failed dial — instead of silently widening trust to the named CA bundle or system roots.
+pub(crate) fn carrier_tls_roots(outbound: &Json) -> Option<ferrox_core::tls::Anchors> {
+    let pinned = outbound
+        .get("streamSettings")
+        .and_then(|s| s.get("tlsSettings"))
+        .and_then(|s| s.get("pinnedPeerCertSha256"))
+        .and_then(Json::as_str)
+        .is_some_and(|text| cert_pinned_peer_cert_sha256(text).is_ok_and(|pins| !pins.is_empty()));
+    if pinned {
+        eprintln!(
+            "tlsSettings pinnedPeerCertSha256 cannot apply to a QUIC/hysteria carrier; outbound refused"
+        );
+        return None;
+    }
+    tls_ca_roots(outbound)
+}
+
 pub(crate) fn tls_ca_roots(outbound: &Json) -> Option<ferrox_core::tls::Anchors> {
     outbound
         .get("streamSettings")
@@ -1183,6 +1200,7 @@ pub(crate) fn tls_ca_roots(outbound: &Json) -> Option<ferrox_core::tls::Anchors>
 /// which is the reference's `TLSCertConfig.Build` error; an entry naming no certificate is skipped.
 fn tls_named_anchors(tls: Option<&Json>) -> Result<Vec<Vec<u8>>, String> {
     let mut anchors = Vec::new();
+    let mut named = false;
     let file = |field: &str, path: &str| {
         read_cert_file(path).ok_or_else(|| format!("tlsSettings {field} `{path}` cannot be read"))
     };
@@ -1191,6 +1209,7 @@ fn tls_named_anchors(tls: Option<&Json>) -> Result<Vec<Vec<u8>>, String> {
         .and_then(Json::as_str)
         .filter(|path| !path.is_empty())
     {
+        named = true;
         anchors.extend(crate::quic::parse_ca_pem(&file("caCertFile", path)?));
     }
     let entries = tls
@@ -1209,7 +1228,15 @@ fn tls_named_anchors(tls: Option<&Json>) -> Result<Vec<Vec<u8>>, String> {
                 None => continue,
             },
         };
+        named = true;
         anchors.extend(crate::quic::parse_ca_pem(&pem));
+    }
+    // A named anchor source that yields no certificate is a refusal, not a silent widening to system roots: the operator named a private trust anchor and this build could not load it.
+    if named && anchors.is_empty() {
+        return Err(
+            "tlsSettings names certificate anchors but none parse; the outbound is refused"
+                .to_owned(),
+        );
     }
     Ok(anchors)
 }
@@ -1516,7 +1543,16 @@ pub(crate) fn outbound_tls(
     let alpn = tls_alpn(tls);
     // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin, and a non-string pin field refuses instead of widening trust to the system roots.
     let cert_pins = match tls.and_then(|s| s.get("pinnedPeerCertSha256")) {
-        Some(Json::Str(text)) => cert_pinned_peer_cert_sha256(text)?,
+        Some(Json::Str(text)) => {
+            let pins = cert_pinned_peer_cert_sha256(text)?;
+            if pins.is_empty() {
+                return Err(
+                    "tlsSettings pinnedPeerCertSha256 names no pin; the outbound is refused"
+                        .to_owned(),
+                );
+            }
+            pins
+        }
         Some(_) => {
             return Err(
                 "tlsSettings pinnedPeerCertSha256 is not a string; the outbound is refused"

@@ -1993,6 +1993,11 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
 fn trojan_outbound(share: &Share) -> Value {
     // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
     let mut owned = share.clone();
+    if get(&owned, "security").is_some_and(|security| security.eq_ignore_ascii_case("none")) {
+        eprintln!(
+            "warning: trojan link asks for plaintext (security=none); the password-equivalent credential will be sniffable"
+        );
+    }
     if get(&owned, "security").is_none()
         && get(&owned, "tls").is_none()
         && get(&owned, "pbk").is_none()
@@ -2059,6 +2064,9 @@ fn pin_tls(tls: &mut Value, share: &Share) {
     }
     if let Some(ech) = get(share, "ech") {
         tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
 }
 
@@ -2206,6 +2214,12 @@ fn shadowtls_outbound(share: &Share) -> Value {
     }
     if let Some(pin) = get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
     json!({
         "protocol": "shadowtls",

@@ -1487,6 +1487,11 @@ fn edge_route(base: &Route, address: IpAddr, bits: u8) -> Route {
     } else if let Some(index) = base.if_index() {
         route = route.with_if_index(index);
     }
+    // Windows underlays are often identified by LUID alone (no name/index on the readback): carry it onto the pin or the pin loses its interface identity and dials unbound into the capture.
+    #[cfg(windows)]
+    if let Some(luid) = base.luid() {
+        route = route.with_luid(luid);
+    }
     #[cfg(target_os = "linux")]
     if let Some(source) = base.pref_source() {
         route = route.with_pref_source(source);
@@ -1788,8 +1793,8 @@ fn default_metric(route: &Route) -> u32 {
 }
 
 #[cfg(target_os = "macos")]
-fn default_metric(_route: &Route) -> u32 {
-    0
+fn default_metric(route: &Route) -> u32 {
+    route.metric().unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -1807,9 +1812,14 @@ fn unscoped(route: &Route) -> bool {
     !route.if_scope()
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn unscoped(_route: &Route) -> bool {
     true
+}
+
+#[cfg(target_os = "windows")]
+fn unscoped(route: &Route) -> bool {
+    !route.if_scope()
 }
 
 fn same_family(outer: IpAddr, inner: IpAddr) -> bool {

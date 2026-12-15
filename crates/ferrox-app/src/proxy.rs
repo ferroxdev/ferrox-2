@@ -21,7 +21,7 @@ use crate::budgets::{
 use crate::config::{
     Carrier, Fallback, FallbackNetwork, inbound_carrier, inbound_reality_config,
     inbound_tls_identity, outbound_carrier, outbound_reality, outbound_tls, server_fallbacks,
-    stream_security, tls_ca_roots, trojan_key, uuid_bytes, vless_security_supported,
+    stream_security, trojan_key, uuid_bytes, vless_security_supported,
 };
 use crate::json::Json;
 use ferrox_core::failure::{Failure, Kind, Ladder, Rung, Stage};
@@ -52494,7 +52494,12 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if quic_tls {
@@ -52511,7 +52516,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -52819,7 +52824,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
             _ => continue,
         };
         let hysteria_roots = match &carrier {
-            Carrier::Hysteria(_) => tls_ca_roots(outbound),
+            Carrier::Hysteria(_) => crate::config::carrier_tls_roots(outbound),
             _ => None,
         };
         let quic_ech = if hysteria_tls {
@@ -53415,7 +53420,12 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if security == "tls" {
@@ -53432,7 +53442,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -53476,7 +53486,12 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             } else {
                 None
             };
-            (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+            (
+                crate::config::carrier_tls_roots(outbound),
+                ech,
+                None,
+                std::sync::Arc::default(),
+            )
         }
         Carrier::Hysteria(_) => {
             let ech = if quic_tls {
@@ -53493,7 +53508,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             (
                 None,
                 ech,
-                tls_ca_roots(outbound),
+                crate::config::carrier_tls_roots(outbound),
                 crate::config::hysteria_verify_names(outbound, &address),
             )
         }
@@ -53742,7 +53757,12 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 } else {
                     None
                 };
-                (tls_ca_roots(outbound), ech, None, std::sync::Arc::default())
+                (
+                    crate::config::carrier_tls_roots(outbound),
+                    ech,
+                    None,
+                    std::sync::Arc::default(),
+                )
             }
             Carrier::Hysteria(_) => {
                 let ech = if security == "tls" {
@@ -53759,7 +53779,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 (
                     None,
                     ech,
-                    tls_ca_roots(outbound),
+                    crate::config::carrier_tls_roots(outbound),
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }

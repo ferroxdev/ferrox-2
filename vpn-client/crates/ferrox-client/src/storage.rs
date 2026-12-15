@@ -106,13 +106,17 @@ pub fn store_path() -> PathBuf {
 
 pub fn runtime_dir() -> PathBuf {
     let dir = data_dir().join("run");
-    let _ = secure_dir(&dir);
+    if let Err(error) = secure_dir(&dir) {
+        eprintln!("storage: cannot secure {}: {error}", dir.display());
+    }
     dir
 }
 
 pub fn logs_dir() -> PathBuf {
     let dir = data_dir().join("logs");
-    let _ = secure_dir(&dir);
+    if let Err(error) = secure_dir(&dir) {
+        eprintln!("storage: cannot secure {}: {error}", dir.display());
+    }
     dir
 }
 

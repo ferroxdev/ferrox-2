@@ -347,15 +347,17 @@ impl FrontCredentials {
     }
 
     fn matches(&self, user: &[u8], pass: &[u8]) -> bool {
-        let fold = |a: &[u8], b: &[u8]| {
-            let mut diff = (a.len() ^ b.len()) as u8;
-            for i in 0..a.len().max(b.len()) {
-                diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
-            }
-            diff == 0
-        };
-        fold(user, &self.user) & fold(pass, &self.pass)
+        constant_time_eq(user, &self.user) & constant_time_eq(pass, &self.pass)
     }
+}
+
+/// Constant-time slice equality (length folded in): the one compare every credential check in this file shares, so a LAN attacker cannot prefix-time the Basic token byte by byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
 }
 
 fn accept_loop(
@@ -698,7 +700,9 @@ fn serve_http(
                     && parts
                         .next()
                         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
-                    && parts.next() == Some(credentials.basic.as_str())
+                    && parts.next().is_some_and(|token| {
+                        constant_time_eq(token.as_bytes(), credentials.basic.as_bytes())
+                    })
             })
         });
         if !authorized {

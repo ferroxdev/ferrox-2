@@ -1588,7 +1588,7 @@ fn listable_strings(value: Option<&Json>) -> Vec<String> {
 }
 
 /// Pin strings as the reference carries them: one string, or an array of strings. Any other shape (a number where a digest belongs) refuses instead of reading as an empty pin list and widening trust to system roots.
-fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, String> {
+pub(crate) fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, String> {
     if let Some(Json::Str(text)) = value
         && !text.is_empty()
     {
@@ -1613,7 +1613,7 @@ fn strict_pin_strings(value: Option<&Json>, field: &str) -> Result<Vec<String>, 
     }
 }
 
-fn pins(value: Option<&Json>, field: &str) -> Result<Vec<[u8; 32]>, String> {
+pub(crate) fn pins(value: Option<&Json>, field: &str) -> Result<Vec<[u8; 32]>, String> {
     let mut pins = Vec::new();
     for text in strict_pin_strings(value, field)? {
         let bytes = ferrox_core::b64::decode(text.as_bytes())

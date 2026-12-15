@@ -1231,6 +1231,8 @@ fn trojan_outbound(options: &Options) -> Result<Value, String> {
     Ok(json!({
         "protocol": "trojan",
         "settings": {"servers": [{"address": host, "port": port, "password": options.password}]},
+        // Trojan's credential is only protected inside TLS: the flag builder defaults to TLS like the link builder, never plaintext.
+        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}},
     }))
 }
 

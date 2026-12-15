@@ -510,6 +510,11 @@ fn vmess(link: &str) -> Result<Value, String> {
 fn trojan_outbound(share: &Share) -> Value {
     // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
     let mut owned = share.clone();
+    if get(&owned, "security").is_some_and(|security| security.eq_ignore_ascii_case("none")) {
+        eprintln!(
+            "warning: trojan link asks for plaintext (security=none); the password-equivalent credential will be sniffable"
+        );
+    }
     if get(&owned, "security").is_none()
         && get(&owned, "tls").is_none()
         && get(&owned, "pbk").is_none()
@@ -602,6 +607,9 @@ fn hysteria_outbound(share: &Share, version: u8) -> Value {
     if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+    }
     json!({
         "protocol": "hysteria",
         "settings": settings,
@@ -643,6 +651,9 @@ fn tuic_outbound(share: &Share) -> Value {
     if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
     }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+    }
     json!({
         "protocol": "tuic",
         "settings": settings,
@@ -663,6 +674,9 @@ fn anytls_outbound(share: &Share) -> Value {
     }
     if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
     let mut settings = json!({
         "servers": [{
@@ -702,6 +716,12 @@ fn shadowtls_outbound(share: &Share) -> Value {
     }
     if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
     }
     json!({
         "protocol": "shadowtls",
@@ -771,6 +791,11 @@ fn ssh_outbound(share: &Share) -> Result<Value, String> {
     if let Some(passphrase) = get(share, "private_key_passphrase") {
         settings["private_key_passphrase"] = Value::String(passphrase.to_owned());
     }
+    if get(share, "host_key").is_none() {
+        eprintln!(
+            "warning: ssh link carries no host_key pin; the SSH host is unauthenticated encryption only"
+        );
+    }
     if let Some(host_key) = get(share, "host_key") {
         settings["host_key"] = json!(
             host_key
@@ -809,6 +834,9 @@ fn naive_outbound(share: &Share) -> Value {
     }
     if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
         tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
     }
     json!({
         "protocol": "naive",

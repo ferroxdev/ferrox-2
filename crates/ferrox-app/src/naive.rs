@@ -3208,11 +3208,38 @@ fn outbound_tls(outbound: &Json, address: &str) -> Result<Arc<TlsConfig>, String
         .unwrap_or(address)
         .to_owned();
     let insecure = tls.get("insecure").and_then(Json::as_bool).unwrap_or(false);
-    let roots = outbound_ca(tls, insecure)?;
+    let cert_pins =
+        crate::shadowtls::strict_pin_strings(tls.get("certificate_sha256"), "certificate_sha256")?;
+    let cert_pins = ferrox_core::foxy::pin::Pins::parse_checked(cert_pins)
+        .ok_or_else(|| "naive certificate_sha256 is not base64 over 32 bytes".to_owned())?;
+    let spki_pins = ferrox_core::foxy::pin::Pins::parse_checked(
+        crate::shadowtls::strict_pin_strings(
+            tls.get("certificate_public_key_sha256"),
+            "certificate_public_key_sha256",
+        )?,
+    )
+    .ok_or_else(|| "naive certificate_public_key_sha256 is not base64 over 32 bytes".to_owned())?;
+    let pinned = !cert_pins.is_empty() || !spki_pins.is_empty();
+    let names_roots = tls
+        .get("certificate")
+        .is_some_and(|value| !matches!(value, Json::Arr(items) if items.is_empty()))
+        || tls
+            .get("certificate_path")
+            .and_then(Json::as_str)
+            .is_some_and(|path| !path.is_empty());
+    if pinned && names_roots {
+        return Err(
+            "naive certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path"
+                .to_owned(),
+        );
+    }
+    let roots = outbound_ca(tls, insecure && !pinned)?;
     Ok(Arc::new(TlsConfig {
         server_name,
-        insecure,
+        insecure: insecure || pinned,
         roots,
+        pins: cert_pins,
+        spki_pins,
         ..TlsConfig::default()
     }))
 }

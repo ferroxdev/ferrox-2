@@ -991,8 +991,10 @@ fn resolve_with_mode(
     if let Some(addresses) = config.cache_addrs(name.as_ref(), port) {
         return Ok(addresses);
     }
-    let prefer_alternate =
-        prefer_alternate.unwrap_or_else(|| coin(config.prefer_alternate_probability));
+    // Configured alternates are the operator's chosen resolver: when any exist they go first deterministically (the coin only decides when none are configured, where it is moot). System-first would otherwise leak every front hostname to the ISP stub on each resolution.
+    let servers = alternate_servers(config);
+    let prefer_alternate = prefer_alternate
+        .unwrap_or_else(|| !servers.is_empty() || coin(config.prefer_alternate_probability));
     let mut system_timeout: Option<io::Error> = None;
     if !prefer_alternate {
         match system_addresses(host, port, deadline) {
@@ -1004,7 +1006,6 @@ fn resolve_with_mode(
         }
     }
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no alternate DNS server");
-    let servers = alternate_servers(config);
     let transform = if coin(config.transform_probability) {
         let scope = servers
             .first()

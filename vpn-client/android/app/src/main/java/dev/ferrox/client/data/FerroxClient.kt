@@ -2223,7 +2223,12 @@ class FerroxClient(context: Context) {
     }
 
     private fun fetch(url: String): String {
-        var parsed = URL(url)
+        // The JDK's malformed-URL message embeds the full spec (token included): never let it reach lastError/logs/toasts.
+        var parsed = try {
+            URL(url)
+        } catch (error: Exception) {
+            throw IOException("malformed subscription URL")
+        }
         repeat(6) {
             if (parsed.protocol != "https") {
                 throw IOException("Unsupported URL scheme; subscription and update URLs must be https")
@@ -2252,7 +2257,11 @@ class FerroxClient(context: Context) {
                 if (code in 300..399) {
                     val location = response.header("Location")
                     if (location.isNullOrBlank()) throw IOException("Redirect without a location")
-                    val next = URL(parsed, location)
+                    val next = try {
+                        URL(parsed, location)
+                    } catch (error: Exception) {
+                        throw IOException("malformed redirect URL")
+                    }
                     if (parsed.protocol == "https" && next.protocol != "https") {
                         throw IOException("Refusing an insecure redirect")
                     }

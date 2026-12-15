@@ -708,9 +708,23 @@ impl QuicStream {
         } else {
             SocketAddr::from(([0u16; 8], 0))
         };
-        let socket = UdpSocket::bind(bind)
-            .and_then(|socket| socket.connect(remote).map(|()| socket))
-            .map_err(|error| format!("psiphon quic socket {remote}: {error}"))?;
+        // Bind through the sockopt underlay like every other carrier dial: a plain bind+connect here would egress from the real IP under a live capture.
+        let socket = {
+            use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+            let domain = if remote.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|error| format!("psiphon quic socket {remote}: {error}"))?;
+            crate::sockopt::apply_underlay(None, &sock, remote, false)
+                .map_err(|error| format!("psiphon quic socket {remote}: {error}"))?;
+            sock.bind(&SockAddr::from(bind))
+                .and_then(|()| sock.connect(&SockAddr::from(remote)))
+                .map_err(|error| format!("psiphon quic socket {remote}: {error}"))?;
+            std::net::UdpSocket::from(sock)
+        };
         socket
             .set_read_timeout(Some(timeout))
             .and_then(|()| socket.set_write_timeout(Some(timeout)))

@@ -845,12 +845,12 @@ private fun vmessOutbound(link: String): JsonObject {
         ?: throw ConfigException("vmess: body is not JSON")
     val text = { key: String -> value.str(key) ?: "" }
     val port = value.int("port") ?: value.str("port")?.toIntOrNull() ?: 0
-    val net = text("net").ifEmpty { "tcp" }
+    val net = text("net").ifEmpty { "tcp" }.lowercase()
     val tls = text("tls")
     val params = mutableMapOf<String, String>()
     params["type"] = net
-    params["security"] = if (tls == "tls") "tls" else "none"
-    if (tls == "tls") {
+    params["security"] = if (tls.equals("tls", ignoreCase = true)) "tls" else "none"
+    if (tls.equals("tls", ignoreCase = true)) {
         params["sni"] = text("sni").ifEmpty { text("host") }
         if (text("alpn").isNotEmpty()) params["alpn"] = text("alpn")
         if (text("fp").isNotEmpty()) params["fp"] = text("fp")
@@ -964,6 +964,17 @@ private fun shadowsocksOutbound(share: Share): JsonObject {
     }
 }
 
+/// TLS pin/ECH entries every bespoke builder must carry: dropping the pin would silently widen trust to any CA-valid certificate for the SNI.
+private fun pinEntries(share: Share): List<Pair<String, String>> {
+    val out = mutableListOf<Pair<String, String>>()
+    (get(share, "pinnedPeerCertSha256") ?: get(share, "pinned_peer_cert_sha256")
+        ?: get(share, "pcs") ?: get(share, "certificate_sha256"))?.let {
+        out += "pinnedPeerCertSha256" to it
+    }
+    get(share, "ech")?.let { out += "echConfigList" to it }
+    return out
+}
+
 private fun serverOutbound(protocol: String, share: Share): JsonObject {
     val (user, pass) = userinfo(share)
     val server = buildJsonObject {
@@ -983,6 +994,8 @@ private fun serverOutbound(protocol: String, share: Share): JsonObject {
         put("settings", buildJsonObject {
             put("servers", buildJsonArray { add(server) })
         })
+        // A socks/http link's TLS/carrier settings reach the outbound: dropping them would dial plaintext under a link that asked for TLS.
+        put("streamSettings", streamFromShare(share))
     }
 }
 
@@ -1033,6 +1046,7 @@ private fun hysteriaOutbound(share: Share, protocol: Protocol): JsonObject {
         (get(share, "obfs-password") ?: get(share, "obfs_password"))?.let {
             put("obfs-password", it)
         }
+        for ((key, value) in pinEntries(share)) put(key, value)
     }
     return buildJsonObject {
         put("protocol", "hysteria")
@@ -1068,6 +1082,7 @@ private fun tuicOutbound(share: Share): JsonObject {
         if (truthy(get(share, "allow_insecure") ?: get(share, "insecure"))) {
             put("allowInsecure", true)
         }
+        for ((key, value) in pinEntries(share)) put(key, value)
     }
     return buildJsonObject {
         put("protocol", "tuic")
@@ -1087,6 +1102,7 @@ private fun anytlsOutbound(share: Share): JsonObject {
         if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
             put("allowInsecure", true)
         }
+        for ((key, value) in pinEntries(share)) put(key, value)
     }
     val settings = buildJsonObject {
         put(
@@ -1139,6 +1155,7 @@ private fun shadowtlsOutbound(share: Share): JsonObject {
         if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
             put("allowInsecure", true)
         }
+        for ((key, value) in pinEntries(share)) put(key, value)
     }
     return buildJsonObject {
         put("protocol", "shadowtls")
@@ -1158,6 +1175,7 @@ private fun naiveOutbound(share: Share): JsonObject {
         if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
             put("allowInsecure", true)
         }
+        for ((key, value) in pinEntries(share)) put(key, value)
     }
     val settings = buildJsonObject {
         put(
@@ -1278,8 +1296,20 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
                 tls["alpn"] = JsonArray(alpn.split(',').map { JsonPrimitive(it.trim()) })
             }
             (get(share, "fp") ?: get(share, "fingerprint"))?.let { tls["fingerprint"] = JsonPrimitive(it) }
-            (get(share, "pinnedPeerCertSha256") ?: get(share, "pinned_peer_cert_sha256"))?.let {
+            (get(share, "pinnedPeerCertSha256") ?: get(share, "pinned_peer_cert_sha256")
+                ?: get(share, "pcs") ?: get(share, "certificate_sha256"))?.let {
                 tls["pinnedPeerCertSha256"] = JsonPrimitive(it)
+            }
+            get(share, "ech")?.let { tls["echConfigList"] = JsonPrimitive(it) }
+            get(share, "vcn")?.let { tls["verifyPeerCertByName"] = JsonPrimitive(it) }
+            get(share, "cs")?.let { cs ->
+                tls["cipherSuites"] = JsonArray(cs.split(',').map { JsonPrimitive(it.trim()) })
+            }
+            get(share, "cp")?.let { cp ->
+                tls["curvePreferences"] = JsonArray(cp.split(',').map { JsonPrimitive(it.trim()) })
+            }
+            if (truthy(get(share, "esr"))) {
+                tls["enableSessionResumption"] = JsonPrimitive(true)
             }
             map["tlsSettings"] = JsonObject(tls)
         }
@@ -1298,6 +1328,7 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
             (get(share, "fp") ?: get(share, "fingerprint"))?.let {
                 reality["fingerprint"] = JsonPrimitive(it)
             }
+            get(share, "pqv")?.let { reality["mldsa65Verify"] = JsonPrimitive(it) }
             map["realitySettings"] = JsonObject(reality)
         }
         else -> Unit

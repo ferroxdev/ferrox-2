@@ -129,9 +129,10 @@ fn write_pem(path: &str, pem: &str, private: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        // Neither output follows a symlink: the operator named the path, a planted link must not redirect a cert/key write.
+        options.custom_flags(libc::O_NOFOLLOW);
         if private {
             options.mode(0o600);
-            options.custom_flags(libc::O_NOFOLLOW);
         }
     }
     #[cfg(not(unix))]
