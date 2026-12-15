@@ -116,12 +116,18 @@ enum class RouteKind {
     @SerialName("domain") DOMAIN,
     @SerialName("domain_suffix") DOMAIN_SUFFIX,
     @SerialName("domain_keyword") DOMAIN_KEYWORD,
+    @SerialName("domain_regex") DOMAIN_REGEX,
     @SerialName("ip") IP,
     @SerialName("geo_ip") GEO_IP,
     @SerialName("geosite") GEOSITE,
     @SerialName("port") PORT,
     @SerialName("process") PROCESS,
     @SerialName("network") NETWORK,
+    @SerialName("source_ip") SOURCE_IP,
+    @SerialName("source_port") SOURCE_PORT,
+    @SerialName("inbound_tag") INBOUND_TAG,
+    @SerialName("protocol") PROTOCOL,
+    @SerialName("user") USER,
 }
 
 @Serializable
@@ -148,6 +154,12 @@ data class DnsSettings(
     val split: Boolean = false,
     @SerialName("tun_dns_hijack") val tunDnsHijack: Boolean = false,
     @SerialName("tun_dns_hijack_address") val tunDnsHijackAddress: String = "1.1.1.1",
+    val strategy: String = "UseIP",
+    @SerialName("parallel_query") val parallelQuery: Boolean = false,
+    @SerialName("disable_fallback") val disableFallback: Boolean = false,
+    @SerialName("serve_stale") val serveStale: Boolean = false,
+    @SerialName("use_system_hosts") val useSystemHosts: Boolean = false,
+    val hosts: List<String> = emptyList(),
 )
 
 @Serializable

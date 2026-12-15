@@ -1605,7 +1605,7 @@ export component AppWindow inherits Window {
                         GhostButton { text: "CN direct"; height: 28px; tooltip: "Send the CN geosite direct"; clicked => { root.add-route({ kind: 5, value: "cn", action: 1 }); } }
                     }
                     FieldLabel { text: "MATCH"; }
-                    ComboBox { vertical-stretch: 0; model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network"]; current-index <=> root.route-kind; }
+                    ComboBox { vertical-stretch: 0; model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network", "Domain regex", "Source IP", "Source port", "Inbound tag", "Protocol", "User"]; current-index <=> root.route-kind; }
                     FieldLabel { text: "VALUE"; }
                     LineEdit { height: 38px; vertical-stretch: 0; text <=> root.route-value; placeholder-text: "example.com"; }
                     FieldLabel { text: "ACTION"; }

@@ -326,6 +326,68 @@ class ConfigTest {
     }
 
     @Test
+    fun extendedRoutingSelectorsReachTheEngine() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#trojan",
+        )
+        val settings = Settings(
+            routing = listOf(
+                RoutingRule(kind = RouteKind.DOMAIN_REGEX, value = """^ads\."""),
+                RoutingRule(kind = RouteKind.PORT, value = "80,8000-8100", action = RouteAction.DIRECT),
+                RoutingRule(kind = RouteKind.SOURCE_IP, value = "192.168.1.20", action = RouteAction.DIRECT),
+                RoutingRule(kind = RouteKind.SOURCE_PORT, value = "1000-2000", action = RouteAction.DIRECT),
+                RoutingRule(kind = RouteKind.INBOUND_TAG, value = "tun-in"),
+                RoutingRule(kind = RouteKind.PROTOCOL, value = "bittorrent", action = RouteAction.BLOCK),
+                RoutingRule(kind = RouteKind.USER, value = "alice"),
+            ),
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray
+        assertEquals("regexp:^ads\\.", rules[0].jsonObject["domain"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("80,8000-8100", rules[1].jsonObject["port"]!!.jsonPrimitive.content)
+        assertEquals("192.168.1.20", rules[2].jsonObject["source"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("1000-2000", rules[3].jsonObject["sourcePort"]!!.jsonPrimitive.content)
+        assertEquals("tun-in", rules[4].jsonObject["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("bittorrent", rules[5].jsonObject["protocol"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("alice", rules[6].jsonObject["user"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
+    fun extendedDnsOptionsReachTheDocument() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#trojan",
+        )
+        val settings = Settings(
+            dns = DnsSettings(
+                servers = listOf("192.0.2.53"),
+                strategy = "UseIPv6",
+                parallelQuery = true,
+                disableFallback = true,
+                serveStale = true,
+                useSystemHosts = true,
+                hosts = listOf("10.0.0.5 example.test alias.test", "nonsense ignored.test"),
+            ),
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("UseIPv6", dns["queryStrategy"]!!.jsonPrimitive.content)
+        assertEquals("true", dns["enableParallelQuery"]!!.jsonPrimitive.content)
+        assertEquals("true", dns["disableFallback"]!!.jsonPrimitive.content)
+        assertEquals("true", dns["serveStale"]!!.jsonPrimitive.content)
+        assertEquals("true", dns["useSystemHosts"]!!.jsonPrimitive.content)
+        val hosts = dns["hosts"]!!.jsonObject
+        assertEquals("10.0.0.5", hosts["example.test"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("10.0.0.5", hosts["alias.test"]!!.jsonArray[0].jsonPrimitive.content)
+        assertFalse(hosts.containsKey("ignored.test"))
+    }
+
+    @Test
     fun addsMetricsForTunTraffic() {
         val profile = Profile(
             name = "test",

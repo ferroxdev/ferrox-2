@@ -1652,25 +1652,44 @@ private fun tunInbound(settings: Settings, forceHijack: Boolean = false): JsonOb
     }
 }
 
+private fun validPortExpression(value: String): Boolean {
+    val pieces = value.split(',').map { it.trim() }
+    return pieces.isNotEmpty() && pieces.all { piece ->
+        if (piece.isEmpty()) {
+            false
+        } else {
+            val range = piece.split('-', limit = 2)
+            range.all { part -> part.toIntOrNull()?.let { port -> port in 1..65535 } == true }
+        }
+    }
+}
+
 private fun routingRules(rules: List<RoutingRule>): JsonArray = buildJsonArray {
     val valid = rules.filter {
-        it.enabled && it.value.isNotEmpty() &&
-            it.kind != RouteKind.PROCESS &&
-            (it.kind != RouteKind.PORT || it.value.toIntOrNull()?.let { port -> port in 1..65535 } == true)
+        it.enabled && it.value.isNotEmpty() && it.kind != RouteKind.PROCESS &&
+            (it.kind != RouteKind.PORT && it.kind != RouteKind.SOURCE_PORT || validPortExpression(it.value.trim()))
     }
     for (rule in valid) {
+        val value = rule.value.trim()
         val map = mutableMapOf<String, JsonElement>()
         when (rule.kind) {
-            RouteKind.DOMAIN -> map["domain"] = JsonArray(listOf(JsonPrimitive("full:${rule.value}")))
-            RouteKind.DOMAIN_SUFFIX -> map["domain"] = JsonArray(listOf(JsonPrimitive("domain:${rule.value}")))
-            RouteKind.DOMAIN_KEYWORD -> map["domain"] = JsonArray(listOf(JsonPrimitive("keyword:${rule.value}")))
-            RouteKind.IP -> map["ip"] = JsonArray(listOf(JsonPrimitive(rule.value)))
-            RouteKind.GEO_IP -> map["ip"] = JsonArray(listOf(JsonPrimitive("geoip:${rule.value}")))
-            RouteKind.GEOSITE -> map["domain"] = JsonArray(listOf(JsonPrimitive("geosite:${rule.value}")))
-            RouteKind.PORT -> map["port"] = JsonPrimitive(rule.value)
-            RouteKind.PROCESS -> map["process"] = JsonArray(listOf(JsonPrimitive(rule.value)))
-            RouteKind.NETWORK -> map["network"] = JsonPrimitive(rule.value)
+            RouteKind.DOMAIN -> map["domain"] = JsonArray(listOf(JsonPrimitive("full:$value")))
+            RouteKind.DOMAIN_SUFFIX -> map["domain"] = JsonArray(listOf(JsonPrimitive("domain:$value")))
+            RouteKind.DOMAIN_KEYWORD -> map["domain"] = JsonArray(listOf(JsonPrimitive("keyword:$value")))
+            RouteKind.DOMAIN_REGEX -> map["domain"] = JsonArray(listOf(JsonPrimitive("regexp:$value")))
+            RouteKind.IP -> map["ip"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.GEO_IP -> map["ip"] = JsonArray(listOf(JsonPrimitive("geoip:$value")))
+            RouteKind.GEOSITE -> map["domain"] = JsonArray(listOf(JsonPrimitive("geosite:$value")))
+            RouteKind.PORT -> map["port"] = JsonPrimitive(value)
+            RouteKind.PROCESS -> map["process"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.NETWORK -> map["network"] = JsonPrimitive(value)
+            RouteKind.SOURCE_IP -> map["source"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.SOURCE_PORT -> map["sourcePort"] = JsonPrimitive(value)
+            RouteKind.INBOUND_TAG -> map["inboundTag"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.PROTOCOL -> map["protocol"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.USER -> map["user"] = JsonArray(listOf(JsonPrimitive(value)))
         }
+        if (map.isEmpty()) continue
         val tag = when (rule.action) {
             RouteAction.PROXY -> "proxy"
             RouteAction.DIRECT -> "direct"
@@ -1716,12 +1735,27 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
             for (server in dns.servers) add(buildJsonObject { put("address", server) })
         }
     }
+    val hosts = buildJsonObject {
+        for (line in dns.hosts) {
+            val pieces = line.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (pieces.size < 2 || !IPV4.matches(pieces[0]) && !IPV6.matches(pieces[0])) continue
+            for (name in pieces.drop(1)) put(name, buildJsonArray { add(JsonPrimitive(pieces[0])) })
+        }
+    }
     return buildJsonObject {
         put("servers", servers)
-        put("queryStrategy", "UseIP")
+        put("queryStrategy", dns.strategy.takeIf { it in setOf("UseIPv4", "UseIPv6", "UseSystem") } ?: "UseIP")
         put("disableCache", !dns.cache)
+        if (dns.parallelQuery) put("enableParallelQuery", true)
+        if (dns.disableFallback) put("disableFallback", true)
+        if (dns.serveStale) put("serveStale", true)
+        if (dns.useSystemHosts) put("useSystemHosts", true)
+        if (hosts.isNotEmpty()) put("hosts", hosts)
     }
 }
+
+private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+private val IPV6 = Regex("""[0-9a-fA-F:]*:[0-9a-fA-F:]*""")
 
 private const val DNS_OUT_TAG = "dns-out"
 

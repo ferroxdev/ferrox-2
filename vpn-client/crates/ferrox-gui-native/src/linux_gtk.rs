@@ -2850,7 +2850,7 @@ fn lane_udp_index(via: &str) -> u32 {
     }
 }
 
-const ROUTE_KINDS: [&str; 9] = [
+const ROUTE_KINDS: [&str; 15] = [
     "Domain",
     "Domain suffix",
     "Domain keyword",
@@ -2860,6 +2860,12 @@ const ROUTE_KINDS: [&str; 9] = [
     "Port",
     "Process",
     "Network",
+    "Domain regex",
+    "Source IP",
+    "Source port",
+    "Inbound tag",
+    "Protocol",
+    "User",
 ];
 
 fn route_kind_from_index(index: u32) -> RouteKind {
@@ -2872,6 +2878,12 @@ fn route_kind_from_index(index: u32) -> RouteKind {
         6 => RouteKind::Port,
         7 => RouteKind::Process,
         8 => RouteKind::Network,
+        9 => RouteKind::DomainRegex,
+        10 => RouteKind::SourceIp,
+        11 => RouteKind::SourcePort,
+        12 => RouteKind::InboundTag,
+        13 => RouteKind::Protocol,
+        14 => RouteKind::User,
         _ => RouteKind::Domain,
     }
 }
@@ -2881,12 +2893,18 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::Domain => "Domain",
         RouteKind::DomainSuffix => "Domain suffix",
         RouteKind::DomainKeyword => "Domain keyword",
+        RouteKind::DomainRegex => "Domain regex",
         RouteKind::Ip => "IP CIDR",
         RouteKind::GeoIp => "GeoIP",
         RouteKind::Geosite => "Geosite",
         RouteKind::Port => "Port",
         RouteKind::Process => "Process",
         RouteKind::Network => "Network",
+        RouteKind::SourceIp => "Source IP",
+        RouteKind::SourcePort => "Source port",
+        RouteKind::InboundTag => "Inbound tag",
+        RouteKind::Protocol => "Protocol",
+        RouteKind::User => "User",
     }
 }
 

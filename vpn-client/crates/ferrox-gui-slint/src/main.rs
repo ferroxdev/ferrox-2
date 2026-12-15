@@ -993,6 +993,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             split: form.split,
             tun_dns_hijack: form.tun_hijack,
             tun_dns_hijack_address: form.tun_hijack_address.to_string(),
+            ..DnsSettings::default()
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
@@ -1937,6 +1938,12 @@ fn route_kind_from_index(index: i32) -> RouteKind {
         6 => RouteKind::Port,
         7 => RouteKind::Process,
         8 => RouteKind::Network,
+        9 => RouteKind::DomainRegex,
+        10 => RouteKind::SourceIp,
+        11 => RouteKind::SourcePort,
+        12 => RouteKind::InboundTag,
+        13 => RouteKind::Protocol,
+        14 => RouteKind::User,
         _ => RouteKind::Domain,
     }
 }
@@ -1946,12 +1953,18 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::Domain => "Domain",
         RouteKind::DomainSuffix => "Domain suffix",
         RouteKind::DomainKeyword => "Domain keyword",
+        RouteKind::DomainRegex => "Domain regex",
         RouteKind::Ip => "IP CIDR",
         RouteKind::GeoIp => "GeoIP",
         RouteKind::Geosite => "Geosite",
         RouteKind::Port => "Port",
         RouteKind::Process => "Process",
         RouteKind::Network => "Network",
+        RouteKind::SourceIp => "Source IP",
+        RouteKind::SourcePort => "Source port",
+        RouteKind::InboundTag => "Inbound tag",
+        RouteKind::Protocol => "Protocol",
+        RouteKind::User => "User",
     }
 }
 

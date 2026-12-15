@@ -206,12 +206,18 @@ pub enum RouteKind {
     Domain,
     DomainSuffix,
     DomainKeyword,
+    DomainRegex,
     Ip,
     GeoIp,
     Geosite,
     Port,
     Process,
     Network,
+    SourceIp,
+    SourcePort,
+    InboundTag,
+    Protocol,
+    User,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -240,7 +246,7 @@ impl RoutingRule {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DnsSettings {
     #[serde(default)]
@@ -259,6 +265,43 @@ pub struct DnsSettings {
     pub tun_dns_hijack: bool,
     #[serde(default = "hijack_address_default")]
     pub tun_dns_hijack_address: String,
+    #[serde(default = "strategy_default")]
+    pub strategy: String,
+    #[serde(default)]
+    pub parallel_query: bool,
+    #[serde(default)]
+    pub disable_fallback: bool,
+    #[serde(default)]
+    pub serve_stale: bool,
+    #[serde(default)]
+    pub use_system_hosts: bool,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+impl Default for DnsSettings {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            doh_servers: Vec::new(),
+            dot_servers: Vec::new(),
+            fake_dns: false,
+            cache: true,
+            split: false,
+            tun_dns_hijack: false,
+            tun_dns_hijack_address: hijack_address_default(),
+            strategy: strategy_default(),
+            parallel_query: false,
+            disable_fallback: false,
+            serve_stale: false,
+            use_system_hosts: false,
+            hosts: Vec::new(),
+        }
+    }
+}
+
+fn strategy_default() -> String {
+    "UseIP".to_owned()
 }
 
 fn cache_default() -> bool {
@@ -466,6 +509,9 @@ pub struct Settings {
     pub tun_exclude: Vec<String>,
     /// The tunnel MTU; zero keeps the engine's automatic value.
     pub tun_mtu: u16,
+    /// The TUN stack on a desktop host: `gvisor`, `system` or `mixed`.
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
     pub local_socks_port: u16,
     pub local_http_port: u16,
     #[serde(default = "default_mixed_port")]
@@ -505,6 +551,10 @@ fn default_listener_enabled() -> bool {
     true
 }
 
+fn default_tun_stack() -> String {
+    "gvisor".to_owned()
+}
+
 impl Settings {
     /// A mixed port that collides with an enabled sibling stays closed rather than failing the front.
     pub(crate) fn normalize_ports(&mut self) {
@@ -528,6 +578,7 @@ impl Default for Settings {
             tun: false,
             tun_exclude: Vec::new(),
             tun_mtu: 0,
+            tun_stack: default_tun_stack(),
             local_socks_port: 10808,
             local_http_port: 10809,
             local_mixed_port: 10810,
@@ -558,6 +609,12 @@ impl Default for Settings {
                 split: false,
                 tun_dns_hijack: false,
                 tun_dns_hijack_address: "1.1.1.1".to_owned(),
+                strategy: strategy_default(),
+                parallel_query: false,
+                disable_fallback: false,
+                serve_stale: false,
+                use_system_hosts: false,
+                hosts: Vec::new(),
             },
             lane: LaneSettings::default(),
             selected_profile: None,

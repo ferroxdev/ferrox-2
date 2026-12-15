@@ -1051,6 +1051,12 @@ define_class!(
                 "Port",
                 "Process",
                 "Network",
+                "Domain regex",
+                "Source IP",
+                "Source port",
+                "Inbound tag",
+                "Protocol",
+                "User",
             ] {
                 kind.addItemWithTitle(&NSString::from_str(label));
             }
@@ -4577,12 +4583,18 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::Domain => "domain",
         RouteKind::DomainSuffix => "suffix",
         RouteKind::DomainKeyword => "keyword",
+        RouteKind::DomainRegex => "regex",
         RouteKind::Ip => "ip",
         RouteKind::GeoIp => "geoip",
         RouteKind::Geosite => "geosite",
         RouteKind::Port => "port",
         RouteKind::Process => "process",
         RouteKind::Network => "network",
+        RouteKind::SourceIp => "source ip",
+        RouteKind::SourcePort => "source port",
+        RouteKind::InboundTag => "inbound tag",
+        RouteKind::Protocol => "protocol",
+        RouteKind::User => "user",
     }
 }
 
@@ -4597,6 +4609,12 @@ fn route_kind_index(kind: RouteKind) -> isize {
         RouteKind::Port => 6,
         RouteKind::Process => 7,
         RouteKind::Network => 8,
+        RouteKind::DomainRegex => 9,
+        RouteKind::SourceIp => 10,
+        RouteKind::SourcePort => 11,
+        RouteKind::InboundTag => 12,
+        RouteKind::Protocol => 13,
+        RouteKind::User => 14,
     }
 }
 
@@ -4610,6 +4628,12 @@ fn route_kind_from_index(index: isize) -> RouteKind {
         6 => RouteKind::Port,
         7 => RouteKind::Process,
         8 => RouteKind::Network,
+        9 => RouteKind::DomainRegex,
+        10 => RouteKind::SourceIp,
+        11 => RouteKind::SourcePort,
+        12 => RouteKind::InboundTag,
+        13 => RouteKind::Protocol,
+        14 => RouteKind::User,
         _ => RouteKind::Domain,
     }
 }
