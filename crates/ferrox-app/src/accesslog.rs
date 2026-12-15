@@ -99,6 +99,9 @@ impl Default for Config {
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
+/// True once an install names an access path; the record path reads it before the two locks so a disabled log costs one atomic load.
+static ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[allow(
     dead_code,
     reason = "Barrier is constructed only by the test flush barrier"
@@ -453,6 +456,7 @@ pub(crate) fn shutdown() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sink_slot().take()
     };
+    ACCESS.store(false, std::sync::atomic::Ordering::Release);
     if let Some(worker) = worker {
         worker.shutdown();
     }
@@ -572,6 +576,10 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
             std::mem::replace(&mut *slot, worker)
         };
         *lock() = Some(config.clone());
+        ACCESS.store(
+            config.access.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
         old
     };
     if let Some(old) = old {
@@ -773,6 +781,9 @@ pub(crate) fn record(
     reason: &str,
     email: &str,
 ) {
+    if !ACCESS.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let Some((mask4, mask6)) = masks() else {
         return;
     };
@@ -1368,6 +1379,62 @@ mod address_cost {
             total += usize::from(mask4);
         }
         total
+    }
+
+    fn record_old(
+        source: Option<std::net::SocketAddr>,
+        accepted: bool,
+        destination: &dyn std::fmt::Display,
+        detour: Option<&str>,
+        reason: &str,
+        email: &str,
+    ) {
+        let Some((mask4, mask6)) = super::masks() else {
+            return;
+        };
+        if super::sink_slot().is_none() {
+            let _ = std::hint::black_box((
+                mask4,
+                mask6,
+                source,
+                accepted,
+                destination,
+                detour,
+                reason,
+                email,
+            ));
+        }
+    }
+
+    type Record =
+        fn(Option<std::net::SocketAddr>, bool, &dyn std::fmt::Display, Option<&str>, &str, &str);
+
+    /// The two mutexes a disabled record took when a config existed without an access path, 4096 times.
+    #[test]
+    fn the_disabled_record_old_path_costs_the_two_locks() {
+        let _guard = crate::stats::test_lock();
+        *super::lock() = Some(super::Config::default());
+        let rec: Record = record_old;
+        for _ in 0..4096 {
+            rec(None, true, &"example.com:443", None, "", "");
+        }
+    }
+
+    /// The shipped disabled record: one atomic load and nothing else, 4096 times.
+    #[test]
+    fn the_disabled_record_costs_one_atomic_load() {
+        let _guard = crate::stats::test_lock();
+        *super::lock() = Some(super::Config::default());
+        super::ACCESS.store(false, std::sync::atomic::Ordering::Release);
+        let rec: Record = super::record;
+        for _ in 0..4096 {
+            rec(None, true, &"example.com:443", None, "", "");
+        }
+        assert!(!super::ACCESS.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            super::masks().is_some(),
+            "the old path would have reached its second lock"
+        );
     }
 
     #[test]
