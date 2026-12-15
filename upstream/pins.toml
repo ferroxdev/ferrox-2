@@ -199,7 +199,6 @@ repo          = "https://github.com/getlantern/soar"
 rev           = "8e947a7733796954418fbc0027d6f81ea8ec71fb"
 topics        = "dns tunnel, txt, aaaa, packets, held poll, discovery"
 default_branch = "main"
-path          = "."
 test_enabled  = false
 ferrox_binary = ""
 note          = "Lantern Soar, the reference row 101 is rewritten from. No suite seam injects ferrox-app: its e2e tests drive client and server in one Go test process, so the parity harness scripts/soar-parity (soar.yml) is the checker. It runs the pinned client+server as their own processes behind a scripted recursive resolver and pairs every combination with ferrox-app, proving both directions interoperate and measuring cold start, small and 100 KB fetches, CPU and peak RSS against the reference."
