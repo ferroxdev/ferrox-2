@@ -1,0 +1,63 @@
+# soar-parity
+
+The checker for README row 101: ferrox's Soar DNS tunnel against the pinned
+`getlantern/soar` build, in the same process-per-role shape the reference's own
+`bench/dnsbench` uses.
+
+Every role is a real process behind a scripted recursive resolver, so the wire is
+the only thing shared:
+
+```
+origin (TCP echo)  <-  server (ref or ferrox)  <-  relay (recursive resolver)  <-  client (ref or ferrox)  <-  fetcher
+```
+
+The relay rewrites the DNS transaction id and forwards one UDP query at a time,
+exactly as a recursive resolver would, and reports how many queries crossed it
+and how many bytes went each way. Nothing about the tunnel is injected: a
+pairing passes only when both engines speak the same wire.
+
+## What it proves
+
+- `parity` runs all four pairings — reference/reference, ferrox/ferrox,
+  reference/ferrox, ferrox/reference — against one payload digest. A digest
+  mismatch means the two implementations do not interoperate in that direction.
+- `bench` runs reference/reference and ferrox/ferrox over the same relay and
+  gates the warm fetch median, the client+server CPU time and the client+server
+  peak RSS. The floors are flags, so a run can demand more than parity.
+
+Both roles of ferrox are exercised through `ferrox-app` itself: a generated
+config starts an authoritative `soar` inbound for the server role and a
+`protocol: soar` outbound for the client role, so the config parser, the proxy
+seams and the tunnel all run in the process under test.
+
+## Usage
+
+```bash
+# from the repository root, after ./scripts/fetch-upstream.sh --only soar
+cd scripts/soar-parity && go build -o /tmp/soar-parity . && cd ../..
+
+# four pairings, one digest
+/tmp/soar-parity parity -ferrox target/release/ferrox-app -trials 2 -sizes 4096
+
+# the ratio gates (Linux only: peak RSS comes from getrusage)
+/tmp/soar-parity bench -ferrox target/release/ferrox-app \
+  -trials 6 -sizes 4096,102400 \
+  -min-speed 1.0 -min-cpu-ratio 1.0 -min-rss-ratio 1.0
+```
+
+The individual roles are also runnable (`origin`, `relay`, `ref-server`,
+`ref-client`, `pair`) for debugging a single leg; each prints one JSON
+readiness line so a parent can wait on it. `pair -server ref -client ferrox`
+measures one direction only.
+
+CI runs this as `.github/workflows/soar.yml`: `parity` on every platform, and
+`bench` on Linux with the ratio floors as the gate.
+
+## What it does not prove
+
+- Windows has no portable peak-RSS read here, so `usage_windows.go` returns
+  zero and the bench job stays on Linux.
+- The relay is a loopback recursive resolver: it measures query economy and
+  round-trips, not a public resolver's latency.
+- Discovery (the reference's bundled country/range data) is not shipped;
+  candidates are the configured resolvers, which is what ferrox supports.
