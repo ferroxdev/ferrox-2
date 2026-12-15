@@ -11,13 +11,50 @@ use super::hop::{Hop, HopSpec};
 use super::icmp::{Client as IcmpClient, Server as IcmpServer};
 use super::xdns::{Resolver, XdnsClient, XdnsServer};
 
-/// The room a datagram is received into: the largest a KCP datagram can be.
-const DATAGRAM_MAX: usize = 65_536;
+/// The room one read is received into: a KCP datagram can be 65 536 bytes, and
+/// `UDP_GRO` may hand back several datagrams coalesced, so Linux reserves twice
+/// that; every other platform reads one datagram at a time.
+const DATAGRAM_MAX: usize = if cfg!(target_os = "linux") {
+    131_072
+} else {
+    65_536
+};
 
 /// A socket operation may not park the shared scheduler indefinitely.
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// A plain lane sends equal runs with `UDP_SEGMENT`; asking the kernel to
+/// coalesce them on the way back makes the peer read the run in one call. KCP
+/// frames are self-delimiting, so a coalesced buffer parses as the segments it
+/// carries. Best effort: a kernel without the option keeps one read per datagram.
+#[cfg(target_os = "linux")]
+fn arm_gro(sock: &UdpSocket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a live `c_int` of the length the kernel reads.
+    let set = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_GRO,
+            std::ptr::addr_of!(on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_gro(_sock: &UdpSocket) -> io::Result<()> {
+    Ok(())
+}
+
 fn arm_timeouts(sock: &UdpSocket) -> io::Result<()> {
+    let _ = arm_gro(sock);
     sock.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     sock.set_write_timeout(Some(SOCKET_TIMEOUT))
 }
@@ -52,7 +89,7 @@ fn peek_conversation(buf: &[u8]) -> Option<(u16, bool)> {
     Some((conv, buf[2] == Command::Terminate.to_byte()))
 }
 
-/// The room a datagram is received into; the feed thread reuses it, so the zero pass is paid once.
+/// The room a read is received into; the feed thread reuses it, so the zero pass is paid once.
 fn datagram_room() -> Vec<u8> {
     vec![0u8; DATAGRAM_MAX]
 }
@@ -1228,6 +1265,50 @@ mod tests {
             let (len, _) = receiver.recv_from(&mut buf).expect("receives");
             assert_eq!(&buf[..len], expected);
         }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    /// A `UDP_GRO` receiver reads a GSO run once and still parses every KCP
+    /// segment the run carries, so the send-side saving survives the read.
+    #[test]
+    fn a_gro_run_is_one_read_and_many_segments() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        use crate::kcp::segment::{DataSegment, SegmentOption};
+
+        let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        arm_gro(&receiver).expect("UDP_GRO");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let remote = receiver.local_addr().expect("address");
+        let payload = vec![0x5au8; 1_382];
+        let mut wire = Vec::new();
+        for number in 1..=3u32 {
+            DataSegment {
+                conv: 7,
+                option: SegmentOption::NONE,
+                timestamp: 0,
+                number,
+                sending_next: number,
+                payload: payload.clone(),
+                timeout: 0,
+                transmit: 0,
+            }
+            .serialize(&mut wire);
+        }
+        assert_eq!(wire.len(), 4_200, "three full data segments");
+        let packets: Vec<&[u8]> = wire.chunks_exact(1_400).collect();
+        send_many(&sender, Some(remote), &packets).expect("sends a coalesced run");
+        let mut buf = vec![0u8; DATAGRAM_MAX];
+        let (len, _) = receiver.recv_from(&mut buf).expect("receives");
+        assert_eq!(len, 4_200, "UDP_GRO hands the run back as one read");
+        let mut segs = Vec::new();
+        parse_segments(&buf[..len], &mut segs, &|| Vec::new());
+        assert_eq!(segs.len(), 3, "every segment in the coalesced read parses");
+        assert!(segs.iter().all(|seg| seg.byte_size() == 1_400));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]
