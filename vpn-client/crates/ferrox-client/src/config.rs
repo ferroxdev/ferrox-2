@@ -3313,6 +3313,58 @@ mod tests {
         assert_eq!(document["route"]["final"], "proxy");
     }
 
+    /// Conflicting levels: the engine reads `settings.auto_route` first, so a top-level true must not mask a settings-level false (and routing keys alone must force capture on).
+    #[test]
+    fn a_conflicting_auto_route_is_forced_true_at_both_levels() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","auto_route":true,"settings":{"auto_route":false}}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let tun = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .expect("tun kept");
+        assert_eq!(tun["auto_route"], true);
+        assert_eq!(tun["settings"]["auto_route"], true);
+    }
+
+    /// A non-object `settings` value must not defeat LAN credential injection: it is replaced, never left to serve unauthenticated.
+    #[test]
+    fn a_lan_listener_with_non_object_settings_still_gets_credentials() {
+        let mut settings = settings();
+        settings.allow_lan = true;
+        settings.proxy_username = "lan-user".to_owned();
+        settings.proxy_password = "lan-pass".to_owned();
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10820,"settings":null}],"outbounds":[{"protocol":"freedom"}]}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let inbound = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|i| i["tag"] == "mixed-in")
+            .expect("kept");
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["accounts"][0]["user"], "lan-user");
+    }
+
     #[test]
     fn an_old_settings_document_keeps_the_automatic_tun_mtu() {
         let settings: Settings = serde_json::from_str("{}").expect("an old settings document");

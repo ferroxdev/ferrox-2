@@ -45,6 +45,17 @@ class EngineLogTest {
     }
 
     @Test
+    fun a_terminal_line_before_the_up_line_is_not_cleared_by_it() {
+        val ready = AtomicBoolean(false)
+        val failed = AtomicBoolean(false)
+        noteTunLine("tun inbound: failed: cannot start the tun queue thread: resource exhausted", ready, failed)
+        assertTrue(failed.get())
+        noteTunLine("tun inbound: interface utun0 up (stack system)", ready, failed)
+        assertTrue(ready.get())
+        assertTrue("the up line must not clear a terminal latch", failed.get())
+    }
+
+    @Test
     fun a_handler_end_after_the_up_line_still_fails() {
         val ready = AtomicBoolean(false)
         val failed = AtomicBoolean(false)

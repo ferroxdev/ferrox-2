@@ -4929,6 +4929,53 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_refuses_to_wrap_its_aead_counter() {
+        for cipher in [Cipher::Chacha, Cipher::Aes, Cipher::None] {
+            let mut send = Flow::fresh(
+                cipher,
+                &[0x55u8; 16],
+                &[0x66u8; 16],
+                OPT_STREAM,
+                &[0x66u8; 16],
+            )
+            .expect("fresh");
+            let mut first = [0u8; 12];
+            first.copy_from_slice(send.nonce());
+            send.counter = u16::MAX;
+            let mut sealed = Vec::new();
+            assert!(
+                send.seal_onto(b"ping", &mut sealed),
+                "the final fresh nonce seals"
+            );
+            let mut again = Vec::new();
+            if cipher == Cipher::None {
+                assert!(
+                    send.seal_onto(b"ping", &mut again),
+                    "plaintext flows are not nonce-bound and keep sealing"
+                );
+            } else {
+                assert_eq!(send.counter, 0, "the counter wrapped after the final nonce");
+                assert!(
+                    !send.seal_onto(b"ping", &mut again),
+                    "sealing past the wrap would reuse nonce 0 under the same key: refused"
+                );
+                let mut seal = SizeAead::fresh(&[0x02; 16], cipher, &[0x01; 16]).expect("length");
+                seal.counter = u16::MAX;
+                let mut field = [0u8; SIZE_FIELD];
+                assert!(
+                    seal.seal_len(32, &mut field),
+                    "the final length nonce seals"
+                );
+                assert!(
+                    !seal.seal_len(32, &mut field),
+                    "the length seal refuses past the wrap too"
+                );
+            }
+            let _ = first;
+        }
+    }
+
+    #[test]
     fn wire_codes_and_security_words_map_exactly() {
         assert_eq!(Cipher::from_code(3), Some(Cipher::Aes));
         assert_eq!(Cipher::from_code(4), Some(Cipher::Chacha));
