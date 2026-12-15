@@ -247,7 +247,7 @@ fn run_bounded<T>(deadline: Option<Instant>, run: impl FnOnce() -> T) -> T {
 struct Job {
     slot: usize,
     index: usize,
-    name: String,
+    name: Arc<str>,
     v4: bool,
     v6: bool,
     fake_enabled: bool,
@@ -1276,6 +1276,8 @@ impl Resolver {
         let mut empty = false;
         let mut skipped = false;
         let mut start = 0;
+        // Every job in this lookup shares one name handle, so queuing a server costs an Arc bump instead of a String allocation.
+        let name: Arc<str> = Arc::from(name);
         while start < order.len() {
             if system_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
                 break;
@@ -1291,7 +1293,7 @@ impl Resolver {
                 pool.push(Job {
                     slot,
                     index,
-                    name: name.to_owned(),
+                    name: Arc::clone(&name),
                     v4,
                     v6,
                     fake_enabled,

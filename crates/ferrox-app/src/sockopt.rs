@@ -952,8 +952,7 @@ impl SocketOptions {
             }
         }
         let set = match self.domain {
-            DomainStrategy::AsIs => all,
-            DomainStrategy::UseIp => all,
+            DomainStrategy::AsIs | DomainStrategy::UseIp => all,
             DomainStrategy::UseIp4 | DomainStrategy::ForceIp4 => v4,
             DomainStrategy::UseIp6 | DomainStrategy::UseIp64 | DomainStrategy::ForceIp64 => {
                 if v6.is_empty() { v4 } else { v6 }
