@@ -474,3 +474,13 @@ ferrox_core::mux::Outgoing::encode_header_into 507904 mux::tests::the_header_pro
 # Not a before/after pair -- the pseudo-header scratch buffer and the vector
 # kernel's setup on a four-octet address had already gone when it was taken.
 ferrox_app::tun::render_tcp_headers_ip 691 tun::tests::a_gso_frame_carries_the_folded_pseudo_sum
+# The payload copy an empty noise mask removes, and the one the h1 staging copy
+# paid: 64 copies of one 1 KiB payload, 64 staged 16 KiB reads, and 64 SOCKS
+# reply frames. The borrow and the two-part reply are counted beside them so the
+# pair differs by the byte pass alone (ops.yml artefact method-ops).
+ferrox_core::kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else 395819 kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else
+ferrox_core::kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else 378279 kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else
+ferrox_app::proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else 525465 proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else
+ferrox_app::proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else 512027 proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else
+ferrox_app::masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else 9200701 masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else
+ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else 8159464 masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else

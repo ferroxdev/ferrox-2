@@ -660,6 +660,8 @@ kcp udphop-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-time UNBLESSED CI bench.yml (no cell yet)
 kcp noise-ops-retired-instructions UNBLESSED scripts/count-ops.sh
+kcp empty-mask-copy-probe-ops 395819 scripts/count-ops.sh
+kcp empty-mask-borrow-probe-ops 378279 scripts/count-ops.sh
 kcp noise-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-time UNBLESSED CI bench.yml (no cell yet)
@@ -1011,6 +1013,8 @@ engine-router seconds-per-decision UNBLESSED CI benchmark-matrix.yml (no routing
 
 # --- SOCKS5, both roles ------------------------------------------------------
 socks ops-retired-instructions 895 scripts/count-ops.sh
+socks udp-frame-build-probe-ops 525465 scripts/count-ops.sh
+socks udp-parts-build-probe-ops 512027 scripts/count-ops.sh
 socks socks-raw-down-8-client-mib-per-second 2658 CI benchmark-matrix.yml
 socks socks-raw-down-8-server-mib-per-second 2808 CI benchmark-matrix.yml
 socks oracle-lines-matching-the-pinned-go 10 ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes
@@ -1233,6 +1237,8 @@ wireguard cached-name-lookup-allocations 0 ferrox-app-wg::tests::a_routed_destin
 wireguard routed-lane-target-allocations 0 ferrox-app-wg-stack::tests::a_datagrams_targets_never_reach_the_allocator
 wireguard routed-lane-targets-kept-in-answer-order 2 ferrox-app-wg-stack::tests::a_datagrams_targets_never_reach_the_allocator
 carrier-masque ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-masque h1-staged-read-probe-ops 9200701 scripts/count-ops.sh
+carrier-masque h1-tail-read-probe-ops 8159464 scripts/count-ops.sh
 carrier-masque tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_to_a_freedom_dial
 carrier-masque ipv6-tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_over_ipv6
 carrier-masque udp-echo-round-trips 1 ferrox-app-masque::tests::a_datagram_flow_crosses_the_tunnel_to_a_freedom_dial
