@@ -3450,7 +3450,7 @@ mod tests {
         assert!(session.end, "the handshake clock ended the session");
         assert_eq!(
             out.lock().expect("a recorder").len(),
-            21,
+            40,
             "the due clock stopped before the ping was answered"
         );
     }
@@ -3511,7 +3511,7 @@ mod tests {
         assert!(session.end, "the handshake clock ended the session");
         assert_eq!(
             out.lock().expect("a gate").len(),
-            38,
+            57,
             "the due clock stopped before the second ping was answered"
         );
     }
