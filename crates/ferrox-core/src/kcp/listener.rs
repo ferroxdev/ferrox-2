@@ -1212,11 +1212,11 @@ mod tests {
         let short = [0xa5u8; 100];
         assert_eq!(
             gso_run(&[&full, &full, &full], 65_507),
-            Some((3, 1400, 4_200))
+            Some((2, 1400, 2_800))
         );
         assert_eq!(
             gso_run(&[&full, &full, &short], 65_507),
-            Some((3, 1400, 2_900))
+            Some((2, 1400, 2_800))
         );
         assert_eq!(
             gso_run(&[&full, &short, &full], 65_507),

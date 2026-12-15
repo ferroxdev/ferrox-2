@@ -75,7 +75,7 @@ Two inputs the reference accepts are refused at build time rather than half-impl
 | send-payload-staging-copies-per-segment | 0 | ferrox-core-kcp::window::tests::the_writer_gets_the_arena_range_and_not_a_copy_of_it |
 | send-writer-calls-per-three-segment-flush | 1 | ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch |
 | send-segments-per-batch | 16 | ferrox-core-kcp::window::tests::a_flush_hands_every_due_segment_to_the_writer_as_one_batch |
-| gso-equal-segments-per-run | 3 | ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail |
+| gso-equal-segments-per-run | 2 | ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail |
 | gso-max-segments-per-run | 2 | ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail |
 | receive-calls-per-gro-run | 1 | ferrox-core-kcp::listener::tests::a_gro_run_is_one_read_and_many_segments |
 | receive-segments-per-gro-run | 2 | ferrox-core-kcp::listener::tests::a_gro_run_is_one_read_and_many_segments |
