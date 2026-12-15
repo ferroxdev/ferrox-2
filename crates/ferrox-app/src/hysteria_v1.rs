@@ -62,9 +62,8 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
             let room = HEAD_CAP - head.len();
             match conn.stream_recv_buf(stream, (&mut head).limit(room)) {
                 Ok((0, true)) => return None,
-                Ok((0, false)) => false,
+                Ok((0, false)) | Err(quiche::Error::Done) => false,
                 Ok((_, _)) => true,
-                Err(quiche::Error::Done) => false,
                 Err(_) => return None,
             }
         };
@@ -1978,7 +1977,7 @@ fn authenticate(
                 finished = true;
                 break;
             }
-            Ok((0, false)) => break,
+            Ok((0, false)) | Err(_) => break,
             Ok((n, _)) => {
                 if !keep_chunk(&mut inbound.auth_buf, &room.as_mut()[..n]) {
                     let _ = conn.close(false, 1, b"protocol error");
@@ -1986,7 +1985,6 @@ fn authenticate(
                     return None;
                 }
             }
-            Err(_) => break,
         }
     }
     let hello = match wire::decode_client_hello(&inbound.auth_buf) {
@@ -3290,8 +3288,8 @@ mod tests {
             &mut server,
         )
         .expect("accepts");
-        let mut up = Unfilled::<crate::quic::MAX_DATAGRAM>::new();
-        let mut down = Unfilled::<crate::quic::MAX_DATAGRAM>::new();
+        let mut up = Unfilled::<{ crate::quic::MAX_DATAGRAM }>::new();
+        let mut down = Unfilled::<{ crate::quic::MAX_DATAGRAM }>::new();
         for _ in 0..8 {
             while let Ok((n, _)) = client.send(up.as_mut()) {
                 server
