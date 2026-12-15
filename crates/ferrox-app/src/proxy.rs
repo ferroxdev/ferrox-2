@@ -24729,6 +24729,7 @@ fn serve_tun_inbound(
         let err_close_legs = close_legs.clone();
         let err_close_workers = std::sync::Arc::clone(&close_workers);
         let err_route_guard = route_guard.clone();
+        let err_released = std::sync::Arc::clone(&released);
         let spawn = std::thread::Builder::new()
             .name("ferrox-tun-queue".to_owned())
             .spawn(move || {
@@ -24790,7 +24791,7 @@ fn serve_tun_inbound(
             }
             // A queue that never started still owes the completion accounting its thread would have run, or the last-queue cleanup (and the run-mode exit below) can never fire.
             {
-                let (lock, wake) = &*released;
+                let (lock, wake) = &*err_released;
                 let mut count = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -24801,7 +24802,7 @@ fn serve_tun_inbound(
                 err_close_flows.cancel();
                 err_close_legs.wake();
                 err_close_workers.join();
-                let (lock, wake) = &*released;
+                let (lock, wake) = &*err_released;
                 let mut count = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
