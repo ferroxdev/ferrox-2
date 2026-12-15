@@ -4026,7 +4026,7 @@ mod tests {
         let base = frame.as_ptr();
         session.frame_pool.lock().expect("pool").push(frame);
         let script = h2_frame(h2::T_DATA, h2::F_PADDED, 2, &[3, b'a', b'b', b'c', 0, 0, 0]);
-        session.read_loop(Box::new(std::io::Cursor::new(script)));
+        Arc::clone(&session).read_loop(Box::new(std::io::Cursor::new(script)));
         {
             let queue = stream.replies.as_ref().expect("replies");
             let state = queue.state.lock().expect("state");
