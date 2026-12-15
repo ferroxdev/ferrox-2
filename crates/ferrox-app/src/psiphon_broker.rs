@@ -1349,7 +1349,7 @@ fn obfuscate(record: &[u8], key: &Aes256Gcm, timestamped: bool) -> Result<Vec<u8
         key.encrypt_in_place(
             &Nonce::try_from(&nonce[..]).map_err(|_| "psiphon broker: nonce".to_owned())?,
             b"",
-            aes_gcm::aead::InOutBuf::from(&mut plain[..]),
+            &mut plain,
         )
         .map_err(|_| "psiphon broker: encrypt".to_owned())?;
     }
