@@ -1403,7 +1403,6 @@ mod address_cost {
                 reason,
                 email,
             ));
-            return;
         }
     }
 
@@ -1417,7 +1416,7 @@ mod address_cost {
         *super::lock() = Some(super::Config::default());
         let rec: Record = record_old;
         for _ in 0..4096 {
-            std::hint::black_box(rec(None, true, &"example.com:443", None, "", ""));
+            rec(None, true, &"example.com:443", None, "", "");
         }
     }
 
@@ -1429,7 +1428,7 @@ mod address_cost {
         super::ACCESS.store(false, std::sync::atomic::Ordering::Release);
         let rec: Record = super::record;
         for _ in 0..4096 {
-            std::hint::black_box(rec(None, true, &"example.com:443", None, "", ""));
+            rec(None, true, &"example.com:443", None, "", "");
         }
         assert!(!super::ACCESS.load(std::sync::atomic::Ordering::Acquire));
         assert!(
