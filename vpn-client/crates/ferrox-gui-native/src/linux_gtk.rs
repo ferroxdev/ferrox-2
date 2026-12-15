@@ -1456,8 +1456,8 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             state.settings.dns.split = split.is_active();
             state.settings.dns.tun_dns_hijack = tun_hijack.is_active();
             state.settings.dns.tun_dns_hijack_address = tun_hijack_address.text().to_string();
-            state.settings.dns.strategy =
-                dns_strategy_from_index(strategy.active().unwrap_or(0)).to_owned();
+            dns_strategy_from_index(strategy.active().unwrap_or(0))
+                .clone_into(&mut state.settings.dns.strategy);
             state.settings.dns.parallel_query = parallel.is_active();
             state.settings.dns.disable_fallback = disable_fallback.is_active();
             state.settings.dns.serve_stale = serve_stale.is_active();

@@ -708,8 +708,8 @@ define_class!(
                 .dns_tun_hijack_address
                 .stringValue()
                 .to_string();
-            dns.strategy =
-                dns_strategy_from_index(self.ivars().dns_strategy.indexOfSelectedItem()).to_owned();
+            dns_strategy_from_index(self.ivars().dns_strategy.indexOfSelectedItem())
+                .clone_into(&mut dns.strategy);
             dns.parallel_query = self.ivars().dns_parallel.state() == NSControlStateValueOn;
             dns.disable_fallback =
                 self.ivars().dns_disable_fallback.state() == NSControlStateValueOn;
