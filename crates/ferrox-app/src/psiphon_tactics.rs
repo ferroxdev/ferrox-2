@@ -757,10 +757,8 @@ mod tests {
         .expect("parameters");
         assert_eq!(
             unapplied_parameter_keys(Some(&parameters)),
-            vec![
-                "InproxyClientOfferRequestTimeoutMilliseconds".to_owned(),
-                "SomeFutureKnob".to_owned()
-            ]
+            vec!["SomeFutureKnob".to_owned()],
+            "the offer-timeout key is consumed by the overlay now; only the future knob is unapplied"
         );
         assert_eq!(unapplied_parameter_keys(None), Vec::<String>::new());
     }
