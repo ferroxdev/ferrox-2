@@ -1884,11 +1884,6 @@ fn h2_data_range(flags: u8, body: &[u8]) -> (usize, usize) {
     (1, 1 + rest.len() - pad)
 }
 
-fn h2_data(flags: u8, body: &[u8]) -> &[u8] {
-    let (start, stop) = h2_data_range(flags, body);
-    &body[start..stop]
-}
-
 fn h2_headers(flags: u8, body: &[u8]) -> &[u8] {
     let mut rest = body;
     if flags & h2::F_PADDED != 0 && !rest.is_empty() {
@@ -4022,7 +4017,7 @@ mod tests {
     fn a_padded_h2_frame_compacts_in_the_sessions_own_buffer() {
         let session = idle_session(Protocol::H2Mux, None);
         let mut stream = session.attach(2).expect("stream");
-        let mut frame = Vec::with_capacity(64);
+        let frame = Vec::with_capacity(64);
         let base = frame.as_ptr();
         session.frame_pool.lock().expect("pool").push(frame);
         let script = h2_frame(h2::T_DATA, h2::F_PADDED, 2, &[3, b'a', b'b', b'c', 0, 0, 0]);
