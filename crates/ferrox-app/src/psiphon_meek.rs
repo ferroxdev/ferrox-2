@@ -1116,7 +1116,10 @@ impl MeekStream {
             }
             Self::Tls(stream) => MeekHttp::set_timeouts(stream.get_ref().inner(), timeout),
             Self::TlsFragment(stream) => {
-                stream.set_deadline(Some(request_deadline(timeout)));
+                stream
+                    .get_ref()
+                    .inner()
+                    .set_deadline(Some(request_deadline(timeout)));
                 MeekHttp::set_timeouts(stream.get_ref().inner().get_ref(), timeout)
             }
             Self::WebRtc(stream) => {
