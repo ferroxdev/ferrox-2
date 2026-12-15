@@ -588,6 +588,54 @@ mod tests {
         assert_eq!(seen, Some(base), "the empty mask borrows, it does not copy");
     }
 
+    /// The copy the borrow removes: 64 allocations of one 1 KiB payload, folded after each.
+    #[test]
+    fn the_empty_mask_copy_costs_the_copy_and_nothing_else() {
+        let payload: Vec<u8> = (0..1024).map(|i| (i as u8).wrapping_mul(29)).collect();
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            let wire = payload.to_vec();
+            for &byte in &wire {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+        }
+        assert_eq!(fold, 478_183_424, "64 copies of one 1 KiB payload");
+    }
+
+    /// The borrow that replaces it, folded over the same 1 KiB the same 64 times.
+    #[test]
+    fn the_empty_mask_borrow_costs_the_pass_and_nothing_else() {
+        let mask = Mask::default();
+        let encoder = Mutex::new(Encoder::new(&mask));
+        let payload: Vec<u8> = (0..1024).map(|i| (i as u8).wrapping_mul(29)).collect();
+        let mut fold: u32 = 0;
+        for _ in 0..64 {
+            let wire =
+                NoiseStage::encode(&encoder, &mask, &payload).expect("an empty mask borrows");
+            for &byte in wire.as_ref() {
+                fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
+            }
+        }
+        assert_eq!(fold, 478_183_424, "the borrow folds the same payload");
+    }
+
+    /// The reset decision over 1024 sends on one destination, folded as a bit per send.
+    #[test]
+    fn the_reset_decision_costs_the_map_lookup_and_nothing_else() {
+        let base = Instant::now();
+        let mut state = HashMap::new();
+        let mut fold: u32 = 0;
+        for step in 0..1024u64 {
+            let now = base + Duration::from_millis((step % 7) * 50);
+            let due = refresh_reset(&mut state, "probe", now, 100, || Duration::from_millis(100));
+            fold = fold.wrapping_mul(31).wrapping_add(u32::from(due));
+        }
+        assert_eq!(
+            fold, 2_535_961_471,
+            "1024 reset decisions on one destination"
+        );
+    }
+
     #[test]
     fn a_send_inside_the_window_does_not_move_the_deadline() {
         let base = Instant::now();

@@ -953,3 +953,12 @@ engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offs
 engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_first_byte
 engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_last_word
 engine-api  accesslog::math_order16_scan_cost::the_newline_scan_is_the_same_offset_for_every_position  ferrox_app::accesslog::math_order16_scan_cost::scan_last_byte
+
+# math-order21: the copy removals probe as a pair, and the reset decision on its own.
+kcp  kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else  ferrox_core::kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else
+kcp  kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else  ferrox_core::kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else
+kcp  kcp::noise::tests::the_reset_decision_costs_the_map_lookup_and_nothing_else  ferrox_core::kcp::noise::tests::the_reset_decision_costs_the_map_lookup_and_nothing_else
+socks  proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else  ferrox_app::proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else
+socks  proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else  ferrox_app::proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else
+carrier-masque  masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else  ferrox_app::masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else
+carrier-masque  masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else  ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else
