@@ -632,6 +632,7 @@ runner_slug() {
   case "$sys" in
     Linux) sys="linux" ;;
     Darwin) sys="macos" ;;
+    MINGW* | MSYS* | CYGWIN*) sys="windows" ;;
     *) sys="unknown" ;;
   esac
   case "$machine" in
