@@ -338,6 +338,23 @@ internal sealed class Target {
     }
 }
 
+/// Dispatch on the first byte without consuming it twice: 5 is a SOCKS greeting, anything else is an HTTP head. The byte is handed to the chosen server as its first input byte.
+private fun serveMixed(
+    client: Socket,
+    upstreamPort: Int,
+    meter: Meter,
+    credential: ProxyCredential?,
+    onError: (String) -> Unit = {},
+) {
+    val first = client.getInputStream().read()
+    if (first < 0) return
+    if (first == 5) {
+        serveSocks(client, upstreamPort, meter, credential, onError, first)
+    } else {
+        serveHttp(client, upstreamPort, meter, credential, onError, first)
+    }
+}
+
 private fun serveSocks(
     client: Socket,
     upstreamPort: Int,

@@ -35445,7 +35445,10 @@ fn serve_connect_at(
     }
     if let Outbound::Metrics { address } = out {
         // Same loopback-peer gate as the routed API above: a remote front user routed here must not read local stats.
-        if !client.socket_peer().is_ok_and(|addr| addr.ip().is_loopback()) {
+        if !client
+            .socket_peer()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
             return;
         }
         let Some(mut upstream) = dial_or_report(address) else {

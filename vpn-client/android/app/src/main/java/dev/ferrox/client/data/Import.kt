@@ -435,6 +435,10 @@ fun parseClash(text: String): ImportResult {
         Yaml(SafeConstructor(LoaderOptions())).load<Any?>(text)
     }.getOrNull() as? Map<*, *>
         ?: return ImportResult.Error("Invalid Clash YAML")
+    // The conversion below recurses outside the load's protection: a cyclic anchor graph must fail the import here, not overflow the stack.
+    if (runCatching { anyToJson(root) }.isFailure) {
+        return ImportResult.Error("Invalid Clash YAML")
+    }
     val proxies = root["proxies"] as? List<*> ?: return ImportResult.Error("No proxies in Clash config")
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
@@ -626,7 +630,10 @@ fun parseSingBox(text: String): ImportResult {
     }
     val profiles = mutableListOf<Profile>()
     val warnings = mutableListOf<String>()
-    for (outbound in outbounds) {
+    if (outbounds.size > MAX_PROFILES) {
+        warnings += "Stopped at $MAX_PROFILES profiles"
+    }
+    for (outbound in outbounds.take(MAX_PROFILES)) {
         val type = outbound.string("type")?.lowercase() ?: continue
         val name = outbound.string("tag")?.takeIf { it.isNotBlank() } ?: type
         val protocol = singBoxProtocol(type, outbound.string("method"))
@@ -680,18 +687,40 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     else -> null
 }
 
-private fun anyToJson(value: Any?): JsonElement = when (value) {
-    null -> JsonNull
-    is Boolean -> JsonPrimitive(value)
-    is Number -> JsonPrimitive(value)
-    is String -> JsonPrimitive(value)
-    is Map<*, *> -> buildJsonObject {
-        value.forEach { (key, child) ->
-            if (key != null) put(key.toString(), anyToJson(child))
-        }
+private fun anyToJson(value: Any?): JsonElement = anyToJsonDepth(value, 0, mutableSetOf())
+
+/// Depth- and cycle-bounded conversion: a self-referential YAML anchor graph (or absurd nesting) must fail the import, not overflow the stack outside the YAML load's own protection.
+private fun anyToJsonDepth(value: Any?, depth: Int, seen: MutableSet<Any>): JsonElement {
+    if (depth > 32) {
+        throw IllegalArgumentException("import document nests too deeply")
     }
-    is Iterable<*> -> buildJsonArray { value.forEach { add(anyToJson(it)) } }
-    else -> JsonPrimitive(value.toString())
+    return when (value) {
+        null -> JsonNull
+        is Boolean -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is String -> JsonPrimitive(value)
+        is Map<*, *> -> {
+            if (!seen.add(value)) throw IllegalArgumentException("import document contains a cycle")
+            try {
+                buildJsonObject {
+                    value.forEach { (key, child) ->
+                        if (key != null) put(key.toString(), anyToJsonDepth(child, depth + 1, seen))
+                    }
+                }
+            } finally {
+                seen.remove(value)
+            }
+        }
+        is Iterable<*> -> {
+            if (!seen.add(value)) throw IllegalArgumentException("import document contains a cycle")
+            try {
+                buildJsonArray { value.forEach { add(anyToJsonDepth(it, depth + 1, seen)) } }
+            } finally {
+                seen.remove(value)
+            }
+        }
+        else -> JsonPrimitive(value.toString())
+    }
 }
 
 private fun JsonObject.string(key: String): String? =
