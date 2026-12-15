@@ -13,7 +13,6 @@ const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = 2;
 const MAX_PLAIN: usize = 8192;
 const FRAMES_PER_WRITE: usize = 16;
-const CARRIED_COALESCE_MAX: usize = MAX_PLAIN + 512;
 const READ_PLAIN: usize = MAX_PLAIN * FRAMES_PER_WRITE;
 // The widest frame we seal: a full payload, its tag, and the padding the mask draw allows.
 const MAX_WIRE: usize = MAX_PLAIN + TAG_LEN + 63;
@@ -744,18 +743,6 @@ impl Flow {
         self.advance();
         true
     }
-    fn seal_in_place(&mut self, body: &mut [u8]) -> [u8; TAG_LEN] {
-        self.nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
-        let tag = match &self.aead {
-            Aead::Plain => [0u8; TAG_LEN],
-            Aead::Aes(aes) => aes.seal_in_place(&self.nonce, b"", body),
-            Aead::Chacha(key) => {
-                ferrox_core::aead::chacha20_poly1305_seal_in_place(key, &self.nonce, b"", body)
-            }
-        };
-        self.advance();
-        tag
-    }
     /// Step the nonce; the reference's 16-bit chunk counter wraps at its end (`GenerateChunkNonce`).
     fn advance(&mut self) {
         if self.counter == u16::MAX {
@@ -1016,7 +1003,8 @@ fn write_frame_into(
     write_frames(stream, staging)
 }
 
-fn stage_head(send: &mut Flow, plain_len: usize, staging: &mut Vec<u8>) -> Option<(usize, usize)> {
+fn stage_frame(send: &mut Flow, plain: &[u8], staging: &mut Vec<u8>, pad: &mut PadSource) -> bool {
+    let at = staging.len();
     let (padding, mask_raw) = match send.shake.as_mut() {
         None => (0, 0),
         Some(s) => {
@@ -1029,64 +1017,26 @@ fn stage_head(send: &mut Flow, plain_len: usize, staging: &mut Vec<u8>) -> Optio
     } else {
         TAG_LEN
     };
-    let total = plain_len + tag + padding;
+    let total = plain.len() + tag + padding;
     if total > u16::MAX as usize {
-        return None;
+        staging.truncate(at);
+        return false;
     }
     if let Some(seal) = send.len_seal.as_mut() {
         // The size field the sealed parser writes, in place of the two masked octets.
         let mut field = [0u8; SIZE_FIELD];
         if !seal.seal_len(total as u16, &mut field) {
-            return None;
+            staging.truncate(at);
+            return false;
         }
         staging.extend_from_slice(&field);
     } else {
         // An unmasked parser draws no mask and keeps `mask_raw` at zero, so one xor covers both sets.
         staging.extend_from_slice(&(mask_raw ^ total as u16).to_be_bytes());
     }
-    Some((tag, padding))
-}
-
-fn stage_frame(send: &mut Flow, plain: &[u8], staging: &mut Vec<u8>, pad: &mut PadSource) -> bool {
-    let at = staging.len();
-    let Some((_, padding)) = stage_head(send, plain.len(), staging) else {
-        staging.truncate(at);
-        return false;
-    };
     if !send.seal_onto(plain, staging) {
         staging.truncate(at);
         return false;
-    }
-    if padding > 0 {
-        let Some(bytes) = pad.take(padding) else {
-            staging.truncate(at);
-            return false;
-        };
-        staging.extend_from_slice(bytes);
-    }
-    true
-}
-
-fn stage_frame_parts(
-    send: &mut Flow,
-    parts: &[IoSlice<'_>],
-    staging: &mut Vec<u8>,
-    pad: &mut PadSource,
-) -> bool {
-    let plain_len = parts.iter().map(|part| part.len()).sum::<usize>();
-    let at = staging.len();
-    let Some((tag, padding)) = stage_head(send, plain_len, staging) else {
-        staging.truncate(at);
-        return false;
-    };
-    let body = staging.len();
-    staging.reserve(plain_len + tag + padding);
-    for part in parts {
-        staging.extend_from_slice(part);
-    }
-    let tag_bytes = send.seal_in_place(&mut staging[body..body + plain_len]);
-    if tag > 0 {
-        staging.extend_from_slice(&tag_bytes);
     }
     if padding > 0 {
         let Some(bytes) = pad.take(padding) else {
@@ -1579,21 +1529,16 @@ impl<W: Write> Write for CarriedWriter<W> {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
-        let total = bufs.iter().map(|buf| buf.len()).sum::<usize>();
-        if total == 0 {
-            return Ok(0);
-        }
         self.staging.clear();
-        if total <= CARRIED_COALESCE_MAX && bufs.iter().filter(|buf| !buf.is_empty()).count() > 1 {
-            if !stage_frame_parts(&mut self.send, bufs, &mut self.staging, &mut self.pad) {
+        let mut total = 0;
+        for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
+            if !stage_frame(&mut self.send, buf, &mut self.staging, &mut self.pad) {
                 return Err(std::io::Error::from(std::io::ErrorKind::Other));
             }
-        } else {
-            for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
-                if !stage_frame(&mut self.send, buf, &mut self.staging, &mut self.pad) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Other));
-                }
-            }
+            total += buf.len();
+        }
+        if total == 0 {
+            return Ok(0);
         }
         if !write_frames(&mut self.out, &self.staging) {
             return Err(std::io::Error::from(std::io::ErrorKind::Other));
@@ -4082,72 +4027,6 @@ mod tests {
         let mut got = Vec::new();
         reader.read_to_end(&mut got).expect("reads");
         assert_eq!(got, plain, "the stream the frames carry is unchanged");
-    }
-
-    #[test]
-    fn a_carried_mux_frame_with_its_header_is_one_sealed_frame() {
-        struct SharedWriter(std::sync::Arc<std::sync::Mutex<CountingWriter>>);
-
-        impl Write for SharedWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                let mut seen = self.0.lock().expect("the recorder");
-                seen.write(buf)
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let key = [0u8; 16];
-        let iv = [0u8; 16];
-        let send = Flow::fresh(Cipher::None, &key, &iv, 0, &iv).expect("sends");
-        let recv = Flow::fresh(Cipher::None, &key, &iv, 0, &iv).expect("receives");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(CountingWriter::default()));
-        let mut writer =
-            CarriedWriter::new(SharedWriter(std::sync::Arc::clone(&seen)), send).expect("writer");
-        let head = [0xAAu8; 8];
-        let payload: Vec<u8> = (0..1200).map(|i| (i as u8) ^ 0x5A).collect();
-        let mut plain = head.to_vec();
-        plain.extend_from_slice(&payload);
-        let parts = [IoSlice::new(&head), IoSlice::new(&payload)];
-        assert_eq!(
-            writer.write_vectored(&parts).expect("writes"),
-            plain.len(),
-            "every plaintext byte is consumed"
-        );
-        let seen = seen.lock().expect("the recorder");
-        assert_eq!(seen.writes, 1, "one frame leaves in one carrier write");
-        let mut expected = (plain.len() as u16).to_be_bytes().to_vec();
-        expected.extend_from_slice(&plain);
-        assert_eq!(
-            seen.bytes, expected,
-            "the header and payload leave as one frame"
-        );
-        let mut reader = CarriedReader::new(std::io::Cursor::new(seen.bytes.clone()), recv);
-        let mut got = Vec::new();
-        reader.read_to_end(&mut got).expect("reads");
-        assert_eq!(got, plain, "the stream the frame carries is unchanged");
-
-        let send = Flow::fresh(Cipher::Chacha, &key, &iv, 0, &iv).expect("sends");
-        let recv = Flow::fresh(Cipher::Chacha, &key, &iv, 0, &iv).expect("receives");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(CountingWriter::default()));
-        let mut writer =
-            CarriedWriter::new(SharedWriter(std::sync::Arc::clone(&seen)), send).expect("writer");
-        assert_eq!(
-            writer.write_vectored(&parts).expect("writes"),
-            plain.len(),
-            "every sealed plaintext byte is consumed"
-        );
-        let seen = seen.lock().expect("the recorder");
-        assert_eq!(seen.writes, 1, "the sealed pair is one carrier write");
-        let wire = seen.bytes.clone();
-        let total = usize::from(u16::from_be_bytes([wire[0], wire[1]]));
-        assert_eq!(wire.len(), 2 + total, "the sealed pair is one frame");
-        let mut reader = CarriedReader::new(std::io::Cursor::new(wire), recv);
-        let mut got = Vec::new();
-        reader.read_to_end(&mut got).expect("reads");
-        assert_eq!(got, plain, "the sealed frame carries the same stream");
     }
 
     /// The sealed batch is the buffer the webSocket carrier writes: the frame's payload starts at
