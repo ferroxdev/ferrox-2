@@ -6897,25 +6897,19 @@ fn go_duration_composite(text: &str) -> Option<Duration> {
             .find(|c: char| !c.is_ascii_digit())
             .filter(|at| *at > 0)?;
         let value: u64 = rest[..digits].parse().ok()?;
-        let (unit, len) = if let Some(r) = rest[digits..].strip_prefix("ns") {
-            let _ = r;
+        let (unit, len) = if rest[digits..].starts_with("ns") {
             (Duration::from_nanos(1), digits + 2)
-        } else if let Some(r) = rest[digits..].strip_prefix("us") {
-            let _ = r;
+        } else if rest[digits..].starts_with("us") {
             (Duration::from_micros(1), digits + 2)
         } else if rest[digits..].starts_with("\u{b5}s") || rest[digits..].starts_with("\u{3bc}s") {
             (Duration::from_micros(1), digits + 3)
-        } else if let Some(r) = rest[digits..].strip_prefix("ms") {
-            let _ = r;
+        } else if rest[digits..].starts_with("ms") {
             (Duration::from_millis(1), digits + 2)
-        } else if let Some(r) = rest[digits..].strip_prefix('s') {
-            let _ = r;
+        } else if rest[digits..].starts_with('s') {
             (Duration::from_secs(1), digits + 1)
-        } else if let Some(r) = rest[digits..].strip_prefix('m') {
-            let _ = r;
+        } else if rest[digits..].starts_with('m') {
             (Duration::from_secs(60), digits + 1)
-        } else if let Some(r) = rest[digits..].strip_prefix('h') {
-            let _ = r;
+        } else if rest[digits..].starts_with('h') {
             (Duration::from_secs(3600), digits + 1)
         } else {
             return None;

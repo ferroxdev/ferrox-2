@@ -751,7 +751,7 @@ mod tests {
                 "SomeFutureKnob".to_owned()
             ]
         );
-        assert!(unapplied_parameter_keys(None).is_empty());
+        assert_eq!(unapplied_parameter_keys(None), Vec::<String>::new());
     }
 
     #[test]
