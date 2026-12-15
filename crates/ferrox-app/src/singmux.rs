@@ -1694,8 +1694,13 @@ impl Inner {
                             body = back;
                         }
                     } else {
-                        let data = h2_data(flags, &body[..len]).to_vec();
-                        let _ = self.deliver_owned(id, data, end, len);
+                        let (start, stop) = h2_data_range(flags, &body[..len]);
+                        let mut owned = std::mem::take(&mut body);
+                        owned.copy_within(start..stop, 0);
+                        owned.truncate(stop - start);
+                        if let Some(back) = self.deliver_owned(id, owned, end, len) {
+                            body = back;
+                        }
                     }
                 }
                 h2::T_HEADERS => {
@@ -1865,18 +1870,23 @@ fn yamux_head(kind: u8, flags: u16, id: u32, len: u32) -> [u8; 12] {
     head
 }
 
-fn h2_data(flags: u8, body: &[u8]) -> &[u8] {
+fn h2_data_range(flags: u8, body: &[u8]) -> (usize, usize) {
     if flags & h2::F_PADDED == 0 {
-        return body;
+        return (0, body.len());
     }
     let Some((&pad, rest)) = body.split_first() else {
-        return &[];
+        return (0, 0);
     };
     let pad = usize::from(pad);
     if pad > rest.len() {
-        return &[];
+        return (0, 0);
     }
-    &rest[..rest.len() - pad]
+    (1, 1 + rest.len() - pad)
+}
+
+fn h2_data(flags: u8, body: &[u8]) -> &[u8] {
+    let (start, stop) = h2_data_range(flags, body);
+    &body[start..stop]
 }
 
 fn h2_headers(flags: u8, body: &[u8]) -> &[u8] {
@@ -4005,6 +4015,35 @@ mod tests {
         let mut out = [0u8; 7];
         stream.read_exact(&mut out).expect("read");
         assert_eq!(&out, b"payload");
+    }
+
+    /// A padded h2mux frame compacts its payload inside the frame buffer it read, with no copy out of the padding.
+    #[test]
+    fn a_padded_h2_frame_compacts_in_the_sessions_own_buffer() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let mut frame = Vec::with_capacity(64);
+        let base = frame.as_ptr();
+        session.frame_pool.lock().expect("pool").push(frame);
+        let script = h2_frame(h2::T_DATA, h2::F_PADDED, 2, &[3, b'a', b'b', b'c', 0, 0, 0]);
+        session.read_loop(Box::new(std::io::Cursor::new(script)));
+        {
+            let queue = stream.replies.as_ref().expect("replies");
+            let state = queue.state.lock().expect("state");
+            let front = state.messages.front().expect("queued");
+            assert_eq!(
+                front.data.as_ptr(),
+                base,
+                "the padded frame allocated a copy"
+            );
+            assert_eq!(&front.data[..], b"abc");
+        }
+        let mut out = [0u8; 3];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"abc");
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base);
+        assert!(reused.capacity() >= 64);
     }
 
     /// Draining a delivered frame returns its allocation to the session, capacity and base intact.
