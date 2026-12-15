@@ -64,6 +64,8 @@ struct LogItem {
     search: String,
 }
 
+type StatsKey = (u64, u64, u64, u64, usize, u64, u64, u64);
+
 #[derive(Clone)]
 struct State {
     settings: Shared<Settings>,
@@ -76,7 +78,7 @@ struct State {
     sort: Shared<i32>,
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
-    last_stats: Shared<Option<(u64, u64, u64, u64, usize, u64, u64, u64)>>,
+    last_stats: Shared<Option<StatsKey>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
     connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
