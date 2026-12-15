@@ -72,13 +72,7 @@ impl OutgoingReliableState {
             }
         };
         let packet_id = packet.id;
-        self.in_flight_packets.push(InFlightPacket {
-            packet,
-            retransmission_deadline: None,
-            higher_packet_acknowledges: 0,
-            retransmission_count: 0,
-        });
-        self.in_flight_packets.sort_by_key(|entry| entry.packet.id);
+        assert!(self.insert_packet(packet));
         Ok(self
             .in_flight_packets
             .iter()
@@ -147,6 +141,34 @@ impl OutgoingReliableState {
     #[must_use]
     pub fn has_in_flight_packets(&self) -> bool {
         !self.in_flight_packets.is_empty()
+    }
+
+    /// The send-buffer slots in use.
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight_packets.len()
+    }
+
+    /// Store a packet already built and carrying its acknowledgments. A full
+    /// buffer refuses it, leaving the caller to return the acknowledgments.
+    pub fn insert_packet(&mut self, packet: Packet) -> bool {
+        if self.in_flight_packets.len() >= RELIABLE_SEND_BUFFER_SIZE {
+            return false;
+        }
+        let packet_id = packet.id;
+        self.in_flight_packets.push(InFlightPacket {
+            packet,
+            retransmission_deadline: None,
+            higher_packet_acknowledges: 0,
+            retransmission_count: 0,
+        });
+        self.in_flight_packets.sort_by_key(|entry| entry.packet.id);
+        debug_assert!(
+            self.in_flight_packets
+                .iter()
+                .any(|entry| entry.packet.id == packet_id)
+        );
+        true
     }
 
     /// Schedule and return every packet whose timer expired or that a fast

@@ -12,6 +12,7 @@
 mod challenge;
 mod compression;
 mod control;
+mod control_channel;
 mod fragments;
 mod keepalive;
 mod key_method;
@@ -25,6 +26,7 @@ pub use compression::{
     CompressionSettings, DataCompression, resolve_allow_compression,
 };
 pub use control::{ControlDirective, classify_control_directive, normalize_control_payload};
+pub use control_channel::{ControlChannel, ControlChannelError, ControlProtection};
 pub use fragments::{
     FragmentError, FragmentHeader, FragmentReassembler, fragment_payload,
     fragment_sequence_difference,

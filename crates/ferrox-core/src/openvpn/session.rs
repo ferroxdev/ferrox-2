@@ -125,6 +125,19 @@ impl SessionManager {
         })
     }
 
+    /// Build the client's hard-reset packet. Its packet id is zero and it
+    /// carries neither acknowledgments nor a remote session id yet.
+    #[must_use]
+    pub fn new_hard_reset_client_v2_packet(&self) -> Packet {
+        Packet {
+            opcode: Opcode::CONTROL_HARD_RESET_CLIENT_V2,
+            key_id: self.key_id,
+            local_session_id: self.local_session_id,
+            id: 0,
+            ..Packet::default()
+        }
+    }
+
     /// Build the server's hard-reset packet, which carries acknowledgments.
     pub fn new_hard_reset_server_v2_packet(
         &self,
