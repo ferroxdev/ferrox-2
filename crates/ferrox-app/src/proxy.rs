@@ -35702,15 +35702,24 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     let mut buf = [0u8; 16384];
     'bridge: {
         loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            let message = if lock().active() {
+                match rx.try_recv() {
+                    Ok(message) => Ok(message),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(()),
+                }
+            } else {
+                rx.recv_timeout(Duration::from_millis(20)).map_err(|_| ())
+            };
+            match message {
                 Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(None) => {
                     if !half_closed {
                         let _ = lock().close_write(id);
                         half_closed = true;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(()) => {}
             }
             if !pending.is_empty() {
                 let failed = lock().flush(id, &pending).is_err();

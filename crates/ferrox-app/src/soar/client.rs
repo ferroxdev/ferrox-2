@@ -200,6 +200,10 @@ impl SoarClient {
         self.session.eof(id)
     }
 
+    pub(crate) fn active(&self) -> bool {
+        Instant::now().duration_since(self.last_data) < POLL
+    }
+
     pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
         self.session.finish(id);
         let deadline = Instant::now() + Duration::from_secs(30);
