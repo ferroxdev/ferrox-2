@@ -3208,10 +3208,10 @@ fn outbound_tls(outbound: &Json, address: &str) -> Result<Arc<TlsConfig>, String
         .unwrap_or(address)
         .to_owned();
     let insecure = tls.get("insecure").and_then(Json::as_bool).unwrap_or(false);
-    let cert_pins =
-        crate::shadowtls::strict_pin_strings(tls.get("certificate_sha256"), "certificate_sha256")?;
-    let cert_pins = ferrox_core::foxy::pin::Pins::parse_checked(cert_pins)
-        .ok_or_else(|| "naive certificate_sha256 is not base64 over 32 bytes".to_owned())?;
+    // certificate_sha256 pins the leaf DER (the `cert_pins` whole-certificate contract), while certificate_public_key_sha256 pins the SPKI (`spki_pins`): putting leaf digests in `pins` would hash SPKIs and never match.
+    let cert_pin_bytes =
+        crate::shadowtls::pins(tls.get("certificate_sha256"), "certificate_sha256")?;
+    let cert_pins: std::sync::Arc<[[u8; 32]]> = cert_pin_bytes.into();
     let spki_pins = ferrox_core::foxy::pin::Pins::parse_checked(
         crate::shadowtls::strict_pin_strings(
             tls.get("certificate_public_key_sha256"),
@@ -3238,7 +3238,7 @@ fn outbound_tls(outbound: &Json, address: &str) -> Result<Arc<TlsConfig>, String
         server_name,
         insecure: insecure || pinned,
         roots,
-        pins: cert_pins,
+        cert_pins,
         spki_pins,
         ..TlsConfig::default()
     }))
