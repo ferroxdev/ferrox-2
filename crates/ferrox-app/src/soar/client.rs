@@ -700,7 +700,7 @@ mod tests {
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
         let query = dns::parse_query(&buf[..n], &zone).unwrap();
-        let (up, _, _) = observer
+        let (up, _, _, _) = observer
             .receive(query.payload.as_deref().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[255, 0], 1200, Instant::now(), up);
@@ -721,7 +721,7 @@ mod tests {
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
         let query = dns::parse_query(&buf[..n], &zone).unwrap();
-        let (up, _, _) = observer
+        let (up, _, _, _) = observer
             .receive(query.payload.as_deref().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[0, 0], 1200, Instant::now(), up);
