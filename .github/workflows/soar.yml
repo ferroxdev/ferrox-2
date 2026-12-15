@@ -207,6 +207,7 @@ jobs:
           MIN_SPEED: ${{ inputs.min_speed }}
           MIN_CPU: ${{ inputs.min_cpu_ratio }}
           MIN_RSS: ${{ inputs.min_rss_ratio }}
+          SOAR_PARITY_MEM: "1"
         run: |
           TRIALS=${TRIALS:-6}
           SIZES=${SIZES:-4096,102400}

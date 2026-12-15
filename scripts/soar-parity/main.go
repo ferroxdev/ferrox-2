@@ -345,6 +345,10 @@ func runPair(p *pairConfig) (report, error) {
 	}
 	sort.Float64s(warm)
 
+	if os.Getenv("SOAR_PARITY_MEM") != "" {
+		printMem("server-"+name, serverPeer)
+		printMem("client-"+name, clientPeer)
+	}
 	relay.stop()
 	clientPeer.stop()
 	serverPeer.stop()
@@ -408,8 +412,12 @@ func startServer(p *pairConfig, self, ferrox, dir, origin string) (string, strin
 	if err := writeJSON(path, config); err != nil {
 		return "", "", nil, err
 	}
-	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
+	test := exec.Command(ferrox, "-test", "-c", path)
+	if out, err := test.CombinedOutput(); err != nil {
 		return "", "", nil, fmt.Errorf("ferrox server config refused: %v: %s", err, out)
+	} else if os.Getenv("SOAR_PARITY_MEM") != "" {
+		_, kib := childUsage(test)
+		fmt.Fprintf(os.Stderr, "mem test-server-test: %d KiB\n", kib)
 	}
 	peer, err := spawnQuiet(p.logDir, "server", ferrox, "run", "-c", path)
 	if err != nil {
@@ -456,8 +464,12 @@ func startClient(p *pairConfig, self, ferrox, dir, relay, publicKey string) (str
 	if err := writeJSON(path, config); err != nil {
 		return "", nil, nil, err
 	}
-	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
+	test := exec.Command(ferrox, "-test", "-c", path)
+	if out, err := test.CombinedOutput(); err != nil {
 		return "", nil, nil, fmt.Errorf("ferrox client config refused: %v: %s", err, out)
+	} else if os.Getenv("SOAR_PARITY_MEM") != "" {
+		_, kib := childUsage(test)
+		fmt.Fprintf(os.Stderr, "mem test-client-test: %d KiB\n", kib)
 	}
 	peer, err := spawnQuiet(p.logDir, "client", ferrox, "run", "-c", path)
 	if err != nil {
