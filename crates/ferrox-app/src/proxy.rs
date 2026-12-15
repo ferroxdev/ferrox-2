@@ -10649,7 +10649,7 @@ pub(crate) fn serve_mux_tunnel(
     serve_mux_wire(&wire, &dial, &udp, None, carried, None, false);
 }
 
-/// The VMess mux session's tunnel: its reader hands the wait descriptor back so the session
+/// The `VMess` mux session's tunnel: its reader hands the wait descriptor back so the session
 /// steps on the shared mux reactor instead of pinning the accepting setup worker for its lifetime.
 pub(crate) fn serve_mux_lane_tunnel(
     reader: Box<dyn crate::reverse::TunnelRead>,
