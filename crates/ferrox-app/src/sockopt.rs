@@ -891,6 +891,7 @@ impl SocketOptions {
                 }
                 // Installed resolver first even under a deadline: the bare system answer here would leak the transport hostname in plaintext to the system stub on every query. The deadline bounds its transports through `system_budget`; only a miss (or nesting inside the resolver's own dial) falls to the bounded system answer.
                 let installed = crate::dnsapp::installed();
+                let has_installed = installed.is_some();
                 match installed
                     .and_then(|resolver| resolver.lookup_local(host))
                     .map(|(ips, _)| {
@@ -901,7 +902,7 @@ impl SocketOptions {
                     Some(addrs) if !addrs.is_empty() => addrs,
                     Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
                     // An installed resolver that answered nothing (error/miss) is authoritative at top level: falling to the system stub would leak the name to the ISP resolver and dial its possibly poisoned answer.
-                    _ if installed.is_some() && !crate::dnsapp::in_lookup() => {
+                    _ if has_installed && !crate::dnsapp::in_lookup() => {
                         return Err(format!("ech: resolve {host}: nothing"));
                     }
                     _ => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
@@ -921,6 +922,7 @@ impl SocketOptions {
             }
             None => {
                 let installed = crate::dnsapp::installed();
+                let has_installed = installed.is_some();
                 match installed
                     .and_then(|resolver| resolver.lookup_local(host))
                     .map(|(ips, _)| {
@@ -931,7 +933,7 @@ impl SocketOptions {
                     Some(addrs) if !addrs.is_empty() => addrs,
                     // Authoritative empty/miss at top level stands; nested inside the resolver's own dial, the bounded system answer breaks the cycle instead.
                     Some(addrs) if !crate::dnsapp::in_lookup() => addrs,
-                    _ if installed.is_some() && !crate::dnsapp::in_lookup() => {
+                    _ if has_installed && !crate::dnsapp::in_lookup() => {
                         return Err(format!("ech: resolve {host}: nothing"));
                     }
                     _ => crate::proxy::resolve_bounded(
