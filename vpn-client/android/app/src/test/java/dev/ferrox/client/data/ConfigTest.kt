@@ -1,5 +1,6 @@
 package dev.ferrox.client.data
 
+import dev.ferrox.client.model.DnsSettings
 import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Protocol
 import dev.ferrox.client.model.RouteAction
@@ -94,6 +95,57 @@ class ConfigTest {
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
         assertEquals("tun-in", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
+    fun routesAnImportedDocumentsTunDnsWithoutItsOwnResolver() {
+        val profile = Profile(
+            name = "raw",
+            protocol = Protocol.VLESS,
+            raw = """{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}""",
+        )
+        val config = build(profile, Settings(tun = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(
+            root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" },
+        )
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("53", rule["port"]!!.jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("tun-in", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
+    fun leavesAnImportedPort53RuleAlone() {
+        val profile = Profile(
+            name = "raw",
+            protocol = Protocol.VLESS,
+            raw = """{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[""" +
+                """{"address":"example.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}},""" +
+                """{"tag":"block","protocol":"blackhole"}],""" +
+                """"routing":{"rules":[{"type":"field","port":53,"outboundTag":"block"}]}}""",
+        )
+        val config = build(profile, Settings(tun = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertFalse(root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("block", rule["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun routesTunDnsWhenEveryResolverIsCleared() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val cleared = DnsSettings(servers = emptyList(), dohServers = emptyList(), dotServers = emptyList())
+        val config = build(profile, Settings(tun = true, dns = cleared), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertFalse(root.containsKey("dns"))
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("53", rule["port"]!!.jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
     }
 
     @Test

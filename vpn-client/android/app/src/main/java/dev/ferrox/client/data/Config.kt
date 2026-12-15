@@ -135,7 +135,7 @@ fun buildLane(
     }
     rules.addAll(routingRules(settings.routing))
     val dns = dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)
-    if (tunFd != null && dns != null) routeDns(outbounds, rules, listOf("tun-in"))
+    if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
         put("inbounds", JsonArray(inbounds))
@@ -1382,7 +1382,7 @@ private fun xrayDocument(
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
     val dns = dnsBlock(settings.dns, true)
-    if (tunFd != null && dns != null) routeDns(outbounds, rules, listOf("tun-in"))
+    if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
     map["inbounds"] = inbounds
@@ -1475,20 +1475,21 @@ private fun prepareDocument(
         routing["rules"] = JsonArray(rules)
         document["routing"] = JsonObject(routing)
     }
-    if (tunFd != null && document["dns"] != null) {
+    if (tunFd != null) {
         val current = document["outbounds"] as? JsonArray
-        val hasDns = current?.any {
-            ((it as? JsonObject)?.get("protocol") as? JsonPrimitive)?.contentOrNull == "dns"
-        } == true
-        if (!hasDns) {
+        val routing = (document["routing"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+        val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
+        val tunTags = ((document["inbounds"] as? JsonArray) ?: JsonArray(emptyList())).mapNotNull { entry ->
+            val inbound = entry as? JsonObject ?: return@mapNotNull null
+            if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) != "tun") return@mapNotNull null
+            (inbound["tag"] as? JsonPrimitive)?.contentOrNull
+        }
+        // No `dns` section of its own leaves the device's queries on a lane that may refuse UDP; `dns-out` answers them directly, unless the document already decides port 53 itself.
+        val needsDnsRoute = rules.none {
+            ((it as? JsonObject)?.get("outboundTag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG
+        } && !touchesPort53(rules)
+        if (tunTags.isNotEmpty() && needsDnsRoute) {
             val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
-            val routing = (document["routing"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
-            val rules = ((routing["rules"] as? JsonArray) ?: JsonArray(emptyList())).toMutableList()
-            val tunTags = ((document["inbounds"] as? JsonArray) ?: JsonArray(emptyList())).mapNotNull { entry ->
-                val inbound = entry as? JsonObject ?: return@mapNotNull null
-                if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) != "tun") return@mapNotNull null
-                (inbound["tag"] as? JsonPrimitive)?.contentOrNull
-            }
             routeDns(outbounds, rules, tunTags)
             document["outbounds"] = JsonArray(outbounds)
             routing["rules"] = JsonArray(rules)
@@ -1655,10 +1656,12 @@ private const val DNS_OUT_TAG = "dns-out"
 
 // xray's `dns-out`: the engine resolver answers port-53 flows so a TUN works on a lane with no UDP.
 private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<JsonElement>, inboundTags: List<String>) {
-    outbounds += buildJsonObject {
-        put("tag", DNS_OUT_TAG)
-        put("protocol", "dns")
-        put("settings", buildJsonObject {})
+    if (outbounds.none { ((it as? JsonObject)?.get("tag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG }) {
+        outbounds += buildJsonObject {
+            put("tag", DNS_OUT_TAG)
+            put("protocol", "dns")
+            put("settings", buildJsonObject {})
+        }
     }
     rules.add(
         0,
@@ -1670,6 +1673,10 @@ private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<Jso
         },
     )
 }
+
+// Whether a document already decides port-53 flows itself; a `dns-out` rule ahead of those would overrule the document's own choice.
+private fun touchesPort53(rules: JsonArray): Boolean =
+    rules.any { rule -> expandedPorts((rule as? JsonObject)?.get("port")).any { it == 53 } }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =
     if (dns.fakeDns) {
