@@ -161,6 +161,9 @@ fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeErro
             )));
         }
         if let Some(end) = buffer[..read].iter().position(|byte| *byte == 0) {
+            if out.len() + end > PUSH_REPLY_MAX {
+                return Err(ClientHandshakeError::PushReply);
+            }
             out.extend_from_slice(&buffer[..end]);
             break;
         }
@@ -299,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_selects_the_exporter_is_refused_before_a_wrong_key_is_derived() {
+    fn a_server_that_selects_the_exporter_is_refused() {
         let mut stream = Duplex {
             input: Cursor::new(server_bytes("V4", "key-derivation tls-ekm")),
             output: Vec::new(),
@@ -341,6 +344,22 @@ mod tests {
         assert!(matches!(
             exchange(&mut stream, &config),
             Err(ClientHandshakeError::KeyMethod(_))
+        ));
+    }
+
+    #[test]
+    fn a_push_reply_at_the_bound_is_read_and_one_byte_over_is_refused() {
+        let mut exact = vec![b'a'; PUSH_REPLY_MAX];
+        exact.push(0);
+        assert_eq!(
+            read_push_reply(&mut Cursor::new(exact)).expect("the bound reads"),
+            "a".repeat(PUSH_REPLY_MAX)
+        );
+        let mut over = vec![b'a'; PUSH_REPLY_MAX + 1];
+        over.push(0);
+        assert!(matches!(
+            read_push_reply(&mut Cursor::new(over)),
+            Err(ClientHandshakeError::PushReply)
         ));
     }
 }
