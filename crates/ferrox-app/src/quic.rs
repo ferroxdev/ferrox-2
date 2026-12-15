@@ -1778,6 +1778,20 @@ pub(crate) const PUMP_BURST: usize = 64;
 /// How long a pump waits for a datagram once it has taken the one it came for: long enough to catch what is already in flight, far shorter than the caller's own deadline.
 pub(crate) const PUMP_TAIL: Duration = Duration::from_millis(1);
 
+/// Whether another datagram is already queued on a socket whose readiness answers for `recv_from`; never blocks, so a tail costs no wait the platform rounds up.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ready_now(sock: &Datagram) -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        sock.waits_here().is_some() && sock.wait_readable(Duration::ZERO).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = sock;
+        false
+    }
+}
+
 pub(crate) fn pump_once(
     conn: &mut QuicheConnection,
     sock: &Datagram,
@@ -1831,12 +1845,17 @@ pub(crate) fn pump_once(
             // A socket that coalesces must not be read one segment wide.
             Drain::Unreadable => return false,
         }
+        #[cfg(not(target_os = "linux"))]
+        if taken > 0 && sock.waits_here().is_some() && !ready_now(sock) {
+            break;
+        }
         match sock.recv_from(buf) {
             Ok((n, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut buf[..n], info);
                 taken += 1;
                 // Re-armed once the packet the visit waited for lands: what follows is queued and costs no wait, or is not coming yet and the caller's deadline should wait for it; a failed re-arm leaves the first arm in place. No early egress sweep here: this read takes one datagram per visit, so a sweep per datagram buys nothing the round trip does not, and a rewritten lane pays it per packet.
+                #[cfg(target_os = "linux")]
                 if taken == 1 {
                     let _ = sock.refresh_read_timeout(PUMP_TAIL);
                 }
@@ -5158,23 +5177,13 @@ fn pump(
                     let _ = conn.recv(&mut buf[..n], info);
                     #[cfg(not(target_os = "linux"))]
                     if drain == Drain::Unbatchable {
-                        let _ = sock.refresh_read_timeout(PUMP_TAIL);
                         let mut taken = 1usize;
-                        while taken < PUMP_BURST {
+                        while taken < PUMP_BURST && ready_now(sock) {
                             match sock.recv_from(buf) {
                                 Ok((n, from)) => {
                                     let info = quiche::RecvInfo { from, to: *local };
                                     let _ = conn.recv(&mut buf[..n], info);
                                     taken += 1;
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                    ) || crate::proxy::is_udp_gone(&e) =>
-                                {
-                                    break;
                                 }
                                 Err(_) => break,
                             }
