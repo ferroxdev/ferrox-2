@@ -2272,16 +2272,10 @@ impl Connection {
         };
         let mut buffer = [0u8; 64];
         let mut len = buffer.len() as libc::socklen_t;
-        let level = if cfg!(target_os = "linux") {
-            libc::SOL_SOCKET
-        } else {
-            0 // SOL_LOCAL on macOS
-        };
-        let optname = if cfg!(target_os = "linux") {
-            libc::SO_PEERCRED
-        } else {
-            1 // LOCAL_PEERCRED on macOS
-        };
+        #[cfg(target_os = "linux")]
+        let (level, optname) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
+        #[cfg(target_os = "macos")]
+        let (level, optname) = (0, libc::LOCAL_PEERCRED);
         let rc =
             unsafe { libc::getsockopt(fd, level, optname, (&raw mut buffer).cast(), &raw mut len) };
         if rc != 0 || len < 8 {
