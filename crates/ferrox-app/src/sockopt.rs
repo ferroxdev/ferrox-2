@@ -871,6 +871,7 @@ impl SocketOptions {
         self.route.0.get().and_then(std::sync::Weak::upgrade)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, String> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
@@ -1191,7 +1192,7 @@ pub(crate) fn connect(
                     }
                     // Installed resolver first under a deadline too (see `resolve`): only nesting inside the resolver's own dial falls to the bounded system answer; an installed miss at top level fails closed.
                     let installed = crate::dnsapp::installed();
-                    match installed
+                    let resolved = installed
                         .as_ref()
                         .and_then(|resolver| resolver.lookup_local(host))
                         .and_then(|(ips, _)| {
@@ -1200,23 +1201,24 @@ pub(crate) fn connect(
                                 .collect::<Vec<_>>()
                                 .first()
                                 .copied()
-                        }) {
-                        Some(addr) => addr,
-                        None if installed.is_some() && !crate::dnsapp::in_lookup() => {
-                            return Err(format!("ech: {host} resolved to nothing"));
-                        }
-                        None => crate::proxy::resolve_bounded(host, port, budget, |host, port| {
+                        });
+                    if let Some(addr) = resolved {
+                        addr
+                    } else if installed.is_some() && !crate::dnsapp::in_lookup() {
+                        return Err(format!("ech: {host} resolved to nothing"));
+                    } else {
+                        crate::proxy::resolve_bounded(host, port, budget, |host, port| {
                             (host, port)
                                 .to_socket_addrs()
                                 .map(std::iter::Iterator::collect)
                         })
                         .and_then(|addrs| addrs.first().copied())
-                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                        .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
                     }
                 }
                 None => {
                     let installed = crate::dnsapp::installed();
-                    match installed
+                    let resolved = installed
                         .as_ref()
                         .and_then(|resolver| resolver.lookup_local(host))
                         .and_then(|(ips, _)| {
@@ -1225,16 +1227,17 @@ pub(crate) fn connect(
                                 .collect::<Vec<_>>()
                                 .first()
                                 .copied()
-                        }) {
-                        Some(addr) => addr,
-                        None if installed.is_some() && !crate::dnsapp::in_lookup() => {
-                            return Err(format!("ech: {host} resolved to nothing"));
-                        }
-                        None => (host, port)
+                        });
+                    if let Some(addr) = resolved {
+                        addr
+                    } else if installed.is_some() && !crate::dnsapp::in_lookup() {
+                        return Err(format!("ech: {host} resolved to nothing"));
+                    } else {
+                        (host, port)
                             .to_socket_addrs()
                             .map_err(|e| format!("ech: resolve {host}: {e}"))?
                             .next()
-                            .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
+                            .ok_or_else(|| format!("ech: {host} resolved to nothing"))?
                     }
                 }
             },

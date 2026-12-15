@@ -119,6 +119,7 @@ pub(crate) fn serve(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_userspace(
     spec: &Spec,
     out: &Outbound,

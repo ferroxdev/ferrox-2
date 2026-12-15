@@ -473,7 +473,7 @@ impl Webhook {
             .spawn(move || {
                 let _slot = slot;
                 // The installed resolver first (the operator's DNS, not the bare system stub): a webhook hostname must not leak to the LAN/ISP stub when a configured resolver exists.
-                let resolved = crate::dnsapp::installed()
+                let resolved = match crate::dnsapp::installed()
                     .and_then(|resolver| resolver.lookup_local(&host))
                     .map(|(ips, _)| {
                         ips.into_iter()
@@ -481,12 +481,12 @@ impl Webhook {
                             .collect::<Vec<_>>()
                     })
                     .filter(|addrs| !addrs.is_empty())
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        (host.as_str(), port)
-                            .to_socket_addrs()
-                            .map(Iterator::collect::<Vec<_>>)
-                    });
+                {
+                    Some(addrs) => Ok(addrs),
+                    None => (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map(Iterator::collect::<Vec<_>>),
+                };
                 let _ = sender.send(resolved);
             })
             .map_err(|error| format!("cannot start webhook resolution: {error}"))?;

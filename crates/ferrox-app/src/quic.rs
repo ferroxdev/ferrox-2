@@ -689,7 +689,11 @@ pub(crate) fn parse_ca_pem(pem: &[u8]) -> Vec<Vec<u8>> {
 fn stage_trust_file(bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     let mut random = [0u8; 8];
     let _ = crate::entropy::fill(&mut random);
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut suffix = String::with_capacity(random.len() * 2);
+    for byte in &random {
+        suffix.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        suffix.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
     let name = format!(
         "ferrox-quic-roots-{}-{}-{suffix}.pem",
         std::process::id(),

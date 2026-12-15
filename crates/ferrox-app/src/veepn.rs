@@ -164,10 +164,10 @@ impl VeepnOut {
                     .filter(|addrs| !addrs.is_empty())
                 {
                     Some(addrs) => addrs,
-                    None => (dial.host.as_ref(), dial.port)
-                        .to_socket_addrs()
-                        .map(std::iter::Iterator::collect)
-                        .unwrap_or_default(),
+                    None => match (dial.host.as_ref(), dial.port).to_socket_addrs() {
+                        Ok(addrs) => addrs.collect(),
+                        Err(_) => Vec::new(),
+                    },
                 };
                 for address in resolved {
                     if !edges.contains(&address) {
