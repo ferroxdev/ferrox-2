@@ -592,9 +592,10 @@ mod tests {
     #[test]
     fn the_empty_mask_copy_costs_the_copy_and_nothing_else() {
         let payload: Vec<u8> = (0..1024).map(|i| (i as u8).wrapping_mul(29)).collect();
+        let bytes: &[u8] = &payload;
         let mut fold: u32 = 0;
         for _ in 0..64 {
-            let wire = payload.to_vec();
+            let wire = bytes.to_vec();
             for &byte in &wire {
                 fold = fold.wrapping_mul(31).wrapping_add(u32::from(byte));
             }
