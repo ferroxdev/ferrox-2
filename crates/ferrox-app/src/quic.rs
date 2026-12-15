@@ -337,6 +337,15 @@ pub(crate) fn hysteria_client_cid(
 
 pub(crate) const MAX_DATAGRAM: usize = 1350;
 
+/// A datagram larger than the reader's room: `EMSGSIZE` is `InvalidData` on unix but `Uncategorized` (`WSAEMSGSIZE`) on Windows.
+pub(crate) fn oversized_datagram(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    let code = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
+    #[cfg(unix)]
+    let code = libc::EMSGSIZE;
+    error.raw_os_error() == Some(code) || error.kind() == std::io::ErrorKind::InvalidData
+}
+
 /// A datagram buffer reused from a thread-local pool: a new size pays one zero pass, a returned buffer pays none, and every slice names initialized bytes.
 pub(crate) struct Unfilled<const N: usize> {
     bytes: Vec<u8>,
