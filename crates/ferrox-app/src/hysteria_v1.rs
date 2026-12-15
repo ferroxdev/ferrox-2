@@ -1114,6 +1114,8 @@ struct Inbound {
     udp: Arc<Mutex<UdpLane>>,
     next_udp: u32,
     initial_dcid: Vec<u8>,
+    /// Source ids this lane issued, so a peer rotating its destination id still reaches it.
+    source_ids: Vec<Vec<u8>>,
     peer: SocketAddr,
 }
 
@@ -2101,14 +2103,31 @@ impl Router<'_> {
             })),
             next_udp: 1,
             initial_dcid: initial_dcid.to_vec(),
+            source_ids: Vec::new(),
             peer: from,
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
-            forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid, old.peer);
+            forget_route(
+                &mut self.by_initial_dcid,
+                &key,
+                &old.initial_dcid,
+                old.peer,
+                &old.source_ids,
+            );
         }
         if !initial_dcid.is_empty() {
             self.by_initial_dcid
-                .insert((initial_dcid.to_vec(), from), key);
+                .insert((initial_dcid.to_vec(), from), key.clone());
+        }
+        if let Some(inbound) = self.routes.get_mut(&key)
+            && let Ok(guard) = inbound.conn.lock()
+        {
+            let ids: Vec<_> = guard.source_ids().map(|id| id.as_ref().to_vec()).collect();
+            for raw in ids {
+                self.by_initial_dcid
+                    .insert((raw.clone(), from), key.clone());
+                inbound.source_ids.push(raw);
+            }
         }
     }
 
@@ -2121,7 +2140,7 @@ impl Router<'_> {
             .cloned()
     }
 
-    fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) {
+    fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) -> bool {
         let Self {
             routes,
             sock,
@@ -2131,21 +2150,21 @@ impl Router<'_> {
             ..
         } = self;
         let Some(inbound) = routes.get_mut(dcid) else {
-            return;
+            return false;
         };
         let shared = Arc::clone(&inbound.conn);
         let info = quiche::RecvInfo { from, to: *local };
         {
             let Ok(mut conn) = shared.lock() else {
-                return;
+                return true;
             };
             if conn.recv(packet, info).is_err() {
-                return;
+                return true;
             }
             crate::quic::flush_egress(&mut conn, sock);
             inbound.send.bump();
             if !conn.is_established() || conn.is_closed() {
-                return;
+                return true;
             }
             if authenticate(
                 inbound,
@@ -2157,7 +2176,7 @@ impl Router<'_> {
             )
             .is_none()
             {
-                return;
+                return true;
             }
             if inbound.wakes.len() > 1024 {
                 prune_finished_wakes(&mut inbound.wakes, &mut inbound.served);
@@ -2211,6 +2230,7 @@ impl Router<'_> {
             relay_datagrams(inbound, sock, &shared, &mut conn);
             crate::quic::flush_egress(&mut conn, sock);
         }
+        true
     }
 
     fn idle(&mut self) {
@@ -2231,7 +2251,13 @@ impl Router<'_> {
                 return true;
             };
             if conn.is_closed() {
-                forget_route(by_initial_dcid, key, &inbound.initial_dcid, inbound.peer);
+                forget_route(
+                    by_initial_dcid,
+                    key,
+                    &inbound.initial_dcid,
+                    inbound.peer,
+                    &inbound.source_ids,
+                );
                 if let Ok(mut lane) = inbound.udp.lock() {
                     for flow in lane.flows.values() {
                         flow.stop.store(true, Ordering::Relaxed);
@@ -2426,7 +2452,7 @@ fn serve_socket(
                     idle_at = Instant::now();
                 }
             }
-            Err(ref error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(ref error) if crate::quic::oversized_datagram(error) => {}
             Err(ref error)
                 if matches!(
                     error.kind(),
@@ -2449,6 +2475,7 @@ fn forget_route(
     key: &[u8],
     initial_dcid: &[u8],
     peer: SocketAddr,
+    source_ids: &[Vec<u8>],
 ) {
     if !initial_dcid.is_empty()
         && by_initial_dcid
@@ -2456,6 +2483,14 @@ fn forget_route(
             .is_some_and(|held| held.as_slice() == key)
     {
         by_initial_dcid.remove(&(initial_dcid.to_vec(), peer));
+    }
+    for id in source_ids {
+        if by_initial_dcid
+            .get(&(id.clone(), peer))
+            .is_some_and(|held| held.as_slice() == key)
+        {
+            by_initial_dcid.remove(&(id.clone(), peer));
+        }
     }
 }
 
@@ -2479,16 +2514,13 @@ fn route_packet(
     let mut dcid_buf = [0u8; 20];
     dcid_buf[..dcid.len()].copy_from_slice(dcid);
     let dcid = &dcid_buf[..dcid.len()];
-    if initial {
-        if router.routes.contains_key(dcid) {
-            router.drive(dcid, packet, from);
-        } else if let Some(key) = router.initial_route(dcid, from) {
-            router.drive(&key, packet, from);
-        } else {
-            router.accept(packet, from, template, dcid);
-        }
-    } else {
-        router.drive(dcid, packet, from);
+    if router.drive(dcid, packet, from) {
+        return;
+    }
+    if let Some(key) = router.initial_route(dcid, from) {
+        router.drive(&key, packet, from);
+    } else if initial {
+        router.accept(packet, from, template, dcid);
     }
 }
 
@@ -2891,6 +2923,7 @@ mod tests {
                 udp: Arc::new(Mutex::new(UdpLane::default())),
                 next_udp: 1,
                 initial_dcid: initial,
+                source_ids: Vec::new(),
                 peer: "127.0.0.1:1".parse().expect("peer"),
             }
         };
@@ -2933,6 +2966,67 @@ mod tests {
             None,
             "the same initial DCID from another peer cannot ride this route"
         );
+    }
+
+    #[test]
+    fn a_rotated_client_cid_reaches_the_lane_it_names() {
+        let (identity, _) = minted_identity();
+        let mut template = server_config(&identity, ferrox_core::hysteria::Congestion::Bbr, None)
+            .expect("configures");
+        let local: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let peer: SocketAddr = "127.0.0.1:1".parse().expect("addr");
+        let mut client = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        client
+            .set_application_protos(&[wire::ALPN])
+            .expect("negotiates");
+        let client_scid = [5u8; SCID_LEN];
+        let mut conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &quiche::ConnectionId::from_ref(&client_scid),
+            local,
+            peer,
+            &mut client,
+        )
+        .expect("connects");
+        let mut initial = [0u8; crate::quic::MAX_DATAGRAM];
+        let n = conn.send(&mut initial).expect("sends").expect("an Initial");
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let auths: Vec<String> = Vec::new();
+        let handler: Serve = Arc::new(|_, _, _| {});
+        let mut router = Router {
+            sock: Arc::new(crate::quic::Datagram::plain(sock)),
+            local,
+            auths: &auths,
+            serve: &handler,
+            udp_idle: Duration::from_secs(60),
+            brutal_up: 0,
+            brutal_down: 0,
+            plan: None,
+            routes: HashMap::new(),
+            by_initial_dcid: HashMap::new(),
+        };
+        router.accept(&mut initial[..n], peer, &mut template, &client_scid);
+        let key = router
+            .initial_route(&client_scid, peer)
+            .expect("the initial DCID names its lane");
+        let ids: Vec<Vec<u8>> = router
+            .routes
+            .get(&key)
+            .expect("accepted")
+            .conn
+            .lock()
+            .expect("lock")
+            .source_ids()
+            .map(|id| id.as_ref().to_vec())
+            .collect();
+        assert!(!ids.is_empty(), "the server issues source ids to the peer");
+        for id in ids {
+            assert_eq!(
+                router.initial_route(&id, peer),
+                Some(key.clone()),
+                "a peer that rotates onto a server source id reaches its lane"
+            );
+        }
     }
 
     #[test]
@@ -2989,6 +3083,7 @@ mod tests {
                     udp: Arc::new(Mutex::new(lane)),
                     next_udp: 2,
                     initial_dcid: vec![3u8; 8],
+                    source_ids: Vec::new(),
                     peer,
                 },
             );
