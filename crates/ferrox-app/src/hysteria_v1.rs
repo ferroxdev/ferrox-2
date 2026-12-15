@@ -2992,7 +2992,7 @@ mod tests {
         )
         .expect("connects");
         let mut initial = [0u8; crate::quic::MAX_DATAGRAM];
-        let n = conn.send(&mut initial).expect("sends").expect("an Initial");
+        let (n, _) = conn.send(&mut initial).expect("sends");
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
         let auths: Vec<String> = Vec::new();
         let handler: Serve = Arc::new(|_, _, _| {});
