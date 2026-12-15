@@ -15503,41 +15503,8 @@ fn serve_xhttp_accepted_h1(
         );
         return;
     }
-    // A packet-up GET opens before the POST that carries its header; wait off the setup lane, then serve once it lands.
-    if creader.header_ready() {
-        serve_session_xhttp_with(creader, &cwriter, users, freedom);
-        return;
-    }
-    let carried = CarriedContext::capture();
-    let users: Arc<[VlessUser]> = Arc::from(users);
-    let deadline = Instant::now() + budgets::handshake();
-    let mut reader = Some(creader);
-    let mut writer = Some(cwriter);
-    let mut carried = Some(carried);
-    lane_pool::submit(
-        Box::new(move || {
-            let ready = match reader.as_ref() {
-                Some(pending) => pending.header_ready(),
-                None => return Next::Done,
-            };
-            if ready {
-                let reader = reader.take().expect("one session xhttp prelude");
-                let writer = writer.take().expect("one session xhttp prelude");
-                let carried = carried.take().expect("one session xhttp prelude");
-                let users = Arc::clone(&users);
-                carried.spawn(move || serve_session_xhttp_with(reader, &writer, &users, freedom));
-                return Next::Done;
-            }
-            if Instant::now() >= deadline {
-                return Next::Done;
-            }
-            if let Some(fd) = reader.as_ref().and_then(WindowRead::header_wake) {
-                note_wait_fd(fd);
-            }
-            Next::Idle
-        }),
-        Box::new(|| {}),
-    );
+    // A packet-up GET opens before the POST that carries its header; the session is already off the setup lane, so the short wait stays on this thread and the download starts on the wake.
+    serve_session_xhttp_with(creader, &cwriter, users, freedom);
 }
 
 /// A keep-alive connection parked on its socket between requests: the head read hands its wait to the
