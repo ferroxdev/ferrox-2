@@ -33032,6 +33032,10 @@ fn wait_trojan_replies(
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
+        let (udp6_fd, len) = match udp6 {
+            Some(socket) => (socket.as_raw_fd(), 2),
+            None => (-1, 1),
+        };
         let mut rows = [
             libc::pollfd {
                 fd: udp4.as_raw_fd(),
@@ -33039,12 +33043,11 @@ fn wait_trojan_replies(
                 revents: 0,
             },
             libc::pollfd {
-                fd: udp6.map_or(-1, |socket| socket.as_raw_fd()),
+                fd: udp6_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let len: usize = usize::from(udp6.is_some()) + 1;
         let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         loop {
             let ready = unsafe { libc::poll(rows.as_mut_ptr(), len as libc::nfds_t, millis) };
@@ -33063,6 +33066,10 @@ fn wait_trojan_replies(
         use windows_sys::Win32::Networking::WinSock::{
             POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
         };
+        let (udp6_fd, len) = match udp6 {
+            Some(socket) => (socket.as_raw_socket() as SOCKET, 2u32),
+            None => (0, 1u32),
+        };
         let mut rows = [
             WSAPOLLFD {
                 fd: udp4.as_raw_socket() as SOCKET,
@@ -33070,14 +33077,13 @@ fn wait_trojan_replies(
                 revents: 0,
             },
             WSAPOLLFD {
-                fd: udp6.map_or(0, |socket| socket.as_raw_socket() as SOCKET),
+                fd: udp6_fd,
                 events: POLLIN | POLLRDNORM,
                 revents: 0,
             },
         ];
-        let len: usize = usize::from(udp6.is_some()) + 1;
         let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let ready = unsafe { WSAPoll(rows.as_mut_ptr(), len as u32, millis) };
+        let ready = unsafe { WSAPoll(rows.as_mut_ptr(), len, millis) };
         if ready < 0 {
             return Err(std::io::Error::last_os_error());
         }
