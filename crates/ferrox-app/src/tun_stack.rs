@@ -557,6 +557,7 @@ fn spawn_queue(
     };
     let mtu = spec.mtu();
     let recv_stopping = stopping.clone();
+    let err_stopping = stopping.clone();
     let recv = match thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
@@ -580,7 +581,7 @@ fn spawn_queue(
         Ok(handle) => handle,
         Err(error) => {
             failed.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(flag) = &stopping {
+            if let Some(flag) = &err_stopping {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = stack.join();

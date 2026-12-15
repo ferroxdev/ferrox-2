@@ -2198,7 +2198,7 @@ mod tests {
                 panic!("{url} was fetched");
             };
             assert!(
-                error.contains("local address") || error.contains("unsupported scheme"),
+                error.contains("local address") || error.contains("must be https"),
                 "{url}: {error}"
             );
         }

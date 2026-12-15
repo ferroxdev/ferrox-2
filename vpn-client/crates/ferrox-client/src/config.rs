@@ -3406,8 +3406,8 @@ mod tests {
         assert_eq!(value["dns"]["servers"][0]["address"], "localhost");
         assert_eq!(value["dns"]["servers"][0]["domains"][0], "domain:local");
         assert_eq!(
-            value["dns"]["servers"][1]["address"],
-            settings.dns.servers[0].as_str()
+            value["dns"]["servers"][1]["address"], "https://cloudflare-dns.com/dns-query",
+            "encrypted servers come before plain ones (serial fallback must not downgrade first)"
         );
     }
 
