@@ -963,8 +963,6 @@ socks  proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else  ferrox
 carrier-masque  masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else  ferrox_app::masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else
 carrier-masque  masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else  ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else
 
-# perf-order22: the per-pick and per-record copy/lock removals probe as pairs.
-engine-api  accesslog::tests::the_disabled_record_old_path_costs_the_two_locks  ferrox_app::accesslog::tests::the_disabled_record_old_path_costs_the_two_locks
-engine-api  accesslog::tests::the_disabled_record_costs_one_atomic_load  ferrox_app::accesslog::tests::the_disabled_record_costs_one_atomic_load
-engine-api  router::tests::the_pick_old_path_collects_the_alive_candidates  ferrox_app::router::tests::the_pick_old_path_collects_the_alive_candidates
-engine-api  router::tests::the_pick_costs_no_candidate_vector  ferrox_app::router::tests::the_pick_costs_no_candidate_vector
+# perf-order22: the per-record lock removal probes as a pair.
+engine-api  accesslog::address_cost::the_disabled_record_old_path_costs_the_two_locks  ferrox_app::accesslog::address_cost::the_disabled_record_old_path_costs_the_two_locks
+engine-api  accesslog::address_cost::the_disabled_record_costs_one_atomic_load  ferrox_app::accesslog::address_cost::the_disabled_record_costs_one_atomic_load

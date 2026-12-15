@@ -1381,11 +1381,11 @@ mod address_cost {
         total
     }
 
-    /// The two mutexes a disabled record took on every accepted line, 4096 times.
+    /// The two mutexes a disabled record took when a config existed without an access path, 4096 times.
     #[test]
     fn the_disabled_record_old_path_costs_the_two_locks() {
         let _guard = crate::stats::test_lock();
-        *super::lock() = None;
+        *super::lock() = Some(super::Config::default());
         for _ in 0..4096 {
             let masks = super::masks();
             let sink = super::sink_slot();
@@ -1397,12 +1397,16 @@ mod address_cost {
     #[test]
     fn the_disabled_record_costs_one_atomic_load() {
         let _guard = crate::stats::test_lock();
-        *super::lock() = None;
+        *super::lock() = Some(super::Config::default());
         super::ACCESS.store(false, std::sync::atomic::Ordering::Release);
         for _ in 0..4096 {
             super::record(None, true, &"example.com:443", None, "", "");
         }
         assert!(!super::ACCESS.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            super::masks().is_some(),
+            "the old path would have reached its second lock"
+        );
     }
 
     #[test]

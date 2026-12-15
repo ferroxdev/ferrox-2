@@ -1269,8 +1269,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         skip_wire_name(msg, &mut at)?;
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
-    // A record is at least eleven bytes (a root owner, the fixed fields and one rdata byte), so the message bounds a peer that claims more answers than it carries.
-    let mut records = Vec::with_capacity(answers.min(msg.len() / 11 + 1));
+    let mut records = Vec::new();
     for _ in 0..answers {
         let mut owner = read_wire_name(msg, &mut at)?;
         owner.make_ascii_lowercase();

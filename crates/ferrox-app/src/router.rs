@@ -930,22 +930,22 @@ impl Balancer {
         }
         match &self.strategy {
             Strategy::RoundRobin => {
-                let count = self.alive_count(candidates, observed);
+                let alive = self.alive_candidates(candidates, observed);
+                let count = alive.len();
                 if count == 0 {
                     return None;
                 }
                 let at = self.index.fetch_add(1, Ordering::Relaxed) % count;
-                self.alive_nth(candidates, observed, at)
-                    .map(|tag| Cow::Borrowed(tag.as_str()))
+                Some(Cow::Borrowed(alive[at].as_str()))
             }
             Strategy::Random => {
-                let count = self.alive_count(candidates, observed);
+                let alive = self.alive_candidates(candidates, observed);
+                let count = alive.len();
                 if count == 0 {
                     return None;
                 }
                 let at = self.random_index(count);
-                self.alive_nth(candidates, observed, at)
-                    .map(|tag| Cow::Borrowed(tag.as_str()))
+                Some(Cow::Borrowed(alive[at].as_str()))
             }
             Strategy::LeastPing => least_ping(candidates, observed).map(Cow::Borrowed),
             Strategy::LeastLoad(settings) => {
@@ -959,15 +959,13 @@ impl Balancer {
         }
     }
 
-    /// The observatory statuses that can veto a candidate: only a `fallbackTag` makes the
-    /// reference inject the observatory into `random`/`roundRobin`, as without one it names none.
-    fn alive_status<'o>(&self, observed: Option<&'o [Observed]>) -> Option<&'o [Observed]> {
-        observed.filter(|_| self.fallback.is_some())
-    }
-
-    fn alive_count(&self, candidates: &[String], observed: Option<&[Observed]>) -> usize {
-        let Some(observed) = self.alive_status(observed) else {
-            return candidates.len();
+    fn alive_candidates<'a>(
+        &self,
+        candidates: &'a [String],
+        observed: Option<&[Observed]>,
+    ) -> Vec<&'a String> {
+        let Some(observed) = observed.filter(|_| self.fallback.is_some()) else {
+            return candidates.iter().collect();
         };
         candidates
             .iter()
@@ -977,31 +975,7 @@ impl Balancer {
                     .find(|status| status.tag == candidate.as_str())
                     .is_none_or(|status| status.alive)
             })
-            .count()
-    }
-
-    fn alive_nth<'a>(
-        &self,
-        candidates: &'a [String],
-        observed: Option<&[Observed]>,
-        mut at: usize,
-    ) -> Option<&'a String> {
-        let Some(observed) = self.alive_status(observed) else {
-            return candidates.get(at);
-        };
-        for candidate in candidates {
-            if observed
-                .iter()
-                .find(|status| status.tag == candidate.as_str())
-                .is_none_or(|status| status.alive)
-            {
-                if at == 0 {
-                    return Some(candidate);
-                }
-                at -= 1;
-            }
-        }
-        None
+            .collect()
     }
 
     fn random_index(&self, count: usize) -> usize {
@@ -11093,75 +11067,6 @@ mod tests {
             health: None,
             ..Observed::default()
         }
-    }
-
-    fn probe_balancer() -> Balancer {
-        Balancer {
-            tag: "probe".to_owned(),
-            selectors: vec!["lane-".to_owned()],
-            strategy: Strategy::RoundRobin,
-            fallback: Some("fallback".to_owned()),
-            index: std::sync::atomic::AtomicUsize::new(0),
-            seed: std::sync::atomic::AtomicU64::new(1),
-            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
-            forced: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn alive_candidates_old<'a>(
-        balancer: &Balancer,
-        candidates: &'a [String],
-        observed: Option<&[Observed]>,
-    ) -> Vec<&'a String> {
-        let Some(observed) = observed.filter(|_| balancer.fallback.is_some()) else {
-            return candidates.iter().collect();
-        };
-        candidates
-            .iter()
-            .filter(|candidate| {
-                observed
-                    .iter()
-                    .find(|status| status.tag == candidate.as_str())
-                    .is_none_or(|status| status.alive)
-            })
-            .collect()
-    }
-
-    /// The old pick: collect the alive candidates into a Vec, then index it, 4096 times.
-    #[test]
-    fn the_pick_old_path_collects_the_alive_candidates() {
-        let balancer = probe_balancer();
-        let candidates: Vec<String> = (0..16).map(|i| format!("lane-{i}")).collect();
-        let statuses: Vec<Observed> = (0..16)
-            .map(|i| observed(&format!("lane-{i}"), i % 4 != 0, i as i64))
-            .collect();
-        let mut fold = 0usize;
-        for _ in 0..4096 {
-            let alive = alive_candidates_old(&balancer, &candidates, Some(&statuses));
-            let at = balancer.index.fetch_add(1, Ordering::Relaxed) % alive.len();
-            fold = fold.wrapping_add(alive[at].len());
-        }
-        std::hint::black_box(fold);
-    }
-
-    /// The shipped pick: count, draw, then walk to the nth alive tag without a Vec, 4096 times.
-    #[test]
-    fn the_pick_costs_no_candidate_vector() {
-        let balancer = probe_balancer();
-        let candidates: Vec<String> = (0..16).map(|i| format!("lane-{i}")).collect();
-        let statuses: Vec<Observed> = (0..16)
-            .map(|i| observed(&format!("lane-{i}"), i % 4 != 0, i as i64))
-            .collect();
-        let mut fold = 0usize;
-        for _ in 0..4096 {
-            let count = balancer.alive_count(&candidates, Some(&statuses));
-            let at = balancer.index.fetch_add(1, Ordering::Relaxed) % count;
-            let tag = balancer
-                .alive_nth(&candidates, Some(&statuses), at)
-                .expect("the index names an alive tag");
-            fold = fold.wrapping_add(tag.len());
-        }
-        std::hint::black_box(fold);
     }
 
     #[test]

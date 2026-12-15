@@ -936,13 +936,6 @@ impl SocketOptions {
                 .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?,
             },
         };
-        // AsIs leaves the order to the resolver, as xray's system dialer does: the first answer wins, so the per-family buckets are never built.
-        if self.domain == DomainStrategy::AsIs {
-            return addrs
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("ech: {host} resolved to nothing this strategy allows"));
-        }
         for addr in addrs {
             all.push(addr);
             if addr.is_ipv4() {
@@ -952,7 +945,13 @@ impl SocketOptions {
             }
         }
         let set = match self.domain {
-            DomainStrategy::AsIs | DomainStrategy::UseIp => all,
+            // AsIs leaves the order to the resolver, as xray's system dialer does.
+            DomainStrategy::AsIs => {
+                return all.first().copied().ok_or_else(|| {
+                    format!("ech: {host} resolved to nothing this strategy allows")
+                });
+            }
+            DomainStrategy::UseIp => all,
             DomainStrategy::UseIp4 | DomainStrategy::ForceIp4 => v4,
             DomainStrategy::UseIp6 | DomainStrategy::UseIp64 | DomainStrategy::ForceIp64 => {
                 if v6.is_empty() { v4 } else { v6 }
