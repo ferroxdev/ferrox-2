@@ -78,7 +78,7 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
         crate::quic::quiche_config_insecure_alpn(None, &[wire::ALPN])
     } else {
         crate::quic::quiche_config_alpn(roots, None, &[wire::ALPN])
-    };
+    }?;
     if dial.config.quic.is_none() {
         crate::quic::apply_path_mtu(&mut config, false);
     }
