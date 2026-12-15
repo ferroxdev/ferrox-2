@@ -1490,6 +1490,66 @@ impl<R: Read> Read for CarriedReader<R> {
     }
 }
 
+impl<R: Read + Send + crate::proxy::RelayPoll> crate::reverse::TunnelRead for CarriedReader<R> {
+    fn arm_relay_poll(&mut self) {
+        crate::proxy::RelayPoll::arm_relay_poll(&mut self.wire.carrier);
+    }
+
+    fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
+        crate::proxy::RelayPoll::wait_fd(&self.wire.carrier)
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.at < self.pending.len() || self.wire.buffered() > 0
+    }
+
+    fn read_step(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.at < self.pending.len() {
+            let take = (self.pending.len() - self.at).min(dst.len());
+            dst[..take].copy_from_slice(&self.pending[self.at..self.at + take]);
+            self.at += take;
+            if self.at == self.pending.len() {
+                self.pending.clear();
+                self.at = 0;
+            }
+            return Ok(take);
+        }
+        self.pending.clear();
+        self.at = 0;
+        match self.wire.step(&mut self.recv) {
+            Opened::Batch { at, len } => {
+                self.wire.pack(at, len);
+                let take = len.min(dst.len());
+                dst[..take].copy_from_slice(&self.wire.held[at..at + take]);
+                if take < len {
+                    self.pending.clear();
+                    self.pending
+                        .extend_from_slice(&self.wire.held[at + take..at + len]);
+                    self.at = 0;
+                }
+                Ok(take)
+            }
+            Opened::Idle => {
+                if self.wire.corrupt() {
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                }
+            }
+            Opened::End => {
+                if self.wire.corrupt() {
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+}
+
 /// A `VMess` body written as a plain byte stream; each part of a vectored write is one sealed
 /// frame staged beside the rest, and the staging buffer is the writer's own so a batch costs no
 /// allocation.
@@ -2457,7 +2517,7 @@ where
             abandon(close, &mut abort);
             return false;
         };
-        crate::proxy::serve_mux_tunnel(
+        crate::proxy::serve_mux_lane_tunnel(
             Box::new(CarriedReader::new(reader, recv)),
             Box::new(sealed),
             std::sync::Arc::clone(close),
@@ -2953,7 +3013,7 @@ pub(crate) fn serve(mut stream: Connection, users: &Users, freedom: bool) {
         let Some(writer) = CarriedWriter::new(stream, send) else {
             return;
         };
-        crate::proxy::serve_mux_tunnel(
+        crate::proxy::serve_mux_lane_tunnel(
             Box::new(CarriedReader::new(reader, recv)),
             Box::new(writer),
             close,

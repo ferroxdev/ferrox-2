@@ -9780,6 +9780,11 @@ impl Carried for crate::ws::WsReader {
 pub(crate) trait RelayPoll {
     fn arm_relay_poll(&mut self);
 
+    /// The descriptor a poll-timed lane parks on when its read has nothing ready.
+    fn wait_fd(&self) -> Option<WaitFd> {
+        None
+    }
+
     /// Arms the clock the head's own read runs under: a peer that sends part of a head and stops must not hold the lane forever.
     fn arm_head_poll(&mut self) {}
 
@@ -9797,6 +9802,10 @@ pub(crate) trait RelayPoll {
 impl RelayPoll for Connection {
     fn arm_relay_poll(&mut self) {
         let _ = self.set_read_timeout(Some(RELAY_POLL));
+    }
+
+    fn wait_fd(&self) -> Option<WaitFd> {
+        Some(wait_key(self))
     }
 
     fn arm_head_poll(&mut self) {
@@ -10638,6 +10647,33 @@ pub(crate) fn serve_mux_tunnel(
     });
     let udp: MuxUdpOk = Arc::new(|_| true);
     serve_mux_wire(&wire, &dial, &udp, None, carried, None, false);
+}
+
+/// The VMess mux session's tunnel: its reader hands the wait descriptor back so the session
+/// steps on the shared mux reactor instead of pinning the accepting setup worker for its lifetime.
+pub(crate) fn serve_mux_lane_tunnel(
+    reader: Box<dyn crate::reverse::TunnelRead>,
+    writer: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    carried: &[u8],
+) {
+    let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new_poll(reader, writer, close));
+    let io = MuxIo {
+        dial: dial_or_report,
+        resolve: resolve_client_endpoint,
+    };
+    let dial: MuxDial = Arc::new(move |target: &MuxTarget| {
+        let address = match target {
+            MuxTarget::Address(address) => Some(*address),
+            MuxTarget::Name(host, port) => (io.resolve)(host, *port),
+        }?;
+        if direct_blocked(crate::router::Network::Tcp, address) {
+            return None;
+        }
+        (io.dial)(&address)
+    });
+    let udp: MuxUdpOk = Arc::new(|_| true);
+    serve_mux_wire_lane(&wire, &dial, &udp, carried);
 }
 
 /// The same tunnel for a direct VLESS mux, where each substream takes the lane's redirect first.
@@ -12614,6 +12650,10 @@ fn mux_window_identity() -> (usize, usize) {
 /// The session's framing buffer reads a batch of frames in one call, so eight uploads cost one
 /// read instead of eight.
 const MUX_SESSION_ROOM: usize = 8 * READ_SLICE;
+#[cfg(target_os = "linux")]
+const MUX_REACTOR_READS: usize = 8;
+#[cfg(target_os = "linux")]
+const MUX_REACTOR_BUDGET: usize = 32;
 const MUX_UPLOAD_POOL_MAX: usize = 64;
 static MUX_UPLOAD_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -12753,7 +12793,7 @@ enum MuxWire {
 }
 
 impl MuxWire {
-    fn reader(&self) -> Option<Box<dyn Read + Send>> {
+    fn reader(&self) -> Option<Box<dyn crate::reverse::TunnelRead>> {
         match self {
             Self::Conn(conn) => {
                 let conn = conn.lock().ok()?;
@@ -12862,6 +12902,18 @@ impl MuxWire {
         }
     }
 }
+
+impl crate::reverse::TunnelRead for Connection {
+    fn arm_relay_poll(&mut self) {
+        RelayPoll::arm_relay_poll(self);
+    }
+
+    fn wait_fd(&self) -> Option<WaitFd> {
+        RelayPoll::wait_fd(self)
+    }
+}
+
+impl<S: Read + Send> crate::reverse::TunnelRead for SharedRead<S> {}
 
 /// Where a bridge's returned flows leave this host: the route plan when the config carries rules,
 /// else the one configured outbound. A flow may name any outbound the config routes to.
@@ -13221,11 +13273,13 @@ type UdpTable = HashMap<u16, Arc<UdpMux>>;
 #[cfg(not(target_os = "linux"))]
 type MuxUdpReactor = ();
 
-/// The downlink half every mux datagram flow shares: one thread polls all live associations and
-/// writes their `Keep`s, so a cell costs a session rather than a lane per destination.
+/// The downlink half every mux session shares: one thread polls all live datagram associations
+/// and session carriers, writing their `Keep`s and stepping sessions, so a cell costs a session
+/// rather than a lane per destination or a thread per mux connection.
 #[cfg(target_os = "linux")]
 struct MuxUdpReactor {
     sessions: Mutex<Vec<Arc<UdpMux>>>,
+    mux: Mutex<Vec<Arc<Mutex<Option<MuxSession>>>>>,
     start: std::sync::Once,
 }
 
@@ -13237,6 +13291,7 @@ impl MuxUdpReactor {
     fn global() -> &'static Self {
         MUX_UDP_REACTOR.get_or_init(|| Self {
             sessions: Mutex::new(Vec::new()),
+            mux: Mutex::new(Vec::new()),
             start: std::sync::Once::new(),
         })
     }
@@ -13252,17 +13307,33 @@ impl MuxUdpReactor {
         });
     }
 
+    fn register_mux(&'static self, session: Arc<Mutex<Option<MuxSession>>>) {
+        if let Ok(mut mux) = self.mux.lock() {
+            mux.push(session);
+        }
+        self.start.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("ferrox-mux-udp".to_owned())
+                .spawn(move || self.run());
+        });
+    }
+
     fn run(&'static self) {
         use std::os::fd::AsRawFd as _;
         let mut buf = udp_buffer();
         let mut staging = Vec::with_capacity(8192);
         let mut sessions: Vec<Arc<UdpMux>> = Vec::new();
+        let mut muxes: Vec<Arc<Mutex<Option<MuxSession>>>> = Vec::new();
         loop {
             if let Ok(mut live) = self.sessions.lock() {
                 live.retain(|session| !session.done.load(Ordering::Relaxed));
                 sessions.clone_from(&live);
             }
-            if sessions.is_empty() {
+            if let Ok(mut live) = self.mux.lock() {
+                live.retain(|slot| slot.lock().is_ok_and(|guard| guard.is_some()));
+                muxes.clone_from(&live);
+            }
+            if sessions.is_empty() && muxes.is_empty() {
                 thread::sleep(RELAY_POLL);
                 continue;
             }
@@ -13274,26 +13345,92 @@ impl MuxUdpReactor {
                     revents: 0,
                 })
                 .collect();
-            // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
-            let ready = unsafe {
-                libc::poll(
-                    fds.as_mut_ptr(),
-                    libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
-                    libc::c_int::try_from(RELAY_POLL.as_millis()).unwrap_or(libc::c_int::MAX),
-                )
-            };
-            if ready <= 0 {
+            let mut owners: Vec<(u8, usize)> = (0..sessions.len()).map(|at| (0, at)).collect();
+            let mut dirty = Vec::new();
+            for (at, slot) in muxes.iter().enumerate() {
+                let Ok(guard) = slot.lock() else {
+                    continue;
+                };
+                let Some(session) = guard.as_ref() else {
+                    continue;
+                };
+                if session.is_dirty() {
+                    dirty.push(at);
+                }
+                let Some(fd) = session.wait_fd() else {
+                    continue;
+                };
+                fds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                owners.push((1, at));
+            }
+            if fds.is_empty() && dirty.is_empty() {
+                thread::sleep(RELAY_POLL);
                 continue;
             }
-            for (at, fd) in fds.iter().enumerate() {
+            let timeout = if dirty.is_empty() {
+                RELAY_POLL
+            } else {
+                Duration::ZERO
+            };
+            if !fds.is_empty() {
+                // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
+                let ready = unsafe {
+                    libc::poll(
+                        fds.as_mut_ptr(),
+                        libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                        libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX),
+                    )
+                };
+                if ready > 0 {
+                    Self::dispatch(&sessions, &muxes, &owners, &fds, &mut buf, &mut staging);
+                }
+            }
+            for at in dirty {
+                let Ok(mut guard) = muxes[at].lock() else {
+                    continue;
+                };
+                let Some(session) = guard.as_mut() else {
+                    continue;
+                };
+                if !session.is_dirty() {
+                    continue;
+                }
+                let _step = RelayStep::enter();
+                let alive = session.pump();
+                if !alive {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        sessions: &[Arc<UdpMux>],
+        muxes: &[Arc<Mutex<Option<MuxSession>>>],
+        owners: &[(u8, usize)],
+        fds: &[libc::pollfd],
+        buf: &mut [u8],
+        staging: &mut Vec<u8>,
+    ) {
+        for (at, fd) in fds.iter().enumerate() {
+            if fd.revents == 0 {
+                continue;
+            }
+            let (kind, index) = owners[at];
+            if kind == 0 {
                 if fd.revents & libc::POLLIN == 0 {
                     continue;
                 }
-                let session = &sessions[at];
+                let session = &sessions[index];
                 if session.done.load(Ordering::Relaxed) {
                     continue;
                 }
-                match recv_mux_udp(&session.socket, session.routed, &mut buf) {
+                match recv_mux_udp(&session.socket, session.routed, buf) {
                     Ok((start, len, source)) => {
                         let _order = session
                             .order
@@ -13309,17 +13446,28 @@ impl MuxUdpReactor {
                             target: Some(mux_target_of(source)),
                             global_id: None,
                         };
-                        if !session.wire.write_frame(
-                            &mut staging,
-                            keep,
-                            Some(&buf[start..start + len]),
-                        ) {
+                        if !session
+                            .wire
+                            .write_frame(staging, keep, Some(&buf[start..start + len]))
+                        {
                             session.retire();
                         }
                     }
                     Err(error) if is_timeout(&error) || is_udp_gone(&error) => {}
                     Err(_) => session.retire(),
                 }
+                continue;
+            }
+            let Ok(mut guard) = muxes[index].lock() else {
+                continue;
+            };
+            let Some(session) = guard.as_mut() else {
+                continue;
+            };
+            let _step = RelayStep::enter();
+            let alive = session.pump();
+            if !alive {
+                *guard = None;
             }
         }
     }
@@ -13787,6 +13935,255 @@ where
 /// reverse tunnel. `worker`, when present, is what makes the internal control stream meaningful:
 /// its `New` is intercepted, its `Control` messages are decoded, and its live flow count feeds the
 /// bridge's monitor.
+struct MuxSession {
+    wire: MuxWire,
+    dial: MuxDial,
+    udp_ok: MuxUdpOk,
+    worker: Option<Arc<crate::reverse::WorkerState>>,
+    bridge: Option<Arc<BridgeLane>>,
+    direct_vless: bool,
+    read: Box<dyn crate::reverse::TunnelRead>,
+    table: MuxTable,
+    udp: UdpTable,
+    global: UdpGlobal,
+    handles: Vec<RelayEnd>,
+    buf: Vec<u8>,
+    read_init: usize,
+    at: usize,
+    staging: Vec<u8>,
+    reactor: Option<&'static MuxUdpReactor>,
+    #[cfg(target_os = "linux")]
+    dirty: bool,
+    done: bool,
+}
+
+impl MuxSession {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        wire: &MuxWire,
+        dial: &MuxDial,
+        udp_ok: &MuxUdpOk,
+        worker: Option<&Arc<crate::reverse::WorkerState>>,
+        carried: &[u8],
+        bridge: Option<&Arc<BridgeLane>>,
+        direct_vless: bool,
+    ) -> Option<Self> {
+        let read = wire.reader()?;
+        // A client that stops reading must park a write, not the session: the deadline turns it into an error the loop unwinds on.
+        #[cfg(target_os = "linux")]
+        wire.set_write_timeout(budgets::RELAY_RESPONSE_IDLE);
+        #[cfg(not(target_os = "linux"))]
+        wire.set_write_timeout(budgets::relay_stall());
+        let mut buf: Vec<u8> = Vec::with_capacity(MUX_SESSION_ROOM.max(carried.len()));
+        buf.extend_from_slice(carried);
+        #[cfg(target_os = "linux")]
+        let reactor = Some(MuxUdpReactor::global());
+        #[cfg(not(target_os = "linux"))]
+        let reactor: Option<&MuxUdpReactor> = None;
+        Some(Self {
+            wire: wire.clone(),
+            dial: Arc::clone(dial),
+            udp_ok: Arc::clone(udp_ok),
+            worker: worker.cloned(),
+            bridge: bridge.cloned(),
+            direct_vless,
+            read,
+            table: Arc::new(Mutex::new(MuxState {
+                flows: HashMap::new(),
+                done: false,
+            })),
+            udp: HashMap::new(),
+            global: HashMap::new(),
+            handles: Vec::new(),
+            buf,
+            read_init: 0,
+            at: 0,
+            staging: Vec::with_capacity(8192),
+            reactor,
+            #[cfg(target_os = "linux")]
+            dirty: false,
+            done: false,
+        })
+    }
+
+    fn compact(&mut self) {
+        if self.at >= self.buf.len() {
+            self.buf.clear();
+            self.at = 0;
+        } else if self.at > 0 {
+            self.buf.drain(..self.at);
+            self.at = 0;
+        }
+    }
+
+    fn drain_frames(&mut self) -> Result<bool, ()> {
+        let mut progressed = false;
+        loop {
+            match ferrox_core::mux::decode(&self.buf[self.at..], ferrox_core::mux::NewTail::Forward)
+            {
+                Err(ferrox_core::mux::Error::Short { .. }) => break,
+                Err(_) => return Err(()),
+                Ok((frame, used)) => {
+                    self.at += used;
+                    progressed = true;
+                    let mut out = MuxOut {
+                        wire: &self.wire,
+                        staging: &mut self.staging,
+                        handles: &mut self.handles,
+                        worker: self.worker.as_ref(),
+                    };
+                    handle_mux_frame(
+                        frame,
+                        &self.table,
+                        &mut self.udp,
+                        &mut self.global,
+                        &mut out,
+                        &self.dial,
+                        &self.udp_ok,
+                        self.bridge.as_ref(),
+                        self.direct_vless,
+                        self.reactor,
+                    );
+                }
+            }
+        }
+        Ok(progressed)
+    }
+
+    fn read_blocking(&mut self) -> std::io::Result<usize> {
+        let base = self.buf.len();
+        // SAFETY: `self.read_init` describes `self.buf`, whose tail this loop owns.
+        unsafe {
+            ferrox_core::read::init_room(
+                &mut self.buf,
+                &mut self.read_init,
+                base + MUX_SESSION_ROOM,
+            );
+        }
+        match crate::reverse::TunnelRead::read_plain(&mut *self.read, &mut self.buf[base..]) {
+            Ok(n) => {
+                self.buf.truncate(base + n);
+                Ok(n)
+            }
+            Err(error) => {
+                self.buf.truncate(base);
+                Err(error)
+            }
+        }
+    }
+
+    fn read_step(&mut self) -> std::io::Result<usize> {
+        let base = self.buf.len();
+        // SAFETY: `self.read_init` describes `self.buf`, whose tail this loop owns.
+        unsafe {
+            ferrox_core::read::init_room(
+                &mut self.buf,
+                &mut self.read_init,
+                base + MUX_SESSION_ROOM,
+            );
+        }
+        match crate::reverse::TunnelRead::read_step(&mut *self.read, &mut self.buf[base..]) {
+            Ok(n) => {
+                self.buf.truncate(base + n);
+                Ok(n)
+            }
+            Err(error) => {
+                self.buf.truncate(base);
+                Err(error)
+            }
+        }
+    }
+
+    fn run_blocking(mut self) {
+        loop {
+            self.compact();
+            match self.drain_frames() {
+                Err(()) => break,
+                Ok(true) => continue,
+                Ok(false) => {}
+            }
+            match self.read_blocking() {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if is_timeout(&error) => {}
+                Err(_) => break,
+            }
+        }
+        self.teardown();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_fd(&self) -> Option<WaitFd> {
+        crate::reverse::TunnelRead::wait_fd(&*self.read)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pump(&mut self) -> bool {
+        let mut reads = 0usize;
+        loop {
+            self.compact();
+            match self.drain_frames() {
+                Err(()) => {
+                    self.teardown();
+                    return false;
+                }
+                Ok(true) => continue,
+                Ok(false) => {}
+            }
+            if reads >= MUX_REACTOR_READS && !crate::reverse::TunnelRead::has_buffered(&*self.read)
+            {
+                self.dirty = false;
+                return true;
+            }
+            if reads >= MUX_REACTOR_BUDGET {
+                self.dirty = true;
+                return true;
+            }
+            crate::reverse::TunnelRead::arm_relay_poll(&mut *self.read);
+            match self.read_step() {
+                Ok(0) => {
+                    self.teardown();
+                    return false;
+                }
+                Ok(_) => reads += 1,
+                Err(error) if is_timeout(&error) => {
+                    self.dirty = false;
+                    return true;
+                }
+                Err(_) => {
+                    self.teardown();
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn teardown(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        teardown_mux(
+            &self.table,
+            &self.udp,
+            &self.handles,
+            &self.wire,
+            self.worker.as_ref(),
+        );
+    }
+}
+
+impl Drop for MuxSession {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 fn serve_mux_wire(
     wire: &MuxWire,
     dial: &MuxDial,
@@ -13796,83 +14193,23 @@ fn serve_mux_wire(
     bridge: Option<&Arc<BridgeLane>>,
     direct_vless: bool,
 ) {
-    let Some(mut read) = wire.reader() else {
+    if let Some(session) =
+        MuxSession::new(wire, dial, udp_ok, worker, carried, bridge, direct_vless)
+    {
+        session.run_blocking();
+    }
+}
+
+fn serve_mux_wire_lane(wire: &MuxWire, dial: &MuxDial, udp_ok: &MuxUdpOk, carried: &[u8]) {
+    let Some(session) = MuxSession::new(wire, dial, udp_ok, None, carried, None, false) else {
         return;
     };
-    // A client that stops reading must park a write, not the session: the deadline turns it into an error the loop unwinds on.
     #[cfg(target_os = "linux")]
-    wire.set_write_timeout(budgets::RELAY_RESPONSE_IDLE);
-    #[cfg(not(target_os = "linux"))]
-    wire.set_write_timeout(budgets::relay_stall());
-    let table: MuxTable = Arc::new(Mutex::new(MuxState {
-        flows: HashMap::new(),
-        done: false,
-    }));
-    let mut udp: UdpTable = HashMap::new();
-    let mut global: UdpGlobal = HashMap::new();
-    let mut handles: Vec<RelayEnd> = Vec::new();
-    let mut buf: Vec<u8> = Vec::with_capacity(MUX_SESSION_ROOM.max(carried.len()));
-    buf.extend_from_slice(carried);
-    let mut read_init = 0usize;
-    let mut at = 0;
-    let mut staging = Vec::with_capacity(8192);
-    #[cfg(target_os = "linux")]
-    let reactor_ref = Some(MuxUdpReactor::global());
-    #[cfg(not(target_os = "linux"))]
-    let reactor_ref: Option<&MuxUdpReactor> = None;
-    loop {
-        if at >= buf.len() {
-            buf.clear();
-            at = 0;
-        } else if at > 0 {
-            buf.drain(..at);
-            at = 0;
-        }
-        let mut progressed = false;
-        loop {
-            match ferrox_core::mux::decode(&buf[at..], ferrox_core::mux::NewTail::Forward) {
-                Err(ferrox_core::mux::Error::Short { .. }) => break,
-                Err(_) => {
-                    teardown_mux(&table, &udp, &handles, wire, worker);
-                    return;
-                }
-                Ok((frame, used)) => {
-                    at += used;
-                    progressed = true;
-                    let mut out = MuxOut {
-                        wire,
-                        staging: &mut staging,
-                        handles: &mut handles,
-                        worker,
-                    };
-                    handle_mux_frame(
-                        frame,
-                        &table,
-                        &mut udp,
-                        &mut global,
-                        &mut out,
-                        dial,
-                        udp_ok,
-                        bridge,
-                        direct_vless,
-                        reactor_ref,
-                    );
-                }
-            }
-        }
-        if !progressed {
-            // SAFETY: `read_init` describes `buf`, whose tail this loop owns.
-            match unsafe {
-                read_into_tail_room(&mut read, &mut buf, &mut read_init, MUX_SESSION_ROOM)
-            } {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if is_timeout(&error) => {}
-                Err(_) => break,
-            }
-        }
+    if session.wait_fd().is_some() {
+        MuxUdpReactor::global().register_mux(Arc::new(Mutex::new(Some(session))));
+        return;
     }
-    teardown_mux(&table, &udp, &handles, wire, worker);
+    session.run_blocking();
 }
 
 fn teardown_mux(
