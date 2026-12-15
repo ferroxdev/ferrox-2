@@ -84,6 +84,11 @@ fn send_many(sock: &UdpSocket, remote: Option<SocketAddr>, datagrams: &[&[u8]]) 
 #[cfg(target_os = "linux")]
 static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"));
 
+/// How many segments one `UDP_SEGMENT` run may carry. Kept below the send
+/// batch because a full window as one skb outran the peer on the KCP cell.
+#[cfg(target_os = "linux")]
+const GSO_BATCH: usize = 4;
+
 #[cfg(all(test, target_os = "linux"))]
 static GSO_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -98,7 +103,7 @@ fn gso_run(datagrams: &[&[u8]], max_payload: usize) -> Option<(usize, u16, usize
     }
     let mut total = gso;
     let mut end = 1;
-    while end < datagrams.len() && end < super::window::SEND_BATCH {
+    while end < datagrams.len() && end < GSO_BATCH {
         let len = datagrams[end].len();
         if len > gso || total.saturating_add(len) > max_payload {
             break;
@@ -1189,7 +1194,7 @@ mod tests {
         assert_eq!(gso_run(&[&full, &full], 2_000), None);
         assert_eq!(gso_run(&[&short, &short], 99), None);
         let refs = vec![&full[..]; 17];
-        assert_eq!(gso_run(&refs, 65_507), Some((16, 1400, 22_400)));
+        assert_eq!(gso_run(&refs, 65_507), Some((4, 1400, 5_600)));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]
