@@ -830,6 +830,11 @@ fn relay(
     let mut client_write = client;
     let mut upstream_read = upstream.try_clone()?;
     let mut upstream_write = upstream;
+    // The handshake timeouts are for the greeting/head phase only: a relay pump that inherits the client's 30 s read timeout kills idle long-lived flows (SSH/WebSocket) at 30 s of client silence. The upstream side already clears its own at handshake end.
+    for stream in [&client_read, &client_write, &upstream_read, &upstream_write] {
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+    }
     let up_meter = Arc::clone(meter);
     let up_counters = Arc::clone(&counters);
     let client_read_wake = client_write.try_clone()?;

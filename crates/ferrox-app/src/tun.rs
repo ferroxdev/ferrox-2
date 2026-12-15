@@ -849,7 +849,12 @@ impl Fragments {
         };
         let len = payload.len();
         let version = packet[0] >> 4;
-        if end > FRAGMENT_MAX || (version == 4 && header.len() + end > 0xffff) {
+        // Same stored-header bound as the WG reassembly: disagreeing IHLs must not let the final fragment's smaller header admit a wrapped total.
+        let effective_header = self
+            .sets
+            .get(&key)
+            .map_or(header.len(), |set| set.header.len().max(header.len()));
+        if end > FRAGMENT_MAX || (version == 4 && effective_header + end > 0xffff) {
             return Fragmented::Held;
         }
         let present = if let Some(set) = self.sets.get(&key) {

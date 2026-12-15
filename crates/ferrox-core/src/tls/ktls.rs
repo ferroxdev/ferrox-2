@@ -551,6 +551,13 @@ impl Layer {
                 return Ok(());
             }
             let kind = self.hs[0];
+            // KeyUpdate's body is exactly one byte (0 or 1): a zero-length body must not read the next message's first byte as its request flag and rekey off a stranger's byte.
+            if kind == 24 && (len != 1 || !matches!(self.hs.get(4).copied(), Some(0 | 1))) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ktls: malformed KeyUpdate",
+                ));
+            }
             let request = self.hs.get(4).copied() == Some(1);
             self.hs.drain(..4 + len);
             match kind {

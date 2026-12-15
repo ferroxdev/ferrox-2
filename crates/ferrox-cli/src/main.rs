@@ -542,8 +542,11 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         if *cancelled {
             return;
         }
-        *cancelled = true;
+        // Only claim the cancellation once the lane is verifiably stopped: during startup this thread holds the lifecycle lock, so the stop below can fail to acquire it and leave the lane running behind a 130 exit.
         let _ = stop_and_forget_if_current(&watched, user_config, watched_pid);
+        if lane::pid(&watched) != Some(watched_pid) {
+            *cancelled = true;
+        }
     });
 
     let opened =

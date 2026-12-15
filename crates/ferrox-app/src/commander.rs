@@ -1871,6 +1871,10 @@ fn flush_response(
     };
     let write_by = response.write_by;
     while response.at < response.framed.len() {
+        // Expiry outranks a closed window: a peer holding the window at 0 and keepaliving with PINGs must not pin this held response (and its worker slot) past write_by forever.
+        if Instant::now() >= write_by {
+            return false;
+        }
         let room = flow.available(id);
         if room <= 0 {
             return true;
