@@ -68,6 +68,12 @@ struct Widgets {
     dns_split: Switch,
     dns_tun_hijack: Switch,
     dns_tun_hijack_address: Entry,
+    dns_strategy: ComboBoxText,
+    dns_parallel: Switch,
+    dns_disable_fallback: Switch,
+    dns_serve_stale: Switch,
+    dns_sys_hosts: Switch,
+    dns_hosts: Entry,
     logs_view: TextView,
     log_search: SearchEntry,
     log_level: ComboBoxText,
@@ -98,6 +104,7 @@ struct Widgets {
     tun_sw: Switch,
     tun_exclude: Entry,
     tun_mtu: SpinButton,
+    tun_stack: ComboBoxText,
     engine_path: Entry,
     singbox_path: Entry,
     autostart_sw: Switch,
@@ -619,6 +626,12 @@ fn build_pages(
         dns_split: dns_w.split,
         dns_tun_hijack: dns_w.tun_hijack,
         dns_tun_hijack_address: dns_w.tun_hijack_address,
+        dns_strategy: dns_w.strategy,
+        dns_parallel: dns_w.parallel,
+        dns_disable_fallback: dns_w.disable_fallback,
+        dns_serve_stale: dns_w.serve_stale,
+        dns_sys_hosts: dns_w.sys_hosts,
+        dns_hosts: dns_w.hosts,
         logs_view: logs_w.view,
         log_search: logs_w.search,
         log_level: logs_w.level,
@@ -649,6 +662,7 @@ fn build_pages(
         tun_sw: settings_w.tun_sw,
         tun_exclude: settings_w.tun_exclude,
         tun_mtu: settings_w.tun_mtu,
+        tun_stack: settings_w.tun_stack,
         engine_path: settings_w.engine_path,
         singbox_path: settings_w.singbox_path,
         autostart_sw: settings_w.autostart_sw,
@@ -1295,6 +1309,12 @@ struct DnsWidgets {
     split: Switch,
     tun_hijack: Switch,
     tun_hijack_address: Entry,
+    strategy: ComboBoxText,
+    parallel: Switch,
+    disable_fallback: Switch,
+    serve_stale: Switch,
+    sys_hosts: Switch,
+    hosts: Entry,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1377,6 +1397,35 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             address.set_sensitive(switch.is_active());
         });
     }
+    page.append(&section_title("Resolver behaviour"));
+    let strategy = combo(
+        &["IPv4 + IPv6", "IPv4 only", "IPv6 only", "System resolver"],
+        0,
+    );
+    page.append(&strategy);
+    let parallel = Switch::new();
+    let disable_fallback = Switch::new();
+    let serve_stale = Switch::new();
+    let sys_hosts = Switch::new();
+    let behaviour = GtkBox::new(Orientation::Horizontal, 16);
+    for (label_text, switch) in [
+        ("Parallel queries", &parallel),
+        ("Disable fallback", &disable_fallback),
+        ("Serve stale cache", &serve_stale),
+        ("Use system hosts", &sys_hosts),
+    ] {
+        let cell = GtkBox::new(Orientation::Horizontal, 6);
+        cell.append(&Label::new(Some(label_text)));
+        cell.append(switch);
+        behaviour.append(&cell);
+    }
+    page.append(&behaviour);
+    let hosts_label = Label::new(Some("HOST OVERRIDES (COMMA SEPARATED: ADDRESS NAME...)"));
+    hosts_label.set_halign(gtk4::Align::Start);
+    page.append(&hosts_label);
+    let hosts = Entry::new();
+    hosts.set_placeholder_text(Some("10.0.0.5 nas.local, 10.0.0.6 router.local"));
+    page.append(&hosts);
     let save = Button::with_label("Save DNS");
     save.add_css_class("suggested-action");
     save.set_halign(gtk4::Align::Start);
@@ -1391,6 +1440,12 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
         let split = split.clone();
         let tun_hijack = tun_hijack.clone();
         let tun_hijack_address = tun_hijack_address.clone();
+        let strategy = strategy.clone();
+        let parallel = parallel.clone();
+        let disable_fallback = disable_fallback.clone();
+        let serve_stale = serve_stale.clone();
+        let sys_hosts = sys_hosts.clone();
+        let hosts = hosts.clone();
         save.connect_clicked(move |_| {
             let mut state = state.borrow_mut();
             state.settings.dns.servers = split_list(&servers.text());
@@ -1401,6 +1456,13 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             state.settings.dns.split = split.is_active();
             state.settings.dns.tun_dns_hijack = tun_hijack.is_active();
             state.settings.dns.tun_dns_hijack_address = tun_hijack_address.text().to_string();
+            state.settings.dns.strategy =
+                dns_strategy_from_index(strategy.active().unwrap_or(0)).to_owned();
+            state.settings.dns.parallel_query = parallel.is_active();
+            state.settings.dns.disable_fallback = disable_fallback.is_active();
+            state.settings.dns.serve_stale = serve_stale.is_active();
+            state.settings.dns.use_system_hosts = sys_hosts.is_active();
+            state.settings.dns.hosts = split_list(&hosts.text());
             state.send(Command::SetDns(state.settings.dns.clone()));
         });
     }
@@ -1415,6 +1477,12 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             split,
             tun_hijack,
             tun_hijack_address,
+            strategy,
+            parallel,
+            disable_fallback,
+            serve_stale,
+            sys_hosts,
+            hosts,
         },
     )
 }
@@ -1787,6 +1855,7 @@ struct SettingsWidgets {
     tun_sw: Switch,
     tun_exclude: Entry,
     tun_mtu: SpinButton,
+    tun_stack: ComboBoxText,
     engine_path: Entry,
     singbox_path: Entry,
     autostart_sw: Switch,
@@ -1890,6 +1959,12 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     let tun_mtu = spin(0, 65535, 0);
     tun_row.append(&Label::new(Some("MTU (0 = auto)")));
     tun_row.append(&tun_mtu);
+    let tun_stack = combo(
+        &["gvisor (userspace)", "mixed (hybrid)", "system (kernel)"],
+        0,
+    );
+    tun_row.append(&Label::new(Some("Stack")));
+    tun_row.append(&tun_stack);
     page.append(&tun_row);
     page.append(&section_title("Runtime"));
     let engine_path = Entry::new();
@@ -2051,6 +2126,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
             tun_sw: tun_sw.clone(),
             tun_exclude: tun_exclude.clone(),
             tun_mtu: tun_mtu.clone(),
+            tun_stack: tun_stack.clone(),
             engine_path: engine_path.clone(),
             singbox_path: singbox_path.clone(),
             autostart_sw: autostart_sw.clone(),
@@ -2090,6 +2166,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
             tun_sw,
             tun_exclude,
             tun_mtu,
+            tun_stack,
             engine_path,
             singbox_path,
             autostart_sw,
@@ -2133,6 +2210,7 @@ fn read_settings_widgets(w: &SettingsWidgets, settings: &mut Settings) {
     settings.proxy_password = w.proxy_pass.text().to_string();
     settings.tun_exclude = split_list(&w.tun_exclude.text());
     settings.tun_mtu = spin_value(&w.tun_mtu);
+    settings.tun_stack = tun_stack_from_index(w.tun_stack.active().unwrap_or(0));
     let engine = w.engine_path.text().to_string();
     settings.engine_path = if engine.trim().is_empty() {
         None
@@ -2172,6 +2250,8 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
     w.tun_sw.set_active(settings.tun);
     w.tun_exclude.set_text(&settings.tun_exclude.join(", "));
     w.tun_mtu.set_value(f64::from(settings.tun_mtu));
+    w.tun_stack
+        .set_active(Some(tun_stack_index(&settings.tun_stack)));
     w.engine_path
         .set_text(settings.engine_path.as_deref().unwrap_or(""));
     w.singbox_path
@@ -2200,6 +2280,14 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
         .set_text(&settings.dns.tun_dns_hijack_address);
     w.dns_tun_hijack_address
         .set_sensitive(settings.dns.tun_dns_hijack);
+    w.dns_strategy
+        .set_active(Some(dns_strategy_index(&settings.dns.strategy)));
+    w.dns_parallel.set_active(settings.dns.parallel_query);
+    w.dns_disable_fallback
+        .set_active(settings.dns.disable_fallback);
+    w.dns_serve_stale.set_active(settings.dns.serve_stale);
+    w.dns_sys_hosts.set_active(settings.dns.use_system_hosts);
+    w.dns_hosts.set_text(&settings.dns.hosts.join(", "));
     w.lanes_kind
         .set_active(Some(lane_kind_index(settings.lane.kind)));
     w.lanes_region.set_text(&settings.lane.region);
@@ -2905,6 +2993,41 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::InboundTag => "Inbound tag",
         RouteKind::Protocol => "Protocol",
         RouteKind::User => "User",
+    }
+}
+
+fn dns_strategy_from_index(index: u32) -> &'static str {
+    match index {
+        1 => "UseIPv4",
+        2 => "UseIPv6",
+        3 => "UseSystem",
+        _ => "UseIP",
+    }
+}
+
+fn dns_strategy_index(value: &str) -> u32 {
+    match value {
+        "UseIPv4" => 1,
+        "UseIPv6" => 2,
+        "UseSystem" => 3,
+        _ => 0,
+    }
+}
+
+fn tun_stack_from_index(index: u32) -> String {
+    match index {
+        1 => "mixed",
+        2 => "system",
+        _ => "gvisor",
+    }
+    .to_owned()
+}
+
+fn tun_stack_index(value: &str) -> u32 {
+    match value {
+        "mixed" => 1,
+        "system" => 2,
+        _ => 0,
     }
 }
 

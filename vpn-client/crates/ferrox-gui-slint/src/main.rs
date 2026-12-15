@@ -844,6 +844,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.tun = form.tun;
         settings.tun_exclude = split_list(form.tun_exclude.as_str());
         settings.tun_mtu = normalize_tun_mtu(u16::try_from(form.tun_mtu).unwrap_or(0));
+        settings.tun_stack = tun_stack_from_index(form.tun_stack);
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
         settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10810);
@@ -993,7 +994,12 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             split: form.split,
             tun_dns_hijack: form.tun_hijack,
             tun_dns_hijack_address: form.tun_hijack_address.to_string(),
-            ..DnsSettings::default()
+            strategy: dns_strategy_from_index(form.strategy),
+            parallel_query: form.parallel_query,
+            disable_fallback: form.disable_fallback,
+            serve_stale: form.serve_stale,
+            use_system_hosts: form.use_system_hosts,
+            hosts: split_list(form.hosts.as_str()),
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
@@ -1498,6 +1504,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_tun(settings.tun);
     ui.set_tun_exclude(settings.tun_exclude.join(", ").into());
     ui.set_tun_mtu(i32::from(settings.tun_mtu));
+    ui.set_tun_stack_index(tun_stack_index(&settings.tun_stack));
     ui.set_socks_port(i32::from(settings.local_socks_port));
     ui.set_http_port(i32::from(settings.local_http_port));
     ui.set_mixed_port(i32::from(settings.local_mixed_port));
@@ -1535,6 +1542,12 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_dns_split(settings.dns.split);
     ui.set_dns_tun_hijack(settings.dns.tun_dns_hijack);
     ui.set_dns_tun_hijack_address(settings.dns.tun_dns_hijack_address.clone().into());
+    ui.set_dns_strategy_index(dns_strategy_index(&settings.dns.strategy));
+    ui.set_dns_parallel_query(settings.dns.parallel_query);
+    ui.set_dns_disable_fallback(settings.dns.disable_fallback);
+    ui.set_dns_serve_stale(settings.dns.serve_stale);
+    ui.set_dns_use_system_hosts(settings.dns.use_system_hosts);
+    ui.set_dns_hosts(settings.dns.hosts.join(", ").into());
     let rows: Vec<RouteRow> = settings
         .routing
         .iter()
@@ -1817,6 +1830,42 @@ fn split_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+fn tun_stack_from_index(index: i32) -> String {
+    match index {
+        1 => "mixed",
+        2 => "system",
+        _ => "gvisor",
+    }
+    .to_owned()
+}
+
+fn tun_stack_index(value: &str) -> i32 {
+    match value {
+        "mixed" => 1,
+        "system" => 2,
+        _ => 0,
+    }
+}
+
+fn dns_strategy_from_index(index: i32) -> String {
+    match index {
+        1 => "UseIPv4",
+        2 => "UseIPv6",
+        3 => "UseSystem",
+        _ => "UseIP",
+    }
+    .to_owned()
+}
+
+fn dns_strategy_index(value: &str) -> i32 {
+    match value {
+        "UseIPv4" => 1,
+        "UseIPv6" => 2,
+        "UseSystem" => 3,
+        _ => 0,
+    }
 }
 
 fn language_index(language: Language) -> i32 {

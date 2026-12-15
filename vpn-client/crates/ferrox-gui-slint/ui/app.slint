@@ -78,6 +78,7 @@ export struct SettingsForm {
     tun: bool,
     tun-exclude: string,
     tun-mtu: int,
+    tun-stack: int,
     socks-port: int,
     http-port: int,
     mixed-port: int,
@@ -109,6 +110,12 @@ export struct DnsForm {
     split: bool,
     tun-hijack: bool,
     tun-hijack-address: string,
+    strategy: int,
+    parallel-query: bool,
+    disable-fallback: bool,
+    serve-stale: bool,
+    use-system-hosts: bool,
+    hosts: string,
 }
 
 export struct RouteForm {
@@ -696,6 +703,7 @@ export component AppWindow inherits Window {
     in-out property <bool> tun: false;
     in-out property <string> tun-exclude: "";
     in-out property <int> tun-mtu: 0;
+    in-out property <int> tun-stack-index: 0;
     in-out property <int> socks-port: 10808;
     in-out property <int> http-port: 10809;
     in-out property <int> mixed-port: 10810;
@@ -740,6 +748,12 @@ export component AppWindow inherits Window {
     in-out property <bool> dns-split: false;
     in-out property <bool> dns-tun-hijack: false;
     in-out property <string> dns-tun-hijack-address: "1.1.1.1";
+    in-out property <int> dns-strategy-index: 0;
+    in-out property <bool> dns-parallel-query: false;
+    in-out property <bool> dns-disable-fallback: false;
+    in-out property <bool> dns-serve-stale: false;
+    in-out property <bool> dns-use-system-hosts: false;
+    in-out property <string> dns-hosts: "";
 
     in-out property <int> route-kind: 0;
     in-out property <string> route-value: "";
@@ -1678,7 +1692,7 @@ export component AppWindow inherits Window {
                         Text { text: "How the local front resolves names before dialing."; color: Theme.muted; font-size: 11px; }
                     }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split, tun-hijack: root.dns-tun-hijack, tun-hijack-address: root.dns-tun-hijack-address }); } }
+                    PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split, tun-hijack: root.dns-tun-hijack, tun-hijack-address: root.dns-tun-hijack-address, strategy: root.dns-strategy-index, parallel-query: root.dns-parallel-query, disable-fallback: root.dns-disable-fallback, serve-stale: root.dns-serve-stale, use-system-hosts: root.dns-use-system-hosts, hosts: root.dns-hosts }); } }
                 }
                 Card {
                     height: 312px; vertical-stretch: 0;
@@ -1720,6 +1734,30 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                Card {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        Text { text: "Resolver behaviour"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 24px;
+                            VerticalLayout {
+                                width: 240px; spacing: 5px;
+                                FieldLabel { text: "QUERY STRATEGY"; }
+                                ComboBox { vertical-stretch: 0; width: 100%; model: ["IPv4 + IPv6", "IPv4 only", "IPv6 only", "System resolver"]; current-index <=> root.dns-strategy-index; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 6px;
+                                Toggle { text: "Parallel queries"; checked <=> root.dns-parallel-query; }
+                                Toggle { text: "Disable fallback"; checked <=> root.dns-disable-fallback; }
+                                Toggle { text: "Serve stale cache"; checked <=> root.dns-serve-stale; }
+                                Toggle { text: "Use system hosts"; checked <=> root.dns-use-system-hosts; }
+                            }
+                        }
+                        FieldLabel { text: "HOST OVERRIDES (COMMA SEPARATED: ADDRESS NAME...)"; }
+                        LineEdit { height: 38px; vertical-stretch: 0; text <=> root.dns-hosts; placeholder-text: "10.0.0.5 nas.local, 10.0.0.6 router.local"; }
+                    }
+                }
             }
         }
     }
@@ -1753,6 +1791,7 @@ export component AppWindow inherits Window {
                                 tun: root.tun,
                                 tun-exclude: root.tun-exclude,
                                 tun-mtu: root.tun-mtu,
+                                tun-stack: root.tun-stack-index,
                                 socks-port: root.socks-port,
                                 http-port: root.http-port,
                                 mixed-port: root.mixed-port,
@@ -1885,6 +1924,11 @@ export component AppWindow inherits Window {
                                 spacing: 5px;
                                 FieldLabel { text: "TUN MTU (0 = AUTO)"; }
                                 SpinBox { width: 140px; value <=> root.tun-mtu; minimum: 0; maximum: 9000; }
+                            }
+                            VerticalLayout {
+                                spacing: 5px;
+                                FieldLabel { text: "TUN STACK"; }
+                                ComboBox { vertical-stretch: 0; width: 170px; model: ["gvisor (userspace)", "mixed (hybrid)", "system (kernel)"]; current-index <=> root.tun-stack-index; }
                             }
                         }
                         GridLayout {

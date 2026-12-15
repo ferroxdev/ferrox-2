@@ -96,6 +96,7 @@ struct ControllerIvars {
     mixed_enabled: Retained<NSButton>,
     tun_exclude: Retained<NSTextField>,
     tun_mtu: Retained<NSTextField>,
+    tun_stack: Retained<NSPopUpButton>,
     latency_url: Retained<NSTextField>,
     dns_servers: Retained<NSTextField>,
     dns_doh: Retained<NSTextField>,
@@ -105,6 +106,12 @@ struct ControllerIvars {
     dns_split: Retained<NSButton>,
     dns_tun_hijack: Retained<NSButton>,
     dns_tun_hijack_address: Retained<NSTextField>,
+    dns_strategy: Retained<NSPopUpButton>,
+    dns_parallel: Retained<NSButton>,
+    dns_disable_fallback: Retained<NSButton>,
+    dns_serve_stale: Retained<NSButton>,
+    dns_sys_hosts: Retained<NSButton>,
+    dns_hosts: Retained<NSTextField>,
     dns_summary: Retained<NSTextField>,
     dns_presets: Vec<Retained<NSButton>>,
     route_presets: Vec<Retained<NSButton>>,
@@ -534,6 +541,8 @@ define_class!(
             {
                 settings.tun_mtu = normalize_tun_mtu(mtu);
             }
+            settings.tun_stack =
+                tun_stack_from_index(self.ivars().tun_stack.indexOfSelectedItem()).to_owned();
             settings.autostart = self.ivars().autostart.state() == NSControlStateValueOn;
             settings.start_minimized =
                 self.ivars().start_minimized.state() == NSControlStateValueOn;
@@ -699,6 +708,23 @@ define_class!(
                 .dns_tun_hijack_address
                 .stringValue()
                 .to_string();
+            dns.strategy =
+                dns_strategy_from_index(self.ivars().dns_strategy.indexOfSelectedItem()).to_owned();
+            dns.parallel_query = self.ivars().dns_parallel.state() == NSControlStateValueOn;
+            dns.disable_fallback =
+                self.ivars().dns_disable_fallback.state() == NSControlStateValueOn;
+            dns.serve_stale = self.ivars().dns_serve_stale.state() == NSControlStateValueOn;
+            dns.use_system_hosts = self.ivars().dns_sys_hosts.state() == NSControlStateValueOn;
+            dns.hosts = self
+                .ivars()
+                .dns_hosts
+                .stringValue()
+                .to_string()
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect();
             let _ = self.ivars().handle.send(Command::SetDns(dns));
         }
 
@@ -2261,6 +2287,11 @@ impl Controller {
         let tun_mtu = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
         tun_mtu.setFrame(rect(660.0, 314.0, 120.0, 26.0));
         tun_mtu.setPlaceholderString(Some(&NSString::from_str("TUN MTU (0 = auto)")));
+        let tun_stack = NSPopUpButton::new(mtm);
+        tun_stack.setFrame(rect(790.0, 312.0, 110.0, 28.0));
+        for label in ["gvisor", "mixed", "system"] {
+            tun_stack.addItemWithTitle(&NSString::from_str(label));
+        }
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
         socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
@@ -2400,6 +2431,66 @@ impl Controller {
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1"), mtm);
         dns_tun_hijack_address.setFrame(rect(30.0, 120.0, 400.0, 28.0));
         dns_tun_hijack_address.setPlaceholderString(Some(&NSString::from_str("1.1.1.1")));
+        let dns_strategy_caption =
+            NSTextField::labelWithString(&NSString::from_str("QUERY STRATEGY"), mtm);
+        dns_strategy_caption.setFrame(rect(580.0, 268.0, 300.0, 16.0));
+        dns_strategy_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let dns_strategy = NSPopUpButton::new(mtm);
+        dns_strategy.setFrame(rect(580.0, 238.0, 300.0, 26.0));
+        for label in ["IPv4 + IPv6", "IPv4 only", "IPv6 only", "System resolver"] {
+            dns_strategy.addItemWithTitle(&NSString::from_str(label));
+        }
+        let dns_parallel = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Parallel queries"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        dns_parallel.setButtonType(NSButtonType::Switch);
+        dns_parallel.setFrame(rect(580.0, 198.0, 140.0, 24.0));
+        let dns_disable_fallback = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Disable fallback"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        dns_disable_fallback.setButtonType(NSButtonType::Switch);
+        dns_disable_fallback.setFrame(rect(720.0, 198.0, 180.0, 24.0));
+        let dns_serve_stale = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Serve stale cache"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        dns_serve_stale.setButtonType(NSButtonType::Switch);
+        dns_serve_stale.setFrame(rect(580.0, 170.0, 150.0, 24.0));
+        let dns_sys_hosts = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Use system hosts"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        dns_sys_hosts.setButtonType(NSButtonType::Switch);
+        dns_sys_hosts.setFrame(rect(720.0, 170.0, 190.0, 24.0));
+        let dns_hosts_caption = NSTextField::labelWithString(
+            &NSString::from_str("HOST OVERRIDES (COMMA SEPARATED: ADDRESS NAME...)"),
+            mtm,
+        );
+        dns_hosts_caption.setFrame(rect(30.0, 88.0, 400.0, 16.0));
+        dns_hosts_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let dns_hosts = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        dns_hosts.setFrame(rect(30.0, 58.0, 400.0, 26.0));
+        dns_hosts.setPlaceholderString(Some(&NSString::from_str(
+            "10.0.0.5 nas.local, 10.0.0.6 router.local",
+        )));
         let dns_hint = NSTextField::labelWithString(
             &NSString::from_str(
                 "Fake DNS keeps answers synthetic; the cache keeps repeated lookups hot.",
@@ -2856,6 +2947,7 @@ impl Controller {
         settings_panel.addSubview(&tun);
         settings_panel.addSubview(&tun_exclude);
         settings_panel.addSubview(&tun_mtu);
+        settings_panel.addSubview(&tun_stack);
         settings_panel.addSubview(&socks_label);
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
@@ -2915,6 +3007,14 @@ impl Controller {
         dns_panel.addSubview(&dns_tun_hijack);
         dns_panel.addSubview(&hijack_caption);
         dns_panel.addSubview(&dns_tun_hijack_address);
+        dns_panel.addSubview(&dns_strategy_caption);
+        dns_panel.addSubview(&dns_strategy);
+        dns_panel.addSubview(&dns_parallel);
+        dns_panel.addSubview(&dns_disable_fallback);
+        dns_panel.addSubview(&dns_serve_stale);
+        dns_panel.addSubview(&dns_sys_hosts);
+        dns_panel.addSubview(&dns_hosts_caption);
+        dns_panel.addSubview(&dns_hosts);
         dns_panel.addSubview(&dns_hint);
         dns_panel.addSubview(&preset_title);
         dns_panel.addSubview(&preset_note);
@@ -2996,6 +3096,7 @@ impl Controller {
             mixed_enabled,
             tun_exclude,
             tun_mtu,
+            tun_stack,
             latency_url,
             dns_servers: plain_field,
             dns_doh: https_field,
@@ -3005,6 +3106,12 @@ impl Controller {
             dns_split,
             dns_tun_hijack,
             dns_tun_hijack_address,
+            dns_strategy,
+            dns_parallel,
+            dns_disable_fallback,
+            dns_serve_stale,
+            dns_sys_hosts,
+            dns_hosts,
             dns_summary,
             dns_presets,
             route_presets,
@@ -3590,6 +3697,9 @@ impl Controller {
                     .tun_mtu
                     .setStringValue(&NSString::from_str(&settings.tun_mtu.to_string()));
                 self.ivars()
+                    .tun_stack
+                    .selectItemAtIndex(tun_stack_index(&settings.tun_stack));
+                self.ivars()
                     .dns_servers
                     .setStringValue(&NSString::from_str(&settings.dns.servers.join(", ")));
                 self.ivars()
@@ -3623,6 +3733,40 @@ impl Controller {
                 self.ivars()
                     .dns_tun_hijack_address
                     .setStringValue(&NSString::from_str(&settings.dns.tun_dns_hijack_address));
+                self.ivars()
+                    .dns_strategy
+                    .selectItemAtIndex(dns_strategy_index(&settings.dns.strategy));
+                self.ivars()
+                    .dns_parallel
+                    .setState(if settings.dns.parallel_query {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .dns_disable_fallback
+                    .setState(if settings.dns.disable_fallback {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .dns_serve_stale
+                    .setState(if settings.dns.serve_stale {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .dns_sys_hosts
+                    .setState(if settings.dns.use_system_hosts {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .dns_hosts
+                    .setStringValue(&NSString::from_str(&settings.dns.hosts.join(", ")));
                 self.ivars()
                     .dns_tun_hijack_address
                     .setEnabled(settings.dns.tun_dns_hijack);
@@ -4490,6 +4634,40 @@ fn language_index(language: Language) -> isize {
         .iter()
         .position(|candidate| *candidate == language)
         .map_or(0, |index| isize::try_from(index).unwrap_or(0))
+}
+
+fn dns_strategy_from_index(index: isize) -> &'static str {
+    match index {
+        1 => "UseIPv4",
+        2 => "UseIPv6",
+        3 => "UseSystem",
+        _ => "UseIP",
+    }
+}
+
+fn dns_strategy_index(value: &str) -> isize {
+    match value {
+        "UseIPv4" => 1,
+        "UseIPv6" => 2,
+        "UseSystem" => 3,
+        _ => 0,
+    }
+}
+
+fn tun_stack_from_index(index: isize) -> &'static str {
+    match index {
+        1 => "mixed",
+        2 => "system",
+        _ => "gvisor",
+    }
+}
+
+fn tun_stack_index(value: &str) -> isize {
+    match value {
+        "mixed" => 1,
+        "system" => 2,
+        _ => 0,
+    }
 }
 
 fn language_from_index(index: isize) -> Language {
