@@ -15442,6 +15442,10 @@ fn serve_xhttp_accepted_h1(
         return;
     }
     // A packet-up GET opens before the POST that carries its header; wait off the setup lane, then serve once it lands.
+    if creader.header_ready() {
+        serve_session_xhttp_with(creader, &cwriter, users, freedom);
+        return;
+    }
     let carried = CarriedContext::capture();
     let users: Arc<[VlessUser]> = Arc::from(users);
     let deadline = Instant::now() + budgets::handshake();
@@ -15497,11 +15501,12 @@ pub(crate) fn park_keep_alive<R, W, S>(
             let Some((mut read, write, settings, on_session, ctx, mut buf)) = state.take() else {
                 return Next::Done;
             };
-            read.arm_relay_poll();
+            read.arm_head_poll();
             match pump_head(&mut read, &mut buf, crate::xhttp::HEAD_LIMIT, deadline) {
                 HeadRound::Ready(at) => {
                     let prefix = buf.data.split_off(at);
                     let head = buf.data;
+                    read.arm_relay_poll();
                     ctx.spawn(move || {
                         keep_alive_serve(&head, prefix, read, write, settings, on_session, fd);
                     });
@@ -15647,6 +15652,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
             let decryption = decryption.cloned();
             let sealed = decryption.is_some();
             let deadline = Instant::now() + budgets::handshake();
+            let mut carried = Some(CarriedContext::capture());
             let mut read = Some(read);
             let mut write = Some(write);
             let mut arm = arm;
@@ -15671,17 +15677,22 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
                             let Some(write) = write.take() else {
                                 return Next::Done;
                             };
-                            serve_xhttp_classified(
-                                chained,
-                                h2,
-                                write,
-                                &settings,
-                                &users,
-                                freedom,
-                                decryption.as_ref(),
-                                false,
-                                wake_fd,
-                            );
+                            let Some(carried) = carried.take() else {
+                                return Next::Done;
+                            };
+                            carried.spawn(move || {
+                                serve_xhttp_classified(
+                                    chained,
+                                    h2,
+                                    write,
+                                    &settings,
+                                    &users,
+                                    freedom,
+                                    decryption.as_ref(),
+                                    true,
+                                    wake_fd,
+                                );
+                            });
                             Next::Done
                         }
                     }
@@ -63146,6 +63157,32 @@ mod tests {
         113, 20, 230, 111, 41, 31, 113, 3, 159, 7, 37, 57, 17, 202, 128, 16, 91, 230, 56, 82, 214,
         175, 165, 189, 32, 28, 94, 83, 15, 239, 210, 113, 16, 253,
     ];
+
+    /// A lane captures the flow's sniffing before it parks; the thread it spawns later must still see it.
+    #[test]
+    fn a_carried_context_reaches_the_thread_it_spawns() {
+        let value =
+            crate::json::parse(r#"{"enabled":true,"destOverride":["http"]}"#).expect("json");
+        let sniffing = crate::sniff::parse(Some(&value))
+            .expect("sniffing")
+            .expect("enabled");
+        let expected = Arc::as_ptr(&sniffing) as usize;
+        crate::sniff::install_current(Some(sniffing));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        CarriedContext::capture().spawn(move || {
+            let seen = crate::sniff::current().expect("carried sniffing");
+            sender
+                .send(Arc::as_ptr(&seen) as usize)
+                .expect("reports the carried context");
+        });
+        let seen = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the carried thread runs");
+        assert_eq!(
+            seen, expected,
+            "the spawned thread kept the flow's sniffing"
+        );
+    }
 
     /// Keep the echo peer alive until its bytes are verified, so unread carrier framing cannot reset an in-flight reply.
     fn carried_round_trip(
