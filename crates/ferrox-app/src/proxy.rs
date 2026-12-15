@@ -33002,28 +33002,93 @@ where
         if done.load(Ordering::Relaxed) {
             break;
         }
-        let mut idle = true;
+        let mut ended = false;
         if let Some(live) = pump_trojan_replies(&udp4, &mut write, &mut buf, &mut trojan_head) {
-            idle = false;
-            if !live {
-                break;
-            }
+            ended = !live;
         }
-        if let Some(sock) = &udp6
+        if !ended
+            && let Some(sock) = &udp6
             && let Some(live) = pump_trojan_replies(sock, &mut write, &mut buf, &mut trojan_head)
         {
-            idle = false;
-            if !live {
-                break;
-            }
+            ended = !live;
         }
-        if idle {
-            thread::sleep(RELAY_POLL);
+        if ended {
+            break;
+        }
+        if wait_trojan_replies(&udp4, udp6.as_ref(), RELAY_POLL).is_err() {
+            break;
         }
     }
     done.store(true, Ordering::Relaxed);
     close();
     join(&replied);
+}
+
+fn wait_trojan_replies(
+    udp4: &UdpSocket,
+    udp6: Option<&UdpSocket>,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut rows = [
+            libc::pollfd {
+                fd: udp4.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: udp6.map_or(-1, |socket| socket.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let len: usize = usize::from(udp6.is_some()) + 1;
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        loop {
+            let ready = unsafe { libc::poll(rows.as_mut_ptr(), len as libc::nfds_t, millis) };
+            if ready >= 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+        };
+        let mut rows = [
+            WSAPOLLFD {
+                fd: udp4.as_raw_socket() as SOCKET,
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            },
+            WSAPOLLFD {
+                fd: udp6.map_or(0, |socket| socket.as_raw_socket() as SOCKET),
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            },
+        ];
+        let len: usize = usize::from(udp6.is_some()) + 1;
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let ready = unsafe { WSAPoll(rows.as_mut_ptr(), len as u32, millis) };
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (udp4, udp6);
+        thread::sleep(timeout);
+        Ok(())
+    }
 }
 
 fn send_udp(sock: &UdpSocket, buf: &[u8], dest: SocketAddr) -> bool {
