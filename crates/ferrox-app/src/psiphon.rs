@@ -2144,7 +2144,7 @@ impl Inner {
                 Ok(conduit)
             }
             Err(error) => {
-                if let Some((cached_mode, cached_expiry, conduit)) = &cached
+                if let Some((cached_mode, _cached_expiry, conduit)) = &cached
                     && *cached_mode == mode
                 {
                     eprintln!(

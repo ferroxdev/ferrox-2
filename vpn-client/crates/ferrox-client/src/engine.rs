@@ -332,6 +332,7 @@ pub fn start(
 
 /// Builds the engine command. A TUN lane opens a device and edits the host route table, so a GUI
 /// that runs as a normal user asks `sudo` through a graphical askpass instead of failing at `EPERM`.
+#[allow(clippy::too_many_lines)]
 fn engine_command(
     binary: &Path,
     config_path: &Path,

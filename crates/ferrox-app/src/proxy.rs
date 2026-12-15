@@ -24724,6 +24724,11 @@ fn serve_tun_inbound(
         let close_workers = std::sync::Arc::clone(&close_workers);
         let released = std::sync::Arc::clone(&released);
         let failed = std::sync::Arc::clone(&handler_failed);
+        let err_remaining = std::sync::Arc::clone(&remaining);
+        let err_close_flows = close_flows.clone();
+        let err_close_legs = close_legs.clone();
+        let err_close_workers = std::sync::Arc::clone(&close_workers);
+        let err_route_guard = route_guard.clone();
         let spawn = std::thread::Builder::new()
             .name("ferrox-tun-queue".to_owned())
             .spawn(move || {
@@ -24792,10 +24797,10 @@ fn serve_tun_inbound(
                 *count += 1;
                 wake.notify_all();
             }
-            if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                close_flows.cancel();
-                close_legs.wake();
-                close_workers.join();
+            if err_remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                err_close_flows.cancel();
+                err_close_legs.wake();
+                err_close_workers.join();
                 let (lock, wake) = &*released;
                 let mut count = lock
                     .lock()
@@ -24806,7 +24811,7 @@ fn serve_tun_inbound(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 drop(count);
-                drop(route_guard);
+                drop(err_route_guard);
                 stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                 let handler_failed = handler_failed.load(std::sync::atomic::Ordering::Relaxed);
                 let no_stop = stop.is_none();

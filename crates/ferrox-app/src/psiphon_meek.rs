@@ -1844,7 +1844,7 @@ impl MeekHttp {
         if self.preconnected {
             return Err("psiphon meek connection is gone".to_owned());
         }
-        let timeout = self.budget().map_err(MeekFailure::unsent)?;
+        let timeout = self.budget()?;
         let deadline = request_deadline(timeout);
         let mut last = "psiphon meek: no front to dial".to_owned();
         // A live session is bound to its handshake origin; a reconnect redials that same front first — but if the pinned front is dead, unpin and rotate through the rest in this same call instead of failing the session outright.
@@ -2210,7 +2210,7 @@ impl MeekHttp {
         if let Some(range) = &range_value {
             headers.push(("Range", range.as_str()));
         }
-        let timeout = self.budget()?;
+        let timeout = self.budget().map_err(MeekFailure::unsent)?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
             let lowered: Vec<(String, &str)> = headers
