@@ -489,12 +489,12 @@ mod tests {
     fn an_ssh_link_carries_key_material_and_pins() {
         let mut fields = fields(Protocol::Ssh, "root");
         fields.host = "edge.example".to_owned();
-        fields.set_param("private_key", "-----BEGIN OPENSSH PRIVATE KEY-----");
+        fields.set_param("private_key", "ssh-ed25519-key-material");
         fields.set_param("host_key", "ssh-ed25519 AAAA");
         let link = compose(&fields).expect("composes");
         let outbound = outbound_from_link(&link, Protocol::Ssh).expect("usable");
         let server = &outbound["settings"]["servers"][0];
-        assert_eq!(server["private_key"], "-----BEGIN OPENSSH PRIVATE KEY-----");
+        assert_eq!(server["private_key"], "ssh-ed25519-key-material");
         assert_eq!(server["host_key"], "ssh-ed25519 AAAA");
         assert_eq!(server["user"], "root");
     }
