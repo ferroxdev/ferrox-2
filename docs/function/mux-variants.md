@@ -49,7 +49,7 @@ graph TD
 
 ## Ops
 
-**Not measured yet.** `scripts/count-ops.sh` has no session probe for this module, so the row stays `UNBLESSED` rather than quoting the harness. The behaviour rows above are the local gates: all three formats round-trip one TCP stream, one connected datagram flow and one full-cone datagram flow each, padding round-trips over every format including h2mux, the three formats ride the VLESS raw carrier in both roles, and the absent-protocol case proves Mux.Cool is still selected.
+`ops-retired-instructions` stays `UNBLESSED`: the `singmux::read_cost` probe pair (`scripts/method-ops.txt`) is reported by CI, not gated. On `ops.yml` (`method-ops` artefact, run `49616747241`) one 64-byte frame read through `read_payload` cost **16 953 Ir** with the zeroed 16 KiB stack scratch and its copy, and **604 Ir** reading directly into the owned buffer, 16 349 instructions fewer (27x); the difference is the scratch fill and the copy, and the probe does not include the queue or stream. The behaviour rows above are the local gates: all three formats round-trip one TCP stream, one connected datagram flow and one full-cone datagram flow each, padding round-trips over every format including h2mux, the three formats ride the VLESS raw carrier in both roles, and the absent-protocol case proves Mux.Cool is still selected.
 
 ## Time
 
