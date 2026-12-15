@@ -264,8 +264,16 @@ fun HomeScreen(
         }
         if (connected && (state.socksPort > 0 || state.httpPort > 0)) {
             item(key = "local-proxy") {
-                val host = remember(state.settings.allowLan, connected) {
-                    if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1"
+                var host by remember(state.settings.allowLan, connected) {
+                    mutableStateOf(
+                        if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1",
+                    )
+                }
+                LaunchedEffect(state.settings.allowLan, connected) {
+                    while (true) {
+                        host = if (state.settings.allowLan) lanAddress() ?: "0.0.0.0" else "127.0.0.1"
+                        delay(5_000)
+                    }
                 }
                 val endpoints = listOfNotNull(
                     state.socksPort.takeIf { it > 0 }?.let { "SOCKS $host:$it" },

@@ -2279,16 +2279,16 @@ impl Controller {
         tun.setFrame(rect(210.0, 430.0, 140.0, 24.0));
 
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(20.0, 314.0, 620.0, 26.0));
+        tun_exclude.setFrame(rect(20.0, 322.0, 620.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str(
             "TUN bypass CIDR — 192.168.0.0/16, 10.0.0.0/8",
         )));
 
         let tun_mtu = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
-        tun_mtu.setFrame(rect(660.0, 314.0, 120.0, 26.0));
+        tun_mtu.setFrame(rect(660.0, 322.0, 120.0, 26.0));
         tun_mtu.setPlaceholderString(Some(&NSString::from_str("TUN MTU (0 = auto)")));
         let tun_stack = NSPopUpButton::new(mtm);
-        tun_stack.setFrame(rect(790.0, 312.0, 110.0, 28.0));
+        tun_stack.setFrame(rect(790.0, 322.0, 100.0, 28.0));
         for label in ["gvisor", "mixed", "system"] {
             tun_stack.addItemWithTitle(&NSString::from_str(label));
         }
@@ -2422,21 +2422,21 @@ impl Controller {
             )
         };
         dns_tun_hijack.setButtonType(NSButtonType::Switch);
-        dns_tun_hijack.setFrame(rect(500.0, 212.0, 200.0, 24.0));
+        dns_tun_hijack.setFrame(rect(580.0, 336.0, 200.0, 24.0));
         let hijack_caption =
             NSTextField::labelWithString(&NSString::from_str("TUN HIJACK ADDRESS"), mtm);
-        hijack_caption.setFrame(rect(30.0, 150.0, 500.0, 16.0));
+        hijack_caption.setFrame(rect(580.0, 308.0, 300.0, 16.0));
         hijack_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let dns_tun_hijack_address =
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1"), mtm);
-        dns_tun_hijack_address.setFrame(rect(30.0, 120.0, 400.0, 28.0));
+        dns_tun_hijack_address.setFrame(rect(580.0, 276.0, 300.0, 28.0));
         dns_tun_hijack_address.setPlaceholderString(Some(&NSString::from_str("1.1.1.1")));
         let dns_strategy_caption =
             NSTextField::labelWithString(&NSString::from_str("QUERY STRATEGY"), mtm);
-        dns_strategy_caption.setFrame(rect(580.0, 268.0, 300.0, 16.0));
+        dns_strategy_caption.setFrame(rect(580.0, 400.0, 300.0, 16.0));
         dns_strategy_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let dns_strategy = NSPopUpButton::new(mtm);
-        dns_strategy.setFrame(rect(580.0, 238.0, 300.0, 26.0));
+        dns_strategy.setFrame(rect(580.0, 368.0, 300.0, 26.0));
         for label in ["IPv4 + IPv6", "IPv4 only", "IPv6 only", "System resolver"] {
             dns_strategy.addItemWithTitle(&NSString::from_str(label));
         }
@@ -2449,7 +2449,7 @@ impl Controller {
             )
         };
         dns_parallel.setButtonType(NSButtonType::Switch);
-        dns_parallel.setFrame(rect(580.0, 198.0, 140.0, 24.0));
+        dns_parallel.setFrame(rect(580.0, 244.0, 140.0, 24.0));
         let dns_disable_fallback = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Disable fallback"),
@@ -2459,7 +2459,7 @@ impl Controller {
             )
         };
         dns_disable_fallback.setButtonType(NSButtonType::Switch);
-        dns_disable_fallback.setFrame(rect(720.0, 198.0, 180.0, 24.0));
+        dns_disable_fallback.setFrame(rect(720.0, 244.0, 180.0, 24.0));
         let dns_serve_stale = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Serve stale cache"),
@@ -2469,7 +2469,7 @@ impl Controller {
             )
         };
         dns_serve_stale.setButtonType(NSButtonType::Switch);
-        dns_serve_stale.setFrame(rect(580.0, 170.0, 150.0, 24.0));
+        dns_serve_stale.setFrame(rect(580.0, 216.0, 150.0, 24.0));
         let dns_sys_hosts = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Use system hosts"),
@@ -2479,15 +2479,15 @@ impl Controller {
             )
         };
         dns_sys_hosts.setButtonType(NSButtonType::Switch);
-        dns_sys_hosts.setFrame(rect(720.0, 170.0, 190.0, 24.0));
+        dns_sys_hosts.setFrame(rect(720.0, 216.0, 180.0, 24.0));
         let dns_hosts_caption = NSTextField::labelWithString(
             &NSString::from_str("HOST OVERRIDES (COMMA SEPARATED: ADDRESS NAME...)"),
             mtm,
         );
-        dns_hosts_caption.setFrame(rect(30.0, 88.0, 400.0, 16.0));
+        dns_hosts_caption.setFrame(rect(30.0, 150.0, 400.0, 16.0));
         dns_hosts_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let dns_hosts = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        dns_hosts.setFrame(rect(30.0, 58.0, 400.0, 26.0));
+        dns_hosts.setFrame(rect(30.0, 120.0, 400.0, 26.0));
         dns_hosts.setPlaceholderString(Some(&NSString::from_str(
             "10.0.0.5 nas.local, 10.0.0.6 router.local",
         )));
@@ -2509,14 +2509,14 @@ impl Controller {
             &NSString::from_str("A preset fills the plain and DoH fields."),
             mtm,
         );
-        preset_note.setFrame(rect(580.0, 316.0, 300.0, 18.0));
+        preset_note.setFrame(rect(580.0, 180.0, 300.0, 18.0));
         preset_note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         preset_note.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let preset_priority = NSTextField::labelWithString(
             &NSString::from_str("DoH and DoT take priority when both are set."),
             mtm,
         );
-        preset_priority.setFrame(rect(580.0, 292.0, 300.0, 18.0));
+        preset_priority.setFrame(rect(580.0, 156.0, 300.0, 18.0));
         preset_priority.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         preset_priority.setTextColor(Some(&NSColor::secondaryLabelColor()));
 

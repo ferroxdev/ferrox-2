@@ -170,7 +170,7 @@ struct GuiState {
     traffic_dirty: bool,
     traffic_visible: bool,
     home_dirty: bool,
-    connections_sig: Option<(usize, u64, u64, u64)>,
+    connections_sig: Option<(usize, u64, u64, u64, u64)>,
     last_rebuild: Instant,
     edit_window: Option<Window>,
     sub_window: Option<Window>,
@@ -259,6 +259,7 @@ impl GuiState {
             Event::Profiles(list) => {
                 self.profiles = list;
                 self.profiles_dirty = true;
+                self.home_dirty = true;
             }
             Event::Subscriptions(list) => {
                 self.subscriptions = list;
@@ -268,6 +269,7 @@ impl GuiState {
                 self.settings = *settings;
                 self.settings_dirty = true;
                 self.routing_dirty = true;
+                self.home_dirty = true;
             }
             Event::State(state) => {
                 match &state {
@@ -533,6 +535,7 @@ fn build_ui(app: &Application, state: &Shared) {
     brand_sub.add_css_class("brand-sub");
     brand_box.append(&brand_name);
     brand_box.append(&brand_sub);
+    sidebar.set_vexpand(true);
     let sidebar_column = GtkBox::new(Orientation::Vertical, 0);
     sidebar_column.append(&brand_box);
     sidebar_column.append(&sidebar);
@@ -2475,6 +2478,7 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
                 state.stats.up_bytes,
                 state.stats.down_bytes,
                 state.stats.total_connections,
+                ferrox_client::model::now_ms() / 1_000,
             );
             if state.connections_sig != Some(signature) {
                 state.connections_sig = Some(signature);

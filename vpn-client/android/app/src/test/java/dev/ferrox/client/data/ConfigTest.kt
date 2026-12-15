@@ -109,6 +109,10 @@ class ConfigTest {
         assertTrue(
             root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" },
         )
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
         val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
@@ -151,7 +155,7 @@ class ConfigTest {
     }
 
     @Test
-    fun routesTunDnsWhenEveryResolverIsCleared() {
+    fun routesTunDnsThroughADefaultResolverWhenEveryResolverIsCleared() {
         val profile = Profile(
             name = "test",
             protocol = Protocol.TROJAN,
@@ -160,10 +164,49 @@ class ConfigTest {
         val cleared = DnsSettings(servers = emptyList(), dohServers = emptyList(), dotServers = emptyList())
         val config = build(profile, Settings(tun = true, dns = cleared), 1080, 42)
         val root = parser.parseToJsonElement(config.json).jsonObject
-        assertFalse(root.containsKey("dns"))
+        val server = root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals(DEFAULT_TUN_DNS, server["address"]!!.jsonPrimitive.content)
         val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun tunKeepsHostOverridesAndAddsADefaultResolver() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val hosts = DnsSettings(servers = emptyList(), hosts = listOf("10.0.0.5 nas.local"))
+        val config = build(profile, Settings(tun = true, dns = hosts), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("10.0.0.5", dns["hosts"]!!.jsonObject["nas.local"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals(DEFAULT_TUN_DNS, dns["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun invalidHostAddressesAreNotEmitted() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val hosts = DnsSettings(
+            servers = listOf(DEFAULT_TUN_DNS),
+            hosts = listOf(
+                "999.1.1.1 bad.test",
+                "10.0.0.5 nas.test # comment",
+                "2001:db8::5 v6.test",
+            ),
+        )
+        val config = build(profile, Settings(dns = hosts), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val mapped = root["dns"]!!.jsonObject["hosts"]!!.jsonObject
+        assertFalse(mapped.containsKey("bad.test"))
+        assertEquals("10.0.0.5", mapped["nas.test"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("2001:db8::5", mapped["v6.test"]!!.jsonArray[0].jsonPrimitive.content)
     }
 
     @Test

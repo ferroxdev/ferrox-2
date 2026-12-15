@@ -37,6 +37,8 @@ data class EngineConfig(
 
 class ConfigException(message: String) : Exception(message)
 
+internal const val DEFAULT_TUN_DNS = "https://cloudflare-dns.com/dns-query"
+
 private val json = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -134,7 +136,7 @@ fun buildLane(
         put("settings", buildJsonObject {})
     }
     rules.addAll(routingRules(settings.routing))
-    val dns = dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)
+    val dns = dnsOrDefaultTun(settings.dns, lane.kind != LaneKind.VEEPN, tunFd != null)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
@@ -1409,7 +1411,7 @@ private fun xrayDocument(
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
-    val dns = dnsBlock(settings.dns, true)
+    val dns = dnsOrDefaultTun(settings.dns, true, tunFd != null)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
@@ -1537,6 +1539,7 @@ private fun prepareDocument(
             ((it as? JsonObject)?.get("outboundTag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG
         } && !touchesPort53(rules, tunTags)
         if (tunTags.isNotEmpty() && needsDnsRoute) {
+            if (document["dns"] == null) document["dns"] = defaultTunDns()
             val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
             routeDns(outbounds, rules, tunTags)
             document["outbounds"] = JsonArray(outbounds)
@@ -1701,7 +1704,10 @@ private fun routingRules(rules: List<RoutingRule>): JsonArray = buildJsonArray {
 }
 
 private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
-    if (dns.servers.isEmpty() && dns.dohServers.isEmpty() && dns.dotServers.isEmpty() && !dns.fakeDns) {
+    val hosts = hostOverrides(dns.hosts)
+    if (dns.servers.isEmpty() && dns.dohServers.isEmpty() && dns.dotServers.isEmpty() &&
+        hosts.isEmpty() && !dns.useSystemHosts && !dns.fakeDns
+    ) {
         return null
     }
     val encrypted = dns.dohServers.isNotEmpty() || dns.dotServers.isNotEmpty()
@@ -1735,13 +1741,6 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
             for (server in dns.servers) add(buildJsonObject { put("address", server) })
         }
     }
-    val hosts = buildJsonObject {
-        for (line in dns.hosts) {
-            val pieces = line.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            if (pieces.size < 2 || !IPV4.matches(pieces[0]) && !IPV6.matches(pieces[0])) continue
-            for (name in pieces.drop(1)) put(name, buildJsonArray { add(JsonPrimitive(pieces[0])) })
-        }
-    }
     return buildJsonObject {
         put("servers", servers)
         put("queryStrategy", dns.strategy.takeIf { it in setOf("UseIPv4", "UseIPv6", "UseSystem") } ?: "UseIP")
@@ -1754,8 +1753,45 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
     }
 }
 
-private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
-private val IPV6 = Regex("""[0-9a-fA-F:]*:[0-9a-fA-F:]*""")
+private fun dnsOrDefaultTun(dns: DnsSettings, udpLane: Boolean, tun: Boolean): JsonObject? {
+    val block = dnsBlock(dns, udpLane) ?: return if (tun) defaultTunDns() else null
+    if (!tun) return block
+    val servers = block["servers"] as? JsonArray
+    if (!servers.isNullOrEmpty()) return block
+    return buildJsonObject {
+        block.forEach { (key, value) -> put(key, value) }
+        put("servers", defaultTunDns()["servers"] as JsonArray)
+    }
+}
+
+private fun defaultTunDns(): JsonObject = buildJsonObject {
+    put("servers", buildJsonArray {
+        add(buildJsonObject { put("address", DEFAULT_TUN_DNS) })
+    })
+    put("queryStrategy", "UseIP")
+    put("disableCache", true)
+}
+
+private fun hostOverrides(lines: List<String>): JsonObject = buildJsonObject {
+    for (line in lines) {
+        val pieces = line.substringBefore('#').trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (pieces.size < 2 || !isIpLiteral(pieces[0])) continue
+        for (name in pieces.drop(1)) put(name, buildJsonArray { add(JsonPrimitive(pieces[0])) })
+    }
+}
+
+private fun isIpLiteral(text: String): Boolean {
+    if (text.contains(':')) {
+        if (text.contains('%')) return false
+        return runCatching { InetAddress.getByName(text) is java.net.Inet6Address }.getOrDefault(false)
+    }
+    val parts = text.split('.')
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+            (part.length == 1 || part[0] != '0') && part.toInt() in 0..255
+    }
+}
 
 private const val DNS_OUT_TAG = "dns-out"
 

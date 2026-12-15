@@ -65,6 +65,7 @@ struct LogItem {
 }
 
 type StatsKey = (u64, u64, u64, u64, usize, u64, u64, u64);
+type ConnectionsKey = (usize, u64, u64, u64, u64);
 
 #[derive(Clone)]
 struct State {
@@ -80,7 +81,7 @@ struct State {
     up_history: Shared<Vec<u64>>,
     last_stats: Shared<Option<StatsKey>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
-    connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
+    connections_sig: Shared<Option<ConnectionsKey>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
@@ -1371,7 +1372,11 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
         snapshot.active_connections,
         snapshot.total_connections,
         snapshot.started_ms,
-        now_ms() / 1000,
+        if snapshot.started_ms == 0 {
+            0
+        } else {
+            now_ms() / 1000
+        },
     );
     let changed = {
         let mut last = state.last_stats.lock().expect("stats signature lock");
@@ -1412,11 +1417,12 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
         }
     }
     if ui.get_page() == 3 {
-        let signature = (
+        let signature: ConnectionsKey = (
             snapshot.connections.len(),
             snapshot.up_bytes,
             snapshot.down_bytes,
             snapshot.total_connections,
+            now_ms() / 1_000,
         );
         let mut cached = state
             .connections_sig

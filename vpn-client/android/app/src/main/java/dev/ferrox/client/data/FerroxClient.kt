@@ -493,7 +493,7 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
-                    socksPort = front?.socksPort ?: launch.socksPort,
+                    socksPort = front?.socksPort?.takeIf { it > 0 } ?: launch.socksPort,
                     mixedPort = front?.mixedPort ?: 0,
                     httpPort = front?.httpPort ?: 0,
                     stats = Stats(startedMs = connectedAt),
@@ -793,6 +793,20 @@ class FerroxClient(context: Context) {
                         restartIfConnected()
                     }
                 }
+                continue
+            }
+            if (snapshot.settings.autoReconnect && wantsTun(snapshot.settings) &&
+                lastTun != null && restartAttempts < 10
+            ) {
+                val generation = connectionGeneration.get()
+                delay(restartDelayMs)
+                restartAttempts++
+                restartDelayMs = (restartDelayMs * 2).coerceAtMost(60_000L)
+                if (connectionGeneration.get() != generation) continue
+                if (_state.value.connection !== snapshot.connection || engine.isRunning()) continue
+                log(LogLevel.WARN, "client", "the engine stopped; restarting the tunnel")
+                toast(ToastLevel.WARNING, "The engine stopped; restarting")
+                restartIfConnected()
                 continue
             }
             val generationAtSnapshot = connectionGeneration.get()
@@ -1156,10 +1170,16 @@ class FerroxClient(context: Context) {
     }
 
     fun updateDns(dns: DnsSettings) {
+        if (_state.value.settings.dns == dns) return
         scope.launch {
-            mutateStore { store ->
-                Unit to store.copy(settings = store.settings.copy(dns = dns))
-            }
+            val changed = mutateStore { store ->
+                if (store.settings.dns == dns) {
+                    false to null
+                } else {
+                    true to store.copy(settings = store.settings.copy(dns = dns))
+                }
+            } ?: false
+            if (!changed) return@launch
             if (wantsTun(_state.value.settings) && _state.value.connection.isConnected) {
                 rebuildTunnel()
             } else {
@@ -1857,18 +1877,24 @@ class FerroxClient(context: Context) {
     fun checkExit() {
         val snapshot = _state.value
         val port = snapshot.socksPort
-        if (!snapshot.connection.isConnected || port == 0) {
+        if (!snapshot.connection.isConnected || port <= 0) {
             toast(ToastLevel.WARNING, "Connect first, then check the exit")
             return
         }
+        val generation = connectionGeneration.get()
         scope.launch {
             runCatching { fetchExit(port) }
                 .onSuccess { info ->
+                    if (generation != connectionGeneration.get()) return@onSuccess
+                    val latest = _state.value
+                    if (!latest.connection.isConnected || latest.socksPort != port) return@onSuccess
                     _state.update { it.copy(exitInfo = info) }
                     log(LogLevel.INFO, "client", "exit ${info.ip} ${info.countryCode}")
                 }
                 .onFailure {
-                    log(LogLevel.WARN, "client", "exit check failed: ${it.message}")
+                    if (generation == connectionGeneration.get()) {
+                        log(LogLevel.WARN, "client", "exit check failed: ${it.message}")
+                    }
                 }
         }
     }
