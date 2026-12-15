@@ -24,7 +24,7 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLLS: usize = 4;
 const SEND_CAP: usize = 256 << 10;
 const MAX_INFLIGHT: usize = 32;
-const CWND: usize = 4;
+const LIVE_POLLS: usize = 2;
 const FLOW_QUOTA: usize = 64;
 const HEAD: u8 = (5 << 4) | 15;
 
@@ -43,7 +43,6 @@ pub(crate) struct SoarClient {
     recv: HashMap<u64, Vec<u8>>,
     last_data: Instant,
     last_poll: Instant,
-    cwnd: usize,
 }
 
 impl SoarClient {
@@ -81,7 +80,6 @@ impl SoarClient {
             recv: HashMap::new(),
             last_data: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
-            cwnd: CWND,
         })
     }
 
@@ -384,9 +382,6 @@ impl SoarClient {
                 progress = true;
             }
         }
-        if progress || self.session.pending_data() {
-            self.cwnd = (self.cwnd + 1).min(MAX_INFLIGHT);
-        }
         progress
     }
 
@@ -433,9 +428,6 @@ impl SoarClient {
             for message in self.take_tcp_messages() {
                 progress |= self.answer(&message);
             }
-            if now.duration_since(self.last_data) >= IDLE && !self.session.pending_data() {
-                self.cwnd = CWND;
-            }
             let active = self.session.pending_data()
                 || self.recv.values().any(|pending| !pending.is_empty())
                 || self.session.any_read_len() > 0
@@ -450,7 +442,7 @@ impl SoarClient {
                 let cap = if data {
                     MAX_INFLIGHT
                 } else if active {
-                    self.cwnd.max(IDLE_POLLS)
+                    LIVE_POLLS
                 } else {
                     IDLE_POLLS
                 };
@@ -495,6 +487,7 @@ impl SoarClient {
                 Ok((n, from)) => {
                     if from == self.resolver {
                         progress |= self.answer(&buf[..n]);
+                        return Ok(progress);
                     }
                 }
                 Err(error)
@@ -601,7 +594,6 @@ mod tests {
             recv: HashMap::new(),
             last_data: Instant::now() - IDLE,
             last_poll: Instant::now() - IDLE_POLL,
-            cwnd: CWND,
         }
     }
 
