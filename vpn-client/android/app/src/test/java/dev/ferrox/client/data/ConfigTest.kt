@@ -133,6 +133,24 @@ class ConfigTest {
     }
 
     @Test
+    fun routesTunDnsPastARuleScopedToAnotherInbound() {
+        val profile = Profile(
+            name = "raw",
+            protocol = Protocol.VLESS,
+            raw = """{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[""" +
+                """{"address":"example.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}},""" +
+                """{"tag":"block","protocol":"blackhole"}],""" +
+                """"routing":{"rules":[{"type":"field","inboundTag":["dns-in"],"port":53,"outboundTag":"block"}]}}""",
+        )
+        val config = build(profile, Settings(tun = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("tun-in", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
     fun routesTunDnsWhenEveryResolverIsCleared() {
         val profile = Profile(
             name = "test",

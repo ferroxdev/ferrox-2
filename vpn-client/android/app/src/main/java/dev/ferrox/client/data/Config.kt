@@ -456,7 +456,6 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         for (field in listOf(
             "private_key",
             "private_key_path",
-            "private_key_passphrase",
             "host_key",
             "host_key_algorithms",
             "client_version",
@@ -589,7 +588,6 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
     if (protocol == Protocol.SSH) {
         for ((field, param) in listOf(
             "private-key" to "private_key",
-            "private-key-passphrase" to "private_key_passphrase",
             "host-key" to "host_key",
             "host-key-algorithms" to "host_key_algorithms",
             "client-version" to "client_version",
@@ -998,7 +996,6 @@ private fun sshOutbound(share: Share): JsonObject {
         for (key in listOf(
             "private_key",
             "private_key_path",
-            "private_key_passphrase",
             "host_key",
             "host_key_algorithms",
             "client_version",
@@ -1506,7 +1503,7 @@ private fun prepareDocument(
         // No `dns` section of its own leaves the device's queries on a lane that may refuse UDP; `dns-out` answers them directly, unless the document already decides port 53 itself.
         val needsDnsRoute = rules.none {
             ((it as? JsonObject)?.get("outboundTag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG
-        } && !touchesPort53(rules)
+        } && !touchesPort53(rules, tunTags)
         if (tunTags.isNotEmpty() && needsDnsRoute) {
             val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
             routeDns(outbounds, rules, tunTags)
@@ -1716,9 +1713,16 @@ private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<Jso
     )
 }
 
-// Whether a document already decides port-53 flows itself; a `dns-out` rule ahead of those would overrule the document's own choice.
-private fun touchesPort53(rules: List<JsonElement>): Boolean =
-    rules.any { rule -> expandedPorts((rule as? JsonObject)?.get("port")).any { it == 53 } }
+// Whether a document already decides port-53 flows itself from the tunnel: a `dns-out` rule ahead of those would overrule the document's own choice, while a rule scoped to another inbound never sees a TUN query.
+private fun touchesPort53(rules: List<JsonElement>, inboundTags: List<String>): Boolean =
+    rules.any { rule ->
+        val obj = rule as? JsonObject ?: return@any false
+        if (expandedPorts(obj["port"]).none { it == 53 }) return@any false
+        val scope = (obj["inboundTag"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            .orEmpty()
+        scope.isEmpty() || scope.any { it in inboundTags }
+    }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =
     if (dns.fakeDns) {
