@@ -3607,7 +3607,7 @@ mod tests {
             "not-a-port",
             RouteAction::Block,
         )];
-        assert!(routing_rules(&rules).is_empty());
+        assert_eq!(routing_rules(&rules).len(), 0);
         assert!(valid_port_expression("443"));
         assert!(valid_port_expression("80,8000-8100"));
         assert!(!valid_port_expression("0"));
@@ -3664,7 +3664,7 @@ mod tests {
         assert!(!settings.dns.disable_fallback);
         assert!(!settings.dns.serve_stale);
         assert!(!settings.dns.use_system_hosts);
-        assert!(settings.dns.hosts.is_empty());
+        assert_eq!(settings.dns.hosts.len(), 0);
     }
 
     #[test]
