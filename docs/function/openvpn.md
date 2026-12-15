@@ -136,8 +136,9 @@ OpenVPN is new here, so there is no earlier OpenVPN path to remove. The wire
 half is a rewrite against `sing-openvpn`, not a port: one packet codec, one
 replay window and one HMAC family serve both control wrappers and both data
 channels, one `ControlChannel` owns the reliable send/receive pair, the
-session ids and either static-key wrapper, and one `DataChannel` owns the
-`P_DATA_V1`/`P_DATA_V2` prefix, the data packet id and the replay window, and the two static-key slots are derived once and read by slot index
+session ids and either static-key wrapper, one `DataChannel` owns the
+`P_DATA_V1`/`P_DATA_V2` prefix, the data packet id and the replay window, and
+one client exchange owns key-method 2 and the pushed reply, and the two static-key slots are derived once and read by slot index
 rather than through the reference's per-codec key material views. AES-GCM and
 ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library; AES-CBC rides the same `aes` block cipher.
@@ -167,6 +168,7 @@ that would dial it is the open half of this row.
 - paths: crates/ferrox-core/src/openvpn/mod.rs
 - paths: crates/ferrox-core/src/openvpn/challenge.rs
 - paths: crates/ferrox-core/src/openvpn/key_method.rs
+- paths: crates/ferrox-core/src/openvpn/client_handshake.rs
 - paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/control_channel.rs
 - paths: crates/ferrox-core/src/openvpn/data_channel.rs

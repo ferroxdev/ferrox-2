@@ -1,0 +1,309 @@
+//! The client half of the TLS key-method-2 exchange and the pushed reply.
+
+use std::io::{Read, Write};
+
+use super::{KeyMethod2Message, KeySource, PushedOptions, SessionId, derive_key_material};
+
+/// The most a pushed reply may occupy before it is refused.
+const PUSH_REPLY_MAX: usize = 64 * 1024;
+
+/// What the client sends during the exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientHandshakeConfig<'a> {
+    pub client_session_id: &'a SessionId,
+    pub server_session_id: &'a SessionId,
+    pub options_string: &'a str,
+    pub username: &'a str,
+    pub password: &'a str,
+    pub peer_info: &'a str,
+    pub request_push: bool,
+    pub pushed_remote_host: Option<std::net::IpAddr>,
+}
+
+/// The secrets and configuration one exchange produced.
+#[derive(Debug)]
+pub struct ClientHandshake {
+    pub key_source: KeySource,
+    pub server_random1: [u8; 32],
+    pub server_random2: [u8; 32],
+    pub key_material: [u8; 256],
+    pub pushed: Option<PushedOptions>,
+}
+
+/// Why the exchange did not complete.
+#[derive(Debug)]
+pub enum ClientHandshakeError {
+    Io(std::io::Error),
+    KeyMethod(&'static str),
+    PushReply,
+    Entropy(getrandom::Error),
+}
+
+impl std::fmt::Display for ClientHandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "key-method-2 io: {error}"),
+            Self::KeyMethod(reason) => write!(f, "key-method-2: {reason}"),
+            Self::PushReply => f.write_str("push reply is malformed"),
+            Self::Entropy(error) => write!(f, "key-method-2 entropy: {error}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for ClientHandshakeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Run key-method 2, and the pushed configuration when it was requested, over
+/// the plaintext inside the TLS stream.
+pub fn exchange(
+    stream: &mut (impl Read + Write),
+    config: &ClientHandshakeConfig<'_>,
+) -> Result<ClientHandshake, ClientHandshakeError> {
+    let key_source = KeySource::generate(true).map_err(ClientHandshakeError::Entropy)?;
+    let client_message = KeyMethod2Message {
+        options_string: config.options_string.to_owned(),
+        username: config.username.to_owned(),
+        password: config.password.to_owned(),
+        peer_info: config.peer_info.to_owned(),
+        key_source: key_source.clone(),
+    };
+    stream.write_all(
+        &client_message
+            .encode(false)
+            .map_err(ClientHandshakeError::KeyMethod)?,
+    )?;
+    stream.flush()?;
+    let response = read_key_method2(stream)?;
+    let server =
+        KeyMethod2Message::decode(&response, true).map_err(ClientHandshakeError::KeyMethod)?;
+    let key_material = derive_key_material(
+        &key_source.pre_master,
+        &key_source.random1,
+        &server.key_source.random1,
+        &key_source.random2,
+        &server.key_source.random2,
+        config.client_session_id,
+        config.server_session_id,
+    );
+    let pushed = if config.request_push {
+        stream.write_all(b"PUSH_REQUEST\0")?;
+        stream.flush()?;
+        let reply = read_push_reply(stream)?;
+        Some(
+            PushedOptions::parse(&reply, config.pushed_remote_host)
+                .ok_or(ClientHandshakeError::PushReply)?,
+        )
+    } else {
+        None
+    };
+    Ok(ClientHandshake {
+        key_source,
+        server_random1: server.key_source.random1,
+        server_random2: server.key_source.random2,
+        key_material,
+        pushed,
+    })
+}
+
+fn read_key_method2(stream: &mut impl Read) -> Result<Vec<u8>, ClientHandshakeError> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&read_exact(stream, 5)?);
+    let method = out[4];
+    if method & 0x0f != 2 {
+        return Err(ClientHandshakeError::KeyMethod("unsupported key-method"));
+    }
+    out.extend_from_slice(&read_exact(stream, 64)?);
+    for _ in 0..4 {
+        let length = u16::from_be_bytes(
+            read_exact(stream, 2)?
+                .as_slice()
+                .try_into()
+                .expect("two bytes"),
+        ) as usize;
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&read_exact(stream, length)?);
+    }
+    Ok(out)
+}
+
+fn read_exact(stream: &mut impl Read, length: usize) -> Result<Vec<u8>, ClientHandshakeError> {
+    let mut buffer = vec![0u8; length];
+    stream.read_exact(&mut buffer)?;
+    Ok(buffer)
+}
+
+fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeError> {
+    let mut out = Vec::with_capacity(512);
+    let mut buffer = [0u8; 512];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            return Err(ClientHandshakeError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        if let Some(end) = buffer[..read].iter().position(|byte| *byte == 0) {
+            out.extend_from_slice(&buffer[..end]);
+            break;
+        }
+        out.extend_from_slice(&buffer[..read]);
+        if out.len() > PUSH_REPLY_MAX {
+            return Err(ClientHandshakeError::PushReply);
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::openvpn::compression::CompressionSettings;
+    use crate::openvpn::{PushedKind, TlsProtocol, tls_options_string};
+
+    const CLIENT: SessionId = SessionId([1; 8]);
+    const SERVER: SessionId = SessionId([2; 8]);
+
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn server_bytes(options: &str, push: &str) -> Vec<u8> {
+        let message = KeyMethod2Message {
+            options_string: options.to_owned(),
+            username: String::new(),
+            password: String::new(),
+            peer_info: String::new(),
+            key_source: KeySource {
+                pre_master: Vec::new(),
+                random1: [7; 32],
+                random2: [8; 32],
+            },
+        }
+        .encode(true)
+        .expect("a server message");
+        let mut bytes = message;
+        bytes.extend_from_slice(format!("PUSH_REPLY,{push}\0").as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn the_client_sends_key_method_two_then_asks_for_the_push_reply() {
+        let options = tls_options_string(
+            TlsProtocol::Udp4,
+            true,
+            false,
+            CompressionSettings::default(),
+            None,
+            None,
+            1500,
+        );
+        let push =
+            "ifconfig 10.8.0.2 255.255.255.0,cipher AES-256-GCM,peer-id 5,route 0.0.0.0 0.0.0.0";
+        let mut stream = Duplex {
+            input: Cursor::new(server_bytes(&options, push)),
+            output: Vec::new(),
+        };
+        let config = ClientHandshakeConfig {
+            client_session_id: &CLIENT,
+            server_session_id: &SERVER,
+            options_string: &options,
+            username: "",
+            password: "",
+            peer_info: "IV_VER=2.6.14\n",
+            request_push: true,
+            pushed_remote_host: None,
+        };
+        let result = exchange(&mut stream, &config).expect("the exchange completes");
+        assert_eq!(result.server_random1, [7; 32]);
+        assert_eq!(result.server_random2, [8; 32]);
+        assert_eq!(result.key_material.len(), 256);
+        let pushed = result.pushed.expect("a pushed reply");
+        assert_eq!(pushed.kind, PushedKind::Reply);
+        assert_eq!(pushed.selected_cipher.as_deref(), Some("AES-256-GCM"));
+        assert_eq!(pushed.peer_id, Some(5));
+        assert_eq!(pushed.local_addresses.len(), 1);
+        let sent = &stream.output;
+        let client_message =
+            KeyMethod2Message::decode(&sent[..sent.len() - b"PUSH_REQUEST\0".len()], false)
+                .expect("the client message");
+        assert_eq!(client_message.options_string, options);
+        assert!(sent.ends_with(b"PUSH_REQUEST\0"));
+    }
+
+    #[test]
+    fn the_derived_material_matches_the_public_derivation() {
+        let options = "V4";
+        let mut stream = Duplex {
+            input: Cursor::new(server_bytes(options, "cipher AES-128-GCM")),
+            output: Vec::new(),
+        };
+        let config = ClientHandshakeConfig {
+            client_session_id: &CLIENT,
+            server_session_id: &SERVER,
+            options_string: options,
+            username: "",
+            password: "",
+            peer_info: "",
+            request_push: true,
+            pushed_remote_host: None,
+        };
+        let result = exchange(&mut stream, &config).expect("the exchange completes");
+        let expected = derive_key_material(
+            &result.key_source.pre_master,
+            &result.key_source.random1,
+            &result.server_random1,
+            &result.key_source.random2,
+            &result.server_random2,
+            &CLIENT,
+            &SERVER,
+        );
+        assert_eq!(result.key_material, expected);
+    }
+
+    #[test]
+    fn a_non_key_method_two_reply_is_refused() {
+        let mut bytes = server_bytes("V4", "cipher AES-128-GCM");
+        bytes[4] = 1;
+        let mut stream = Duplex {
+            input: Cursor::new(bytes),
+            output: Vec::new(),
+        };
+        let config = ClientHandshakeConfig {
+            client_session_id: &CLIENT,
+            server_session_id: &SERVER,
+            options_string: "V4",
+            username: "",
+            password: "",
+            peer_info: "",
+            request_push: false,
+            pushed_remote_host: None,
+        };
+        assert!(matches!(
+            exchange(&mut stream, &config),
+            Err(ClientHandshakeError::KeyMethod(_))
+        ));
+    }
+}

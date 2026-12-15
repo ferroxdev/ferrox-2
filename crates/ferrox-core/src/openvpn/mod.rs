@@ -10,6 +10,7 @@
 //! shares, kept apart so each can be checked without a socket.
 
 mod challenge;
+mod client_handshake;
 mod compression;
 mod control;
 mod control_channel;
@@ -22,6 +23,9 @@ mod reliable;
 mod session;
 
 pub use challenge::{ServerChallenge, ServerChallengeKind, parse_server_pushed_challenge};
+pub use client_handshake::{
+    ClientHandshake, ClientHandshakeConfig, ClientHandshakeError, exchange,
+};
 pub use compression::{
     AllowCompression, CompressionAlgorithm, CompressionDirective, CompressionError,
     CompressionSettings, DataCompression, resolve_allow_compression,
