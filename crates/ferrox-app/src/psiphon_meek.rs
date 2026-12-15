@@ -3261,7 +3261,6 @@ mod tests {
     }
 
     /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
-    /// A 404 may be the origin answering after it stripped the padding, so it is terminal and the padding sender is dropped: the next request goes unpadded instead of desyncing silently.
     #[test]
     fn a_failed_padded_attempt_drops_padding_instead_of_desyncing() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
