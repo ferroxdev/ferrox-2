@@ -449,7 +449,7 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
             Ok(()) => {
                 // Sync the directory so the rename itself is durable, matching the file sync above.
                 #[cfg(unix)]
-                if let Ok(dir) = std::fs::File::open(&parent) {
+                if let Ok(dir) = std::fs::File::open(parent) {
                     let _ = dir.sync_all();
                 }
                 hand_back(path);

@@ -1300,9 +1300,8 @@ fn unwrap_session_packet(
             }
         }
     }
-    let session_id_bytes = match id_field {
-        Some(Value::Bytes(bytes)) => bytes,
-        _ => return Err("psiphon broker: session packet has no ID".to_owned()),
+    let Some(Value::Bytes(session_id_bytes)) = id_field else {
+        return Err("psiphon broker: session packet has no ID".to_owned());
     };
     let session_id: [u8; 32] = session_id_bytes
         .try_into()

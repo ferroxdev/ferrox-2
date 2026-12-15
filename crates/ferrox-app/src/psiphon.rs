@@ -19156,7 +19156,7 @@ mod tests {
                 10_000,
                 settings.inproxy_offer_personal_timeout,
             ),
-            Duration::from_millis(15_000),
+            Duration::from_secs(15),
             "neither names it: the reference default stands"
         );
     }
