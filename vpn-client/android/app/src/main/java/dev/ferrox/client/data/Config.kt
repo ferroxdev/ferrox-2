@@ -1380,7 +1380,7 @@ private fun prepareDocument(
         val inbound = entry as? JsonObject
         if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull in TUN_PROTOCOLS) {
             if (tunFd == null || tunSeen) continue
-            kept += withoutTunFd(inbound, settings)
+            kept += withoutTunFd(inbound ?: continue, settings)
             tunSeen = true
         } else if (!lanAllowed && inbound != null) {
             val copy = inbound.toMutableMap()
