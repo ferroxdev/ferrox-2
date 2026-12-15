@@ -1675,7 +1675,7 @@ private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<Jso
 }
 
 // Whether a document already decides port-53 flows itself; a `dns-out` rule ahead of those would overrule the document's own choice.
-private fun touchesPort53(rules: JsonArray): Boolean =
+private fun touchesPort53(rules: List<JsonElement>): Boolean =
     rules.any { rule -> expandedPorts((rule as? JsonObject)?.get("port")).any { it == 53 } }
 
 private fun fakeDnsBlock(dns: DnsSettings): JsonObject? =
