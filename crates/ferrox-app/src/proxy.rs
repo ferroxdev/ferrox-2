@@ -25390,7 +25390,12 @@ fn serve_tun_inbound(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 drop(count);
-                if strict_route && stop.is_none() && !err_route_guard.strict_firewall() {
+                if strict_route
+                    && stop.is_none()
+                    && !err_route_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.strict_firewall())
+                {
                     std::mem::forget(err_route_guard);
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(3600));

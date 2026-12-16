@@ -75,6 +75,7 @@ fn pending_deletes() -> &'static Mutex<Vec<Route>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
 fn pending_replaced() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING_REPLACED: std::sync::OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> =
@@ -400,8 +401,6 @@ impl Plan {
             routes: Vec::new(),
             keep: Vec::new(),
             pins: Vec::new(),
-            strict: false,
-            strict: false,
             strict: false,
             dropped: false,
         };
@@ -2120,6 +2119,10 @@ pub(crate) struct Guard;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 impl Guard {
+    pub(crate) fn strict_firewall(&self) -> bool {
+        false
+    }
+
     pub(crate) fn install(_interface: &str, _plan: &Plan) -> io::Result<Arc<Self>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
