@@ -246,7 +246,14 @@ impl Client {
             crate::proxy::resolve_name_all_watching(&self.host, self.port, false, None)?;
         let mut stream = None;
         for address in candidates.iter() {
-            if let Ok(connected) = TcpStream::connect_timeout(address, Duration::from_secs(5)) {
+            // Pin-checked underlay dial like every other edge: a rendezvous dial into a live capture would loop into the tunnel it is trying to establish.
+            if matches!(
+                crate::tun_route::pin_dialled_outcome(address.ip()),
+                crate::tun_route::PinOutcome::Refused,
+            ) {
+                continue;
+            }
+            if let Ok(connected) = crate::conn::dial_tcp_stream(address, Duration::from_secs(5)) {
                 stream = Some(connected);
                 break;
             }

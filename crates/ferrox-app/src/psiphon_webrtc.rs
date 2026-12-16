@@ -679,24 +679,52 @@ fn label() -> String {
     label_hex(&bytes[..length])
 }
 
-/// Bind a UDP socket on the interface the destination routes through.
+/// Bind a UDP socket on the interface the destination routes through, underlay-bound like every other carrier dial: a plain probe bind learns the TUN address under a live capture and binds the socket there, looping the ICE traffic into the tunnel it is trying to establish.
 fn bind_socket(destination: IpAddr) -> Result<UdpSocket, String> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     let unspecified = if destination.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
-    let probe = UdpSocket::bind(SocketAddr::new(unspecified, 0))
+    let probe_addr = SocketAddr::new(destination, 9);
+    let probe_sock = Socket::new(
+        if destination.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        },
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )
+    .map_err(|error| format!("psiphon webrtc probe: {error}"))?;
+    crate::sockopt::apply_underlay(None, &probe_sock, probe_addr, false)
         .map_err(|error| format!("psiphon webrtc probe: {error}"))?;
-    probe
-        .connect(SocketAddr::new(destination, 9))
+    probe_sock
+        .bind(&SockAddr::from(SocketAddr::new(unspecified, 0)))
+        .map_err(|error| format!("psiphon webrtc probe: {error}"))?;
+    probe_sock
+        .connect(&SockAddr::from(probe_addr))
         .map_err(|error| format!("psiphon webrtc route: {error}"))?;
-    let local = probe
+    let local = probe_sock
         .local_addr()
         .map_err(|error| format!("psiphon webrtc route: {error}"))?;
-    drop(probe);
-    UdpSocket::bind(SocketAddr::new(local.ip(), 0))
-        .map_err(|error| format!("psiphon webrtc bind: {error}"))
+    drop(probe_sock);
+    let sock = Socket::new(
+        if destination.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        },
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )
+    .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
+    crate::sockopt::apply_underlay(None, &sock, probe_addr, false)
+        .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
+    sock.bind(&SockAddr::from(SocketAddr::new(local.ip(), 0)))
+        .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
+    Ok(UdpSocket::from(sock))
 }
 
 /// The reference tries one STUN server per dial, drawn from the configured list.
@@ -825,9 +853,25 @@ pub(crate) fn discover_nat_type(
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let filtering = UdpSocket::bind(family).ok()?;
+    let bind_underlay = |family: SocketAddr| -> Option<UdpSocket> {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let sock = Socket::new(
+            if family.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            },
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )
+        .ok()?;
+        crate::sockopt::apply_underlay(None, &sock, target, false).ok()?;
+        sock.bind(&SockAddr::from(family)).ok()?;
+        Some(UdpSocket::from(sock))
+    };
+    let filtering = bind_underlay(family)?;
     let filtering = nat_filtering(&filtering, target, deadline).ok()?;
-    let mapping = UdpSocket::bind(family).ok()?;
+    let mapping = bind_underlay(family)?;
     let mapping = nat_mapping(&mapping, target, deadline).ok()?;
     if mapping == NAT_MAPPING_UNKNOWN || filtering == NAT_FILTERING_UNKNOWN {
         return None;

@@ -3889,6 +3889,9 @@ fn local_host(host: &str) -> bool {
             .and_then(|resolver| resolver.hosts_ips(bare));
         if let Some(ips) = pinned {
             ips.iter().any(|ip| local_ip(*ip))
+        } else if crate::dnsapp::installed().is_some() {
+            // The guard and the dial must consult the same resolver: a miss here is treated as local (refuse follow) instead of asking the system stub a second, different question.
+            true
         } else {
             crate::proxy::resolve_bounded(bare, 0, crate::budgets::dial(), |host, port| {
                 (host, port)

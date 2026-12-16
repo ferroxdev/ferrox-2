@@ -1373,7 +1373,8 @@ pub(crate) fn resolve_bind_addrs(address: &str) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    if let Some(resolver) = crate::dnsapp::installed()
+    let installed = crate::dnsapp::installed();
+    if let Some(resolver) = installed.as_ref()
         && let Some((ips, _)) = resolver.lookup_local(host)
         && !ips.is_empty()
     {
@@ -1381,6 +1382,10 @@ pub(crate) fn resolve_bind_addrs(address: &str) -> io::Result<Vec<SocketAddr>> {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect());
+    }
+    // An installed resolver that missed is authoritative at top level: a listen hostname must not leak to the system stub on a miss. Nested inside the resolver's own dial, the bounded system answer breaks the cycle.
+    if installed.is_some() && !crate::dnsapp::in_lookup() {
+        return Err(nothing());
     }
     crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
         (host, port)

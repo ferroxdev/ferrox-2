@@ -1570,6 +1570,7 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
     if dns.split {
         servers.push(json!({
             "address": "localhost",
+            "skipFallback": true,
             "domains": ["domain:local", "domain:lan", "domain:home.arpa", "domain:localhost"]
         }));
     }

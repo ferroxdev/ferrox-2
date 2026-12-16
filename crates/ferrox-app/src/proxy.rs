@@ -10967,6 +10967,14 @@ fn serve_singmux_packet_addr(stream: crate::singmux::Stream, direct: bool) {
 }
 
 fn packet_addr_socket() -> Option<UdpSocket> {
+    // A dialer-proxy option refuses the wildcard fallback exactly as flow_udp_socket refuses it: a proxied lane needs its destination, and a bare wildcard bind would egress from the real IP past the hop.
+    if FlowDial::capture()
+        .sockopts
+        .as_ref()
+        .is_some_and(|options| options.dialer_proxy().is_some())
+    {
+        return None;
+    }
     // A configured source pins the family: a dual-stack socket would let the other family's packets egress from a native address the outbound never named.
     if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
         return flow_udp_socket(source.is_ipv6());
@@ -14720,6 +14728,16 @@ impl MuxFlowLane {
 /// did not. The IPv4 fallback is for a host without IPv6.
 fn bind_direct_mux_udp() -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    if FlowDial::capture()
+        .sockopts
+        .as_ref()
+        .is_some_and(|options| options.dialer_proxy().is_some())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "mux direct UDP refuses a dialerProxy without a destination",
+        ));
+    }
     if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
         return flow_udp_socket(source.is_ipv6())
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -21328,7 +21346,7 @@ fn serve_trojan_kcp(
         let (reader, writer, close) = kcp_parts_metered(conn, meter);
         return serve_trojan_mux(reader, writer, close, &[]);
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -22159,7 +22177,7 @@ fn serve_trojan_xdrive(
         let close = xdrive_close(&session);
         return serve_trojan_mux(session.clone(), session, close, &[]);
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -22860,7 +22878,7 @@ fn serve_trojan_quic(mut stream: crate::quic::QuicStream, key: &[[u8; 56]], free
                     &[],
                 );
             }
-            let Some(target) = target.socket() else {
+            let Some(target) = target.socket_client() else {
                 stream.close();
                 return;
             };
@@ -22956,7 +22974,7 @@ fn serve_trojan_hysteria(mut io: crate::hysteria::Flow, key: &[[u8; 56]], freedo
                 let close = io.clone();
                 return serve_trojan_mux(io.clone(), io, Arc::new(move || close.close()), &[]);
             }
-            let Some(target) = target.socket() else {
+            let Some(target) = target.socket_client() else {
                 io.close();
                 return;
             };
@@ -33256,7 +33274,7 @@ fn serve_trojan_raw(mut stream: Connection, key: &[[u8; 56]], freedom: bool) {
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33511,7 +33529,7 @@ fn serve_trojan_ws(stream: Connection, key: &[[u8; 56]], path: &str, freedom: bo
         spawn_trojan_mux(reader, writer, Arc::new(move || closer.close()), Vec::new());
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33586,7 +33604,7 @@ fn serve_trojan_httpupgrade(
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33655,7 +33673,7 @@ pub(crate) fn serve_trojan_grpc_muxed(
         spawn_trojan_mux(reader, writer, Arc::new(move || closer.close()), Vec::new());
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         reader.abort();
         return;
     };
@@ -33747,7 +33765,7 @@ fn serve_trojan_httpheader_with(
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -34249,7 +34267,7 @@ fn relay_trojan_request<S>(
         }
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     if cmd == 3 {
@@ -34388,7 +34406,7 @@ fn serve_session_trojan_ws<R: Read + Send + 'static, W: FrameWrite + 'static>(
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -34553,7 +34571,7 @@ fn serve_trojan_xhttp_accepted(
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         cwriter.finish();
         return;
     };
@@ -34639,7 +34657,7 @@ fn serve_session_trojan_httpupgrade<
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         crate::httpupgrade::quiet(&raw);
         return;
     };
@@ -34729,7 +34747,7 @@ fn serve_session_trojan_httpheader<
         );
         return;
     }
-    let Some(target) = target.socket() else {
+    let Some(target) = target.socket_client() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -60947,7 +60965,7 @@ mod tests {
         let (cmd, target) =
             decode_trojan_request(&mut second, &keys).expect("the second client authenticates");
         assert_eq!(cmd, 1);
-        assert_eq!(target.socket().expect("address").port(), 8080);
+        assert_eq!(target.socket_client().expect("address").port(), 8080);
         assert_eq!(keys.len(), 2, "one key per client");
         let mut stranger = std::io::Cursor::new(ask("nobody-lists-this"));
         assert!(
