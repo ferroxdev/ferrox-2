@@ -33,20 +33,10 @@ enum EngineChild {
     #[cfg(windows)]
     Elevated {
         handle: windows_sys::Win32::Foundation::HANDLE,
-        pid: u32,
-        log_path: PathBuf,
     },
 }
 
 impl EngineChild {
-    fn id(&self) -> u32 {
-        match self {
-            Self::Direct(child) => child.id(),
-            #[cfg(windows)]
-            Self::Elevated { pid, .. } => *pid,
-        }
-    }
-
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
             Self::Direct(child) => child.try_wait(),
@@ -112,7 +102,7 @@ fn elevated_try_wait(
         return Ok(None);
     }
     let mut code: u32 = 0;
-    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+    if unsafe { GetExitCodeProcess(handle, std::ptr::addr_of_mut!(code)) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(Some(std::process::ExitStatus::from_raw(code)))
@@ -694,7 +684,6 @@ struct TailReader {
 #[cfg(windows)]
 impl std::io::Read for TailReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::Read as _;
         loop {
             match self.file.read(buf) {
                 Ok(0) => {
@@ -722,7 +711,7 @@ fn cmd_quote(path: &Path) -> String {
 
 /// Launch the engine elevated via ShellExecuteExW("runas") with output redirected to a log file the tail pump reads. The elevated child cannot be terminated by this GUI (medium integrity), so stop is stop-file-only here; the caller-visible contract matches the sudo path's.
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn start_elevated_windows(
     binary: &Path,
     config_path: &Path,
@@ -751,17 +740,19 @@ fn start_elevated_windows(
     let verb = wide("runas");
     let file = wide("cmd.exe");
     let params_w = wide(&params);
-    let mut info = SHELLEXECUTEINFOW::default();
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = params_w.as_ptr();
-    info.nShow = SW_HIDE;
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params_w.as_ptr(),
+        nShow: SW_HIDE,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    if unsafe { ShellExecuteExW(std::ptr::addr_of_mut!(info)) } == 0 {
         let error = std::io::Error::last_os_error();
         cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
-        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+        if error.raw_os_error() == Some(ERROR_CANCELLED.cast_signed()) {
             return Err(
                 "the administrator prompt was declined; TUN mode was not started".to_owned(),
             );
@@ -791,11 +782,7 @@ fn start_elevated_windows(
                 Err(_) if Instant::now() < wait_until => thread::sleep(Duration::from_millis(50)),
                 Err(error) => {
                     let _ = fs::write(stop_path, b"stop");
-                    let mut child = EngineChild::Elevated {
-                        handle,
-                        pid,
-                        log_path: log_path.clone(),
-                    };
+                    let mut child = EngineChild::Elevated { handle };
                     let _ = child.wait();
                     cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
                     return Err(format!(
@@ -826,11 +813,7 @@ fn start_elevated_windows(
             return Err(format!("cannot start engine log pump: {error}"));
         }
     };
-    let mut child = EngineChild::Elevated {
-        handle,
-        pid,
-        log_path: log_path.clone(),
-    };
+    let mut child = EngineChild::Elevated { handle };
     let needs_tun_line = settings.tun;
     let ready_timeout = Duration::from_secs(120);
     let deadline = Instant::now() + ready_timeout;
@@ -901,11 +884,7 @@ fn start_elevated_windows(
         format!("{} serving as pid {pid}", binary.display()),
     );
     Ok(Engine {
-        child: EngineChild::Elevated {
-            handle,
-            pid,
-            log_path: log_path.clone(),
-        },
+        child: EngineChild::Elevated { handle },
         log_path: Some(log_path),
         pid,
         socks_port,
