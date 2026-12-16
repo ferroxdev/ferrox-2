@@ -496,6 +496,16 @@ impl std::fmt::Debug for OpenVpnOut {
     }
 }
 
+/// The field a config lacks, without starting the client thread a valid config owns.
+pub(crate) fn refusal(settings: Option<&Json>) -> Option<String> {
+    let Some(settings) = settings else {
+        return Some("openvpn outbound has no settings".to_owned());
+    };
+    OpenVpnClientConfig::parse(settings)
+        .err()
+        .map(|reason| format!("openvpn outbound: {reason}"))
+}
+
 impl OpenVpnOut {
     pub(crate) fn new(settings: &Json) -> Result<Self, String> {
         let config = OpenVpnClientConfig::parse(settings)?;

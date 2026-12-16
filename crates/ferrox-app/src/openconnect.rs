@@ -125,6 +125,16 @@ impl std::fmt::Debug for OpenConnectOut {
     }
 }
 
+/// The field a config lacks, without starting the client thread a valid config owns.
+pub(crate) fn refusal(settings: Option<&Json>) -> Option<String> {
+    let Some(settings) = settings else {
+        return Some("openconnect outbound has no settings".to_owned());
+    };
+    OpenConnectConfig::parse(settings)
+        .err()
+        .map(|reason| format!("openconnect outbound: {reason}"))
+}
+
 impl OpenConnectOut {
     pub(crate) fn new(settings: &Json) -> Result<Self, String> {
         let config = OpenConnectConfig::parse(settings)?;

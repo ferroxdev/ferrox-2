@@ -51138,9 +51138,11 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         }
         // The chain's refusals carry their one line already; groups resolve before this.
         "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
-        | "urltest" | "openconnect" => None,
+        | "urltest" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
+        "openvpn" => crate::openvpn::refusal(settings),
+        "openconnect" => crate::openconnect::refusal(settings),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -56139,13 +56141,6 @@ mod tests {
             std::env::remove_var("FERROX_ENV_ADDRESS");
             std::env::remove_var("FERROX_ENV_PORT");
         }
-    }
-
-    #[test]
-    fn openconnect_is_not_refused_by_name() {
-        let outbound =
-            crate::json::parse(r#"{"protocol":"openconnect","settings":{}}"#).expect("parses");
-        assert_eq!(outbound_refusal(&outbound, "openconnect"), None);
     }
 
     /// A naming refusal is not a silent drop: the lane that cannot build says the outbound,
