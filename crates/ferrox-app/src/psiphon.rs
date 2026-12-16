@@ -5044,10 +5044,6 @@ impl Settings {
     }
 
     /// The reference skips in-proxy dial parameters on a client-disallowed network.
-    fn inproxy_incompatible(&self) -> bool {
-        self.inproxy_incompatible_with(None)
-    }
-
     /// Incompatibility with a tactics-parameters overlay for the network list and the measured network type (raw config wins for both, matching the other overlays).
     fn inproxy_incompatible_with(&self, params: Option<&Json>) -> bool {
         let raw = self.raw.as_ref();

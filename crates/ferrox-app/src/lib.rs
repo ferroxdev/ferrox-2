@@ -2032,7 +2032,7 @@ fn yaml_merge_sources(
     }
 }
 
-/// Conversion depth bound: serde_yaml_ng hands back an expanded tree, and walking it recursively past this depth overflows the stack before the JSON parser's own depth-32 refusal can fire.
+/// Conversion depth bound: `serde_yaml_ng` hands back an expanded tree, and walking it recursively past this depth overflows the stack before the JSON parser's own depth-32 refusal can fire.
 const MAX_CONFIG_CONVERT_DEPTH: usize = 64;
 
 #[allow(clippy::cast_precision_loss)]
@@ -2045,10 +2045,10 @@ fn yaml_json_depth(
     value: &serde_yaml_ng::Value,
     depth: usize,
 ) -> Result<crate::json::Json, String> {
+    use crate::json::Json;
     if depth > MAX_CONFIG_CONVERT_DEPTH {
         return Err("failed to convert yaml to json: nesting too deep".to_owned());
     }
-    use crate::json::Json;
     Ok(match value {
         serde_yaml_ng::Value::Null => Json::Null,
         serde_yaml_ng::Value::Bool(value) => Json::Bool(*value),
@@ -2083,10 +2083,10 @@ fn toml_json(value: &toml::Value) -> Result<crate::json::Json, String> {
 
 #[allow(clippy::cast_precision_loss)]
 fn toml_json_depth(value: &toml::Value, depth: usize) -> Result<crate::json::Json, String> {
+    use crate::json::Json;
     if depth > MAX_CONFIG_CONVERT_DEPTH {
         return Err("failed to convert toml to map: nesting too deep".to_owned());
     }
-    use crate::json::Json;
     Ok(match value {
         toml::Value::String(value) => Json::Str(value.clone()),
         toml::Value::Integer(value) => Json::Num(*value as f64),
@@ -2098,9 +2098,12 @@ fn toml_json_depth(value: &toml::Value, depth: usize) -> Result<crate::json::Jso
         }
         toml::Value::Boolean(value) => Json::Bool(*value),
         toml::Value::Datetime(value) => Json::Str(value.to_string()),
-        toml::Value::Array(items) => {
-            Json::Arr(items.iter().map(toml_json).collect::<Result<_, _>>()?)
-        }
+        toml::Value::Array(items) => Json::Arr(
+            items
+                .iter()
+                .map(|item| toml_json_depth(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
         toml::Value::Table(table) => Json::Obj(
             table
                 .iter()
