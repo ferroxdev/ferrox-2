@@ -1172,9 +1172,11 @@ mod tests {
             server.handle(&query, addr);
             first.push(txn);
         }
-        for held in &mut server.sessions.get_mut(&sid).unwrap().held.lock().unwrap() {
+        let mut queue = server.sessions.get_mut(&sid).unwrap().held.lock().unwrap();
+        for held in queue.iter_mut() {
             held.due = Instant::now();
         }
+        drop(queue);
         server.tick();
         let mut got = Vec::new();
         for _ in 0..first.len() {
