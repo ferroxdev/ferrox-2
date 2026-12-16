@@ -1327,7 +1327,7 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Result<Vec<u8>, Str
     }
     xml.push_str("<auth>");
     let mut group = config.auth_group.clone();
-    let mut token_value = None;
+    let mut token_value: Option<String> = None;
     for field in &form.fields {
         if field.name == "group_list" {
             group = group.or_else(|| {
