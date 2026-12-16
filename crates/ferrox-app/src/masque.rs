@@ -1272,6 +1272,7 @@ fn assemble(
             0,
             stack_routes,
             None,
+            None,
         );
     });
     let io_routes = Arc::clone(&routes);

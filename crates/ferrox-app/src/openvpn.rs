@@ -547,6 +547,7 @@ struct Tunnel {
     stop: Arc<AtomicBool>,
     dns_servers: Vec<IpAddr>,
     packets: SyncSender<Packet>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl std::fmt::Debug for Tunnel {
@@ -563,6 +564,7 @@ pub(crate) struct OpenVpnOut {
     flows: Sender<ClientFlow>,
     ready: Ready,
     stop: Arc<AtomicBool>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl std::fmt::Debug for OpenVpnOut {
@@ -594,11 +596,13 @@ impl OpenVpnOut {
         let thread_stop = Arc::clone(&stop);
         let thread_routes = Arc::clone(&routes);
         let wake = Wake::new();
+        let stack_wake = Wake::new();
         let thread_tunnel: ToTunnel = match wake.as_ref() {
             Some(wake) => ToTunnel::woken(to_tunnel, Arc::clone(wake)),
             None => to_tunnel.into(),
         };
         let thread_wake = wake.clone();
+        let thread_stack_wake = stack_wake.clone();
         std::thread::Builder::new()
             .name("ferrox-openvpn".to_owned())
             .spawn(move || {
@@ -613,6 +617,7 @@ impl OpenVpnOut {
                     &thread_stop,
                     &thread_ready,
                     thread_wake,
+                    thread_stack_wake,
                 );
                 if let Err(error) = &outcome {
                     eprintln!("openvpn: {error}");
@@ -627,7 +632,12 @@ impl OpenVpnOut {
                 }
             })
             .map_err(|error| format!("openvpn: cannot start the client thread: {error}"))?;
-        Ok(Self { flows, ready, stop })
+        Ok(Self {
+            flows,
+            ready,
+            stop,
+            wake: stack_wake,
+        })
     }
 
     fn wait_ready(&self, timeout: Duration, cancel: Option<&AtomicBool>) -> Option<Arc<Tunnel>> {
@@ -695,6 +705,8 @@ impl OpenVpnOut {
             .is_err()
         {
             eprintln!("openvpn: the userspace stack is gone");
+        } else if let Some(wake) = &self.wake {
+            wake.post();
         }
     }
 
@@ -763,6 +775,7 @@ fn run_client(
     stop: &Arc<AtomicBool>,
     ready: &Ready,
     wake: Option<Arc<Wake>>,
+    stack_wake: Option<Arc<Wake>>,
 ) -> Result<(), String> {
     let remote = choose_remote(config)?;
     let (wire, remote_address) = Wire::connect(remote)?;
@@ -896,6 +909,7 @@ fn run_client(
     let stack_to_tunnel = to_tunnel.clone();
     let stack_routes = Arc::clone(&routes);
     let headroom = data.header_length();
+    let thread_stack_wake = stack_wake.clone();
     std::thread::Builder::new()
         .name("ferrox-openvpn-stack".to_owned())
         .spawn(move || {
@@ -907,6 +921,7 @@ fn run_client(
                 headroom,
                 stack_routes,
                 None,
+                thread_stack_wake,
             );
         })
         .map_err(|error| format!("openvpn: cannot start the stack thread: {error}"))?;
@@ -1020,6 +1035,7 @@ fn run_tunnel(
                 compression,
                 fragments,
                 &tunnel.packets,
+                tunnel.wake.as_deref(),
                 shared,
                 stop,
             );
@@ -1037,6 +1053,7 @@ fn process_inbound(
     compression: DataCompression,
     fragments: &mut Option<FragmentReassembler>,
     packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1077,6 +1094,7 @@ fn finish_inbound(
     offset: usize,
     data: &mut DataChannel,
     packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1099,11 +1117,17 @@ fn finish_inbound(
         }
         return;
     }
-    let _ = packets.send(Packet {
-        peer: [0u8; 32],
-        bytes: Buf::Vec(buffer),
-        at: offset,
-    });
+    if packets
+        .send(Packet {
+            peer: [0u8; 32],
+            bytes: Buf::Vec(buffer),
+            at: offset,
+        })
+        .is_ok()
+        && let Some(wake) = wake
+    {
+        wake.post();
+    }
 }
 
 impl OpenVpnClientConfig {

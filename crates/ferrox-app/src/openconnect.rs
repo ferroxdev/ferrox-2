@@ -810,6 +810,7 @@ fn run_client(
                 0,
                 stack_routes,
                 None,
+                None,
             );
         })
         .map_err(|error| format!("openconnect: cannot start the stack thread: {error}"))?;

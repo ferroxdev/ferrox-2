@@ -141,9 +141,14 @@ impl Wake {
         }
     }
 
-    fn take(&self) {
+    pub(crate) fn take(&self) {
         self.pending.store(false, Ordering::Release);
         self.pipe.drain();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn key(&self) -> crate::proxy::WaitFd {
+        self.pipe.key()
     }
 
     #[cfg(any(unix, windows))]

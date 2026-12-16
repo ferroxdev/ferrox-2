@@ -1685,6 +1685,7 @@ pub(crate) fn client(
     headroom: usize,
     routes: UdpRoutes,
     recycle: Option<Sender<Vec<u8>>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
     let mut stack = ClientStack::new(&config, to_tunnel, headroom);
     stack.routes = routes;
@@ -1695,14 +1696,18 @@ pub(crate) fn client(
                 eprintln!("wireguard client: {error}");
             }
         }
-        if client_turn(&mut stack, &packets) {
+        if client_turn(&mut stack, &packets, wake.as_deref()) {
             return;
         }
     }
 }
 
 /// One client turn, or true once the tunnel is closed.
-fn client_turn(stack: &mut ClientStack, packets: &Packets) -> bool {
+fn client_turn(
+    stack: &mut ClientStack,
+    packets: &Packets,
+    wake: Option<&crate::masque_h2::Wake>,
+) -> bool {
     let mut closed = false;
     for _ in 0..RX_BURST {
         match packets.try_recv() {
@@ -1721,6 +1726,13 @@ fn client_turn(stack: &mut ClientStack, packets: &Packets) -> bool {
     if progressed {
         return false;
     }
+    #[cfg(unix)]
+    if let Some(wake) = wake {
+        stack.wait_activity(wake);
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = wake;
     match packets.recv_timeout(TICK) {
         Ok(packet) => receive_client(stack, packet),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2235,6 +2247,38 @@ impl ClientStack {
         });
         self.retiring = retiring;
         moved || !self.device.tx.is_empty()
+    }
+
+    #[cfg(unix)]
+    fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
+        let mut fds: Vec<libc::pollfd> = self
+            .flows
+            .iter()
+            .map(|flow| libc::pollfd {
+                fd: flow.local.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        fds.push(libc::pollfd {
+            fd: wake.key(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let millis = i32::try_from(TICK.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+        loop {
+            let answered =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+            if answered > 0 && fds.last().is_some_and(|entry| entry.revents != 0) {
+                wake.take();
+            }
+            if answered >= 0 {
+                return;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return;
+            }
+        }
     }
 
     fn now(&self) -> Instant {

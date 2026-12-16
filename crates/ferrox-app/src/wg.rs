@@ -379,6 +379,7 @@ impl WireGuardOut {
                     WG_HEADER_SIZE,
                     stack_routes,
                     Some(recycle),
+                    None,
                 );
             })
             .is_err()
