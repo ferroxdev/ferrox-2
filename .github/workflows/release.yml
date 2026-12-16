@@ -466,6 +466,10 @@ jobs:
             os: windows-latest
             pkg: x86_64-pc-windows-msvc
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pkg-${{ matrix.target }}
@@ -502,7 +506,7 @@ jobs:
           chmod +x "$app" || true
           pkg="ferrox-${VERSION#v}-${NAME}-slint"
           rm -rf "$pkg" && mkdir -p "$pkg"
-          cp "$app" "$gui" "$pkg/"
+          cp "$app" "$gui" dist/README.md dist/USAGE.md "$pkg/"
           for f in geosite.dat geoip.dat; do
             if [ -s "$kitdir/$f" ]; then
               cp "$kitdir/$f" "$pkg/"
@@ -617,6 +621,10 @@ jobs:
             pkg: x86_64-apple-darwin
             suffix: native
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pkg-${{ matrix.target }}
@@ -644,7 +652,7 @@ jobs:
           chmod +x "$app" || true
           pkg="ferrox-${VERSION#v}-${NAME}-${SUFFIX}"
           rm -rf "$pkg" && mkdir -p "$pkg"
-          cp "$app" "$native" "$pkg/"
+          cp "$app" "$native" dist/README.md dist/USAGE.md "$pkg/"
           for f in geosite.dat geoip.dat; do
             if [ -s "$kitdir/$f" ]; then
               cp "$kitdir/$f" "$pkg/"
