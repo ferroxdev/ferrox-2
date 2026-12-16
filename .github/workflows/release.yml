@@ -353,11 +353,11 @@ jobs:
           path: ferrox-*.apk
           if-no-files-found: error
 
-  gui:
-    name: gui ${{ matrix.pkg }}
-    needs: [plan, start, build]
+  gui-build:
+    name: gui build ${{ matrix.pkg }}
+    needs: [plan, start]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -433,22 +433,61 @@ jobs:
         env:
           RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8 ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
         run: cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-slint --target "${{ matrix.target }}"
+      - name: stage the frontend
+        shell: bash
+        run: |
+          gui="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-gui-slint"
+          mkdir -p stage
+          if [ -f "$gui.exe" ]; then cp "$gui.exe" stage/ferrox-gui-slint.exe; else cp "$gui" stage/ferrox-gui-slint; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gui-${{ matrix.target }}
+          path: stage/ferrox-gui-slint*
+          if-no-files-found: error
+
+  gui:
+    name: gui ${{ matrix.pkg }}
+    needs: [plan, start, build, gui-build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            pkg: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            pkg: aarch64-linux-gnu
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            pkg: x86_64-pc-windows-msvc
+    steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pkg-${{ matrix.target }}
           path: kit
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gui-${{ matrix.target }}
+          path: gui-bin
       - name: package
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           NAME: ${{ matrix.pkg }}
         run: |
-          gui="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-gui-slint"
+          gui="gui-bin/ferrox-gui-slint"
           windows=0
           if [ -f "$gui.exe" ]; then
             gui="$gui.exe"
             windows=1
           fi
+          [ -f "$gui" ] || { echo "::error::Slint binary missing from artifact"; exit 1; }
+          chmod +x "$gui" || true
           mkdir -p extracted
           if [ "$windows" = 1 ]; then
             7z x kit/ferrox-*.zip -oextracted >/dev/null
@@ -459,7 +498,8 @@ jobs:
           [ -n "$kitdir" ] || { echo "::error::engine kit has no payload"; exit 1; }
           app="$kitdir/ferrox-app"
           [ "$windows" = 0 ] || app="$app.exe"
-          [ -x "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
+          [ -f "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
+          chmod +x "$app" || true
           pkg="ferrox-${VERSION#v}-${NAME}-slint"
           rm -rf "$pkg" && mkdir -p "$pkg"
           cp "$app" "$gui" "$pkg/"
@@ -485,9 +525,9 @@ jobs:
           path: ferrox-*-slint.*
           if-no-files-found: error
 
-  native:
-    name: native ${{ matrix.pkg }}
-    needs: [plan, start, build]
+  native-build:
+    name: native build ${{ matrix.pkg }}
+    needs: [plan, start]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -537,10 +577,54 @@ jobs:
         env:
           RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8
         run: cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-native --target "${{ matrix.target }}"
+      - name: stage the frontend
+        shell: bash
+        run: |
+          native="target/${{ matrix.target }}/release/ferrox-gui-native"
+          mkdir -p stage
+          cp "$native" stage/ferrox-gui-native
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-${{ matrix.target }}
+          path: stage/ferrox-gui-native
+          if-no-files-found: error
+
+  native:
+    name: native ${{ matrix.pkg }}
+    needs: [plan, start, build, native-build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            pkg: x86_64-linux-gnu
+            suffix: gtk
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            pkg: aarch64-linux-gnu
+            suffix: gtk
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            pkg: aarch64-apple-darwin
+            suffix: native
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            pkg: x86_64-apple-darwin
+            suffix: native
+    steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pkg-${{ matrix.target }}
           path: kit
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: native-${{ matrix.target }}
+          path: native-bin
       - name: package
         shell: bash
         env:
@@ -548,14 +632,16 @@ jobs:
           NAME: ${{ matrix.pkg }}
           SUFFIX: ${{ matrix.suffix }}
         run: |
-          native="target/${{ matrix.target }}/release/ferrox-gui-native"
-          [ -x "$native" ] || { echo "::error::native frontend binary missing"; exit 1; }
+          native="native-bin/ferrox-gui-native"
+          [ -f "$native" ] || { echo "::error::native frontend binary missing from artifact"; exit 1; }
+          chmod +x "$native" || true
           mkdir -p extracted
           tar xzf kit/ferrox-*.tar.gz -C extracted
           kitdir="$(find extracted -mindepth 1 -maxdepth 1 -type d | head -n 1)"
           [ -n "$kitdir" ] || { echo "::error::engine kit has no payload"; exit 1; }
           app="$kitdir/ferrox-app"
-          [ -x "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
+          [ -f "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
+          chmod +x "$app" || true
           pkg="ferrox-${VERSION#v}-${NAME}-${SUFFIX}"
           rm -rf "$pkg" && mkdir -p "$pkg"
           cp "$app" "$native" "$pkg/"
