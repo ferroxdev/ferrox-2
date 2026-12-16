@@ -741,7 +741,7 @@ fn advance(
     let mut inbound = Vec::new();
     let mut finishing = Vec::new();
     for &id in &ids {
-        let mut lanes = entry
+        let lanes = entry
             .lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
