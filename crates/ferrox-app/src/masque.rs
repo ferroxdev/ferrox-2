@@ -1249,7 +1249,8 @@ fn assemble(
         large_segments,
         dns: Vec::new(),
     });
-    let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
+    let depth = if wake.is_some() { H2_INBOX } else { QUEUE };
+    let (packets_tx, packets_rx) = mpsc::sync_channel(depth);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
