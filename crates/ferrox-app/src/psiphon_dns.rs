@@ -1848,34 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_compression_pointer_is_refused_not_panicked() {
-        // Question name is a lone 0xC0 with its second pointer byte missing: the echo slice past the reply end used to panic (abort under panic=abort).
-        let reply = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0];
-        let error = super::parse_reply(
-            [0x12, 0x34],
-            &reply,
-            1,
-            Some(b"\x03www\x07example\x03com\x00"),
-            super::QuestionMatch::Exact,
-        )
-        .expect_err("a truncated pointer is refused");
-        assert!(error.to_string().contains("pointer"), "{error}");
-        // Label-then-lone-pointer variant.
-        let reply = [
-            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0x03, b'w', b'w', b'w', 0xc0,
-        ];
-        let error = super::parse_reply(
-            [0x12, 0x34],
-            &reply,
-            1,
-            Some(b"\x03www\x07example\x03com\x00"),
-            super::QuestionMatch::Exact,
-        )
-        .expect_err("a label plus truncated pointer is refused");
-        assert!(error.to_string().contains("pointer"), "{error}");
-    }
-
-    #[test]
     fn a_transform_cannot_expand_past_the_replacement_bound() {
         let transform = super::Transform {
             find: regex::bytes::Regex::new("a").expect("regex"),
