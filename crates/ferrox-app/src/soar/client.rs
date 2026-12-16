@@ -640,10 +640,12 @@ impl SoarClient {
             return Ok(progress);
         }
         #[cfg(unix)]
-        match self.wake.wait(&self.socket, left) {
-            Ok(super::wake::Ready::Tunnel) => return self.receive(progress),
-            Ok(super::wake::Ready::Wake | super::wake::Ready::Timeout) => return Ok(progress),
-            Err(error) => return Err(io_string(error)),
+        {
+            match self.wake.wait(&self.socket, left) {
+                Ok(super::wake::Ready::Tunnel) => self.receive(progress),
+                Ok(super::wake::Ready::Wake | super::wake::Ready::Timeout) => Ok(progress),
+                Err(error) => Err(io_string(error)),
+            }
         }
         #[cfg(not(unix))]
         {

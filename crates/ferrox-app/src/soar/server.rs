@@ -668,6 +668,7 @@ fn retire(entry: Entry, active: &mut usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance(
     dial: &SoarDial,
     tls_port: u16,
@@ -1070,6 +1071,7 @@ fn record_step(buf: &[u8]) -> Step {
     Step::Whole
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay(
     shared: Arc<Mutex<Session>>,
     mut dest: Connection,
