@@ -2104,6 +2104,7 @@ impl Drop for Replies {
         let mut credit = 0;
         while let Some(msg) = self.queue.try_pop() {
             credit += msg.credit;
+            self.inner.return_frame(msg.data);
         }
         self.inner.defer_credit(credit);
     }
@@ -4099,6 +4100,24 @@ mod tests {
             "the push/drain cycle moved the buffer"
         );
         assert_eq!(again.capacity(), capacity);
+    }
+
+    /// A replies handle dropped with frames still queued gives those buffers back to the session,
+    /// including the last one, so the next read does not allocate.
+    #[test]
+    fn a_dropped_replies_handle_returns_its_frames() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        drop(replies);
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the dropped handle leaked its frame");
+        assert_eq!(reused.capacity(), capacity);
     }
 
     /// The mux UDP reader hands every payload over byte for byte, and its datagram buffer is the
