@@ -38,7 +38,7 @@ jobs:
   build:
     name: build the engines (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
