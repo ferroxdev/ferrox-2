@@ -897,7 +897,7 @@ jobs:
   checksums:
     name: the checksums
     needs: [plan, start, database, publish]
-    if: always()
+    if: needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
