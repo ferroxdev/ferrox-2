@@ -238,6 +238,11 @@ impl SoarServer {
                 }
                 Err(error) => return Err(io_string(error)),
             };
+            if n == 12 && buf[..12].iter().all(|&byte| byte == 0) {
+                self.tick();
+                last_tick = Instant::now();
+                continue;
+            }
             self.handle(&buf[..n], addr);
             if last_tick.elapsed() >= TICK {
                 self.tick();
