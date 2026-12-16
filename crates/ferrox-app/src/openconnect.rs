@@ -33,8 +33,98 @@ const DEFAULT_DNS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
 ];
 const DEFAULT_VERSION: &str = "9.21";
-const DEFAULT_OS: &str = "linux-64";
 const DEFAULT_AGENT: &str = "AnyConnect-compatible OpenConnect VPN Agent v9.21";
+const GP_AGENT: &str = "PAN GlobalProtect";
+const FORTINET_AGENT: &str = "Mozilla/5.0 SV1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flavor {
+    AnyConnect,
+    Gp,
+    Fortinet,
+    F5,
+    Pulse,
+    Nc,
+}
+
+impl Flavor {
+    fn parse(raw: Option<String>) -> Result<Self, String> {
+        let raw = raw.unwrap_or_else(|| "anyconnect".to_owned());
+        match raw.to_ascii_lowercase().as_str() {
+            "anyconnect" => Ok(Self::AnyConnect),
+            "gp" => Ok(Self::Gp),
+            "fortinet" => Ok(Self::Fortinet),
+            "f5" => Ok(Self::F5),
+            "pulse" => Ok(Self::Pulse),
+            "nc" => Ok(Self::Nc),
+            other => Err(format!("openconnect: unknown flavor `{other}`")),
+        }
+    }
+
+    fn default_agent(self) -> &'static str {
+        match self {
+            Self::Gp => GP_AGENT,
+            Self::Fortinet => FORTINET_AGENT,
+            Self::AnyConnect | Self::F5 | Self::Pulse | Self::Nc => DEFAULT_AGENT,
+        }
+    }
+}
+
+fn default_reported_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win"
+    } else if cfg!(target_os = "macos") {
+        "mac-intel"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "apple-ios"
+    } else if usize::BITS == 64 {
+        "linux-64"
+    } else {
+        "linux"
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Mobile {
+    platform_version: String,
+    device_type: String,
+    device_unique_id: String,
+}
+
+impl Mobile {
+    fn parse(settings: &Json) -> Result<Option<Self>, String> {
+        let Some(mobile) = settings.get("mobile") else {
+            return Ok(None);
+        };
+        if !matches!(mobile, Json::Obj(_)) {
+            return Err("openconnect: `mobile` is not an object".to_owned());
+        }
+        let field = |name: &str| {
+            mobile
+                .get(name)
+                .and_then(Json::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("openconnect: `mobile.{name}` is missing"))
+        };
+        Ok(Some(Self {
+            platform_version: field("platform_version")?,
+            device_type: field("device_type")?,
+            device_unique_id: field("device_unique_id")?,
+        }))
+    }
+
+    fn xml(&self) -> String {
+        format!(
+            "<mobile><platform-version>{}</platform-version><device-type>{}</device-type><device-unique-id>{}</device-unique-id></mobile>",
+            escape(&self.platform_version),
+            escape(&self.device_type),
+            escape(&self.device_unique_id)
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ServerUrl {
@@ -55,8 +145,11 @@ struct OpenConnectConfig {
     user_agent: String,
     version: String,
     local_hostname: String,
+    mobile: Option<Mobile>,
     ipv6_disabled: bool,
     xml_post_disabled: bool,
+    password_authentication_disabled: bool,
+    pfs: bool,
     mtu: u32,
     base_mtu: u32,
     tls: Arc<TlsConfig>,
@@ -102,6 +195,7 @@ struct AuthForm {
 enum TokenMode {
     Totp,
     Hotp,
+    Stoken,
     Oidc,
 }
 
@@ -172,8 +266,8 @@ impl TokenConfig {
         let mode = match mode.as_str() {
             "totp" => TokenMode::Totp,
             "hotp" => TokenMode::Hotp,
+            "stoken" => TokenMode::Stoken,
             "oidc" => TokenMode::Oidc,
-            "stoken" => return Err("openconnect: token mode `stoken` is not carried".to_owned()),
             other => return Err(format!("openconnect: unknown token mode `{other}`")),
         };
         let secret = match (
@@ -212,7 +306,7 @@ impl TokenConfig {
                         .map_err(|_| "openconnect: `token.counter` is negative".to_owned())
                 })?;
         let oath = match mode {
-            TokenMode::Oidc => None,
+            TokenMode::Oidc | TokenMode::Stoken => None,
             TokenMode::Totp | TokenMode::Hotp => Some(parse_oath(&secret, mode)?),
         };
         let initial = if configured_counter != 0 {
@@ -229,7 +323,7 @@ impl TokenConfig {
     }
 
     fn is_field(&self, form: &AuthForm, field: &Field) -> bool {
-        if self.mode == TokenMode::Oidc {
+        if self.mode == TokenMode::Oidc || self.mode == TokenMode::Stoken {
             return false;
         }
         let message = form.message.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -260,7 +354,7 @@ impl TokenConfig {
         let counter = match self.mode {
             TokenMode::Totp => now / oath.period.max(1),
             TokenMode::Hotp => self.counter.fetch_add(1, Ordering::Relaxed),
-            TokenMode::Oidc => {
+            TokenMode::Oidc | TokenMode::Stoken => {
                 return Err("openconnect: this token has no one-time code".to_owned());
             }
         };
@@ -303,6 +397,7 @@ fn parse_otpauth(secret: &str, mode: TokenMode) -> Result<OathConfig, String> {
         TokenMode::Totp => "totp",
         TokenMode::Hotp => "hotp",
         TokenMode::Oidc => return Err("openconnect: `oidc` is not an OATH token".to_owned()),
+        TokenMode::Stoken => return Err("openconnect: `stoken` is not an OATH token".to_owned()),
     };
     if !kind.eq_ignore_ascii_case(expected) {
         return Err(format!(
@@ -754,12 +849,7 @@ fn run_client(
 
 impl OpenConnectConfig {
     fn parse(settings: &Json) -> Result<Self, String> {
-        let flavor = string(settings, "flavor").unwrap_or_else(|| "anyconnect".to_owned());
-        if !flavor.eq_ignore_ascii_case("anyconnect") {
-            return Err(format!(
-                "openconnect: flavor `{flavor}` is not carried; only anyconnect is"
-            ));
-        }
+        let flavor = Flavor::parse(string(settings, "flavor"))?;
         let server = ServerUrl::parse(
             settings
                 .get("server")
@@ -769,13 +859,20 @@ impl OpenConnectConfig {
         let username = string(settings, "username").unwrap_or_default();
         let password = string(settings, "password").unwrap_or_default();
         let auth_group = string(settings, "auth_group").filter(|value| !value.is_empty());
-        let cookie = string(settings, "cookie").filter(|value| !value.is_empty());
-        let reported_os = string(settings, "reported_os").unwrap_or_else(|| DEFAULT_OS.to_owned());
-        let user_agent = string(settings, "user_agent").unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+        let cookie = string(settings, "cookie")
+            .and_then(|raw| cookie_value(&raw, flavor))
+            .filter(|value| !value.is_empty());
+        let reported_os = string(settings, "reported_os")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default_reported_os().to_owned());
+        let user_agent = string(settings, "user_agent")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| flavor.default_agent().to_owned());
         let version = string(settings, "version").unwrap_or_else(|| DEFAULT_VERSION.to_owned());
         let local_hostname = string(settings, "local_hostname")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "localhost".to_owned());
+        let mobile = Mobile::parse(settings)?;
         let ipv6_disabled = settings
             .get("ipv6_disabled")
             .and_then(Json::as_bool)
@@ -784,6 +881,11 @@ impl OpenConnectConfig {
             .get("xml_post_disabled")
             .and_then(Json::as_bool)
             .unwrap_or(false);
+        let password_authentication_disabled = settings
+            .get("password_authentication_disabled")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let pfs = settings.get("pfs").and_then(Json::as_bool).unwrap_or(false);
         let mtu = settings.get("mtu").and_then(Json::as_u32).unwrap_or(0);
         let base_mtu = settings.get("base_mtu").and_then(Json::as_u32).unwrap_or(0);
         if mtu > u32::from(u16::MAX) || base_mtu > u32::from(u16::MAX) {
@@ -814,14 +916,44 @@ impl OpenConnectConfig {
             user_agent,
             version,
             local_hostname,
+            mobile,
             ipv6_disabled,
             xml_post_disabled,
+            password_authentication_disabled,
+            pfs,
             mtu,
             base_mtu,
             tls,
             form_entries,
             token,
         })
+    }
+}
+
+fn cookie_value(raw: &str, flavor: Flavor) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let named = |name: &str| {
+        raw.split(';').find_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            (key.eq_ignore_ascii_case(name) && !value.is_empty()).then(|| value.to_owned())
+        })
+    };
+    match flavor {
+        Flavor::AnyConnect => {
+            named("webvpn").or_else(|| (!raw.contains('=')).then(|| raw.to_owned()))
+        }
+        Flavor::Nc => named("DSID").or_else(|| (!raw.contains('=')).then(|| raw.to_owned())),
+        Flavor::Fortinet => {
+            named("SVPNCOOKIE").or_else(|| (!raw.contains('=')).then(|| raw.to_owned()))
+        }
+        Flavor::F5 => named("MRHSession").map(|session| match named("F5_ST") {
+            Some(st) => format!("MRHSession={session}; F5_ST={st}"),
+            None => format!("MRHSession={session}"),
+        }),
+        Flavor::Pulse | Flavor::Gp => Some(raw.to_owned()),
     }
 }
 
@@ -1051,6 +1183,9 @@ fn authenticate(config: &OpenConnectConfig) -> Result<String, String> {
             return cookie.filter(|cookie| !cookie.is_empty()).ok_or_else(|| {
                 "openconnect: authentication succeeded without a webvpn cookie".to_owned()
             });
+        }
+        if config.password_authentication_disabled && form.action.is_some() {
+            return Err("openconnect: password authentication is disabled".to_owned());
         }
         let Some(action) = form.action.as_deref() else {
             return Err("openconnect: the authentication form has no action".to_owned());
@@ -1310,6 +1445,9 @@ fn initial_xml(config: &OpenConnectConfig) -> Vec<u8> {
     if let Some(group) = config.auth_group.as_deref() {
         let _ = write!(xml, "<group-select>{}</group-select>", escape(group));
     }
+    if let Some(mobile) = config.mobile.as_ref() {
+        xml.push_str(&mobile.xml());
+    }
     xml.push_str("</config-auth>");
     xml.into_bytes()
 }
@@ -1362,6 +1500,9 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Result<Vec<u8>, Str
     xml.push_str("</auth>");
     if let Some(group) = group.filter(|group| !group.is_empty()) {
         let _ = write!(xml, "<group-select>{}</group-select>", escape(&group));
+    }
+    if let Some(mobile) = config.mobile.as_ref() {
+        xml.push_str(&mobile.xml());
     }
     xml.push_str("</config-auth>");
     Ok(xml.into_bytes())
@@ -1583,6 +1724,9 @@ fn connect_cstp(
         request.push_str("X-CSTP-Address-Type: IPv4\r\n");
     } else {
         request.push_str("X-CSTP-Address-Type: IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n");
+    }
+    if config.pfs {
+        request.push_str("X-CSTP-PFS: true\r\n");
     }
     request.push_str("\r\n");
     session
@@ -1984,6 +2128,86 @@ mod tests {
         assert_eq!(
             set_cookie_value("webvpn=abc; path=/", "webvpn").as_deref(),
             Some("abc")
+        );
+    }
+
+    #[test]
+    fn every_flavor_and_stoken_configuration_is_accepted() {
+        for flavor in ["anyconnect", "gp", "fortinet", "f5", "pulse", "nc", "GP"] {
+            let config = OpenConnectConfig::parse(
+                &crate::json::parse(&format!(r#"{{"server":"vpn.test","flavor":"{flavor}"}}"#))
+                    .expect("parses"),
+            )
+            .expect("flavor builds");
+            let expected = match flavor.to_ascii_lowercase().as_str() {
+                "gp" => GP_AGENT,
+                "fortinet" => FORTINET_AGENT,
+                _ => DEFAULT_AGENT,
+            };
+            assert_eq!(config.user_agent, expected);
+        }
+        let config = OpenConnectConfig::parse(
+            &crate::json::parse(
+                r#"{"server":"vpn.test","token":{"mode":"stoken","secret":"ctf","pin":"1234"}}"#,
+            )
+            .expect("parses"),
+        )
+        .expect("stoken builds");
+        assert!(config.token.is_some());
+        assert!(
+            OpenConnectConfig::parse(
+                &crate::json::parse(r#"{"server":"vpn.test","flavor":"unknown"}"#).expect("parses")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cookies_are_read_in_each_flavor_format() {
+        assert_eq!(
+            cookie_value("webvpn=abc; path=/", Flavor::AnyConnect).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            cookie_value("raw-cookie", Flavor::AnyConnect).as_deref(),
+            Some("raw-cookie")
+        );
+        assert_eq!(
+            cookie_value("DSID=xyz; other=1", Flavor::Nc).as_deref(),
+            Some("xyz")
+        );
+        assert_eq!(
+            cookie_value("SVPNCOOKIE=forti; path=/", Flavor::Fortinet).as_deref(),
+            Some("forti")
+        );
+        assert_eq!(
+            cookie_value("MRHSession=s; F5_ST=st", Flavor::F5).as_deref(),
+            Some("MRHSession=s; F5_ST=st")
+        );
+        assert_eq!(cookie_value("raw", Flavor::Pulse).as_deref(), Some("raw"));
+    }
+
+    #[test]
+    fn mobile_identity_requires_all_three_fields_and_enters_the_xml() {
+        let config = OpenConnectConfig::parse(
+            &crate::json::parse(
+                r#"{"server":"vpn.test","mobile":{"platform_version":"17.1","device_type":"iPhone","device_unique_id":"dev"}}"#,
+            )
+            .expect("parses"),
+        )
+        .expect("mobile builds");
+        let xml = String::from_utf8(initial_xml(&config)).expect("utf8");
+        assert!(xml.contains("<platform-version>17.1</platform-version>"));
+        assert!(xml.contains("<device-type>iPhone</device-type>"));
+        assert!(xml.contains("<device-unique-id>dev</device-unique-id>"));
+        assert!(
+            OpenConnectConfig::parse(
+                &crate::json::parse(
+                    r#"{"server":"vpn.test","mobile":{"platform_version":"17.1"}}"#
+                )
+                .expect("parses")
+            )
+            .is_err()
         );
     }
 }
