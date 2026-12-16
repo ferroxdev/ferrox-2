@@ -60650,7 +60650,7 @@ mod tests {
         assert_eq!(counts.zeroed, 0, "the UDP slot was zeroed: {counts:?}");
     }
 
-    /// The legacy Shadowsocks slot is larger than UDP_BUF and pooled in its own quantum, so its salt, address prefix and tag do not force a fresh zeroed allocation for every association.
+    /// The legacy Shadowsocks slot is larger than `UDP_BUF` and pooled in its own quantum, so its salt, address prefix and tag do not force a fresh zeroed allocation for every association.
     #[test]
     fn a_shadowsocks_datagram_returns_to_the_relay_pool() {
         drop(shadowsocks_datagram_buffer());

@@ -6361,7 +6361,7 @@ mod tests {
         let base = frame.as_ptr();
         let capacity = frame.capacity();
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
-            write_udp_request_frame(&mut frame, &dest, &payload).expect("a request frame")
+            write_udp_request_frame(&mut frame, &dest, &payload).expect("a request frame");
         });
         assert_eq!(counts.allocs, 0, "the request frame reuses its buffer");
         assert_eq!(frame.as_ptr(), base, "and holds its base pointer");
