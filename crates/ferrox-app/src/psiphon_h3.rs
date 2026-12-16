@@ -391,8 +391,8 @@ impl H3 {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(|| Instant::now() + Duration::from_hours(100 * 365 * 24));
-        let mut buffer = vec![0u8; 65535];
-        let mut out = vec![0u8; MAX_DATAGRAM];
+        let mut buffer = crate::proxy::udp_buffer();
+        let mut out = [0u8; MAX_DATAGRAM];
         let mut dead = DeadFront::default();
         while !conn.is_established() {
             loop {
@@ -526,7 +526,7 @@ impl H3 {
             let deadline = Instant::now()
                 .checked_add(timeout)
                 .unwrap_or_else(|| Instant::now() + Duration::from_hours(100 * 365 * 24));
-            let mut out = vec![0u8; MAX_DATAGRAM];
+            let mut out = [0u8; MAX_DATAGRAM];
             let mut dead = DeadFront::default();
             if !all_empty {
                 for (index, part) in body.iter().enumerate() {
