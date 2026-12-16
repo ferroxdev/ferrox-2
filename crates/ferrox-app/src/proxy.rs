@@ -15667,14 +15667,7 @@ fn sniff_xhttp_outcome<R: Read>(
     arm: &mut impl FnMut(&R, Option<Duration>) -> bool,
     wait: bool,
 ) -> Sniffed<R> {
-    if !arm(
-        &read,
-        Some(if wait {
-            budgets::handshake()
-        } else {
-            budgets::RELAY_POLL
-        }),
-    ) {
+    if !arm(&read, Some(budgets::handshake())) {
         return Sniffed::Closed;
     }
     let until = Instant::now() + budgets::handshake();
