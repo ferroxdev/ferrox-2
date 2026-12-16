@@ -3581,7 +3581,7 @@ mod tests {
         let address = listener.local_addr().expect("an address");
         let client = TcpStream::connect(address).expect("a client");
         let (server, _) = listener.accept().expect("a server");
-        let wire = cleartext_wire(server.into());
+        let wire = cleartext_wire(server.into(), None);
         assert!(
             wire.deadline
                 .remaining()
