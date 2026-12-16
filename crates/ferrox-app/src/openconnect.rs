@@ -1346,14 +1346,15 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Result<Vec<u8>, Str
             other => other,
         };
         let value = match config.token.as_ref() {
-            Some(token) if token.is_field(form, field) => match &token_value {
-                Some(value) => value.clone(),
-                None => {
+            Some(token) if token.is_field(form, field) => {
+                if let Some(value) = &token_value {
+                    value.clone()
+                } else {
                     let value = token.generate()?;
                     token_value = Some(value.clone());
                     value
                 }
-            },
+            }
             _ => field_value(config, field),
         };
         let _ = write!(xml, "<{name}>{}</{name}>", escape(&value));
