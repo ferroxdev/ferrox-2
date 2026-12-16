@@ -88,29 +88,20 @@ impl OutgoingReliableState {
             self.pending_acknowledgment_ids.insert(packet.id);
         }
         let acknowledgments = &packet.acknowledgment_ids;
-        let mut kept = 0usize;
-        let mut read = 0usize;
-        while read < self.in_flight_packets.len() {
-            let packet_id = self.in_flight_packets[read].packet.id;
-            if !acknowledgments.contains(&packet_id) {
-                let mut higher = 0u32;
-                for &acknowledged_id in acknowledgments {
-                    if acknowledged_id > packet_id {
-                        higher = higher.saturating_add(1);
-                    }
-                }
-                self.in_flight_packets[read].higher_packet_acknowledges = self.in_flight_packets
-                    [read]
-                    .higher_packet_acknowledges
-                    .saturating_add(higher);
-                if kept != read {
-                    self.in_flight_packets.swap(kept, read);
-                }
-                kept += 1;
+        self.in_flight_packets.retain_mut(|in_flight| {
+            if acknowledgments.contains(&in_flight.packet.id) {
+                return false;
             }
-            read += 1;
-        }
-        self.in_flight_packets.truncate(kept);
+            let mut higher = 0u32;
+            for &acknowledged_id in acknowledgments {
+                if acknowledged_id > in_flight.packet.id {
+                    higher = higher.saturating_add(1);
+                }
+            }
+            in_flight.higher_packet_acknowledges =
+                in_flight.higher_packet_acknowledges.saturating_add(higher);
+            true
+        });
     }
 
     #[must_use]

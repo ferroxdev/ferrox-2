@@ -994,6 +994,16 @@ pub fn unwrap_tls_crypt_v2_client_key(
     let mut tag_iv = [0u8; 16];
     tag_iv.copy_from_slice(&wrapped[..16]);
     let ciphertext = &wrapped[TLS_CRYPT_TAG_LENGTH..wrapped.len() - 2];
+    if ciphertext.len() == TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH {
+        let mut material = [0u8; TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH];
+        material.copy_from_slice(ciphertext);
+        ctr_aes256_in_place(&encrypt, &tag_iv, &mut material);
+        let expected = hmac_sha256(&server_key[64..96], &[length_bytes, material.as_slice()]);
+        if !constant_time_equal(&wrapped[..TLS_CRYPT_TAG_LENGTH], &expected) {
+            return None;
+        }
+        return Some(material);
+    }
     let plaintext = ctr_aes256(&encrypt, &tag_iv, ciphertext);
     let expected = hmac_sha256(&server_key[64..96], &[length_bytes, plaintext.as_slice()]);
     if !constant_time_equal(&wrapped[..TLS_CRYPT_TAG_LENGTH], &expected) {
@@ -1200,66 +1210,12 @@ impl AeadDirection {
     }
 }
 
-#[derive(Debug)]
-enum DataAead {
-    Aes128(crate::aesgcm::Aes128Gcm),
-    Aes192,
-    Aes256(crate::aesgcm::Aes256Gcm),
-    ChaCha20Poly1305,
-}
-
-impl DataAead {
-    fn new(cipher: DataCipher, key: &[u8; 32]) -> Self {
-        match cipher {
-            DataCipher::Aes128Gcm => {
-                let mut short_key = [0u8; 16];
-                short_key.copy_from_slice(&key[..16]);
-                Self::Aes128(crate::aesgcm::Aes128Gcm::new(&short_key))
-            }
-            DataCipher::Aes192Gcm => Self::Aes192,
-            DataCipher::Aes256Gcm => Self::Aes256(crate::aesgcm::Aes256Gcm::new(key)),
-            DataCipher::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
-        }
-    }
-
-    fn seal(&self, key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-        match self {
-            Self::Aes128(aes128) => aes128.seal_in_place(nonce, aad, buf),
-            Self::Aes192 => aes192_gcm_seal_in_place(key, nonce, aad, buf),
-            Self::Aes256(aes256) => aes256.seal_in_place(nonce, aad, buf),
-            Self::ChaCha20Poly1305 => {
-                crate::aead::chacha20_poly1305_seal_in_place(key, nonce, aad, buf)
-            }
-        }
-    }
-
-    fn open(
-        &self,
-        key: &[u8; 32],
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Option<usize> {
-        match self {
-            Self::Aes128(aes128) => aes128.open_in_place(nonce, aad, buf, tag),
-            Self::Aes192 => aes192_gcm_open(key, nonce, aad, buf, tag).map(|()| buf.len()),
-            Self::Aes256(aes256) => aes256.open_in_place(nonce, aad, buf, tag),
-            Self::ChaCha20Poly1305 => {
-                crate::aead::chacha20_poly1305_decrypt_in_place(key, nonce, aad, buf, tag)
-            }
-        }
-    }
-}
-
 /// The AEAD data channel: `packet id || tag || ciphertext`, with the packet id
 /// also in the nonce and the associated data.
 #[derive(Debug)]
 pub struct DataCodec {
     send: AeadDirection,
     receive: AeadDirection,
-    send_aead: DataAead,
-    receive_aead: DataAead,
     replay: ReplayWindow,
 }
 
@@ -1303,10 +1259,6 @@ impl DataCodec {
         } else {
             replay_window_size
         };
-        let send = AeadDirection::from_slot(&key.slots[send_slot], key_length);
-        let receive = AeadDirection::from_slot(&key.slots[receive_slot], key_length);
-        let send_aead = DataAead::new(cipher, &send.key);
-        let receive_aead = DataAead::new(cipher, &receive.key);
         Ok(Self {
             send: AeadDirection::from_slot(&key.slots[send_slot], key_length, cipher),
             receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length, cipher),
@@ -2161,12 +2113,10 @@ fn push_command_options<'a>(payload: &'a str, command: &str) -> Option<Vec<&'a s
     if !parts.next()?.trim().eq_ignore_ascii_case(command) {
         return None;
     }
-    Some(
-        parts
-            .map(str::trim)
-            .filter(|option| !option.is_empty())
-            .collect(),
-    )
+    let options = parts.map(str::trim).filter(|option| !option.is_empty());
+    let mut selected = Vec::with_capacity(options.clone().count());
+    selected.extend(options);
+    Some(selected)
 }
 
 /// The value of one option in a `PUSH_REPLY`, splitting it at the first space.
@@ -2182,8 +2132,13 @@ pub fn push_update_value<'a>(payload: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn push_command_value<'a>(payload: &'a str, command: &str, key: &str) -> Option<&'a str> {
-    push_command_options(payload, command)?
-        .into_iter()
+    let mut parts = payload.split(',');
+    if !parts.next()?.trim().eq_ignore_ascii_case(command) {
+        return None;
+    }
+    parts
+        .map(str::trim)
+        .filter(|option| !option.is_empty())
         .find_map(|option| {
             let (name, value) = option.split_once(' ')?;
             (name == key).then_some(value)

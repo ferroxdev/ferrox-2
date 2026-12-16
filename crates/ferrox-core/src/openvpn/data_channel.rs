@@ -1,6 +1,6 @@
 //! The data channel: `P_DATA_V1`/`P_DATA_V2` framing around one AEAD slot.
 
-use super::{DataCodec, Opcode, PACKET_ID_LENGTH, Packet, PeerId, TLS_DATA_TAG_LENGTH};
+use super::{DataCodec, Opcode, Packet, PeerId};
 
 /// The four-byte associated-data prefix a `P_DATA_V2` record authenticates:
 /// the header byte and the peer id.
