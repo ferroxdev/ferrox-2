@@ -415,7 +415,7 @@ impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
             return Err(::serde::de::Error::custom("yaml: nesting too deep"));
         }
         while seq
-            .next_seed(BudgetSeed {
+            .next_element_seed(BudgetSeed {
                 budget: self.budget,
                 depth: self.depth + 1,
             })?
@@ -429,7 +429,7 @@ impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
         if self.depth > MAX_YAML_PARSE_DEPTH {
             return Err(::serde::de::Error::custom("yaml: nesting too deep"));
         }
-        while let Some(()) = map.next_seed::<BudgetSeed<'_>>(BudgetSeed {
+        while let Some(()) = map.next_key_seed::<BudgetSeed<'_>>(BudgetSeed {
             budget: self.budget,
             depth: self.depth + 1,
         })? {
