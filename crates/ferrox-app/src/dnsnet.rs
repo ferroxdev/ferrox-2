@@ -54,7 +54,14 @@ impl UdpSession {
         options: Option<&SocketOptions>,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let addr = crate::sockopt::resolve_datagram(options, host, port)?;
+        let dial = if crate::dnsapp::installed().is_some() && !crate::dnsapp::in_lookup() {
+            dial_host_checked(host).ok_or_else(|| {
+                format!("dns server {host} has no bootstrap peer or hosts pin; refusing the system resolver for it")
+            })?
+        } else {
+            dial_host(host)
+        };
+        let addr = crate::sockopt::resolve_datagram(options, &dial, port)?;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let routes = crate::tun_route::route_read();
         crate::tun_route::force_underlay();
@@ -435,7 +442,13 @@ fn connect(
         }
     }
     let timeout = left(deadline);
-    let dial = dial_host(host);
+    let dial = if crate::dnsapp::installed().is_some() && !crate::dnsapp::in_lookup() {
+        dial_host_checked(host).ok_or_else(|| {
+            format!("dns server {host} has no bootstrap peer or hosts pin; refusing the system resolver for it")
+        })?
+    } else {
+        dial_host(host)
+    };
     crate::tun_route::force_underlay();
     let stream = crate::dnsapp::with_system_deadline(deadline, || {
         crate::sockopt::connect(options, &dial, port, timeout)
@@ -453,15 +466,27 @@ fn connect(
 /// must not ride the system resolver a hijacked network answers with a private
 /// address. The name still authenticates the TLS transport above.
 fn dial_host(host: &str) -> Cow<'_, str> {
+    dial_host_checked(host).unwrap_or(Cow::Borrowed(host))
+}
+
+/// Fail-closed twin: a public resolver hostname with an installed resolver configured must reach a bootstrap peer, never fall back to the system stub (which would leak the name and could poison the resolver address). Returns `None` exactly when the borrowed fallback would have been taken for a public name.
+fn dial_host_checked(host: &str) -> Option<Cow<'_, str>> {
     if host.parse::<std::net::IpAddr>().is_ok() || !crate::proxy::is_public_hostname(host) {
-        return Cow::Borrowed(host);
+        return Some(Cow::Borrowed(host));
     }
     if let Some(ip) = crate::dnsapp::bootstrap_peer(host) {
-        return Cow::Owned(ip.to_string());
+        return Some(Cow::Owned(ip.to_string()));
+    }
+    // An operator hosts pin is the resolution: return its first address (pins stand even when private) instead of failing closed behind a bootstrap miss. Pin-only lookup is cycle-safe when nested.
+    if let Some(ip) = crate::dnsapp::installed()
+        .and_then(|resolver| resolver.hosts_ips(host))
+        .and_then(|ips| ips.into_iter().next())
+    {
+        return Some(Cow::Owned(ip.to_string()));
     }
     crate::dnsapp::Resolver::bootstrap_lookup(host)
         .and_then(|(ips, _)| ips.into_iter().find(|ip| crate::proxy::is_global_ip(*ip)))
-        .map_or(Cow::Borrowed(host), |ip| Cow::Owned(ip.to_string()))
+        .map(|ip| Cow::Owned(ip.to_string()))
 }
 
 fn write_frame(stream: &mut impl Write, query: &[u8]) -> Result<(), String> {

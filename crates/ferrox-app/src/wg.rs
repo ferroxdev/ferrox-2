@@ -1268,6 +1268,7 @@ fn poll_wait(left: Duration) -> Option<Duration> {
 /// Open one handshake against a candidate endpoint and ask a DNS question
 /// through it, without the stack, so a sweep does not spend two threads per
 /// edge.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn verify_endpoint(
     private: [u8; 32],
     peer: [u8; 32],
@@ -1281,7 +1282,29 @@ pub(crate) fn verify_endpoint(
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let socket = UdpSocket::bind(bind).ok()?;
+    // Pin + underlay like the data path: a rescan initiation into a live capture would loop into the tunnel it is probing.
+    if matches!(
+        crate::tun_route::pin_dialled_outcome(endpoint.ip()),
+        crate::tun_route::PinOutcome::Refused
+    ) {
+        return None;
+    }
+    let socket = {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let sock = Socket::new(
+            if endpoint.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            },
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )
+        .ok()?;
+        crate::sockopt::apply_underlay(None, &sock, endpoint, false).ok()?;
+        sock.bind(&SockAddr::from(bind)).ok()?;
+        UdpSocket::from(sock)
+    };
     let started = Instant::now();
     noise.send_before(|packet| {
         let _ = socket.send_to(packet, endpoint);

@@ -1570,6 +1570,7 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
     if dns.split {
         servers.push(json!({
             "address": "localhost",
+            "skipFallback": true,
             "domains": ["domain:local", "domain:lan", "domain:home.arpa", "domain:localhost"]
         }));
     }
@@ -2604,9 +2605,9 @@ mod tests {
         let secret =
             std::env::temp_dir().join(format!("ferrox-tokenfile-test-{}.txt", std::process::id()));
         std::fs::write(&secret, "s3cr3t-token").expect("writes secret");
+        let token_path = secret.display().to_string().replace('\\', "\\\\");
         let import = parse_foxy_account(&format!(
-            "{{\"email\":\"lane@example.com\",\"password\":\"pw\",\"tokenFile\":\"{}\"}}",
-            secret.display()
+            "{{\"email\":\"lane@example.com\",\"password\":\"pw\",\"tokenFile\":\"{token_path}\"}}"
         ))
         .expect("parses")
         .expect("a foxy import");

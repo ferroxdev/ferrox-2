@@ -502,6 +502,9 @@ impl Dsl {
         if field(config, "DisableDSLFetcher")
             .and_then(Json::as_bool)
             .unwrap_or(false)
+            || field(tactics, "DisableDSLFetcher")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
         {
             dsl.enable = false;
         }
@@ -2530,7 +2533,7 @@ impl Inner {
         );
         let mut last = format!("no address for {host}");
         for address in addresses {
-            match TcpStream::connect_timeout(&address, timeout) {
+            match crate::conn::dial_tcp_stream(&address, timeout) {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);

@@ -1715,6 +1715,7 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
         if (dns.split) {
             add(buildJsonObject {
                 put("address", "localhost")
+                put("skipFallback", true)
                 put("domains", buildJsonArray {
                     add("domain:local")
                     add("domain:lan")

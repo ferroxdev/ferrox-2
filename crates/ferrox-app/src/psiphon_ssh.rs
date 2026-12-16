@@ -1713,7 +1713,7 @@ impl Proxy {
             if left.is_zero() {
                 return Err("psiphon: upstream proxy deadline expired".to_owned());
             }
-            match TcpStream::connect_timeout(&address, left) {
+            match crate::conn::dial_tcp_stream(&address, left) {
                 Ok(mut stream) => {
                     arm_tcp(&stream, deadline)?;
                     if self.http {

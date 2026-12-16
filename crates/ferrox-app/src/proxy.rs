@@ -11056,6 +11056,14 @@ fn serve_singmux_packet_addr(stream: crate::singmux::Stream, direct: bool) {
 }
 
 fn packet_addr_socket() -> Option<UdpSocket> {
+    // A dialer-proxy option refuses the wildcard fallback exactly as flow_udp_socket refuses it: a proxied lane needs its destination, and a bare wildcard bind would egress from the real IP past the hop.
+    if FlowDial::capture()
+        .sockopts
+        .as_ref()
+        .is_some_and(|options| options.dialer_proxy().is_some())
+    {
+        return None;
+    }
     // A configured source pins the family: a dual-stack socket would let the other family's packets egress from a native address the outbound never named.
     if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
         return flow_udp_socket(source.is_ipv6());
@@ -14809,6 +14817,16 @@ impl MuxFlowLane {
 /// did not. The IPv4 fallback is for a host without IPv6.
 fn bind_direct_mux_udp() -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    if FlowDial::capture()
+        .sockopts
+        .as_ref()
+        .is_some_and(|options| options.dialer_proxy().is_some())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "mux direct UDP refuses a dialerProxy without a destination",
+        ));
+    }
     if let Ok(Some(source)) = resolve_source(FlowDial::capture().source) {
         return flow_udp_socket(source.is_ipv6())
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -25245,7 +25263,9 @@ fn tun_routes(
             pins.push((host, bits));
         }
     }
-    let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep).with_pins(&pins);
+    let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep)
+        .with_strict(spec.strict_route())
+        .with_pins(&pins);
     if !plan.is_servable() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -25390,8 +25410,13 @@ fn serve_tun_inbound(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     drop(count);
-                    if strict_route && closed.is_none() {
-                        // strict_route in run mode: retain capture into the dead device (the kernel blackholes there) instead of restoring physical defaults and leaking direct. Supervised mode keeps the stop path below; the supervisor owns lifecycle.
+                    if strict_route
+                        && closed.is_none()
+                        && !route_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.strict_firewall())
+                    {
+                        // strict_route in run mode without a kernel-persistent firewall table: retain capture into the dead device (the kernel blackholes there) instead of restoring physical defaults and leaking direct. With the nft table installed the exit below is equally fail-closed (the table outlives the process) and lets a supervisor restart cleanly. Supervised mode keeps the stop path in both cases.
                         if let Some(route_guard) = route_guard {
                             std::mem::forget(route_guard);
                         }
@@ -25454,7 +25479,12 @@ fn serve_tun_inbound(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 drop(count);
-                if strict_route && stop.is_none() {
+                if strict_route
+                    && stop.is_none()
+                    && !err_route_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.strict_firewall())
+                {
                     std::mem::forget(err_route_guard);
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -25539,8 +25569,13 @@ fn serve_tun_non_native(
                         for worker in workers {
                             let _ = worker.join();
                         }
-                        if strict_route && stop.is_none() {
-                            // strict_route in run mode: keep capture routes pointing at the dead device (kernel blackholes) instead of restoring physical defaults and leaking direct.
+                        if strict_route
+                            && stop.is_none()
+                            && !route_guard
+                                .as_ref()
+                                .is_some_and(|guard| guard.strict_firewall())
+                        {
+                            // strict_route in run mode without a kernel-persistent firewall table: keep capture routes pointing at the dead device (kernel blackholes) instead of restoring physical defaults and leaking direct. With the nft table, exit below is equally fail-closed.
                             if let Some(route_guard) = route_guard {
                                 std::mem::forget(route_guard);
                             }

@@ -358,7 +358,7 @@ fn tactics_from_json(payload: &Json) -> Tactics {
 }
 
 /// Remote `Parameters` keys this build actually consumes: the broker/compartment/STUN lists read here, plus the DSL fetcher knobs applied in `psiphon.rs`. Anything else the server pushes is named once so a silently-ignored adaptation is at least visible (keys only, never values).
-const CONSUMED_PARAMETER_KEYS: [&str; 26] = [
+const CONSUMED_PARAMETER_KEYS: [&str; 27] = [
     "InproxyBrokerSpecs",
     "InproxyCommonCompartmentIDs",
     "InproxyClientSTUNServerAddresses",
@@ -366,6 +366,7 @@ const CONSUMED_PARAMETER_KEYS: [&str; 26] = [
     "InproxyClientSTUNServerAddressesRFC5780",
     "InproxySTUNServerAddressesRFC5780",
     "EnableDSLFetcher",
+    "DisableDSLFetcher",
     "DSLFetcherTunneledRequestTimeout",
     "DSLFetcherTunneledRequestRetryCount",
     "DSLFetcherTunneledRequestRetryDelay",
