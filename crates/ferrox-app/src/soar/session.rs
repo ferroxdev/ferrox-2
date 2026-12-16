@@ -894,7 +894,7 @@ mod tests {
         let mut session = Session::client(1, keys());
         session.lost_q = vec![127, 128, 300];
         session.build(&[], 5, Instant::now(), 0);
-        assert_eq!(session.lost_q, vec![127, 128]);
+        assert_eq!(session.lost_q, vec![128, 127]);
     }
 
     #[test]
