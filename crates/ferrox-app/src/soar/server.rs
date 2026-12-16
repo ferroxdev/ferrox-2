@@ -488,7 +488,7 @@ impl SoarServer {
 
     #[allow(clippy::too_many_arguments)]
     fn data(
-        sender: &Wire,
+        sender: &Arc<Wire>,
         dial: &SoarDial,
         tls_port: u16,
         record_wait: Duration,
