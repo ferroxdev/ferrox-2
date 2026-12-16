@@ -1931,8 +1931,13 @@ mod tests {
                 .expect("parses"),
         )
         .expect("token");
-        let field = Field {
+        let secondary = Field {
             name: "secondary_password".to_owned(),
+            value: String::new(),
+            options: Vec::new(),
+        };
+        let password = Field {
+            name: "password".to_owned(),
             value: String::new(),
             options: Vec::new(),
         };
@@ -1940,13 +1945,14 @@ mod tests {
             authentication_id: Some("challenge".to_owned()),
             ..AuthForm::default()
         };
-        assert!(token.is_field(&challenge, &field));
+        assert!(token.is_field(&challenge, &secondary));
+        assert!(token.is_field(&challenge, &password));
         assert_eq!(token.generate_at(59).expect("code"), "287082");
         let stable = AuthForm {
             authentication_id: Some("main".to_owned()),
             ..AuthForm::default()
         };
-        assert!(!token.is_field(&stable, &field));
+        assert!(!token.is_field(&stable, &password));
     }
 
     #[test]
