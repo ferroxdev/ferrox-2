@@ -8099,11 +8099,12 @@ impl PooledReplies {
         }
     }
 
-    /// A Cool payload's window is the demux's pooled buffer, so it returns for the next frame.
+    /// A written reply's window returns to the demux or the session for the next frame.
     #[cfg(not(feature = "mux-zero-copy"))]
     fn recycle(&self, reply: PooledReply) {
-        if let Self::Cool(_) = self {
-            crate::muxpool::give_msg_buf(reply.data);
+        match self {
+            Self::Cool(_) => crate::muxpool::give_msg_buf(reply.data),
+            Self::Sing(replies) => replies.recycle(reply.data),
         }
     }
 }
@@ -28345,6 +28346,8 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
         let mut ended = first.end;
         if first.data.is_empty() {
             empty.push(first.credit);
+            #[cfg(not(feature = "mux-zero-copy"))]
+            replies.recycle(first);
         } else {
             batch.push(first);
         }
@@ -28355,6 +28358,8 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
             ended = reply.end;
             if reply.data.is_empty() {
                 empty.push(reply.credit);
+                #[cfg(not(feature = "mux-zero-copy"))]
+                replies.recycle(reply);
             } else {
                 batch.push(reply);
             }

@@ -245,10 +245,10 @@ impl Write for PaddedWriter {
         let take = data.len().min(u16::MAX as usize);
         let padding_len = 256 + random_u16()? % 512;
         let cap = 4 + take + 256 + 511;
+        self.frame.clear();
         if self.frame.capacity() < cap {
             self.frame.reserve(cap);
         }
-        self.frame.clear();
         self.frame.extend_from_slice(&(take as u16).to_be_bytes());
         self.frame
             .extend_from_slice(&(padding_len as u16).to_be_bytes());
@@ -593,6 +593,11 @@ impl Replies {
     /// Hands a served reply's window back to the peer.
     pub(crate) fn settle(&self, credit: usize) {
         self.inner.credit(self.id, credit);
+    }
+
+    /// Returns a written reply's frame buffer to the session for the parser's next frame.
+    pub(crate) fn recycle(&self, data: Vec<u8>) {
+        self.inner.return_frame(data);
     }
 }
 
@@ -3810,6 +3815,26 @@ mod tests {
         );
     }
 
+    /// The growth asks for the next frame, not the next frame plus the last one still in the vector.
+    #[test]
+    fn a_padded_write_reserves_only_the_next_frame() {
+        let mut writer = PaddedWriter::new(Box::new(std::io::sink()));
+        writer.write_all(b"warmup").expect("warmup");
+        writer.frame = Vec::with_capacity(32);
+        writer.frame.extend_from_slice(&[0u8; 32]);
+        let payload = vec![0x5a; 4096];
+        let cap = 4 + payload.len() + 256 + 511;
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            writer.write_all(&payload).expect("padded write");
+        });
+        assert_eq!(counts.allocs, 1, "the frame should grow once: {counts:?}");
+        assert!(
+            counts.bytes <= cap,
+            "the growth reserved {} bytes for a {cap}-byte frame: {counts:?}",
+            counts.bytes
+        );
+    }
+
     #[test]
     fn packet_addr_frames_each_datagram_with_its_destination() {
         for protocol in [Protocol::Smux, Protocol::Yamux, Protocol::H2Mux] {
@@ -4021,24 +4046,28 @@ mod tests {
     fn a_delivered_frame_keeps_the_buffer_the_parser_read() {
         let session = idle_session(Protocol::Smux, None);
         let mut stream = session.attach(1).expect("stream");
-        let mut frame = Vec::with_capacity(64);
-        frame.extend_from_slice(b"payload");
+        let frame = Vec::with_capacity(64);
         let base = frame.as_ptr();
         let capacity = frame.capacity();
-        let len = frame.len();
-        assert!(session.deliver_owned(1, frame, false, len).is_none());
+        session.frame_pool.lock().expect("pool").push(frame);
+        let mut script = smux_head(SMUX_PSH, 1, 7).to_vec();
+        script.extend_from_slice(b"payload");
+        Arc::clone(&session).read_loop(Box::new(std::io::Cursor::new(script)));
         {
             let queue = stream.replies.as_ref().expect("replies");
             let state = queue.state.lock().expect("state");
             let front = state.messages.front().expect("queued");
             assert_eq!(front.data.as_ptr(), base, "the frame was copied");
-            assert_eq!(front.data.len(), len);
+            assert_eq!(front.data.len(), 7);
             assert_eq!(front.data.capacity(), capacity);
             assert_eq!(&front.data[..], b"payload");
         }
         let mut out = [0u8; 7];
         stream.read_exact(&mut out).expect("read");
         assert_eq!(&out, b"payload");
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the drained frame was not returned");
+        assert_eq!(reused.capacity(), capacity);
     }
 
     /// A padded h2mux frame compacts its payload inside the frame buffer it read, with no copy out of the padding.
@@ -4117,6 +4146,24 @@ mod tests {
         drop(replies);
         let reused = session.take_frame();
         assert_eq!(reused.as_ptr(), base, "the dropped handle leaked its frame");
+        assert_eq!(reused.capacity(), capacity);
+    }
+
+    /// A reply the downlink wrote returns its frame to the session instead of the allocator.
+    #[test]
+    fn a_recycled_reply_returns_its_frame_to_the_session() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        let msg = replies.recv().expect("reply");
+        replies.recycle(msg.data);
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the written frame was not recycled");
         assert_eq!(reused.capacity(), capacity);
     }
 

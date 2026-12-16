@@ -1613,7 +1613,8 @@ fn fragment_ipv6(
     let more = body < payload_len;
     let fields = u16::from(more);
     let payload_at = headroom + IPV6_HEADER;
-    let first = if packet.len() >= payload_at + 8 + body {
+    let first = if packet.capacity() >= payload_at + 8 + body {
+        packet.resize(payload_at + 8 + body, 0);
         packet.copy_within(payload_at..payload_at + body, payload_at + 8);
         packet[..headroom].fill(0);
         let length = (8 + body) as u16;
@@ -6116,6 +6117,25 @@ mod tests {
         let fragments = fragment_packet_owned(original, 0, TUNNEL_FRAGMENT).expect("fragments");
         assert!(fragments.len() > 1);
         assert_eq!(fragments[0].as_ptr(), pointer);
+        assert_eq!(fragments[0].capacity(), capacity);
+    }
+
+    #[test]
+    fn an_ipv6_first_fragment_reuses_spare_capacity() {
+        let source = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let destination = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let piece = (TUNNEL_FRAGMENT - IPV6_HEADER - 8) & !7;
+        let mut original = tcp6_data(source, destination, &vec![0x6b; piece - 19]);
+        original.reserve(64);
+        let pointer = original.as_ptr();
+        let capacity = original.capacity();
+        let fragments = fragment_packet_owned(original, 0, TUNNEL_FRAGMENT).expect("fragments");
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(
+            fragments[0].as_ptr(),
+            pointer,
+            "the header forced a new buffer"
+        );
         assert_eq!(fragments[0].capacity(), capacity);
     }
 

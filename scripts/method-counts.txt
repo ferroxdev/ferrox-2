@@ -248,6 +248,7 @@ mux-variants absent-protocol-keeps-mux-cool 1 ferrox-app-proxy::tests::an_absent
 mux-variants frame-buffer-allocations-per-frame 0 ferrox-app-singmux::tests::a_mux_frame_is_read_into_the_sessions_own_buffer
 mux-variants delivered-frame-copies-per-frame 0 ferrox-app-singmux::tests::a_delivered_frame_keeps_the_buffer_the_parser_read
 mux-variants drained-frame-buffer-reused 1 ferrox-app-singmux::tests::a_drained_frame_returns_its_buffer_to_the_session
+mux-variants written-reply-frame-reused 1 ferrox-app-singmux::tests::a_recycled_reply_returns_its_frame_to_the_session
 mux-variants padded-frame-copies-per-frame 0 ferrox-app-singmux::tests::a_padded_h2_frame_compacts_in_the_sessions_own_buffer
 mux-variants padded-frame-write-allocations 0 ferrox-app-singmux::tests::a_padded_write_reuses_its_frame
 mux-variants carrier-writes-per-frame 1 ferrox-app-singmux::tests::a_frame_reaches_a_vectored_carrier_in_one_call
