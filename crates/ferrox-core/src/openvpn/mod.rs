@@ -704,12 +704,48 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Clone, Debug)]
+struct AuthKey {
+    bytes: Vec<u8>,
+    hmac: Option<ring::hmac::Key>,
+}
+
+impl AuthKey {
+    fn new(digest: AuthDigest, key: &[u8]) -> Self {
+        let algorithm = match digest {
+            AuthDigest::Md5 => None,
+            AuthDigest::Sha1 => Some(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
+            AuthDigest::Sha256 => Some(ring::hmac::HMAC_SHA256),
+            AuthDigest::Sha512 => Some(ring::hmac::HMAC_SHA512),
+        };
+        Self {
+            bytes: key.to_vec(),
+            hmac: algorithm.map(|algorithm| ring::hmac::Key::new(algorithm, key)),
+        }
+    }
+
+    fn mac(&self, digest: AuthDigest, parts: &[&[u8]]) -> ([u8; 64], usize) {
+        let len = digest.size();
+        let mut out = [0u8; 64];
+        if let Some(key) = &self.hmac {
+            let mut context = ring::hmac::Context::with_key(key);
+            for part in parts {
+                context.update(part);
+            }
+            out[..len].copy_from_slice(context.sign().as_ref());
+        } else {
+            out[..len].copy_from_slice(&hmac_md5(&self.bytes, parts));
+        }
+        (out, len)
+    }
+}
+
 /// The `tls-auth` control-channel wrapper: an HMAC and a long-form packet id
 /// between the header and the body.
 #[derive(Clone, Debug)]
 pub struct ControlAuth {
-    send_key: Vec<u8>,
-    receive_keys: Vec<Vec<u8>>,
+    send_key: AuthKey,
+    receive_keys: Vec<AuthKey>,
     digest: AuthDigest,
     send: LongPacketId,
     receive: ReplayWindow,
@@ -720,10 +756,16 @@ impl ControlAuth {
     pub fn new(key: &StaticKey, direction: i8, digest: AuthDigest) -> Self {
         let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
         let size = digest.size();
-        let send_key = key.slots[send_slot].hmac_key[..size].to_vec();
-        let mut receive_keys = vec![key.slots[receive_slot].hmac_key[..size].to_vec()];
+        let send_key = AuthKey::new(digest, &key.slots[send_slot].hmac_key[..size]);
+        let mut receive_keys = vec![AuthKey::new(
+            digest,
+            &key.slots[receive_slot].hmac_key[..size],
+        )];
         if fallback_slot != receive_slot {
-            receive_keys.push(key.slots[fallback_slot].hmac_key[..size].to_vec());
+            receive_keys.push(AuthKey::new(
+                digest,
+                &key.slots[fallback_slot].hmac_key[..size],
+            ));
         }
         Self {
             send_key,
@@ -744,8 +786,8 @@ impl ControlAuth {
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
         let packet_id = self.send.next(now_seconds);
         let (digest, digest_len) = self
-            .digest
-            .mac(&self.send_key, &[packet_id.as_slice(), header, body]);
+            .send_key
+            .mac(self.digest, &[packet_id.as_slice(), header, body]);
         let mut out = Vec::with_capacity(raw.len() + digest_len + packet_id.len());
         out.extend_from_slice(header);
         out.extend_from_slice(&digest[..digest_len]);
@@ -768,7 +810,7 @@ impl ControlAuth {
         let packet_id = &raw[id_start..id_start + TLS_CONTROL_PACKET_ID_LENGTH];
         let body = &raw[id_start + TLS_CONTROL_PACKET_ID_LENGTH..];
         for key in &self.receive_keys {
-            let (expected, expected_len) = self.digest.mac(key, &[packet_id, header, body]);
+            let (expected, expected_len) = key.mac(self.digest, &[packet_id, header, body]);
             if !constant_time_equal(received, &expected[..expected_len]) {
                 continue;
             }
