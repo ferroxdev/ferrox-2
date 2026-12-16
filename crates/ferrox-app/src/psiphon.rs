@@ -502,6 +502,9 @@ impl Dsl {
         if field(config, "DisableDSLFetcher")
             .and_then(Json::as_bool)
             .unwrap_or(false)
+            || field(tactics, "DisableDSLFetcher")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
         {
             dsl.enable = false;
         }
