@@ -49,16 +49,13 @@ fn debug_checksum<T: std::fmt::Debug>(value: &T) -> u64 {
 
 fn option_bytes_checksum(value: Option<Vec<u8>>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    match value {
-        Some(bytes) => {
-            hash ^= 1;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            hash_bytes(&mut hash, &bytes);
-        }
-        None => {
-            hash ^= 2;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+    if let Some(bytes) = value {
+        hash ^= 1;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        hash_bytes(&mut hash, &bytes);
+    } else {
+        hash ^= 2;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
 }
@@ -110,7 +107,7 @@ fn status_kib(field: &str) -> u64 {
     0
 }
 
-fn report(name: &str, iters: u64, bench: Bench) {
+fn report(name: &str, iters: u64, bench: &Bench) {
     let rss = status_kib("VmRSS:");
     let hwm = status_kib("VmHWM:");
     let ops_per_sec = if bench.time_ns == 0 {
@@ -156,7 +153,7 @@ fn persisted<S, R>(
 }
 
 fn stateless<R>(iters: u64, mut op: impl FnMut() -> R, hash: impl FnOnce(R) -> u64) -> Bench {
-    let (result, counts) = measure(|| op());
+    let (result, counts) = measure(&mut op);
     let checksum = hash(result);
     let cpu0 = cpu_ticks();
     let started = Instant::now();
@@ -371,7 +368,7 @@ fn control_crypt_decode() -> Bench {
     decode_wires(
         &wires,
         || ControlCrypt::new(&key, 1),
-        |server, wire| server.decode(wire),
+        ControlCrypt::decode,
         option_bytes_checksum,
     )
 }
@@ -384,7 +381,7 @@ fn data_codec_encode() -> Bench {
     persisted(
         100_000,
         || (),
-        |_| codec.encode(7, &aad, &payload),
+        |()| codec.encode(7, &aad, &payload),
         |wire| bytes_checksum(&wire),
     )
 }
@@ -440,7 +437,7 @@ fn cbc_encode() -> Bench {
     persisted(
         100_000,
         || (),
-        |_| codec.encode(7, &iv, &payload),
+        |()| codec.encode(7, &iv, &payload),
         |wire| bytes_checksum(&wire),
     )
 }
@@ -473,7 +470,7 @@ fn cbc_decode() -> Bench {
             )
             .unwrap()
         },
-        |server, wire| server.decode(wire),
+        CbcDataCodec::decode,
         |output| match output {
             Some((packet_id, plaintext)) => {
                 let mut hash = bytes_checksum(&plaintext);
@@ -499,7 +496,7 @@ fn stream_encode() -> Bench {
     persisted(
         100_000,
         || (),
-        |_| codec.encode(7, 123_456, &payload),
+        |()| codec.encode(7, 123_456, &payload),
         |wire| bytes_checksum(&wire),
     )
 }
@@ -730,5 +727,5 @@ fn main() {
             std::process::exit(2);
         }
     };
-    report(name, iters, bench);
+    report(name, iters, &bench);
 }

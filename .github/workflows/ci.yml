@@ -335,14 +335,14 @@ jobs:
           cp crates/ferrox-bench/src/bin/openvpn-proof.rs base/crates/ferrox-bench/src/bin/openvpn-proof.rs
           cargo build --locked --release -p ferrox-bench --bin openvpn-proof \
             --manifest-path base/Cargo.toml \
-            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof"
-          cp target/openvpn-proof/release/openvpn-proof /tmp/openvpn-proof-base
+            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof-base"
+          cp target/openvpn-proof-base/release/openvpn-proof /tmp/openvpn-proof-base
       - name: build the head proof binary
         shell: bash
         run: |
           cargo build --locked --release -p ferrox-bench --bin openvpn-proof \
-            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof"
-          cp target/openvpn-proof/release/openvpn-proof /tmp/openvpn-proof-head
+            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof-head"
+          cp target/openvpn-proof-head/release/openvpn-proof /tmp/openvpn-proof-head
       - name: run and compare the OpenVPN proof rows
         shell: bash
         run: |
