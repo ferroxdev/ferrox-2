@@ -15,33 +15,11 @@ use ferrox_core::openvpn::{
     FragmentReassembler, IncomingReliableState, KeyMethod2Message, KeySource, Opcode,
     OutgoingReliableState, Packet, PushedOptions, SessionId, StaticKey, StreamCipher,
     StreamDataCodec, TlsProtocol, client_peer_info, fragment_payload, openvpn_prf,
-    push_reply_options, push_reply_value, tls_options_string, unwrap_tls_crypt_v2_client_key,
+    push_reply_options, push_reply_value, server_peer_info, tls_options_string,
 };
 
 const FRAGMENT_PARTIAL: u8 = 1;
 const FRAGMENT_LAST: u8 = 2;
-const WRAPPED_CLIENT_KEY: [u8; 290] = [
-    0xc3, 0x53, 0xce, 0x91, 0x14, 0x16, 0x38, 0x03, 0x9c, 0x7d, 0x02, 0xa4, 0xe0, 0x29, 0xc0, 0x5a,
-    0xb9, 0x85, 0x27, 0x16, 0x4a, 0x34, 0x28, 0xe5, 0x78, 0xa3, 0xb1, 0x8d, 0x3a, 0x4b, 0xaa, 0x7e,
-    0xff, 0x2d, 0xde, 0x02, 0x3d, 0x06, 0xbe, 0x70, 0x67, 0x8f, 0xf4, 0x42, 0xbc, 0xca, 0x08, 0xe3,
-    0x55, 0xaf, 0xe1, 0x4c, 0xbd, 0x96, 0x5b, 0x39, 0xb5, 0x0e, 0x09, 0xf1, 0x92, 0x15, 0x79, 0xa8,
-    0x7a, 0xf9, 0xac, 0x0c, 0x49, 0x1c, 0x9b, 0x93, 0xd4, 0xd7, 0x82, 0x9e, 0x7c, 0x0d, 0x7f, 0x1a,
-    0xe7, 0xce, 0x60, 0xbe, 0xc6, 0x89, 0x47, 0xe8, 0xf0, 0xa6, 0x7f, 0x89, 0xc9, 0x3b, 0x47, 0xcf,
-    0x7f, 0x6d, 0xc7, 0x24, 0x3d, 0x1f, 0x27, 0x0b, 0x1f, 0xb0, 0x26, 0x4e, 0x1d, 0x1c, 0x5f, 0xa8,
-    0x85, 0xae, 0x14, 0x68, 0x56, 0xd1, 0xdc, 0x83, 0x01, 0x19, 0xba, 0x15, 0xe1, 0x6a, 0x21, 0x6e,
-    0xb1, 0x4c, 0xc9, 0xba, 0x5d, 0x5c, 0x46, 0x7e, 0x72, 0x79, 0x12, 0x7c, 0x27, 0x88, 0x89, 0x47,
-    0xe2, 0x23, 0x1d, 0x99, 0x47, 0x82, 0xcd, 0x25, 0x6a, 0x30, 0x4d, 0x6d, 0x72, 0xe9, 0xea, 0xfc,
-    0xbb, 0x80, 0x79, 0xde, 0x00, 0x9c, 0xe4, 0x43, 0xdb, 0x71, 0x1c, 0x39, 0x95, 0x5a, 0x90, 0x2d,
-    0xa3, 0xb6, 0x73, 0x97, 0xab, 0xa8, 0x1e, 0x93, 0x5a, 0x25, 0xbc, 0x2e, 0x8f, 0x74, 0x1d, 0x96,
-    0x49, 0x2d, 0x48, 0x1c, 0x99, 0xed, 0x87, 0x1e, 0x73, 0x19, 0x6e, 0x0b, 0x4f, 0x7f, 0x2b, 0xd2,
-    0xde, 0x03, 0x65, 0x05, 0xb4, 0x77, 0x1e, 0xc9, 0x11, 0x38, 0x11, 0x2f, 0xfd, 0x45, 0x9b, 0xc5,
-    0xaf, 0x94, 0x12, 0x43, 0x45, 0xb2, 0xe4, 0x7e, 0x0a, 0x38, 0x67, 0x56, 0xb4, 0x9e, 0xda, 0xea,
-    0x31, 0x7d, 0x67, 0xe6, 0x1d, 0x74, 0x5a, 0xf8, 0x39, 0xe8, 0xf1, 0x89, 0x37, 0x7e, 0xf0, 0x95,
-    0x86, 0xb8, 0x32, 0xf4, 0xe8, 0x01, 0x17, 0x48, 0x9e, 0xc7, 0xa3, 0x8c, 0x4c, 0xc7, 0xb3, 0x04,
-    0x6f, 0x35, 0x77, 0x95, 0x14, 0x0c, 0xdd, 0x28, 0x97, 0x99, 0xaa, 0x30, 0x80, 0x93, 0xb3, 0x34,
-    0x01, 0x22,
-];
-
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
@@ -348,9 +326,9 @@ fn openvpn_prf_bench() -> Bench {
 }
 
 fn control_channel_decode_none() -> Bench {
-    let raw = control_raw(32);
+    let raw = control_raw(512);
     persisted(
-        200_000,
+        100_000,
         || ControlChannel::new(SessionId([7; 8]), ControlProtection::None),
         |channel| channel.decode(&raw, 0).unwrap(),
         |packet| debug_checksum(&packet),
@@ -476,10 +454,10 @@ fn stream_encode() -> Bench {
 
 fn key_method2_encode() -> Bench {
     let message = KeyMethod2Message {
-        options_string: "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth SHA256,key-method 2,tls-client".to_owned(),
-        username: "a-rather-long-test-username-for-key-method".to_owned(),
-        password: "a-long-test-password".to_owned(),
-        peer_info: "IV_VER=2.6.14\nIV_PLAT=linux\nIV_PROTO=34\nIV_MTU=1400\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n".to_owned(),
+        options_string: "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth SHA256,keysize 256,tls-auth,key-method 2,tls-client,".repeat(8),
+        username: "a-rather-long-test-username-for-key-method".repeat(4),
+        password: "a-long-test-password".repeat(4),
+        peer_info: "IV_VER=2.6.14\nIV_PLAT=linux\nIV_PROTO=34\nIV_MTU=1400\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n".repeat(4),
         key_source: KeySource {
             pre_master: vec![5u8; 48],
             random1: [6u8; 32],
@@ -487,74 +465,10 @@ fn key_method2_encode() -> Bench {
         },
     };
     stateless(
-        200_000,
+        100_000,
         || message.encode(false).unwrap(),
         |wire| bytes_checksum(&wire),
     )
-}
-
-fn fragment_expire_bench() -> Bench {
-    let template_count = 3_000usize;
-    let mut templates = Vec::with_capacity(template_count);
-    for _ in 0..template_count {
-        let mut reassembler = FragmentReassembler::new();
-        for sequence in 0u8..20 {
-            for fragment_id in 0u8..4 {
-                let frame = fragment_frame(FRAGMENT_PARTIAL, sequence, fragment_id, 64, &[0x41; 8]);
-                assert!(reassembler.push(&frame, 100).unwrap().is_none());
-            }
-        }
-        templates.push(reassembler);
-    }
-    let frame = fragment_frame(FRAGMENT_LAST, 20, 0, 64, b"fresh");
-    let mut first = templates[0].clone();
-    let (result, counts) = measure(|| first.push(&frame, 200));
-    let checksum = option_bytes_checksum(result.unwrap());
-    let cpu0 = cpu_ticks();
-    let started = Instant::now();
-    for mut reassembler in templates {
-        let _ = black_box(reassembler.push(&frame, 200));
-    }
-    let time_ns = started.elapsed().as_nanos();
-    let cpu_ticks = cpu_ticks().saturating_sub(cpu0);
-    Bench {
-        checksum,
-        counts,
-        time_ns,
-        cpu_ticks,
-    }
-}
-
-fn fragment_advance_bench() -> Bench {
-    let template_count = 2_000usize;
-    let mut templates = Vec::with_capacity(template_count);
-    for _ in 0..template_count {
-        let mut reassembler = FragmentReassembler::new();
-        for sequence in 0u8..25 {
-            for fragment_id in 0u8..4 {
-                let frame = fragment_frame(FRAGMENT_PARTIAL, sequence, fragment_id, 64, &[0x42; 8]);
-                assert!(reassembler.push(&frame, 100).unwrap().is_none());
-            }
-        }
-        templates.push(reassembler);
-    }
-    let frame = fragment_frame(FRAGMENT_LAST, 48, 0, 64, b"advance");
-    let mut first = templates[0].clone();
-    let (result, counts) = measure(|| first.push(&frame, 110));
-    let checksum = option_bytes_checksum(result.unwrap());
-    let cpu0 = cpu_ticks();
-    let started = Instant::now();
-    for mut reassembler in templates {
-        let _ = black_box(reassembler.push(&frame, 110));
-    }
-    let time_ns = started.elapsed().as_nanos();
-    let cpu_ticks = cpu_ticks().saturating_sub(cpu0);
-    Bench {
-        checksum,
-        counts,
-        time_ns,
-        cpu_ticks,
-    }
 }
 
 fn incoming_reliable_batch() -> (u32, [u32; 12], usize) {
@@ -659,19 +573,6 @@ fn incoming_reliable_bench() -> Bench {
     })
 }
 
-fn tls_crypt_v2_unwrap() -> Bench {
-    let server_key = [0x11u8; 128];
-    persisted(
-        100_000,
-        || (),
-        |()| unwrap_tls_crypt_v2_client_key(&WRAPPED_CLIENT_KEY, &server_key),
-        |value| match value {
-            Some(material) => bytes_checksum(&material),
-            None => 0,
-        },
-    )
-}
-
 fn push_reply_value_bench() -> Bench {
     let payload = concat!(
         "PUSH_REPLY,topology net30,tun-mtu 1500,ifconfig 10.8.0.6 10.8.0.5,",
@@ -732,6 +633,15 @@ fn client_peer_info_bench() -> Bench {
     )
 }
 
+fn server_peer_info_bench() -> Bench {
+    let ciphers = ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
+    stateless(
+        100_000,
+        || server_peer_info(&ciphers),
+        |peer_info| bytes_checksum(peer_info.as_bytes()),
+    )
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -757,17 +667,15 @@ fn main() {
         "control_auth_encode" => ("control_auth_encode", 100_000, control_auth_encode()),
         "control_crypt_encode" => ("control_crypt_encode", 50_000, control_crypt_encode()),
         "control_crypt_decode" => ("control_crypt_decode", 50_000, control_crypt_decode()),
-        "tls_crypt_v2_unwrap" => ("tls_crypt_v2_unwrap", 100_000, tls_crypt_v2_unwrap()),
         "push_reply_value" => ("push_reply_value", 100_000, push_reply_value_bench()),
         "push_reply_options" => ("push_reply_options", 50_000, push_reply_options_bench()),
         "tls_options_string" => ("tls_options_string", 100_000, tls_options_string_bench()),
         "client_peer_info" => ("client_peer_info", 100_000, client_peer_info_bench()),
+        "server_peer_info" => ("server_peer_info", 100_000, server_peer_info_bench()),
         "cbc_encode" => ("cbc_encode", 100_000, cbc_encode()),
         "cbc_decode" => ("cbc_decode", 50_000, cbc_decode()),
         "stream_encode" => ("stream_encode", 100_000, stream_encode()),
-        "key_method2_encode" => ("key_method2_encode", 200_000, key_method2_encode()),
-        "fragment_expire" => ("fragment_expire", 3_000, fragment_expire_bench()),
-        "fragment_advance" => ("fragment_advance", 2_000, fragment_advance_bench()),
+        "key_method2_encode" => ("key_method2_encode", 100_000, key_method2_encode()),
         "incoming_reliable" => ("incoming_reliable", 50_000, incoming_reliable_bench()),
         "outgoing_reliable" => ("outgoing_reliable", 50_000, outgoing_reliable_bench()),
         other => {
