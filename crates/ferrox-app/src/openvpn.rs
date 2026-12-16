@@ -83,10 +83,15 @@ struct RawQueues {
 
 #[derive(Debug)]
 enum Wire {
-    Udp(UdpSocket),
+    Udp {
+        socket: UdpSocket,
+        buffer: Box<[u8]>,
+        timeout: Option<Duration>,
+    },
     Tcp {
         stream: Connection,
         incoming: Vec<u8>,
+        timeout: Option<Duration>,
     },
 }
 
@@ -117,7 +122,14 @@ impl Wire {
                 socket.connect(address).map_err(|error| {
                     format!("openvpn: cannot connect UDP socket to {address}: {error}")
                 })?;
-                Ok((Self::Udp(socket), address))
+                Ok((
+                    Self::Udp {
+                        socket,
+                        buffer: vec![0u8; 65_535].into_boxed_slice(),
+                        timeout: None,
+                    },
+                    address,
+                ))
             }
             "tcp" | "tcp4" | "tcp6" => {
                 if network == "tcp4" && !address.is_ipv4() {
@@ -130,15 +142,13 @@ impl Wire {
                     format!("openvpn: cannot connect TCP to {address}: {error}")
                 })?;
                 stream
-                    .set_read_timeout(Some(Duration::from_millis(50)))
-                    .map_err(|error| format!("openvpn: cannot arm read timeout: {error}"))?;
-                stream
                     .set_write_timeout(Some(Duration::from_secs(10)))
                     .map_err(|error| format!("openvpn: cannot arm write timeout: {error}"))?;
                 Ok((
                     Self::Tcp {
                         stream,
                         incoming: Vec::new(),
+                        timeout: None,
                     },
                     address,
                 ))
@@ -149,7 +159,7 @@ impl Wire {
 
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         match self {
-            Self::Udp(socket) => {
+            Self::Udp { socket, .. } => {
                 socket.send(packet)?;
                 Ok(())
             }
@@ -157,8 +167,26 @@ impl Wire {
                 let length = u16::try_from(packet.len()).map_err(|_| {
                     io::Error::other("openvpn TCP frame is longer than 65535 bytes")
                 })?;
-                stream.write_all(&length.to_be_bytes())?;
-                stream.write_all(packet)?;
+                let header = length.to_be_bytes();
+                let mut written = 0usize;
+                while written < header.len() + packet.len() {
+                    let parts = if written < header.len() {
+                        [
+                            io::IoSlice::new(&header[written..]),
+                            io::IoSlice::new(packet),
+                        ]
+                    } else {
+                        [
+                            io::IoSlice::new(&[]),
+                            io::IoSlice::new(&packet[written - header.len()..]),
+                        ]
+                    };
+                    let count = stream.write_vectored(&parts)?;
+                    if count == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero));
+                    }
+                    written += count;
+                }
                 stream.flush()
             }
         }
@@ -166,20 +194,30 @@ impl Wire {
 
     fn receive(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::Udp(socket) => {
-                socket.set_read_timeout(Some(timeout))?;
-                let mut buffer = vec![0u8; 65_535];
-                match socket.recv(&mut buffer) {
-                    Ok(size) => {
-                        buffer.truncate(size);
-                        Ok(Some(buffer))
-                    }
+            Self::Udp {
+                socket,
+                buffer,
+                timeout: armed,
+            } => {
+                if *armed != Some(timeout) {
+                    socket.set_read_timeout(Some(timeout))?;
+                    *armed = Some(timeout);
+                }
+                match socket.recv(&mut buffer[..]) {
+                    Ok(size) => Ok(Some(buffer[..size].to_vec())),
                     Err(error) if TlsError::is_timeout(&error) => Ok(None),
                     Err(error) => Err(error),
                 }
             }
-            Self::Tcp { stream, incoming } => {
-                stream.set_read_timeout(Some(timeout))?;
+            Self::Tcp {
+                stream,
+                incoming,
+                timeout: armed,
+            } => {
+                if *armed != Some(timeout) {
+                    stream.set_read_timeout(Some(timeout))?;
+                    *armed = Some(timeout);
+                }
                 loop {
                     if let Some(packet) = extract_tcp_frame(incoming) {
                         return Ok(Some(packet));
@@ -808,6 +846,7 @@ fn run_client(
     let stack_config = Arc::clone(&device);
     let stack_to_tunnel = to_tunnel.clone();
     let stack_routes = Arc::clone(&routes);
+    let headroom = data.header_length();
     std::thread::Builder::new()
         .name("ferrox-openvpn-stack".to_owned())
         .spawn(move || {
@@ -816,7 +855,7 @@ fn run_client(
                 stack_to_tunnel,
                 packets,
                 flows,
-                0,
+                headroom,
                 stack_routes,
                 None,
             );
@@ -880,11 +919,17 @@ fn run_tunnel(
                 "openvpn ping-restart expired",
             ));
         }
+        let identity_compression = compression.is_identity();
         for _ in 0..64 {
             match from_tunnel.try_recv() {
                 Ok(packet) => {
-                    let framed = compression.encode(&packet);
-                    if let Some(encoded) = data.encode(&framed) {
+                    let encoded = if identity_compression {
+                        data.encode_owned(packet)
+                    } else {
+                        let framed = compression.encode(&packet);
+                        data.encode(&framed)
+                    };
+                    if let Some(encoded) = encoded {
                         let mut queues = shared
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -921,7 +966,7 @@ fn run_tunnel(
         for raw in inbound {
             last_received = Instant::now();
             process_inbound(
-                &raw,
+                raw,
                 &mut data,
                 compression,
                 fragments,
@@ -938,7 +983,7 @@ fn run_tunnel(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_inbound(
-    raw: &[u8],
+    raw: Vec<u8>,
     data: &mut DataChannel,
     compression: DataCompression,
     fragments: &mut Option<FragmentReassembler>,
@@ -946,19 +991,28 @@ fn process_inbound(
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
-    let Some(packet) = data.decode(raw) else {
+    let Some((_, mut buffer, offset)) = data.decode_owned(raw) else {
         return;
     };
-    let mut payload = match compression.decode(&packet.payload) {
-        Ok(payload) => payload,
-        Err(error) => {
-            eprintln!("openvpn: compression refused an inbound packet: {error:?}");
-            return;
-        }
-    };
+    let identity_compression = compression.is_identity();
+    if !identity_compression {
+        let decoded = match compression.decode(&buffer[offset..]) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("openvpn: compression refused an inbound packet: {error:?}");
+                return;
+            }
+        };
+        buffer = decoded;
+    }
+    let offset = if identity_compression { offset } else { 0 };
     if let Some(reassembler) = fragments.as_mut() {
-        match reassembler.push(&payload, now_seconds().into()) {
-            Ok(Some(reassembled)) => payload = reassembled,
+        match reassembler.push(&buffer[offset..], now_seconds().into()) {
+            Ok(Some(reassembled)) => {
+                buffer = reassembled;
+                let offset = 0usize;
+                return finish_inbound(buffer, offset, data, packets, shared, stop);
+            }
             Ok(None) => return,
             Err(error) => {
                 eprintln!("openvpn: fragment refused: {error:?}");
@@ -966,10 +1020,22 @@ fn process_inbound(
             }
         }
     }
+    finish_inbound(buffer, offset, data, packets, shared, stop);
+}
+
+fn finish_inbound(
+    buffer: Vec<u8>,
+    offset: usize,
+    data: &mut DataChannel,
+    packets: &SyncSender<Packet>,
+    shared: &Arc<Mutex<RawQueues>>,
+    stop: &AtomicBool,
+) {
+    let payload = &buffer[offset..];
     if payload == DATA_CHANNEL_PING {
         return;
     }
-    if let Some(opcode) = occ_opcode(&payload) {
+    if let Some(opcode) = occ_opcode(payload) {
         match opcode {
             OCC_REQUEST => {
                 if let Some(encoded) = data.encode(&occ_reply(b"V4,dev-type tun")) {
@@ -986,8 +1052,8 @@ fn process_inbound(
     }
     let _ = packets.send(Packet {
         peer: [0u8; 32],
-        bytes: Buf::Vec(payload),
-        at: 0,
+        bytes: Buf::Vec(buffer),
+        at: offset,
     });
 }
 

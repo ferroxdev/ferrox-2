@@ -34,6 +34,31 @@ impl DataChannel {
         self.key_id
     }
 
+    /// The header bytes a sealed record reserves before its ciphertext: the
+    /// opcode and key id, an optional peer id, the packet id and the tag.
+    #[must_use]
+    pub const fn header_length(&self) -> usize {
+        let prefix = if self.peer_id.is_some() { 4 } else { 1 };
+        prefix + super::PACKET_ID_LENGTH + super::TLS_DATA_TAG_LENGTH
+    }
+
+    /// The associated-data prefix for the next sealed record.
+    fn write_prefix(&self, prefix: &mut [u8]) {
+        let opcode = if self.peer_id.is_some() {
+            Opcode::DATA_V2
+        } else {
+            Opcode::DATA_V1
+        };
+        prefix[0] = (opcode.0 << 3) | (self.key_id & 0x07);
+        if let Some(peer_id) = self.peer_id {
+            prefix[1..4].copy_from_slice(&peer_id.0);
+        }
+    }
+
+    fn prefix_length(&self) -> usize {
+        if self.peer_id.is_some() { 4 } else { 1 }
+    }
+
     /// Seal one inner packet, spending the next data packet id. `None` at
     /// `u32::MAX`, which the reference expires rather than wrapping into a
     /// reused nonce.
@@ -43,24 +68,81 @@ impl DataChannel {
         }
         let packet_id = self.next_packet_id;
         self.next_packet_id += 1;
-        let mut raw = self.aad_prefix();
-        let sealed = self.codec.encode(packet_id, &raw, payload);
-        raw.extend_from_slice(&sealed);
-        Some(raw)
+        let prefix = self.prefix_length();
+        let mut prefix_bytes = [0u8; 4];
+        self.write_prefix(&mut prefix_bytes[..prefix]);
+        let mut out = Vec::with_capacity(self.header_length() + payload.len());
+        out.extend_from_slice(&prefix_bytes[..prefix]);
+        self.codec
+            .encode_append(packet_id, &prefix_bytes[..prefix], payload, &mut out);
+        Some(out)
     }
 
-    fn aad_prefix(&self) -> Vec<u8> {
-        let opcode = if self.peer_id.is_some() {
-            Opcode::DATA_V2
-        } else {
-            Opcode::DATA_V1
-        };
-        let mut prefix = Vec::with_capacity(DATA_V2_AAD_PREFIX_LENGTH);
-        prefix.push((opcode.0 << 3) | (self.key_id & 0x07));
-        if let Some(peer_id) = self.peer_id {
-            prefix.extend_from_slice(&peer_id.0);
+    /// Seal one inner packet in the headroom the user-space stack already
+    /// reserved: one allocation, no staging copy, and the ciphertext stays in
+    /// the buffer the stack handed over.
+    pub fn encode_owned(&mut self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+        if self.next_packet_id == u32::MAX {
+            return None;
         }
-        prefix
+        let header = self.header_length();
+        if packet.len() < header {
+            return None;
+        }
+        let packet_id = self.next_packet_id;
+        self.next_packet_id += 1;
+        let prefix = self.prefix_length();
+        let mut prefix_bytes = [0u8; 4];
+        self.write_prefix(&mut prefix_bytes[..prefix]);
+        let (head, payload) = packet.split_at_mut(header);
+        head[..prefix].copy_from_slice(&prefix_bytes[..prefix]);
+        head[prefix..prefix + 4].copy_from_slice(&packet_id.to_be_bytes());
+        let tag = self
+            .codec
+            .seal_in_place(packet_id, &prefix_bytes[..prefix], payload);
+        head[prefix + 4..prefix + 20].copy_from_slice(&tag);
+        Some(packet)
+    }
+
+    /// Open one record in the buffer it arrived in; the returned offset is the
+    /// first plaintext byte, which stays inside the caller's allocation.
+    pub fn decode_owned(&mut self, mut raw: Vec<u8>) -> Option<(u32, Vec<u8>, usize)> {
+        let first = *raw.first()?;
+        let opcode = Opcode::from_byte(first);
+        let key_id = first & 0x07;
+        if !matches!(opcode, Opcode::DATA_V1 | Opcode::DATA_V2) || key_id != self.key_id {
+            return None;
+        }
+        let prefix = if opcode == Opcode::DATA_V2 {
+            DATA_V2_AAD_PREFIX_LENGTH
+        } else {
+            1
+        };
+        let header = prefix + super::PACKET_ID_LENGTH + super::TLS_DATA_TAG_LENGTH;
+        if raw.len() < header {
+            return None;
+        }
+        match (opcode, self.peer_id) {
+            (Opcode::DATA_V2, Some(peer_id)) => {
+                if raw[1..4] != peer_id.0 {
+                    return None;
+                }
+            }
+            (Opcode::DATA_V1, None) => {}
+            _ => return None,
+        }
+        let packet_id = u32::from_be_bytes(raw[prefix..prefix + 4].try_into().ok()?);
+        let mut tag = [0u8; super::TLS_DATA_TAG_LENGTH];
+        tag.copy_from_slice(&raw[prefix + 4..prefix + 20]);
+        let mut aad = [0u8; 4];
+        aad[..prefix].copy_from_slice(&raw[..prefix]);
+        let opened = {
+            let (_, payload) = raw.split_at_mut(header);
+            self.codec
+                .open_in_place(packet_id, &aad[..prefix], payload, &tag)?
+        };
+        raw.truncate(header + opened);
+        Some((packet_id, raw, header))
     }
 
     /// Open one record after checking its opcode, key id and peer id.
@@ -133,6 +215,31 @@ mod tests {
         assert_eq!(packet.payload, b"inner packet");
         assert_eq!(packet.id, 1);
         assert_eq!(packet.peer_id, PeerId([9, 8, 7]));
+    }
+
+    #[test]
+    fn an_owned_record_seals_and_opens_in_the_callers_allocation() {
+        let (mut client, mut server) = channels();
+        let header = client.header_length();
+        let payload = b"inner packet";
+        let mut packet = vec![0u8; header];
+        packet.extend_from_slice(payload);
+        let base = packet.as_ptr();
+        let capacity = packet.capacity();
+        let raw = client.encode_owned(packet).expect("an id");
+        assert_eq!(raw.as_ptr(), base);
+        assert_eq!(raw.capacity(), capacity);
+        let (mut expected_client, _) = channels();
+        let expected = expected_client.encode(payload).expect("an id");
+        assert_eq!(raw, expected);
+        let base = raw.as_ptr();
+        let capacity = raw.capacity();
+        let (id, opened, offset) = server.decode_owned(raw).expect("the server opens it");
+        assert_eq!(id, 1);
+        assert_eq!(offset, header);
+        assert_eq!(opened.as_ptr(), base);
+        assert_eq!(opened.capacity(), capacity);
+        assert_eq!(&opened[offset..], payload);
     }
 
     #[test]
