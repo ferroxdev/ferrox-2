@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import array
 import ipaddress
 import json
 import os
@@ -9,6 +10,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -95,6 +97,7 @@ def server_profile(config, profile):
     with open(profile, "w") as file:
         file.write(
             f"""port {port}
+local 0.0.0.0
 proto tcp-server
 dev tun
 duplicate-cn
@@ -117,13 +120,13 @@ verb 3
         )
 
 
-def client_profile(profile, port, directory):
+def client_profile(profile, port, directory, remote_host):
     with open(profile, "w") as file:
         file.write(
             f"""client
 dev tun
 proto tcp-client
-remote 127.0.0.1 {port}
+remote {remote_host} {port}
 nobind
 persist-key
 persist-tun
@@ -169,9 +172,46 @@ def server(config):
     os.execvp(command[0], command)
 
 
-def ipv4_addresses():
+def netns_names():
+    tag = os.urandom(3).hex()
+    return f"fo{tag}", f"fh{tag}", f"fc{tag}"
+
+
+def netns_addresses():
+    raw = os.urandom(2)
+    network = (1 + raw[0] % 250, 4 * (raw[1] % 64))
+    host = f"169.254.{network[0]}.{network[1] + 1}"
+    client = f"169.254.{network[0]}.{network[1] + 2}"
+    return host, client
+
+
+def setup_netns(namespace, host_link, client_link, host_ip, client_ip):
+    commands = [
+        ["ip", "netns", "add", namespace],
+        ["ip", "link", "add", host_link, "type", "veth", "peer", "name", client_link],
+        ["ip", "link", "set", client_link, "netns", namespace],
+        ["ip", "addr", "add", f"{host_ip}/30", "dev", host_link],
+        ["ip", "link", "set", host_link, "up"],
+        ["ip", "netns", "exec", namespace, "ip", "addr", "add", f"{client_ip}/30", "dev", client_link],
+        ["ip", "netns", "exec", namespace, "ip", "link", "set", client_link, "up"],
+        ["ip", "netns", "exec", namespace, "ip", "link", "set", "lo", "up"],
+    ]
+    for command in commands:
+        run(privileged(command))
+
+
+def teardown_netns(namespace, host_link):
+    for command in (["ip", "netns", "del", namespace], ["ip", "link", "del", host_link]):
+        subprocess.run(privileged(command), capture_output=True)
+
+
+def ipv4_addresses(namespace):
     try:
-        out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True).stdout
+        out = subprocess.run(
+            privileged(["ip", "netns", "exec", namespace, "ip", "-o", "-4", "addr", "show"]),
+            capture_output=True,
+            text=True,
+        ).stdout
     except FileNotFoundError:
         fail("iproute2 is missing")
     for line in out.splitlines():
@@ -186,31 +226,124 @@ def ipv4_addresses():
     return None
 
 
-def wait_tunnel(process):
+def route_via_tunnel(namespace):
+    route = subprocess.run(
+        privileged(["ip", "netns", "exec", namespace, "ip", "route", "get", SINK]),
+        capture_output=True,
+        text=True,
+    )
+    fields = route.stdout.split()
+    if route.returncode != 0 or "dev" not in fields:
+        return False
+    index = fields.index("dev") + 1
+    return index < len(fields) and fields[index].startswith(("tun", "utun"))
+
+
+def wait_tunnel(process, namespace):
     deadline = time.time() + 60
     while time.time() < deadline:
         if process.poll() is not None:
             fail(f"openvpn3 exited before the tunnel came up ({process.returncode})")
-        route = subprocess.run(
-            ["ip", "route", "get", SINK], capture_output=True, text=True
-        )
-        if route.returncode == 0 and "dev" in route.stdout:
-            fields = route.stdout.split()
-            if "via" not in fields:
-                return
-        device = ipv4_addresses()
+        device = ipv4_addresses(namespace)
         if device:
             subprocess.run(
-                privileged(["ip", "route", "replace", f"{SINK}/32", "dev", device]),
+                privileged(
+                    [
+                        "ip", "netns", "exec", namespace, "ip", "route", "replace",
+                        f"{SINK}/32", "dev", device,
+                    ]
+                ),
                 capture_output=True,
             )
-            route = subprocess.run(
-                ["ip", "route", "get", SINK], capture_output=True, text=True
-            )
-            if route.returncode == 0 and "dev" in route.stdout:
+            if route_via_tunnel(namespace):
                 return
         time.sleep(0.25)
     fail("openvpn3 did not install a route to the sink")
+
+
+def send_with_fd(sock, data, fd):
+    sock.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+
+
+def receive_with_fd(sock, size):
+    fds = array.array("i")
+    data, ancillary, _, _ = sock.recvmsg(size, socket.CMSG_SPACE(fds.itemsize))
+    if not data:
+        raise OSError("openvpn3 netns helper closed the control socket")
+    for level, kind, payload in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            usable = len(payload) - (len(payload) % fds.itemsize)
+            fds.frombytes(payload[:usable])
+    return data, list(fds)
+
+
+class NetnsConnector:
+    def __init__(self, control):
+        self.control = control
+        self.lock = threading.Lock()
+
+    def connect(self, host, port):
+        encoded = host.encode()
+        if len(encoded) > 65535:
+            raise OSError("host name is too long")
+        request = len(encoded).to_bytes(2, "big") + encoded + port.to_bytes(2, "big")
+        with self.lock:
+            self.control.sendall(request)
+            status, fds = receive_with_fd(self.control, 1)
+        if status != b"\x00" or not fds:
+            for fd in fds:
+                os.close(fd)
+            raise OSError("openvpn3 netns helper could not connect")
+        for extra in fds[1:]:
+            os.close(extra)
+        fd = fds[0]
+        try:
+            os.set_inheritable(fd, False)
+            remote = socket.socket(fileno=fd)
+            remote.settimeout(None)
+            return remote
+        except OSError:
+            os.close(fd)
+            raise
+
+
+def netns_helper(control_path):
+    control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.time() + 30
+    while True:
+        try:
+            control.connect(control_path)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.05)
+    control.sendall(b"ok")
+    try:
+        while True:
+            try:
+                length = int.from_bytes(read_exact(control, 2), "big")
+                host = read_exact(control, length).decode()
+                port = int.from_bytes(read_exact(control, 2), "big")
+            except (OSError, UnicodeDecodeError):
+                return
+            try:
+                remote = socket.create_connection((host, port), timeout=30)
+                remote.settimeout(None)
+            except OSError:
+                try:
+                    control.sendall(b"\x01")
+                except OSError:
+                    return
+                continue
+            try:
+                send_with_fd(control, b"\x00", remote.fileno())
+            except OSError:
+                remote.close()
+                return
+            remote.close()
+    finally:
+        control.close()
 
 
 def read_exact(sock, length):
@@ -254,8 +387,7 @@ class Socks(socketserver.BaseRequestHandler):
                 reply(self.request, 8)
                 return
             port = int.from_bytes(read_exact(self.request, 2), "big")
-            remote = socket.create_connection((host, port), timeout=30)
-            remote.settimeout(None)
+            remote = self.server.connector.connect(host, port)
             reply(self.request, 0, remote.getsockname()[:2])
             self.relay(remote)
         except (OSError, ValueError):
@@ -281,6 +413,24 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(self, address, connector):
+        self.connector = connector
+        super().__init__(address, Socks)
+
+
+def terminate_group(process, sig=signal.SIGTERM):
+    if process is None or process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            process.send_signal(sig)
+        except OSError:
+            pass
+
 
 def client(config, config_path):
     directory = os.environ.get("MATRIX_OPENVPN_PKI")
@@ -295,34 +445,79 @@ def client(config, config_path):
         fail("the client config carries no injected SOCKS port")
     pki(directory)
     profile = os.path.join(os.path.dirname(os.path.abspath(config_path)), "client.ovpn")
-    client_profile(profile, port, directory)
-    process = subprocess.Popen(privileged([binary("openvpn3"), "-d", profile]))
+    namespace, host_link, client_link = netns_names()
+    host_ip, client_ip = netns_addresses()
+    client_profile(profile, port, directory, host_ip)
+    helper = None
+    process = None
+    listener = None
+    control = None
+    server = None
+    scratch = tempfile.mkdtemp(prefix=f"ferrox-openvpn-{os.getpid()}-")
+    control_path = os.path.join(scratch, "control")
     stopping = threading.Event()
 
     def stop(*_):
         stopping.set()
-        if process.poll() is None:
-            process.terminate()
+        terminate_group(process)
+        terminate_group(helper)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        wait_tunnel(process)
-        server = Server(("127.0.0.1", int(socks_port)), Socks)
+        setup_netns(namespace, host_link, client_link, host_ip, client_ip)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(control_path)
+        listener.listen(1)
+        listener.settimeout(30)
+        helper = subprocess.Popen(
+            privileged(
+                [
+                    "ip", "netns", "exec", namespace, sys.executable,
+                    os.path.abspath(sys.argv[0]), "netns-helper", control_path,
+                ]
+            ),
+            start_new_session=True,
+        )
+        try:
+            control, _ = listener.accept()
+        except OSError as error:
+            fail(f"the openvpn3 netns helper did not connect: {error}")
+        control.settimeout(None)
+        if read_exact(control, 2) != b"ok":
+            fail("the openvpn3 netns helper did not start")
+        process = subprocess.Popen(
+            privileged(
+                ["ip", "netns", "exec", namespace, binary("openvpn3"), "-d", profile]
+            ),
+            start_new_session=True,
+        )
+        wait_tunnel(process, namespace)
+        server = Server(("127.0.0.1", int(socks_port)), NetnsConnector(control))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         while process.poll() is None and not stopping.is_set():
             time.sleep(0.25)
-        server.shutdown()
-        server.server_close()
     finally:
-        if process.poll() is None:
-            process.terminate()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if control is not None:
+            control.close()
+        if listener is not None:
+            listener.close()
+        for child in (process, helper):
+            terminate_group(child)
+        for child in (process, helper):
+            if child is None:
+                continue
             try:
-                process.wait(timeout=5)
+                child.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                terminate_group(child, signal.SIGKILL)
+                child.wait()
+        teardown_netns(namespace, host_link)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def main():
@@ -331,6 +526,9 @@ def main():
     command = sys.argv[1]
     if command == "pki":
         pki(sys.argv[2])
+        return
+    if command == "netns-helper":
+        netns_helper(sys.argv[2])
         return
     config_path = sys.argv[-1]
     with open(config_path) as file:
