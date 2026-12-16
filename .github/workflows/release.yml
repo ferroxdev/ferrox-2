@@ -740,7 +740,7 @@ jobs:
 
             ### Versions and the CLI
 
-            Every package in this release is built from the same commit and reports **VERSION_PLACEHOLDER**: the root `Cargo.toml`, the `vpn-client` workspace, and Android's `versionName` (`versionCode` 1). `ferrox-app version` prints `ferrox-app VERSION_PLACEHOLDER`, while `ferrox-cli version` prints the launcher path and forwards to the same command.
+            Every package in this release is built from the same commit and carries version **VERSION_PLACEHOLDER**: the root `Cargo.toml`, the `vpn-client` workspace, and Android's `versionName` (`versionCode` 1). `ferrox-app version` prints `ferrox-app VERSION_PLACEHOLDER`, while `ferrox-cli version` prints the launcher path and forwards to the same command.
 
             The CLI is one interface with platform wrappers: macOS and Linux packages ship `ferrox-cli.sh` beside the engine, and Windows ships the compiled `ferrox-cli.exe` with a `ferrox-cli.cmd` wrapper. Both wrappers run the same engine and report the same version. The Slint, native desktop, and Android frontends all call that same engine and carry version VERSION_PLACEHOLDER as well.
 
