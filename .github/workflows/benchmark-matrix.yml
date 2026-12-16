@@ -202,7 +202,7 @@ jobs:
             exit 2
           fi
           optional="zeronet,xray-rs,rxray,ours,aerion,clash-rs,corduit,shar-core"
-          trees="xray-core,xray-core-rust,sing-box,xray-rust,mihomo,concord,aether"
+          trees="xray-core,xray-core-rust,sing-box,xray-rust,mihomo,concord,aether,openvpn,openvpn3"
           add_tree() {
             local have
             for have in ${trees//,/ }; do
@@ -236,7 +236,7 @@ jobs:
             for entry in ${WANT_ENGINES//,/ }; do
               label="${entry%%=*}"
               case "$label" in
-                xray-core | xray-core-rust | sing-box | xray-rust | mihomo | concord | aether) add_tree "$label" ;;
+                xray-core | xray-core-rust | sing-box | xray-rust | mihomo | concord | aether | openvpn | openvpn3) add_tree "$label" ;;
               esac
               add_optional_tree "$label"
             done

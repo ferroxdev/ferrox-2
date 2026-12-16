@@ -21,6 +21,26 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "the chacha20poly1305 usage whose one-shot interface forces a refill per call; the cipher itself is the out-of-tree module sagernet/sing-shadowsocks2 (no chacha20poly1305 string in this tree), so path names the in-tree caller"
 
+[sources.openvpn]
+repo          = "https://github.com/openvpn/openvpn"
+rev           = "49620843c487a7fee58e3030b7c88681c115e24e"
+topics        = "openvpn, server, client, c, cstp"
+default_branch = "master"
+path          = "src/openvpn"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the official OpenVPN 2.6 C client and server at v2.6.23; the server side is the reference for row 143's open half, and both roles are the intended benchmark comparator"
+
+[sources.openvpn3]
+repo          = "https://github.com/OpenVPN/openvpn3"
+rev           = "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef"
+topics        = "openvpn, client, c++, cstp"
+default_branch = "master"
+path          = "openvpn"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the official OpenVPN 3 C++ client at release/3.11.8; read against the client lane's control channel, key method and data channel, and the second official client for the benchmark matrix"
+
 [sources.amneziawg-go]
 repo          = "https://github.com/amnezia-vpn/amneziawg-go"
 rev           = "b5928efb6ca19f0153958460c3d141f04abc5c2e"

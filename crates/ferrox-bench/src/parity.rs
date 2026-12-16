@@ -999,6 +999,19 @@ pub fn bulk_pattern_template(payload_size: usize) -> Vec<u8> {
 }
 
 pub fn local_non_loopback_ipv4() -> Result<Ipv4Addr, Error> {
+    if let Ok(raw) = std::env::var("FERROX_BENCH_SINK_IP") {
+        let ip: Ipv4Addr = raw.parse().map_err(|_| {
+            Error::Invalid(format!(
+                "FERROX_BENCH_SINK_IP is not an IPv4 address: {raw}"
+            ))
+        })?;
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return Err(Error::Invalid(format!(
+                "FERROX_BENCH_SINK_IP must name a usable unicast IPv4 address, got {ip}"
+            )));
+        }
+        return Ok(ip);
+    }
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(io("binding the probe socket"))?;
     socket
@@ -1084,6 +1097,20 @@ struct Engine {
 
 impl Engine {
     fn reap(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: the pid is a live child this process spawned, and SIGTERM has no pointer arguments.
+            let sent = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            if sent == 0 {
+                for _ in 0..40 {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1807,7 +1834,7 @@ fn sample_for(
 }
 
 fn sample_at(host: Host, pid: u32, elapsed_ms: u128) -> Result<ps::Sample, Error> {
-    ps::sample(host, pid, elapsed_ms).map_err(|e| Error::Engine {
+    ps::sample_tree(host, pid, elapsed_ms).map_err(|e| Error::Engine {
         message: format!("cannot sample the engine: {e}"),
     })
 }
@@ -1825,7 +1852,7 @@ fn spawn_sampler(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            match ps::sample(host, pid, started.elapsed().as_millis()) {
+            match ps::sample_tree(host, pid, started.elapsed().as_millis()) {
                 Ok(sample) => {
                     if tx.send((Phase::Traffic, sample)).is_err() {
                         break;

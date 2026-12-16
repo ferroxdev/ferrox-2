@@ -730,49 +730,6 @@ fn ctr_aes256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn aes192_gcm_seal(
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    src: &[u8],
-    dst: &mut [u8],
-) -> [u8; 16] {
-    use aes_gcm::KeyInit as _;
-    use aes_gcm::aead::AeadInOut as _;
-    type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
-    let cipher = Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192");
-    cipher
-        .encrypt_inout_detached(
-            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-            aad,
-            aes_gcm::aead::inout::InOutBuf::new(src, dst)
-                .expect("one ciphertext for one plaintext"),
-        )
-        .expect("the length limits above are the crate's own refusal conditions")
-        .into()
-}
-
-fn aes192_gcm_open(
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    buf: &mut [u8],
-    tag: &[u8; 16],
-) -> Option<()> {
-    use aes_gcm::KeyInit as _;
-    use aes_gcm::aead::AeadInOut as _;
-    type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
-    let cipher = Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192");
-    cipher
-        .decrypt_inout_detached(
-            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-            aad,
-            (&mut buf[..]).into(),
-            &aes_gcm::Tag::try_from(&tag[..]).expect("length"),
-        )
-        .ok()
-}
-
 /// One direction of a `tls-crypt` key: the AES-256-CTR key and the
 /// HMAC-SHA256 key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -950,19 +907,156 @@ impl DataCipher {
     }
 }
 
-#[derive(Clone, Debug)]
+type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
+
+enum DirectionCipher {
+    Aes128(crate::aesgcm::Aes128Gcm),
+    Aes192(Box<Aes192Gcm>),
+    Aes256(crate::aesgcm::Aes256Gcm),
+    ChaCha20Poly1305,
+}
+
+impl std::fmt::Debug for DirectionCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Aes128(_) => "AES-128-GCM",
+            Self::Aes192(_) => "AES-192-GCM",
+            Self::Aes256(_) => "AES-256-GCM",
+            Self::ChaCha20Poly1305 => "CHACHA20-POLY1305",
+        })
+    }
+}
+
+impl DirectionCipher {
+    fn new(cipher: DataCipher, key: &[u8; 32]) -> Self {
+        match cipher {
+            DataCipher::Aes128Gcm => {
+                let mut short = [0u8; 16];
+                short.copy_from_slice(&key[..16]);
+                Self::Aes128(crate::aesgcm::Aes128Gcm::new(&short))
+            }
+            DataCipher::Aes192Gcm => {
+                use aes_gcm::KeyInit as _;
+                Self::Aes192(Box::new(
+                    Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192"),
+                ))
+            }
+            DataCipher::Aes256Gcm => Self::Aes256(crate::aesgcm::Aes256Gcm::new(key)),
+            DataCipher::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
+    }
+
+    fn seal(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> [u8; 16] {
+        match self {
+            Self::Aes128(cipher) => cipher.seal_from(nonce, aad, src, dst),
+            Self::Aes192(cipher) => {
+                use aes_gcm::aead::AeadInOut as _;
+                cipher
+                    .encrypt_inout_detached(
+                        &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+                        aad,
+                        aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                            .expect("one ciphertext for one plaintext"),
+                    )
+                    .expect("the length limits are the crate's own refusal conditions")
+                    .into()
+            }
+            Self::Aes256(cipher) => cipher.seal_from(nonce, aad, src, dst),
+            Self::ChaCha20Poly1305 => {
+                crate::aead::chacha20_poly1305_seal_from(key, nonce, aad, src, dst)
+            }
+        }
+    }
+
+    fn seal_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> [u8; 16] {
+        match self {
+            Self::Aes128(cipher) => cipher.seal_in_place(nonce, aad, buf),
+            Self::Aes192(cipher) => {
+                use aes_gcm::aead::AeadInOut as _;
+                cipher
+                    .encrypt_inout_detached(
+                        &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+                        aad,
+                        (&mut buf[..]).into(),
+                    )
+                    .expect("the length limits are the crate's own refusal conditions")
+                    .into()
+            }
+            Self::Aes256(cipher) => cipher.seal_in_place(nonce, aad, buf),
+            Self::ChaCha20Poly1305 => {
+                crate::aead::chacha20_poly1305_seal_in_place(key, nonce, aad, buf)
+            }
+        }
+    }
+
+    fn open_in_place(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Option<usize> {
+        match self {
+            Self::Aes128(cipher) => cipher.open_in_place(nonce, aad, buf, tag),
+            Self::Aes192(cipher) => {
+                use aes_gcm::aead::AeadInOut as _;
+                cipher
+                    .decrypt_inout_detached(
+                        &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+                        aad,
+                        (&mut buf[..]).into(),
+                        &aes_gcm::Tag::try_from(&tag[..]).expect("length"),
+                    )
+                    .ok()?;
+                Some(buf.len())
+            }
+            Self::Aes256(cipher) => cipher.open_in_place(nonce, aad, buf, tag),
+            Self::ChaCha20Poly1305 => {
+                crate::aead::chacha20_poly1305_decrypt_in_place(key, nonce, aad, buf, tag)
+            }
+        }
+    }
+}
+
 struct AeadDirection {
     key: [u8; 32],
     iv_suffix: [u8; 8],
+    cipher: DirectionCipher,
+}
+
+impl std::fmt::Debug for AeadDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AeadDirection")
+            .field("cipher", &self.cipher)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AeadDirection {
-    fn from_slot(slot: &StaticKeySlot, key_length: usize) -> Self {
+    fn from_slot(slot: &StaticKeySlot, key_length: usize, cipher: DataCipher) -> Self {
         let mut key = [0u8; 32];
         key[..key_length].copy_from_slice(&slot.cipher_key[..key_length]);
         let mut iv_suffix = [0u8; 8];
         iv_suffix.copy_from_slice(&slot.hmac_key[..8]);
-        Self { key, iv_suffix }
+        Self {
+            cipher: DirectionCipher::new(cipher, &key),
+            key,
+            iv_suffix,
+        }
     }
 
     fn nonce(&self, packet_id: u32) -> [u8; 12] {
@@ -975,12 +1069,29 @@ impl AeadDirection {
 
 /// The AEAD data channel: `packet id || tag || ciphertext`, with the packet id
 /// also in the nonce and the associated data.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct DataCodec {
-    cipher: DataCipher,
     send: AeadDirection,
     receive: AeadDirection,
     replay: ReplayWindow,
+}
+
+fn aad_with_packet_id<'a>(
+    aad_prefix: &[u8],
+    packet_id: u32,
+    stack: &'a mut [u8; 64],
+    heap: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if aad_prefix.len() <= 60 {
+        stack[..aad_prefix.len()].copy_from_slice(aad_prefix);
+        stack[aad_prefix.len()..aad_prefix.len() + 4].copy_from_slice(&packet_id.to_be_bytes());
+        &stack[..aad_prefix.len() + 4]
+    } else {
+        heap.reserve(aad_prefix.len() + 4);
+        heap.extend_from_slice(aad_prefix);
+        heap.extend_from_slice(&packet_id.to_be_bytes());
+        heap.as_slice()
+    }
 }
 
 impl DataCodec {
@@ -1006,57 +1117,78 @@ impl DataCodec {
             replay_window_size
         };
         Ok(Self {
-            cipher,
-            send: AeadDirection::from_slot(&key.slots[send_slot], key_length),
-            receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length),
+            send: AeadDirection::from_slot(&key.slots[send_slot], key_length, cipher),
+            receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length, cipher),
             replay: ReplayWindow::new(window_size),
         })
     }
 
     /// Seal one payload, returning the on-wire bytes.
     pub fn encode(&self, packet_id: u32, aad_prefix: &[u8], payload: &[u8]) -> Vec<u8> {
-        let nonce = self.send.nonce(packet_id);
-        let mut additional = Vec::with_capacity(aad_prefix.len() + 4);
-        additional.extend_from_slice(aad_prefix);
-        additional.extend_from_slice(&packet_id.to_be_bytes());
-        let mut ciphertext = payload.to_vec();
-        let tag = match self.cipher {
-            DataCipher::Aes128Gcm => {
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&self.send.key[..16]);
-                crate::aesgcm::Aes128Gcm::new(&key).seal_from(
-                    &nonce,
-                    &additional,
-                    payload,
-                    &mut ciphertext,
-                )
-            }
-            DataCipher::Aes192Gcm => aes192_gcm_seal(
-                &self.send.key,
-                &nonce,
-                &additional,
-                payload,
-                &mut ciphertext,
-            ),
-            DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.send.key).seal_from(
-                &nonce,
-                &additional,
-                payload,
-                &mut ciphertext,
-            ),
-            DataCipher::ChaCha20Poly1305 => crate::aead::chacha20_poly1305_seal_from(
-                &self.send.key,
-                &nonce,
-                &additional,
-                payload,
-                &mut ciphertext,
-            ),
-        };
-        let mut out = Vec::with_capacity(4 + TLS_DATA_TAG_LENGTH + payload.len());
-        out.extend_from_slice(&packet_id.to_be_bytes());
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(&ciphertext);
+        let mut out = Vec::with_capacity(PACKET_ID_LENGTH + TLS_DATA_TAG_LENGTH + payload.len());
+        self.encode_append(packet_id, aad_prefix, payload, &mut out);
         out
+    }
+
+    /// Append `packet id || tag || ciphertext` to `out` without staging copies.
+    pub fn encode_append(
+        &self,
+        packet_id: u32,
+        aad_prefix: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        let start = out.len();
+        out.extend_from_slice(&packet_id.to_be_bytes());
+        out.resize(
+            start + PACKET_ID_LENGTH + TLS_DATA_TAG_LENGTH + payload.len(),
+            0,
+        );
+        let mut stack = [0u8; 64];
+        let mut heap = Vec::new();
+        let additional = aad_with_packet_id(aad_prefix, packet_id, &mut stack, &mut heap);
+        let nonce = self.send.nonce(packet_id);
+        let end = start + PACKET_ID_LENGTH + TLS_DATA_TAG_LENGTH;
+        let tag = {
+            let dst = &mut out[end..];
+            self.send
+                .cipher
+                .seal(&self.send.key, &nonce, additional, payload, dst)
+        };
+        out[start + PACKET_ID_LENGTH..end].copy_from_slice(&tag);
+    }
+
+    /// Seal `buf` in place; the caller has already reserved the header and passes only the payload.
+    pub fn seal_in_place(&self, packet_id: u32, aad_prefix: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let mut stack = [0u8; 64];
+        let mut heap = Vec::new();
+        let additional = aad_with_packet_id(aad_prefix, packet_id, &mut stack, &mut heap);
+        let nonce = self.send.nonce(packet_id);
+        self.send
+            .cipher
+            .seal_in_place(&self.send.key, &nonce, additional, buf)
+    }
+
+    /// Open one payload in place after checking its packet id; a replayed id is refused after the tag verifies.
+    pub fn open_in_place(
+        &mut self,
+        packet_id: u32,
+        aad_prefix: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Option<usize> {
+        let mut stack = [0u8; 64];
+        let mut heap = Vec::new();
+        let additional = aad_with_packet_id(aad_prefix, packet_id, &mut stack, &mut heap);
+        let nonce = self.receive.nonce(packet_id);
+        let opened =
+            self.receive
+                .cipher
+                .open_in_place(&self.receive.key, &nonce, additional, buf, tag)?;
+        if !self.replay.accept(packet_id) {
+            return None;
+        }
+        Some(opened)
     }
 
     /// Open one payload; a replayed packet id is refused after the tag verifies.
@@ -1067,40 +1199,9 @@ impl DataCodec {
         let packet_id = u32::from_be_bytes(payload[..4].try_into().unwrap());
         let mut tag = [0u8; TLS_DATA_TAG_LENGTH];
         tag.copy_from_slice(&payload[4..4 + TLS_DATA_TAG_LENGTH]);
-        let nonce = self.receive.nonce(packet_id);
-        let mut additional = Vec::with_capacity(aad_prefix.len() + 4);
-        additional.extend_from_slice(aad_prefix);
-        additional.extend_from_slice(&packet_id.to_be_bytes());
         let mut plaintext = payload[4 + TLS_DATA_TAG_LENGTH..].to_vec();
-        let opened = match self.cipher {
-            DataCipher::Aes128Gcm => {
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&self.receive.key[..16]);
-                crate::aesgcm::Aes128Gcm::new(&key).open_in_place(
-                    &nonce,
-                    &additional,
-                    &mut plaintext,
-                    &tag,
-                )
-            }
-            DataCipher::Aes192Gcm => {
-                aes192_gcm_open(&self.receive.key, &nonce, &additional, &mut plaintext, &tag)
-                    .map(|()| plaintext.len())
-            }
-            DataCipher::Aes256Gcm => crate::aesgcm::Aes256Gcm::new(&self.receive.key)
-                .open_in_place(&nonce, &additional, &mut plaintext, &tag),
-            DataCipher::ChaCha20Poly1305 => crate::aead::chacha20_poly1305_decrypt_in_place(
-                &self.receive.key,
-                &nonce,
-                &additional,
-                &mut plaintext,
-                &tag,
-            ),
-        }?;
+        let opened = self.open_in_place(packet_id, aad_prefix, &mut plaintext, &tag)?;
         plaintext.truncate(opened);
-        if !self.replay.accept(packet_id) {
-            return None;
-        }
         Some((packet_id, plaintext))
     }
 }

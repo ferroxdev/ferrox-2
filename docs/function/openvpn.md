@@ -1,7 +1,8 @@
 # OpenVPN
 
-An OpenVPN endpoint is not carried yet. What is carried is the wire half both
-roles share, in `crates/ferrox-core/src/openvpn/mod.rs`: the packet framing, the
+The OpenVPN client endpoint is carried; the server role is not. The wire half
+both roles share lives in `crates/ferrox-core/src/openvpn/mod.rs`, and the
+client lane that dials it is `crates/ferrox-app/src/openvpn.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
@@ -9,8 +10,10 @@ reassembler, the keepalive ping and OCC payloads, the typed options a
 `PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, the
 session manager behind them, and the key-method-2 option string and peer-info a
 TLS client or server advertises. A config that names
-`protocol: openvpn` is recognised and refused by name with the open half stated;
-it is no longer an unknown outbound protocol.
+`protocol: openvpn` builds a client: it resolves `server` or `servers`, dials UDP
+or TCP, runs the control-channel TLS handshake and key-method 2, installs the
+pushed address, MTU and DNS on the userspace stack, and carries TCP and UDP
+flows. The server role is open work.
 
 The packet framing keeps the reference's five-bit opcode and three-bit key id,
 the eight-byte session ids, the acknowledgement list and the `P_DATA_V2` peer
@@ -143,28 +146,27 @@ rather than through the reference's per-codec key material views. AES-GCM and
 ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library; AES-CBC rides the same `aes` block cipher.
 
-What was not removed, and is not carried: the endpoints
-(`protocol/openvpn/`), generating a `tls-crypt-v2` wrapped client key, the
-non-AES legacy ciphers (BF/CAST/DES/ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4
-codecs behind the compression framing
-(so an inbound LZO or LZ4 payload is refused), and the userspace IP stack
-wiring. Applying the typed push options (installing the routes and
-`ifconfig` and resolving the DNS lines) is the endpoint's. The
-OpenConnect half has no wire code at all: `protocol: openconnect` is recognised
-and refused by name, and no AnyConnect, GlobalProtect, Fortinet, F5 or Pulse
-exchange is parsed. No
-operation, syscall, copy or duration has been blessed; the four rows above stay
-`UNBLESSED` until `scripts/count-ops.sh` or `bench.yml` has an endpoint to
-measure, which this slice does not add.
+What was not removed, and is not carried: the server role, generating a
+`tls-crypt-v2` wrapped client key, the non-AES legacy ciphers
+(BF/CAST/DES/ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the
+compression framing (so an inbound LZO or LZ4 payload is refused), and route
+installation beyond the pushed address, MTU and DNS the client applies. The
+OpenConnect client has its own page. No operation, syscall, copy or duration
+has been blessed; the four rows above stay `UNBLESSED` until
+`scripts/count-ops.sh` or `bench.yml` has a matrix cell to measure.
 
 ## Time
 
 No CI benchmark has measured an OpenVPN data record, so
 `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
-There is no `lib-matrix.sh` cell for an OpenVPN lane yet, because the endpoint
-that would dial it is the open half of this row.
+The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
+`openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C
+server serves them, and ferrox is measured beside the official OpenVPN 3
+client. The lane is Linux-only because both comparators need a real TUN device,
+so other runners report it skipped rather than green.
 
 <!-- scope:begin -->
+- paths: crates/ferrox-app/src/openvpn.rs
 - paths: crates/ferrox-core/src/openvpn/mod.rs
 - paths: crates/ferrox-core/src/openvpn/challenge.rs
 - paths: crates/ferrox-core/src/openvpn/key_method.rs

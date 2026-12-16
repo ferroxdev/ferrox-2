@@ -85,6 +85,7 @@ matrix_warp_needs_external_reference() {
 matrix_reference_engine() {
   case "$1" in
     hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
+    openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -154,6 +155,11 @@ matrix_server_serves() {
     sing-box:tuic-*) return 0 ;;
     sing-box:shadowtls-*) return 0 ;;
     sing-box:snell-*) return 0 ;;
+    openvpn:openvpn-*) return 0 ;;
+    openvpn:*) return 1 ;;
+    ferrox:openvpn-*) return 1 ;;
+    xray-core:openvpn-*) return 1 ;;
+    sing-box:openvpn-*) return 1 ;;
     xray-core:*-quic-*) return 1 ;;
     sing-box:vless-quic-*) return 0 ;;
     sing-box:*) return 1 ;;
@@ -166,6 +172,22 @@ matrix_server_serves() {
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}"
+  if [[ "$id" == openvpn-* ]]; then
+    if [[ "$role" == server ]]; then
+      if [[ "$engine" != openvpn ]]; then
+        printf '%s\n' "official OpenVPN is the only OpenVPN server in this matrix"
+        return 0
+      fi
+    elif [[ "$engine" != openvpn3 && "$engine" != ferrox ]]; then
+      printf '%s\n' "official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
+      return 0
+    fi
+    return 1
+  fi
+  if [[ "$engine" == openvpn || "$engine" == openvpn3 ]]; then
+    printf '%s\n' "official OpenVPN carries only the OpenVPN cells"
+    return 0
+  fi
   if [[ "$engine" == ferrox-splice ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "ferrox-splice is a client relay variant, not a server"
@@ -1602,6 +1624,20 @@ scenario_config() {
     hysteria-v1-*) server_config "$(hysteria_v1_server_settings)" "$(hysteria_v1_client_settings "$port")" "$port" ;;
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
+    openvpn-*)
+      local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+      [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
+      cat <<EOF
+{"inbounds": [], "openvpn_server": {"port": $port, "pki": "$dir", "sink": "$sink"},
+ "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "tcp",
+   "tls": {"server_name": "server.test", "certificate_path": "$dir/ca.pem",
+           "client_certificate_path": "$dir/client.pem", "client_key_path": "$dir/client.key"},
+   "data_ciphers": ["AES-256-GCM"], "auth": "SHA256", "mtu": 1500}},
+  {"tag": "direct", "protocol": "freedom", "settings": {}}],
+ "routing": {"rules": [{"type": "field", "inboundTag": ["harness-socks"], "outboundTag": "proxy"},
+                       {"type": "field", "inboundTag": ["matrix-server"], "outboundTag": "direct"}]}}
+EOF
+      ;;
     vmess-tls-ws-*) server_config "\"protocol\": \"vmess\", \"settings\": {\"clients\": [{\"id\": \"$UUID\"}]}, $(tls_ws_server_settings)" "\"tag\": \"proxy\", \"protocol\": \"vmess\", \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": $port, \"users\": [{\"id\": \"$UUID\", \"security\": \"auto\"}]}]}, $(tls_ws_client_settings)" "$port" ;;
     trojan-tls-ws-*) server_config "\"protocol\": \"trojan\", \"settings\": {\"clients\": [{\"password\": \"$PASSWORD\"}]}, $(tls_ws_server_settings)" "\"tag\": \"proxy\", \"protocol\": \"trojan\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $port, \"password\": \"$PASSWORD\"}]}, $(tls_ws_client_settings)" "$port" ;;
     masque-h1-*) server_config "$(masque_server_settings h1)" "$(masque_client_settings "$port" h1)" "$port" ;;
@@ -1734,6 +1770,10 @@ standard_scenarios() {
   echo "shadowtls-detour-tls-raw-down-8 download 8 256 65536"
   echo "wireguard-raw-down-8 download 8 256 65536"
   echo "wireguard-kernel-raw-down-8 download 8 256 65536"
+  echo "openvpn-tcp-down-8 download 8 256 65536"
+  echo "openvpn-tcp-up-1 upload 1 2048 65536"
+  echo "openvpn-tcp-duplex-8 full-duplex 8 128 65536"
+  echo "openvpn-tcp-latency-1 tcp-latency 1 1000 64 0"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
   echo "vmess-tls-ws-down-8 download 8 256 65536"
   echo "trojan-tls-ws-down-8 download 8 256 65536"

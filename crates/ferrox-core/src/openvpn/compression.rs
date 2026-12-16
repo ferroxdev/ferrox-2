@@ -211,6 +211,12 @@ impl DataCompression {
         self.settings
     }
 
+    /// Whether the configured algorithm writes no framing at all.
+    #[must_use]
+    pub const fn is_identity(self) -> bool {
+        matches!(self.settings.algorithm, CompressionAlgorithm::None)
+    }
+
     /// Add the framing the configured algorithm writes.
     ///
     /// LZO outbound always writes the reference's no-compress marker: the

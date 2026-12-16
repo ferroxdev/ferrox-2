@@ -58,6 +58,8 @@ mod naive;
 mod noise;
 mod noize;
 mod observatory;
+mod openconnect;
+mod openvpn;
 mod ownership;
 mod policy;
 mod pq_keys;

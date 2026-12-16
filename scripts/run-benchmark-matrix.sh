@@ -489,7 +489,7 @@ if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
     engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord"
+    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
   fi
 fi
 if ((all_clients)); then
@@ -560,7 +560,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core openvpn openvpn3; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -738,6 +738,8 @@ routing = doc.get("routing") or {}
 rules = [r for r in routing.get("rules", []) if r.get("outboundTag") in server_tags]
 server = {"inbounds": doc.get("inbounds", []) + [ready],
           "outbounds": direct or [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
+if "openvpn_server" in doc:
+    server["openvpn_server"] = doc["openvpn_server"]
 if rules:
     server["routing"] = {k: v for k, v in routing.items() if k not in ("rules", "balancers")}
     server["routing"]["rules"] = rules
@@ -966,7 +968,7 @@ trap 'matrix_stop_server; exit 124' INT TERM
 
 servers=()
 serve_ssh=0
-for want in ferrox xray-core sing-box; do
+for want in ferrox xray-core sing-box openvpn; do
   if engine_path "$want" >/dev/null; then servers+=("$want"); fi
 done
 ((${#servers[@]})) || fail "no server engine: the grid needs ferrox or xray-core"
@@ -983,6 +985,15 @@ if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGW
   servers+=(sshd)
   serve_ssh=1
 fi
+if [[ "$(uname -s)" == Linux ]] && engine_path openvpn >/dev/null \
+  && scenarios "$tier" | awk '{print $1}' | grep -q '^openvpn-'; then
+  case "$out" in
+    /*) export MATRIX_OPENVPN_PKI="$out/openvpn-pki" ;;
+    *) export MATRIX_OPENVPN_PKI="$PWD/$out/openvpn-pki" ;;
+  esac
+  export MATRIX_OPENVPN_SINK=10.8.0.1
+  python3 scripts/run-openvpn.py pki "$MATRIX_OPENVPN_PKI" || fail "could not mint the OpenVPN matrix PKI"
+fi
 echo "servers: ${servers[*]}" >>"$out/commands.sh"
 
 while read -r id traffic connections iterations payload duration_ms; do
@@ -996,6 +1007,14 @@ while read -r id traffic connections iterations payload duration_ms; do
   fi
   if [[ "$id" == ssh-* ]] && (( serve_ssh == 0 )); then
     skip_scenario_cells "$id" "this host has no sshd to serve the SSH fixture"
+    continue
+  fi
+  if [[ "$id" == openvpn-* ]] && ! engine_path openvpn >/dev/null; then
+    skip_scenario_cells "$id" "this host has no official OpenVPN server (Linux-only)"
+    continue
+  fi
+  if [[ "$id" == openvpn-* ]] && ! engine_path openvpn3 >/dev/null; then
+    skip_scenario_cells "$id" "this host has no official OpenVPN 3 client (Linux-only)"
     continue
   fi
   note "cell $id ($traffic $connections flows)"
@@ -1061,6 +1080,12 @@ while read -r id traffic connections iterations payload duration_ms; do
       status=1
       continue
     }
+    if [[ "$id" == openvpn-* ]]; then
+      readyport="$srvport"
+      export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+    else
+      unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
+    fi
     coverport=""
     if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
       coverport="$(matrix_srvport)" || {
