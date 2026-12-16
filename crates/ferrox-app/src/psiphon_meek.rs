@@ -2541,8 +2541,6 @@ fn make_cookie(
 mod tests {
     use super::*;
 
-    /// Front sockets disable Nagle, like the reference dialer: a POST must not wait on delayed ACKs.
-    #[cfg(unix)]
     #[test]
     fn poll_backoff_grows_caps_and_resets_on_traffic() {
         let mut poll = super::Poll::new();
@@ -2618,6 +2616,8 @@ mod tests {
         );
     }
 
+    /// Front sockets disable Nagle, like the reference dialer: a POST must not wait on delayed ACKs.
+    #[cfg(unix)]
     #[test]
     fn a_front_socket_has_nodelay() {
         use std::os::unix::io::AsRawFd as _;
