@@ -148,6 +148,10 @@ impl SoarClient {
         Ok(client)
     }
 
+    pub(crate) fn open_queued(&mut self, dest: &str) -> Res<u64> {
+        self.session.open(dest)
+    }
+
     pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
         let id = self.session.open(dest)?;
         match self.await_open(id) {

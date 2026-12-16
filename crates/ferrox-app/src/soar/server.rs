@@ -818,6 +818,7 @@ fn complete_lane(
     let queued = Arc::new(AtomicUsize::new(0));
     let writer = Arc::clone(&shared);
     let count = Arc::clone(&queued);
+    let send_tx = tx.clone();
     let first = holds.then(|| First {
         record: FirstRecord {
             dialed: Instant::now(),
@@ -829,6 +830,26 @@ fn complete_lane(
     });
     let relay_held = Arc::clone(&held);
     let relay_sender = Arc::clone(&sender);
+    lane.dest = Dest::Ready(Out {
+        tx,
+        queued: Arc::clone(&queued),
+        control,
+    });
+    session.opened_frame(id);
+    if !session.aborted(id) {
+        let chunk = session.take_read(id);
+        if !chunk.is_empty() {
+            queued.fetch_add(chunk.len(), Ordering::Relaxed);
+            let _ = send_tx.send(WriteCmd::Data(chunk));
+        }
+        if session.eof(id)
+            && let Some(lane) = lanes_guard.get_mut(&id)
+            && !lane.write_closed
+        {
+            lane.write_closed = true;
+            let _ = send_tx.send(WriteCmd::Fin);
+        }
+    }
     thread::spawn(move || {
         relay(
             writer,
@@ -841,12 +862,6 @@ fn complete_lane(
             relay_sender,
         )
     });
-    lane.dest = Dest::Ready(Out {
-        tx,
-        queued,
-        control,
-    });
-    session.opened_frame(id);
     drop(lanes_guard);
     drop(session);
     flush_held(&shared, &held, &sender);

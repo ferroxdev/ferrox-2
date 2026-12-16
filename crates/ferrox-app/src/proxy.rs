@@ -35676,7 +35676,7 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
         Destination::Address(address) => address.to_string(),
         Destination::Name(host, port) => format!("{host}:{port}"),
     };
-    let (tunnel, id) = match out.link.open(&dest) {
+    let (tunnel, id) = match out.link.open_queued(&dest) {
         Ok(opened) => opened,
         Err(reason) => {
             eprintln!("soar: {reason}");
