@@ -4312,7 +4312,7 @@ fn sweep_due_timer(conn: &mut QuicheConnection) {
     }
 }
 
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments, clippy::too_many_lines)]
 fn worker(
     mut conn: QuicheConnection,
     sock: Arc<Datagram>,
