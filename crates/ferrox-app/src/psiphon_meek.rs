@@ -21,7 +21,7 @@ const MIN_COOKIE_PADDING: usize = 16;
 const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 
-/// Shared empty-poll backoff state machine for both meek relay loops: wait `interval` (or an immediate 1 ms repoll after data), grow x1.5 capped at MAX_POLL on empty+empty rounds, reset on any traffic. Behaviour-preserving extraction; jitter would need the reference shape (not readable in-tree), and `note` is the seam for it.
+/// Shared empty-poll backoff state machine for both meek relay loops: wait `interval` (or an immediate 1 ms repoll after data), grow x1.5 capped at `MAX_POLL` on empty+empty rounds, reset on any traffic. Behaviour-preserving extraction; jitter would need the reference shape (not readable in-tree), and `note` is the seam for it.
 #[derive(Debug, Clone, Copy)]
 struct Poll {
     interval: Duration,
@@ -1418,6 +1418,7 @@ impl MeekFailure {
 }
 
 /// Build the immutable header template + lowered form + host override + own-cookie join from a config's headers and profile. Excludes Host (returned separately) and Cookie (own parts joined, session cookie appended at use).
+#[allow(clippy::type_complexity)]
 fn build_header_template(
     meek_headers: &[(String, String)],
     profile: &Profile,
@@ -1434,7 +1435,7 @@ fn build_header_template(
         if name.eq_ignore_ascii_case("host") {
             host = Some(value.clone());
         } else if name.eq_ignore_ascii_case("user-agent") && value.is_empty() {
-            continue;
+            // Omitted by design (an empty configured agent never sends).
         } else if name.eq_ignore_ascii_case("cookie") {
             cookie_parts.push(value.clone());
         } else if !headers
@@ -2225,6 +2226,7 @@ impl MeekHttp {
     }
 
     /// Exchange one request, writing the response body to the sink. The request rides as header, filler and body parts, so a payload body is never copied into a padded buffer.
+    #[allow(clippy::too_many_lines)]
     fn exchange_into<W: Write + ?Sized>(
         &mut self,
         prefix: &[u8],

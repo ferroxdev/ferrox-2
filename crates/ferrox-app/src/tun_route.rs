@@ -109,6 +109,7 @@ fn restore_replaced(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(clippy::type_complexity)]
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -1342,6 +1343,7 @@ fn windows_link_local_v6(address: IpAddr) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 fn windows_link_local_v6(_address: IpAddr) -> bool {
     false
 }
