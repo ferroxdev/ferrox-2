@@ -482,10 +482,6 @@ impl Session {
         self.streams.values().any(Stream::pending_data)
     }
 
-    pub(super) fn pending_send_of(&self, id: u64) -> bool {
-        self.streams.get(&id).is_some_and(Stream::pending_send)
-    }
-
     pub(super) fn pending_data_of(&self, id: u64) -> bool {
         self.streams.get(&id).is_some_and(Stream::pending_data)
     }
