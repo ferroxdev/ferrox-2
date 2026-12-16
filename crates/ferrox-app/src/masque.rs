@@ -4361,6 +4361,17 @@ fn worker(
             Ok(Arrival::Datagram(mut bytes, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut bytes, info);
+                for _ in 1..quic::PUMP_BURST {
+                    match rx.try_recv() {
+                        Ok(Arrival::Datagram(mut bytes, from)) => {
+                            let info = quiche::RecvInfo { from, to: local };
+                            let _ = conn.recv(&mut bytes, info);
+                        }
+                        Ok(Arrival::Ready) => {}
+                        Ok(Arrival::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
             }
             Ok(Arrival::Ready) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Arrival::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
