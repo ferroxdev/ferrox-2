@@ -145,9 +145,19 @@ impl Wake {
         self.pending.store(false, Ordering::Release);
         self.pipe.drain();
     }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn wait_socket(
+        &self,
+        fd: crate::proxy::WaitFd,
+        timeout: Duration,
+    ) -> std::io::Result<Readiness> {
+        wait_fd(fd, self, timeout)
+    }
 }
 
-enum Readiness {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
     Socket,
     Wake,
     Timeout,
@@ -163,9 +173,14 @@ fn poll_millis(timeout: Duration) -> i32 {
 #[cfg(unix)]
 fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
     use std::os::fd::AsRawFd;
+    wait_fd(io.as_raw_fd(), wake, timeout)
+}
+
+#[cfg(unix)]
+fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
     let mut rows = [
         libc::pollfd {
-            fd: io.as_raw_fd(),
+            fd,
             events: libc::POLLIN,
             revents: 0,
         },
@@ -202,12 +217,17 @@ fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Resul
 #[cfg(windows)]
 fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
     use std::os::windows::io::AsRawSocket;
+    wait_fd(io.as_raw_socket(), wake, timeout)
+}
+
+#[cfg(windows)]
+fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
     use windows_sys::Win32::Networking::WinSock::{
         POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
     };
     let mut rows = [
         WSAPOLLFD {
-            fd: io.as_raw_socket() as SOCKET,
+            fd: fd as SOCKET,
             events: POLLIN | POLLRDNORM,
             revents: 0,
         },
@@ -223,7 +243,7 @@ fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Resul
     if ready < 0 {
         let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
         if error.kind() == std::io::ErrorKind::Interrupted {
-            return wait_ready(io, wake, timeout);
+            return wait_fd(fd, wake, timeout);
         }
         return Err(error);
     }

@@ -23,6 +23,7 @@ use ferrox_core::tls::{TlsConfig, TlsError, TlsProvider};
 
 use crate::conn::{Connection, dial_tcp};
 use crate::json::Json;
+use crate::masque_h2::Wake;
 use crate::proxy::{Destination, resolve_endpoint};
 use crate::wg_stack::{self, Buf, ClientFlow, Packet, ToTunnel, UdpRoutes};
 use crate::wireguard::DeviceConfig;
@@ -192,13 +193,23 @@ impl Wire {
         }
     }
 
-    fn receive(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+    fn receive(&mut self, timeout: Duration, wake: Option<&Wake>) -> io::Result<Option<Vec<u8>>> {
         match self {
             Self::Udp {
                 socket,
                 buffer,
                 timeout: armed,
             } => {
+                if let Some(wake) = wake {
+                    if !readable(socket, wake, timeout)? {
+                        return Ok(None);
+                    }
+                    return match socket.recv(&mut buffer[..]) {
+                        Ok(size) => Ok(Some(buffer[..size].to_vec())),
+                        Err(error) if TlsError::is_timeout(&error) => Ok(None),
+                        Err(error) => Err(error),
+                    };
+                }
                 if *armed != Some(timeout) {
                     socket.set_read_timeout(Some(timeout))?;
                     *armed = Some(timeout);
@@ -214,13 +225,18 @@ impl Wire {
                 incoming,
                 timeout: armed,
             } => {
-                if *armed != Some(timeout) {
+                if wake.is_none() && *armed != Some(timeout) {
                     stream.set_read_timeout(Some(timeout))?;
                     *armed = Some(timeout);
                 }
                 loop {
                     if let Some(packet) = extract_tcp_frame(incoming) {
                         return Ok(Some(packet));
+                    }
+                    if let Some(wake) = wake {
+                        if !readable(stream, wake, timeout)? {
+                            return Ok(None);
+                        }
                     }
                     let mut chunk = [0u8; 16_384];
                     match stream.read(&mut chunk) {
@@ -233,6 +249,27 @@ impl Wire {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn readable<T: std::os::fd::AsRawFd>(io: &T, wake: &Wake, timeout: Duration) -> io::Result<bool> {
+    let ready = wake.wait_socket(crate::proxy::wait_key(io), timeout)?;
+    Ok(ready == crate::masque_h2::Readiness::Socket)
+}
+
+#[cfg(windows)]
+fn readable<T: std::os::windows::io::AsRawSocket>(
+    io: &T,
+    wake: &Wake,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let ready = wake.wait_socket(crate::proxy::wait_key(io), timeout)?;
+    Ok(ready == crate::masque_h2::Readiness::Socket)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn readable<T>(_io: &T, _wake: &Wake, _timeout: Duration) -> io::Result<bool> {
+    Ok(false)
 }
 
 fn extract_tcp_frame(incoming: &mut Vec<u8>) -> Option<Vec<u8>> {
@@ -263,6 +300,7 @@ struct ControlStream {
     channel: ControlChannel,
     remote: SocketAddr,
     shared: Arc<Mutex<RawQueues>>,
+    wake: Option<Arc<Wake>>,
     plain: VecDeque<u8>,
     out_tls: Vec<u8>,
     started: Instant,
@@ -293,6 +331,7 @@ impl ControlStream {
         protection_overhead: usize,
         shared: Arc<Mutex<RawQueues>>,
         handshaking: Arc<AtomicBool>,
+        wake: Option<Arc<Wake>>,
     ) -> Self {
         let started = Instant::now();
         Self {
@@ -300,6 +339,7 @@ impl ControlStream {
             channel: ControlChannel::new(local, protection),
             remote,
             shared,
+            wake,
             plain: VecDeque::new(),
             out_tls: Vec::new(),
             started,
@@ -422,7 +462,7 @@ impl ControlStream {
         self.maybe_retransmit()?;
         self.flush_outgoing()?;
         self.flush_raw()?;
-        if let Some(raw) = self.wire.receive(timeout)? {
+        if let Some(raw) = self.wire.receive(timeout, self.wake.as_deref())? {
             self.process_packet(raw)?;
             self.flush_outgoing()?;
             self.flush_raw()?;
@@ -552,7 +592,12 @@ impl OpenVpnOut {
         let thread_ready = Arc::clone(&ready);
         let thread_stop = Arc::clone(&stop);
         let thread_routes = Arc::clone(&routes);
-        let thread_tunnel: ToTunnel = to_tunnel.into();
+        let wake = Wake::new();
+        let thread_tunnel: ToTunnel = match wake.as_ref() {
+            Some(wake) => ToTunnel::woken(to_tunnel, Arc::clone(wake)),
+            None => to_tunnel.into(),
+        };
+        let thread_wake = wake.clone();
         std::thread::Builder::new()
             .name("ferrox-openvpn".to_owned())
             .spawn(move || {
@@ -566,6 +611,7 @@ impl OpenVpnOut {
                     thread_routes,
                     &thread_stop,
                     &thread_ready,
+                    thread_wake,
                 );
                 if let Err(error) = &outcome {
                     eprintln!("openvpn: {error}");
@@ -715,6 +761,7 @@ fn run_client(
     routes: UdpRoutes,
     stop: &Arc<AtomicBool>,
     ready: &Ready,
+    wake: Option<Arc<Wake>>,
 ) -> Result<(), String> {
     let remote = choose_remote(config)?;
     let (wire, remote_address) = Wire::connect(remote)?;
@@ -759,6 +806,7 @@ fn run_client(
         protection_overhead,
         Arc::clone(&shared),
         Arc::clone(&handshaking),
+        wake,
     );
     stream
         .await_hard_reset()
