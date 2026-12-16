@@ -482,70 +482,51 @@ impl StaticKey {
         } else {
             text
         };
-        if body.is_ascii() {
-            let mut material = [0u8; 256];
-            let mut high = 0u8;
-            let mut digits = 0usize;
-            let mut valid = true;
-            for &byte in body.as_bytes() {
-                if byte.is_ascii_whitespace() {
-                    continue;
-                }
-                let nibble = match byte {
-                    b'0'..=b'9' => byte - b'0',
-                    b'a'..=b'f' => byte - b'a' + 10,
-                    b'A'..=b'F' => byte - b'A' + 10,
-                    _ => {
-                        valid = false;
-                        0
-                    }
-                };
-                if digits & 1 == 0 {
-                    high = nibble;
-                } else if let Some(slot) = material.get_mut(digits >> 1) {
-                    *slot = (high << 4) | nibble;
-                }
-                digits += 1;
+        let mut hex = [0u8; 512];
+        let mut hex_len = 0usize;
+        for field in body.split_whitespace() {
+            let bytes = field.as_bytes();
+            if hex_len <= 512 && bytes.len() <= 512 - hex_len {
+                hex[hex_len..hex_len + bytes.len()].copy_from_slice(bytes);
             }
-            if digits != 512 {
-                return Err("static key must contain exactly 256 bytes");
-            }
-            if !valid {
-                return Err("static key has a non-hex digit");
-            }
-            return Ok(Self::from_material(&material));
+            hex_len = hex_len.saturating_add(bytes.len());
         }
-        let hex_len: usize = body.split_whitespace().map(str::len).sum();
         if hex_len != 512 {
             return Err("static key must contain exactly 256 bytes");
         }
         let mut material = [0u8; 256];
-        let mut index = 0usize;
-        let mut high_nibble = None;
-        for field in body.split_whitespace() {
-            for &byte in field.as_bytes() {
-                let nibble = hex_nibble(byte)?;
-                if let Some(high) = high_nibble.take() {
-                    material[index] = (high << 4) | nibble;
-                    index += 1;
-                } else {
-                    high_nibble = Some(nibble);
-                }
+        for (slot, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
+            let high = HEX_NIBBLES[usize::from(chunk[0])];
+            let low = HEX_NIBBLES[usize::from(chunk[1])];
+            if high == INVALID_HEX_NIBBLE || low == INVALID_HEX_NIBBLE {
+                return Err("static key has a non-hex digit");
             }
+            *slot = (high << 4) | low;
         }
-        debug_assert_eq!(index, 256);
         Ok(Self::from_material(&material))
     }
 }
 
-fn hex_nibble(byte: u8) -> Result<u8, &'static str> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err("static key has a non-hex digit"),
+const INVALID_HEX_NIBBLE: u8 = u8::MAX;
+
+const fn hex_nibbles() -> [u8; 256] {
+    let mut table = [INVALID_HEX_NIBBLE; 256];
+    let mut digit = 0u8;
+    while digit < 10 {
+        table[(b'0' + digit) as usize] = digit;
+        digit += 1;
     }
+    let mut letter = 0u8;
+    while letter < 6 {
+        let nibble = letter + 10;
+        table[(b'a' + letter) as usize] = nibble;
+        table[(b'A' + letter) as usize] = nibble;
+        letter += 1;
+    }
+    table
 }
+
+const HEX_NIBBLES: [u8; 256] = hex_nibbles();
 
 /// The send and receive slot for a `key-direction` setting, plus the slot an
 /// incoming packet may also use while the direction is still ambiguous.
@@ -1177,12 +1158,66 @@ impl AeadDirection {
     }
 }
 
+#[derive(Debug)]
+enum DataAead {
+    Aes128(crate::aesgcm::Aes128Gcm),
+    Aes192,
+    Aes256(crate::aesgcm::Aes256Gcm),
+    ChaCha20Poly1305,
+}
+
+impl DataAead {
+    fn new(cipher: DataCipher, key: &[u8; 32]) -> Self {
+        match cipher {
+            DataCipher::Aes128Gcm => {
+                let mut short_key = [0u8; 16];
+                short_key.copy_from_slice(&key[..16]);
+                Self::Aes128(crate::aesgcm::Aes128Gcm::new(&short_key))
+            }
+            DataCipher::Aes192Gcm => Self::Aes192,
+            DataCipher::Aes256Gcm => Self::Aes256(crate::aesgcm::Aes256Gcm::new(key)),
+            DataCipher::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
+    }
+
+    fn seal(&self, key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        match self {
+            Self::Aes128(aes128) => aes128.seal_in_place(nonce, aad, buf),
+            Self::Aes192 => aes192_gcm_seal_in_place(key, nonce, aad, buf),
+            Self::Aes256(aes256) => aes256.seal_in_place(nonce, aad, buf),
+            Self::ChaCha20Poly1305 => {
+                crate::aead::chacha20_poly1305_seal_in_place(key, nonce, aad, buf)
+            }
+        }
+    }
+
+    fn open(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Option<usize> {
+        match self {
+            Self::Aes128(aes128) => aes128.open_in_place(nonce, aad, buf, tag),
+            Self::Aes192 => aes192_gcm_open(key, nonce, aad, buf, tag).map(|()| buf.len()),
+            Self::Aes256(aes256) => aes256.open_in_place(nonce, aad, buf, tag),
+            Self::ChaCha20Poly1305 => {
+                crate::aead::chacha20_poly1305_decrypt_in_place(key, nonce, aad, buf, tag)
+            }
+        }
+    }
+}
+
 /// The AEAD data channel: `packet id || tag || ciphertext`, with the packet id
 /// also in the nonce and the associated data.
 #[derive(Debug)]
 pub struct DataCodec {
     send: AeadDirection,
     receive: AeadDirection,
+    send_aead: DataAead,
+    receive_aead: DataAead,
     replay: ReplayWindow,
 }
 
@@ -1226,6 +1261,10 @@ impl DataCodec {
         } else {
             replay_window_size
         };
+        let send = AeadDirection::from_slot(&key.slots[send_slot], key_length);
+        let receive = AeadDirection::from_slot(&key.slots[receive_slot], key_length);
+        let send_aead = DataAead::new(cipher, &send.key);
+        let receive_aead = DataAead::new(cipher, &receive.key);
         Ok(Self {
             send: AeadDirection::from_slot(&key.slots[send_slot], key_length, cipher),
             receive: AeadDirection::from_slot(&key.slots[receive_slot], key_length, cipher),

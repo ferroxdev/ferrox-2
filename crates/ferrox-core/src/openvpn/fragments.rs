@@ -178,7 +178,7 @@ struct IncomingFragment {
 pub struct FragmentReassembler {
     incoming_sequence: u8,
     sequence_set: bool,
-    buffers: BTreeMap<u8, IncomingFragment>,
+    buffers: Vec<(u8, IncomingFragment)>,
     incoming_bytes: usize,
     max_reassembled: usize,
     max_packet: usize,
@@ -206,7 +206,7 @@ impl FragmentReassembler {
         Self {
             incoming_sequence: 0,
             sequence_set: false,
-            buffers: BTreeMap::new(),
+            buffers: Vec::new(),
             incoming_bytes: 0,
             max_reassembled,
             max_packet,
@@ -255,27 +255,40 @@ impl FragmentReassembler {
         } else {
             payload.len()
         };
+        let position = self.position(sequence);
         if self
             .buffers
-            .get(&sequence)
-            .is_some_and(|buffer| buffer.max_size != expected)
+            .get(position)
+            .is_some_and(|(buffered, buffer)| *buffered == sequence && buffer.max_size != expected)
         {
             self.delete(sequence);
         }
-        self.buffers
-            .entry(sequence)
-            .or_insert_with(|| IncomingFragment {
-                max_size: expected,
-                last_id: None,
-                parts: BTreeMap::new(),
-                bytes: 0,
-                updated: Some(now),
-            });
-        let previous_len = self.buffers[&sequence]
+        let position = self.position(sequence);
+        if self
+            .buffers
+            .get(position)
+            .is_none_or(|(buffered, _)| *buffered != sequence)
+        {
+            self.buffers.insert(
+                position,
+                (
+                    sequence,
+                    IncomingFragment {
+                        max_size: expected,
+                        last_id: None,
+                        parts: BTreeMap::new(),
+                        bytes: 0,
+                        updated: Some(now),
+                    },
+                ),
+            );
+        }
+        let previous_len = self.buffers[position]
+            .1
             .parts
             .get(&fragment_id)
             .map_or(0, Vec::len);
-        let bytes_after = self.buffers[&sequence].bytes - previous_len + payload.len();
+        let bytes_after = self.buffers[position].1.bytes - previous_len + payload.len();
         if bytes_after > self.max_packet {
             self.delete(sequence);
             return Err(FragmentError::PacketTooLarge);
@@ -287,7 +300,8 @@ impl FragmentReassembler {
             };
             self.delete(oldest);
         }
-        let buffer = self.buffers.get_mut(&sequence).unwrap();
+        let position = self.position(sequence);
+        let buffer = &mut self.buffers[position].1;
         if max_size > 0 {
             buffer.max_size = max_size;
         } else if buffer.max_size == 0 {
@@ -336,48 +350,58 @@ impl FragmentReassembler {
         }
         self.incoming_sequence = sequence;
         let incoming_sequence = self.incoming_sequence;
-        let mut stale = [0u8; FRAGMENT_RECEIVE_WINDOW as usize];
-        let mut stale_count = 0usize;
-        for &buffered in self.buffers.keys() {
-            let buffered_difference = fragment_sequence_difference(buffered, incoming_sequence);
-            if buffered_difference <= -FRAGMENT_RECEIVE_WINDOW || buffered_difference > 0 {
-                stale[stale_count] = buffered;
-                stale_count += 1;
+        let mut removed = 0usize;
+        self.buffers.retain(|(buffered, buffer)| {
+            let buffered_difference = fragment_sequence_difference(*buffered, incoming_sequence);
+            let keep = buffered_difference > -FRAGMENT_RECEIVE_WINDOW && buffered_difference <= 0;
+            if !keep {
+                removed += buffer.bytes;
             }
-        }
-        for &buffered in &stale[..stale_count] {
-            self.delete(buffered);
-        }
+            keep
+        });
+        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
     }
 
     fn expire(&mut self, now: u64) {
         let timeout_seconds = self.timeout_seconds;
-        let mut stale = [0u8; FRAGMENT_RECEIVE_WINDOW as usize];
-        let mut stale_count = 0usize;
-        for (&sequence, buffer) in &self.buffers {
-            if !buffer
+        let mut removed = 0usize;
+        self.buffers.retain(|(_, buffer)| {
+            let keep = buffer
                 .updated
-                .is_some_and(|updated| now.saturating_sub(updated) < timeout_seconds)
-            {
-                stale[stale_count] = sequence;
-                stale_count += 1;
+                .is_some_and(|updated| now.saturating_sub(updated) < timeout_seconds);
+            if !keep {
+                removed += buffer.bytes;
             }
-        }
-        for &sequence in &stale[..stale_count] {
-            self.delete(sequence);
-        }
+            keep
+        });
+        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
     }
 
     fn oldest(&self, exclude: u8) -> Option<u8> {
         self.buffers
             .iter()
-            .filter(|(sequence, _)| **sequence != exclude)
-            .min_by_key(|(_, buffer)| buffer.updated)
-            .map(|(sequence, _)| *sequence)
+            .filter(|entry| entry.0 != exclude)
+            .min_by_key(|entry| entry.1.updated)
+            .map(|entry| entry.0)
+    }
+
+    fn position(&self, sequence: u8) -> usize {
+        match self
+            .buffers
+            .binary_search_by_key(&sequence, |(buffered, _)| *buffered)
+        {
+            Ok(position) | Err(position) => position,
+        }
     }
 
     fn delete(&mut self, sequence: u8) {
-        if let Some(buffer) = self.buffers.remove(&sequence) {
+        let position = self.position(sequence);
+        if self
+            .buffers
+            .get(position)
+            .is_some_and(|(buffered, _)| *buffered == sequence)
+        {
+            let (_, buffer) = self.buffers.remove(position);
             self.incoming_bytes = self.incoming_bytes.saturating_sub(buffer.bytes);
         }
     }
