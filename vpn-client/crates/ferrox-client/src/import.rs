@@ -939,6 +939,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn yaml_budget_rejects_alias_expansion_and_accepts_plain_documents() {
+        let plain = "proxies:\n  - name: a\n    type: socks5\n";
+        assert!(yaml_value_budgeted(plain).is_ok());
+        // Billion-laughs shape: each level references the previous anchor nine times.
+        let mut doc = String::from("a: &a [\"lol\"]\n");
+        let mut prev = "a".to_owned();
+        for level in 0..12 {
+            let name = format!("l{level}");
+            doc.push_str(&format!(
+                "{name}: &{name} [{}]\n",
+                vec![format!("*{prev}"); 9].join(",")
+            ));
+            prev = name;
+        }
+        doc.push_str("proxies: [*l11]\n");
+        assert!(
+            yaml_value_budgeted(&doc).is_err(),
+            "alias expansion past the node budget must be refused before materialization"
+        );
+    }
+
+    #[test]
     fn a_vless_link_parses() {
         let profile = parse_link(
             "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws#Node",

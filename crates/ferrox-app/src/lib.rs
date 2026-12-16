@@ -2136,6 +2136,24 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_yaml_is_refused_instead_of_overflowing() {
+        // 200 levels of flow nesting: the conversion depth bound must refuse it (the JSON parser's own limit would only fire after conversion recursed the whole tree).
+        let mut doc = String::from("a: ");
+        for _ in 0..200 {
+            doc.push('[');
+        }
+        doc.push('1');
+        for _ in 0..200 {
+            doc.push(']');
+        }
+        let result = crate::config_text(doc.as_bytes(), crate::SourceFormat::Yaml);
+        assert!(
+            result.is_err(),
+            "deep YAML nesting must be refused: {result:?}"
+        );
+    }
+
+    #[test]
     fn a_jsonc_source_named_json_keeps_its_comments() {
         assert!(matches!(
             crate::source_format(Some("json"), "https://example/config.jsonc?v=1"),

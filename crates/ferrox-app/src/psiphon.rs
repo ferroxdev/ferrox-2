@@ -13580,6 +13580,31 @@ mod tests {
     }
 
     #[test]
+    fn tactics_incompatible_networks_overlay_when_raw_is_silent() {
+        let settings = Settings::from_json(Some(
+            &json::parse(r#"{"NetworkType":"MOBILE"}"#).expect("settings"),
+        ))
+        .expect("settings");
+        let params =
+            json::parse(r#"{"InproxyClientIncompatibleNetworkTypes":["mobile"]}"#).expect("params");
+        assert!(
+            settings.inproxy_incompatible_with(Some(&params)),
+            "tactics naming the measured network type must mark the client incompatible"
+        );
+        let raw_named = Settings::from_json(Some(
+            &json::parse(
+                r#"{"NetworkType":"MOBILE","InproxyClientIncompatibleNetworkTypes":["wifi"]}"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        assert!(
+            !raw_named.inproxy_incompatible_with(Some(&params)),
+            "an explicit raw list wins over tactics"
+        );
+    }
+
+    #[test]
     fn an_entry_is_five_fields_with_json_last() {
         let entry = r#"{"ipAddress":"192.0.2.1","sshPort":22,"sshUsername":"u","sshPassword":"p","sshHostKey":"AAAA","region":"US"}"#;
         let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
