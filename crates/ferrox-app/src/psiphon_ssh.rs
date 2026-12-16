@@ -4237,7 +4237,6 @@ fn direct_socket(
 /// Poll interval for the loopback TLS relay: a direction with nothing to send yields so the
 /// other one can, without a socket read waiting on the peer.
 const TLS_POLL: Duration = Duration::from_millis(1);
-const TLS_BUFFER: usize = 64 * 1024;
 /// Decrypted bytes moved before the upload side is polled once, so a full download
 /// does not pay the peer poll per TLS record while an interactive write still lands.
 const TLS_DRAIN: usize = 1024 * 1024;
