@@ -99,7 +99,6 @@ proto tcp-server
 dev tun
 topology subnet
 server 10.8.0.0 {NETMASK}
-ifconfig-pool 10.8.0.2 10.8.0.10
 push "route {SINK} 255.255.255.255"
 keepalive 10 60
 ca {directory}/ca.pem
