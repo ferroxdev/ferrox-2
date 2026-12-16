@@ -2254,6 +2254,12 @@ impl ClientStack {
         let mut fds: Vec<libc::pollfd> = self
             .flows
             .iter()
+            .filter(|flow| {
+                !flow.pending
+                    && !flow.done
+                    && !flow.up_eof
+                    && self.sockets.get::<TcpSocket>(flow.handle).can_send()
+            })
             .map(|flow| libc::pollfd {
                 fd: flow.local.as_raw_fd(),
                 events: libc::POLLIN,
