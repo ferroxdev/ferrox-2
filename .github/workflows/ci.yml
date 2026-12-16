@@ -260,7 +260,7 @@ jobs:
           test -n "$bin"
           case "${{ runner.os }}" in
             Linux) expected=(a_real_guard_installs_pins_and_retires_a_route a_real_tun_device_opens_and_names_itself a_real_captured_datagram_dial_binds_the_underlay) ;;
-            macOS) expected=(a_real_feth_pair_carries_an_arp_request_to_the_bridge) ;;
+            macOS) expected=(a_real_feth_pair_carries_an_arp_request_to_the_bridge a_real_guard_installs_pins_and_retires_a_route_on_lo0) ;;
             *) expected=() ;;
           esac
           listed=$("$bin" --ignored --list)

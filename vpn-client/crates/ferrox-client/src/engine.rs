@@ -26,9 +26,102 @@ use std::time::{Duration, Instant};
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Who owns the engine process: a direct child with stdio pipes, or (Windows TUN only) an elevated process whose output lands in a log file tailed by a pump thread. A medium-integrity GUI cannot terminate a high-integrity engine, so the elevated variant stops via the stop file only.
+#[derive(Debug)]
+enum EngineChild {
+    Direct(Child),
+    #[cfg(windows)]
+    Elevated {
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        pid: u32,
+        log_path: PathBuf,
+    },
+}
+
+impl EngineChild {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Direct(child) => child.id(),
+            #[cfg(windows)]
+            Self::Elevated { pid, .. } => *pid,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Direct(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Elevated { handle, .. } => elevated_try_wait(*handle),
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Direct(child) => child.wait(),
+            #[cfg(windows)]
+            Self::Elevated { handle, .. } => {
+                let _ = elevated_try_wait(*handle);
+                // The exit code is read by elevated_try_wait's poll; blocking wait here re-polls until signalled.
+                loop {
+                    if let Ok(Some(status)) = elevated_try_wait(*handle) {
+                        return Ok(status);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    fn terminate(&mut self) {
+        match self {
+            Self::Direct(child) => terminate(child),
+            #[cfg(windows)]
+            Self::Elevated { .. } => {}
+        }
+    }
+
+    fn kill_group(&mut self) {
+        match self {
+            Self::Direct(child) => kill_group(child),
+            #[cfg(windows)]
+            Self::Elevated { .. } => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EngineChild {
+    fn drop(&mut self) {
+        if let Self::Elevated { handle, .. } = self {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(*handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn elevated_try_wait(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::windows::process::ExitStatusExt as _;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    let waited = unsafe { WaitForSingleObject(handle, 0) };
+    if waited != WAIT_OBJECT_0 {
+        return Ok(None);
+    }
+    let mut code: u32 = 0;
+    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some(std::process::ExitStatus::from_raw(code)))
+}
+
 #[derive(Debug)]
 pub struct Engine {
-    child: Child,
+    child: EngineChild,
+    log_path: Option<PathBuf>,
     pid: u32,
     socks_port: u16,
     kind: EngineKind,
@@ -90,7 +183,7 @@ impl Engine {
             }
         }
         if !exited {
-            terminate(&mut self.child);
+            self.child.terminate();
             let grace = Instant::now() + Duration::from_secs(1);
             while Instant::now() < grace {
                 if !matches!(self.child.try_wait(), Ok(None)) {
@@ -102,13 +195,16 @@ impl Engine {
         }
         // Signal the group only while the leader is unreaped: after `try_wait` reports the exit the pid may already be recycled, and `-pid` could name a stranger's process group.
         if !exited {
-            kill_group(&mut self.child);
+            self.child.kill_group();
         }
         let _ = self.child.wait();
         self.pump_live.store(false, Ordering::SeqCst);
         reap_pumps(std::mem::take(&mut self.pumps), Duration::from_secs(1));
         let _ = fs::remove_file(&self.stop_path);
         let _ = fs::remove_file(&self.config_path);
+        if let Some(log) = &self.log_path {
+            let _ = fs::remove_file(log);
+        }
     }
 }
 
@@ -164,11 +260,29 @@ fn recent_tail(recent: &Arc<Mutex<Vec<String>>>) -> String {
 }
 
 fn cleanup_run_files(stop_path: &Path, config_path: &Path, helper: Option<&PathBuf>) {
+    cleanup_run_files_with_log(stop_path, config_path, helper, None);
+}
+
+fn cleanup_run_files_with_log(
+    stop_path: &Path,
+    config_path: &Path,
+    helper: Option<&PathBuf>,
+    log_path: Option<&Path>,
+) {
     let _ = fs::remove_file(stop_path);
     let _ = fs::remove_file(config_path);
     if let Some(helper) = helper {
         let _ = fs::remove_file(helper);
     }
+    if let Some(log) = log_path {
+        let _ = fs::remove_file(log);
+    }
+}
+
+/// Whether this start needs the elevated (Windows) or sudo/pkexec (Unix) path: TUN mode without existing privilege, Ferrox engine kind only on Windows (the stop-file contract is ours).
+#[cfg(windows)]
+fn needs_elevation(settings: &Settings, kind: EngineKind) -> bool {
+    settings.tun && matches!(kind, EngineKind::Ferrox) && !already_root()
 }
 
 /// Spawns the engine and waits until its loopback inbound answers.
@@ -187,6 +301,17 @@ pub fn start(
     let stop_path = crate::storage::runtime_dir()
         .join(format!("engine-{}-{socks_port}.stop", std::process::id()));
     let _ = fs::remove_file(&stop_path);
+    #[cfg(windows)]
+    if needs_elevation(settings, kind) {
+        return start_elevated_windows(
+            &binary,
+            &config_path,
+            &stop_path,
+            settings,
+            socks_port,
+            events,
+        );
+    }
     let (mut command, helper) = engine_command(&binary, &config_path, &stop_path, settings)
         .inspect_err(|_| {
             let _ = fs::remove_file(&config_path);
@@ -329,7 +454,8 @@ pub fn start(
         format!("{} serving as pid {pid}", binary.display()),
     );
     Ok(Engine {
-        child,
+        child: EngineChild::Direct(child),
+        log_path: None,
         pid,
         socks_port,
         kind,
@@ -556,6 +682,242 @@ done
 printf '%s\n' \"no graphical password prompt is installed; run Ferrox with sudo\" >&2
 exit 1
 "
+}
+
+/// A log-file tail for the elevated engine's output: blocks on the live gate when no new bytes are there, EOFs only once the gate clears, so the shared `pump` loop (and its `Ok(0)` break) works unchanged over a file.
+#[cfg(windows)]
+struct TailReader {
+    file: std::fs::File,
+    gate: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl std::io::Read for TailReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Read as _;
+        loop {
+            match self.file.read(buf) {
+                Ok(0) => {
+                    if !self.gate.load(Ordering::SeqCst) {
+                        return Ok(0);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Quote one internally-generated path for the cmd wrapper: wrap in double quotes, doubling embedded quotes (our own paths never contain them).
+#[cfg(windows)]
+fn cmd_quote(path: &Path) -> String {
+    format!("\"{}\"", path.display().to_string().replace('"', "\"\""))
+}
+
+/// Launch the engine elevated via ShellExecuteExW("runas") with output redirected to a log file the tail pump reads. The elevated child cannot be terminated by this GUI (medium integrity), so stop is stop-file-only here; the caller-visible contract matches the sudo path's.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn start_elevated_windows(
+    binary: &Path,
+    config_path: &Path,
+    stop_path: &Path,
+    settings: &Settings,
+    socks_port: u16,
+    events: &EventSink,
+) -> Result<Engine, String> {
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let log_path = crate::storage::runtime_dir()
+        .join(format!("engine-{}-{socks_port}.log", std::process::id()));
+    let _ = fs::remove_file(&log_path);
+    let params = format!(
+        "/c set FERROX_STOP_FILE={} && {} run -c {} > {} 2>&1",
+        cmd_quote(stop_path),
+        cmd_quote(binary),
+        cmd_quote(config_path),
+        cmd_quote(&log_path),
+    );
+    let verb = wide("runas");
+    let file = wide("cmd.exe");
+    let params_w = wide(&params);
+    let mut info = SHELLEXECUTEINFOW::default();
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params_w.as_ptr();
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(
+                "the administrator prompt was declined; TUN mode was not started".to_owned(),
+            );
+        }
+        return Err(format!(
+            "cannot start the elevated engine ({error}); run an elevated terminal: {} run -c {}",
+            binary.display(),
+            config_path.display()
+        ));
+    }
+    let handle = info.hProcess;
+    if handle.is_null() {
+        cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+        return Err("the elevated engine returned no process handle".to_owned());
+    }
+    let pid = unsafe { GetProcessId(handle) };
+    let recent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tun_ready_flag = Arc::new(AtomicBool::new(false));
+    let tun_failed_flag = Arc::new(AtomicBool::new(false));
+    let pump_live = Arc::new(AtomicBool::new(true));
+    // The log file appears on the child's first output; wait briefly for it so the tail pump starts on a real file (its reader EOFs only on gate-close, so a late-created file opened empty is also fine — but an open failure must fail the start, not hang it).
+    let log_file = {
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::File::open(&log_path) {
+                Ok(file) => break file,
+                Err(_) if Instant::now() < wait_until => thread::sleep(Duration::from_millis(50)),
+                Err(error) => {
+                    let _ = fs::write(stop_path, b"stop");
+                    let mut child = EngineChild::Elevated {
+                        handle,
+                        pid,
+                        log_path: log_path.clone(),
+                    };
+                    let _ = child.wait();
+                    cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+                    return Err(format!(
+                        "cannot open the elevated engine log {}: {error}",
+                        log_path.display()
+                    ));
+                }
+            }
+        }
+    };
+    drain_pump_graveyard();
+    let mut pumps = match pump(
+        TailReader {
+            file: log_file,
+            gate: Arc::clone(&pump_live),
+        },
+        events.clone(),
+        Arc::clone(&recent),
+        false,
+        Some(Arc::clone(&tun_ready_flag)),
+        Some(Arc::clone(&tun_failed_flag)),
+        Arc::clone(&pump_live),
+    ) {
+        Ok(handle) => vec![handle],
+        Err(error) => {
+            let _ = fs::write(stop_path, b"stop");
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            return Err(format!("cannot start engine log pump: {error}"));
+        }
+    };
+    let mut child = EngineChild::Elevated {
+        handle,
+        pid,
+        log_path: log_path.clone(),
+    };
+    let needs_tun_line = settings.tun;
+    let ready_timeout = Duration::from_secs(120);
+    let deadline = Instant::now() + ready_timeout;
+    let mut tun_seen = false;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = recent_tail(&recent);
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            return Err(format!(
+                "the engine exited before serving ({status}){}{tail}",
+                if tail.is_empty() { "" } else { ":\n" }
+            ));
+        }
+        if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
+            let _ = fs::write(stop_path, b"stop");
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            let tail = recent_tail(&recent);
+            return Err(format!(
+                "the TUN device failed to start{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
+            ));
+        }
+        tun_seen |=
+            needs_tun_line && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
+        let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
+        if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
+            && (!needs_tun_line || tun_seen)
+        {
+            if let Ok(Some(status)) = child.try_wait() {
+                pump_live.store(false, Ordering::SeqCst);
+                reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+                cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+                return Err(format!("the engine exited before serving ({status})"));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = fs::write(stop_path, b"stop");
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            let tail = recent_tail(&recent);
+            return Err(format!(
+                "the engine did not answer on 127.0.0.1:{socks_port} within {} s and the TUN device never came up{}",
+                ready_timeout.as_secs(),
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
+            ));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    events.log(
+        LogLevel::Info,
+        "engine",
+        format!("{} serving as pid {pid}", binary.display()),
+    );
+    Ok(Engine {
+        child: EngineChild::Elevated {
+            handle,
+            pid,
+            log_path: log_path.clone(),
+        },
+        log_path: Some(log_path),
+        pid,
+        socks_port,
+        kind: EngineKind::Ferrox,
+        binary_path: binary.to_path_buf(),
+        config_path: config_path.to_path_buf(),
+        stop_path: stop_path.to_path_buf(),
+        stopped: AtomicBool::new(false),
+        recent,
+        pumps,
+        pump_live,
+    })
 }
 
 fn spawn_pumps(

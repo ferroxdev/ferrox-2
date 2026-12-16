@@ -58,6 +58,32 @@ jobs:
       - name: test
         run: cargo test --manifest-path vpn-client/Cargo.toml -p ferrox-client --locked
 
+  windows-client:
+    name: client windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: client-windows
+          cache-on-failure: true
+      - name: install nasm (ring assembler)
+        shell: bash
+        run: choco install nasm -y --no-progress
+      - name: format
+        run: cargo fmt --manifest-path vpn-client/Cargo.toml --all -- --check
+      - name: lint
+        run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-client --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: test
+        run: cargo test --manifest-path vpn-client/Cargo.toml -p ferrox-client --locked
+
   android:
     name: android apk
     runs-on: ubuntu-latest

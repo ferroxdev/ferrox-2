@@ -2091,6 +2091,27 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs root; ci.yml runs it under sudo"]
+    fn a_real_guard_installs_pins_and_retires_a_route_on_lo0() {
+        let target: IpAddr = "203.0.113.1".parse().unwrap();
+        let captured = "203.0.113.0".parse().unwrap();
+        let plan = Plan {
+            routes: vec![(captured, 24)],
+            ..Plan::default()
+        };
+        let first = Guard::install("lo0", &plan).expect("install a route on loopback");
+        let mut manager = RouteManager::new().expect("route table");
+        let installed = manager.find_route(&target).expect("read").expect("route");
+        assert_eq!(installed.prefix(), 24);
+        drop(first);
+        assert!(
+            manager.find_route(&target).expect("read").is_none(),
+            "the captured route is retired with the guard"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     fn bound_interface(socket: &std::net::UdpSocket) -> String {
         use std::os::fd::AsRawFd as _;
