@@ -3090,7 +3090,6 @@ pub(crate) fn deliver_owned(
     datagram: bytes::Bytes,
     offset: usize,
 ) {
-    let peer = reassembly_peer(&datagram[offset..]);
     let Some(to) = delivery(routes, &datagram[offset..]) else {
         return;
     };
@@ -3103,6 +3102,7 @@ pub(crate) fn deliver_owned(
             });
         }
         Delivery::Stack => {
+            let peer = reassembly_peer(&datagram[offset..]);
             let _ = to_stack.try_send(Packet {
                 peer,
                 bytes: datagram.into(),
