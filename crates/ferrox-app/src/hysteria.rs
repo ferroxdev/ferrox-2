@@ -39,7 +39,7 @@ pub(crate) struct Dial {
     pub(crate) address: String,
     pub(crate) port: u16,
     pub(crate) config: hysteria::Config,
-    pub(crate) roots: Option<ferrox_core::tls::Anchors>,
+    pub(crate) roots: Option<crate::config::HysteriaTls>,
     /// The ECH config list for the QUIC `ClientHello`, when the outbound's TLS settings carry one; applied fail-closed at connect.
     pub(crate) ech: Option<Arc<[u8]>>,
     /// `verifyPeerCertByName` entries checked against the leaf after the handshake, before any auth frame.
@@ -700,8 +700,11 @@ fn gso(sock: crate::quic::Datagram, quic: Option<&hysteria::QuicParams>) -> crat
     sock.with_gso(quic.is_none_or(|params| !params.disable_gso))
 }
 
-fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
-    let mut config = if dial.config.insecure {
+fn client_config(dial: &Dial) -> Option<quiche::Config> {
+    let tls = dial.roots.as_ref();
+    let pinned = tls.is_some_and(|tls| !tls.cert_pins.is_empty());
+    let roots = tls.and_then(|tls| tls.roots.as_deref()).unwrap_or(&[]);
+    let mut config = if dial.config.insecure || pinned {
         crate::quic::quiche_config_insecure(None)
     } else {
         crate::quic::quiche_config(roots, None)
@@ -712,12 +715,26 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
     Some(config)
 }
 
+/// Check the configured leaf pins, or otherwise the configured names, against the peer chain before any auth frame leaves.
+pub(crate) fn verify_peer(dial: &Dial, conn: &QuicheConnection) -> bool {
+    if let Some(tls) = dial.roots.as_ref().filter(|tls| !tls.cert_pins.is_empty()) {
+        let chain: Vec<Vec<u8>> = match conn.peer_cert_chain() {
+            Some(chain) => chain.iter().map(|cert| cert.to_vec()).collect(),
+            None => conn.peer_cert().map_or_default(|cert| vec![cert.to_vec()]),
+        };
+        return ferrox_core::tls::verify_cert_pinned(&chain, &tls.cert_pins, &dial.host);
+    }
+    dial.verify_names.is_empty()
+        || conn
+            .peer_cert()
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
+}
+
 /// Dial the configured lane, wrap its socket in the mask or hop it names, and finish the QUIC handshake and auth.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     #[cfg(test)]
     HANDSHAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let roots = dial.roots.as_deref().unwrap_or(&[]);
     let (flow_source, flow_sockopts) = crate::proxy::flow_bind_settings();
     let (sock, mut peer, local) = crate::quic::udp_to_server_with_source(
         &dial.address,
@@ -729,7 +746,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         peer = crate::hysteria_realm::dial_peer(&sock, realm)?;
     }
     let cid = crate::quic::hysteria_client_cid(dial.config.quic.as_ref())?;
-    let mut config = client_config(dial, roots)?;
+    let mut config = client_config(dial)?;
     crate::quic::apply_lane_congestion(
         &mut config,
         Some(dial.config.cc),
@@ -805,12 +822,8 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
-    // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
-    if !dial.verify_names.is_empty()
-        && !conn
-            .peer_cert()
-            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
-    {
+    // Configured pins or names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
+    if !verify_peer(dial, &conn) {
         return None;
     }
     let keep_alive = dial
@@ -1560,7 +1573,7 @@ struct Server {
     /// The mask and gecko window move the wire, so a different pair is a different connection.
     obfs: String,
     gecko: Option<(u16, u16)>,
-    roots: Option<ferrox_core::tls::Anchors>,
+    roots: Option<crate::config::HysteriaTls>,
     insecure: bool,
 }
 

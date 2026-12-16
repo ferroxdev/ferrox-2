@@ -73,8 +73,11 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
     }
 }
 
-fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
-    let mut config = if dial.config.insecure {
+fn client_config(dial: &Dial) -> Option<quiche::Config> {
+    let tls = dial.roots.as_ref();
+    let pinned = tls.is_some_and(|tls| !tls.cert_pins.is_empty());
+    let roots = tls.and_then(|tls| tls.roots.as_deref()).unwrap_or(&[]);
+    let mut config = if dial.config.insecure || pinned {
         crate::quic::quiche_config_insecure_alpn(None, &[wire::ALPN])
     } else {
         crate::quic::quiche_config_alpn(roots, None, &[wire::ALPN])
@@ -87,7 +90,6 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
 
 #[allow(clippy::too_many_lines)]
 fn connect(dial: &Dial) -> Option<Session> {
-    let roots = dial.roots.as_deref().unwrap_or(&[]);
     let (flow_source, flow_sockopts) = crate::proxy::flow_bind_settings();
     let (sock, peer, local) = crate::quic::udp_to_server_with_source(
         &dial.address,
@@ -96,7 +98,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         flow_source,
     )?;
     let cid = crate::quic::hysteria_client_cid(dial.config.quic.as_ref())?;
-    let mut config = client_config(dial, roots)?;
+    let mut config = client_config(dial)?;
     crate::quic::apply_lane_congestion(
         &mut config,
         Some(dial.config.cc),
@@ -153,12 +155,8 @@ fn connect(dial: &Dial) -> Option<Session> {
     .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
-    // A configured name list is checked before the auth frame leaves, exactly as on v2.
-    if !dial.verify_names.is_empty()
-        && !conn
-            .peer_cert()
-            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
-    {
+    // Configured pins or names are checked before the auth frame leaves, exactly as on v2.
+    if !crate::hysteria::verify_peer(dial, &conn) {
         return None;
     }
     let keep_alive = dial
@@ -309,7 +307,7 @@ struct Server {
     hop: Option<ferrox_core::hysteria::Hop>,
     /// A tuned QUIC lane is its own connection: its windows, controller profile and Brutal rates were negotiated, so a dial with another block may not ride it.
     quic: Option<ferrox_core::hysteria::QuicParams>,
-    roots: Option<ferrox_core::tls::Anchors>,
+    roots: Option<crate::config::HysteriaTls>,
     /// A verifying dial may not ride a lane whose peer was accepted without the chain check.
     insecure: bool,
 }
@@ -2834,12 +2832,31 @@ mod tests {
             verify_names: std::sync::Arc::default(),
         };
         assert!(
-            client_config(&dial(true), &[]).is_some(),
+            client_config(&dial(true)).is_some(),
             "allowInsecure leaves no root to stage"
         );
         assert!(
-            client_config(&dial(false), &[]).is_none(),
+            client_config(&dial(false)).is_none(),
             "a verifying v1 dial still refuses an empty trust store"
+        );
+        let pinned = Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            config: ferrox_core::hysteria::Config {
+                version: 1,
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(crate::config::HysteriaTls {
+                roots: None,
+                cert_pins: Arc::from(vec![[1u8; 32]]),
+            }),
+            ech: None,
+            verify_names: std::sync::Arc::default(),
+        };
+        assert!(
+            client_config(&pinned).is_some(),
+            "a pinned v1 dial stages no root and verifies the leaf after the handshake"
         );
     }
 
