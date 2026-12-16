@@ -911,7 +911,7 @@ type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U1
 
 enum DirectionCipher {
     Aes128(crate::aesgcm::Aes128Gcm),
-    Aes192(Aes192Gcm),
+    Aes192(Box<Aes192Gcm>),
     Aes256(crate::aesgcm::Aes256Gcm),
     ChaCha20Poly1305,
 }
@@ -937,9 +937,9 @@ impl DirectionCipher {
             }
             DataCipher::Aes192Gcm => {
                 use aes_gcm::KeyInit as _;
-                Self::Aes192(
+                Self::Aes192(Box::new(
                     Aes192Gcm::new_from_slice(&key[..24]).expect("a 24-byte key is valid AES-192"),
-                )
+                ))
             }
             DataCipher::Aes256Gcm => Self::Aes256(crate::aesgcm::Aes256Gcm::new(key)),
             DataCipher::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
