@@ -123,7 +123,7 @@ impl std::fmt::Debug for Wake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Wake")
             .field("pending", &self.pending.load(Ordering::Relaxed))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -615,7 +615,7 @@ fn connection_cleartext(
         ferrox_core::finalmask::MaskRole::Server,
     );
     let wake = Wake::new();
-    let mut wire = cleartext_wire(stream, wake.clone());
+    let mut wire = cleartext_wire(stream, wake.as_ref());
     let cap = handshake_cap(&wire.deadline);
     let ready = wire.preface();
     drop(cap);
@@ -628,9 +628,9 @@ fn connection_cleartext(
 }
 
 /// Wrap a cleartext TCP stream in the same clock the TLS carrier uses.
-fn cleartext_wire(stream: Connection, wake: Option<Arc<Wake>>) -> Wire {
+fn cleartext_wire(stream: Connection, wake: Option<&Arc<Wake>>) -> Wire {
     let (io, deadline) = handshake_stream(stream);
-    let io = io.with_wake(wake.clone());
+    let io = io.with_wake(wake.cloned());
     io.set_read_timeout(Some(READ_WAIT));
     Wire {
         stream: Box::new(io),
@@ -2003,6 +2003,7 @@ impl Session {
         self.end = true;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn request(&mut self, wire: &mut Wire, id: u32, block: &[u8]) {
         self.last_stream = self.last_stream.max(id);
         let mut fields = Vec::new();

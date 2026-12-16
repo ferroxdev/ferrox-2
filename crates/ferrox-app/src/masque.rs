@@ -139,12 +139,10 @@ pub(crate) const EARLY_BYTES: usize = 1 << 20;
 /// The most capsule bytes one HTTP/3 request stream may hold while a capsule is incomplete, the
 /// same ceiling the HTTP/2 path uses.
 const CAPSULE_CAP: usize = 1 << 20;
-/// Frames the connection may hold before `dgram_send` refuses more: the
-/// reference queues 32, and a peer that drains slower drops what the wire
-/// delivers above its own receive queue, which the inner TCP then backs off
-/// from for seconds.
-const DGRAM_INFLIGHT: usize = 32;
-/// The client queues a whole stack batch, not the acknowledgement's grain; the server keeps `DGRAM_INFLIGHT`.
+/// Frames the connection may hold before `dgram_send` refuses more: a whole
+/// stack batch, and a peer that drains slower drops what the wire delivers
+/// above its own receive queue, which the inner TCP then backs off from for
+/// seconds.
 const DGRAM_SEND_QUEUE: usize = QUEUE;
 /// A burst the reader has not drained is a lost DATAGRAM and a second of inner TCP RTO; aether asks up to 7 MiB of its lanes.
 const MASQUE_BUFFER: i32 = 4 << 20;
@@ -1145,7 +1143,7 @@ fn open_h2(spec: &ClientSpec) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
-        wake,
+        wake.as_ref(),
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1210,7 +1208,7 @@ fn open_h2c(spec: &ClientSpec) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
-        wake,
+        wake.as_ref(),
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1235,7 +1233,7 @@ fn assemble(
     large_segments: bool,
     initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
-    wake: Option<Arc<crate::masque_h2::Wake>>,
+    wake: Option<&Arc<crate::masque_h2::Wake>>,
     run: impl FnOnce(Receiver<Vec<u8>>, SyncSender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
     let config = Arc::new(DeviceConfig {
@@ -1254,11 +1252,11 @@ fn assemble(
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
     let stack_config = Arc::clone(&config);
-    let stack_tunnel = match &wake {
+    let stack_tunnel = match wake {
         Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
         None => wg_stack::ToTunnel::from(to_tunnel.clone()),
     };
-    let inner_tunnel = match &wake {
+    let inner_tunnel = match wake {
         Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
         None => wg_stack::ToTunnel::from(to_tunnel.clone()),
     };
@@ -3266,7 +3264,7 @@ pub(crate) fn serve_inbound(
     let Some(mut config) = quic::serve_config(&identity) else {
         return Err("unreadable masque tls identity".to_owned());
     };
-    config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_INFLIGHT);
+    config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
     if let Some(params) = spec.quic {
         quic::apply_hysteria_quic(&mut config, &params, true);
     }
@@ -8255,7 +8253,7 @@ mod tests {
             kernel_rx: false,
         };
         let mut server_config = quic::serve_config(&identity).expect("serves");
-        server_config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_INFLIGHT);
+        server_config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
         let spec = ClientSpec {
             address: "127.0.0.1".to_owned(),
             port: 0,
