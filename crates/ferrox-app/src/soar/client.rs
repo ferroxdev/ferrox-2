@@ -147,8 +147,9 @@ impl SoarClient {
 
     pub(crate) fn flush(&mut self, id: u64, data: &[u8]) -> Res<()> {
         self.session.write(id, data);
+        self.fill(Instant::now())?;
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.session.pending_send_of(id) || self.session.buffered(id) > SEND_CAP {
+        while self.session.buffered(id) > SEND_CAP {
             if Instant::now() > deadline {
                 return Err("soar: write timeout".to_owned());
             }
@@ -466,8 +467,8 @@ impl SoarClient {
         progress
     }
 
-    /// Pipelines queries while data moves and paces an idle poll otherwise.
-    fn pump(&mut self, deadline: Instant) -> Res<bool> {
+    /// Sends ready frames without waiting for an answer.
+    fn fill(&mut self, deadline: Instant) -> Res<bool> {
         let budget = self
             .zone
             .max_payload(253)
@@ -566,6 +567,12 @@ impl SoarClient {
                 self.last_poll = Instant::now();
             }
         }
+        Ok(progress)
+    }
+
+    /// Pipelines queries while data moves and paces an idle poll otherwise.
+    fn pump(&mut self, deadline: Instant) -> Res<bool> {
+        let mut progress = self.fill(deadline)?;
         if self.session.closed() {
             return Ok(progress);
         }
