@@ -114,8 +114,9 @@ func main() {
 		minSpeed := fs.Float64("min-speed", 1, "fail when the reference's warm median over ours falls below this")
 		minCPU := fs.Float64("min-cpu-ratio", 1, "fail when the reference's CPU over ours falls below this")
 		minMem := fs.Float64("min-mem-ratio", 1, "fail when the reference's resident anonymous memory over ours falls below this")
+		minQuery := fs.Float64("min-query-ratio", 1, "fail when the reference's queries per KiB over ours falls below this")
 		fs.Parse(os.Args[2:])
-		runBench(p(), *minSpeed, *minCPU, *minMem)
+		runBench(p(), *minSpeed, *minCPU, *minMem, *minQuery)
 	case "parity":
 		p := pairFlags(fs)
 		fs.Parse(os.Args[2:])
