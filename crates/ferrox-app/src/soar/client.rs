@@ -41,8 +41,8 @@ pub(crate) struct SoarClient {
     qtype: u16,
     srtt: Option<Duration>,
     rttvar: Duration,
-    inflight: HashMap<u16, (u64, Instant, bool)>,
-    late: HashMap<u16, (u64, Instant, Instant)>,
+    inflight: HashMap<u16, (u64, Instant, bool, Vec<u8>)>,
+    late: HashMap<u16, (u64, Instant, Instant, Vec<u8>)>,
     server_key: [u8; 32],
     dead: bool,
     tcp: Option<TcpStream>,
@@ -333,7 +333,9 @@ impl SoarClient {
                 .send_to(&message, self.resolver)
                 .map_err(io_string)?;
         }
-        self.inflight.insert(txn, (pn, Instant::now(), poll));
+        let question = dns::question(&message).unwrap_or_default();
+        self.inflight
+            .insert(txn, (pn, Instant::now(), poll, question));
         Ok(())
     }
 
@@ -393,6 +395,21 @@ impl SoarClient {
         let Ok(answer) = dns::parse_answer(bytes) else {
             return false;
         };
+        let known = self
+            .inflight
+            .get(&answer.txn)
+            .map(|(pn, sent, _, question)| (*pn, *sent, question.clone()))
+            .or_else(|| {
+                self.late
+                    .get(&answer.txn)
+                    .map(|(pn, sent, _, question)| (*pn, *sent, question.clone()))
+            });
+        let Some((pn, sent, expected)) = known else {
+            return false;
+        };
+        if !answer.question.eq_ignore_ascii_case(&expected) {
+            return false;
+        }
         if answer.rcode == 3 {
             if answer.has_txt
                 && answer.txt.len() == super::SIG
@@ -408,28 +425,20 @@ impl SoarClient {
         }
         if answer.rcode == 5 && self.qtype == dns::TYPE_TXT {
             self.qtype = dns::TYPE_AAAA;
-            if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
-                self.session.declare_lost(pn);
-            }
+            self.inflight.remove(&answer.txn);
+            self.late.remove(&answer.txn);
+            self.session.declare_lost(pn);
             return false;
         }
         if answer.truncated {
             if self.tcp.is_none() {
                 self.use_tcp();
-                if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
-                    self.session.declare_lost(pn);
-                }
+                self.inflight.remove(&answer.txn);
+                self.late.remove(&answer.txn);
+                self.session.declare_lost(pn);
             }
             return false;
         }
-        let Some((pn, sent)) = self
-            .inflight
-            .get(&answer.txn)
-            .map(|&(pn, sent, _)| (pn, sent))
-            .or_else(|| self.late.get(&answer.txn).map(|&(pn, sent, _)| (pn, sent)))
-        else {
-            return false;
-        };
         if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
             return false;
         }
@@ -473,23 +482,23 @@ impl SoarClient {
         let rto = self.timeout(false);
         let polled = self.timeout(true);
         let mut stale = Vec::new();
-        self.inflight.retain(|txn, (pn, at, poll)| {
+        self.inflight.retain(|txn, (pn, at, poll, question)| {
             let timeout = if *poll { polled } else { rto };
             if now.duration_since(*at) < timeout {
                 true
             } else {
-                stale.push((*txn, *pn, *at));
+                stale.push((*txn, *pn, *at, question.clone()));
                 false
             }
         });
-        for (txn, pn, at) in stale {
+        for (txn, pn, at, question) in stale {
             self.session.declare_lost(pn);
             if self.late.len() >= MAX_LATE {
                 self.late.clear();
             }
-            self.late.insert(txn, (pn, at, now + LATE_GRACE));
+            self.late.insert(txn, (pn, at, now + LATE_GRACE, question));
         }
-        self.late.retain(|_, (_, _, until)| *until > now);
+        self.late.retain(|_, (_, _, until, _)| *until > now);
         self.session.expire(now, polled);
         let finished: Vec<u64> = self
             .session
@@ -705,7 +714,7 @@ mod tests {
         client.socket.set_nonblocking(true).unwrap();
         client
             .inflight
-            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, true));
+            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, true, Vec::new()));
         client
             .pump(Instant::now() + Duration::from_millis(50))
             .unwrap();
@@ -729,7 +738,7 @@ mod tests {
         client.socket.set_nonblocking(true).unwrap();
         client
             .inflight
-            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, false));
+            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, false, Vec::new()));
         client
             .pump(Instant::now() + Duration::from_millis(50))
             .unwrap();
@@ -758,6 +767,9 @@ mod tests {
             &crate::soar::crypto::unknown_session_msg(&question.question),
         )
         .unwrap();
+        client
+            .inflight
+            .insert(9, (1, Instant::now(), false, question.question.clone()));
         let mut answer = Vec::new();
         dns::append_answer(&mut answer, &question, 3, Some(&signature));
         assert!(!client.answer(&answer));

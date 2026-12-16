@@ -93,6 +93,28 @@ pub(super) fn append_query(
     b
 }
 
+pub(super) fn question(message: &[u8]) -> Option<Vec<u8>> {
+    if message.len() < HDR || u16::from_be_bytes([message[4], message[5]]) != 1 {
+        return None;
+    }
+    let mut i = HDR;
+    loop {
+        let n = *message.get(i)? as usize;
+        if n == 0 {
+            i += 1;
+            break;
+        }
+        if n > MAX_LABEL || i + 1 + n > message.len() {
+            return None;
+        }
+        i += 1 + n;
+    }
+    if i + 4 > message.len() {
+        return None;
+    }
+    Some(message[HDR..i + 4].to_vec())
+}
+
 pub(super) struct Query {
     pub(super) txn: u16,
     pub(super) rd: bool,
