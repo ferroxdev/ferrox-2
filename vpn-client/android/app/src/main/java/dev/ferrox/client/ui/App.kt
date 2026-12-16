@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -105,7 +106,10 @@ private val destinations = listOf(
 @Composable
 fun FerroxApp(client: FerroxClient) {
     val state by client.coreState.collectAsStateWithLifecycle()
-    val dark = when (state.settings.theme) {
+    val settings by remember { derivedStateOf { state.settings } }
+    val connection by remember { derivedStateOf { state.connection } }
+    val ready by remember { derivedStateOf { state.ready } }
+    val dark = when (settings.theme) {
         Theme.LIGHT -> false
         Theme.DARK -> true
         Theme.SYSTEM -> isSystemInDarkTheme()
@@ -120,13 +124,13 @@ fun FerroxApp(client: FerroxClient) {
             }
         }
         CompositionLocalProvider(
-            LocalLayoutDirection provides if (state.settings.language.rightToLeft) {
+            LocalLayoutDirection provides if (settings.language.rightToLeft) {
                 LayoutDirection.Rtl
             } else {
                 LayoutDirection.Ltr
             },
         ) {
-            if (!state.ready) {
+            if (!ready) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
@@ -140,27 +144,29 @@ fun FerroxApp(client: FerroxClient) {
             }
             val entry by nav.currentBackStackEntryAsState()
             val current = entry?.destination?.route ?: "home"
-            val title = destinationFor(current)?.let { I18n.t(state.settings.language, it.key) }
-                ?: I18n.t(state.settings.language, "app")
+            val title = destinationFor(current)?.let { I18n.t(settings.language, it.key) }
+                ?: I18n.t(settings.language, "app")
             val go: (String) -> Unit = { target ->
-                nav.navigate(target) {
-                    popUpTo(nav.graph.startDestinationId) { saveState = target != "home" }
-                    launchSingleTop = true
-                    restoreState = target != "home"
+                if (current != target) {
+                    nav.navigate(target) {
+                        popUpTo(nav.graph.startDestinationId) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
                 }
             }
             val openProfiles: () -> Unit = {
                 serversTab = 0
                 go("servers")
             }
-            val rtl = state.settings.language.rightToLeft
+            val rtl = settings.language.rightToLeft
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth >= 840.dp && maxHeight >= 560.dp
                 Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     if (wide) {
                         FerroxRail(
                             current = current,
-                            language = state.settings.language,
+                            language = settings.language,
                             onNavigate = go,
                         )
                         VerticalHairline()
@@ -172,10 +178,10 @@ fun FerroxApp(client: FerroxClient) {
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
                         topBar = {
                             FerroxTopBar(
-                                title = if (current == "home") I18n.t(state.settings.language, "app") else title,
-                                subtitle = if (current == "home") I18n.t(state.settings.language, "connection") else null,
-                                connection = state.connection,
-                                language = state.settings.language,
+                                title = if (current == "home") I18n.t(settings.language, "app") else title,
+                                subtitle = if (current == "home") I18n.t(settings.language, "connection") else null,
+                                connection = connection,
+                                language = settings.language,
                                 compact = !wide,
                                 showActions = current != "settings" && current != "logs",
                                 onLogs = { go("logs") },
@@ -186,7 +192,7 @@ fun FerroxApp(client: FerroxClient) {
                             if (!wide) {
                                 FerroxBottomBar(
                                     current = current,
-                                    language = state.settings.language,
+                                    language = settings.language,
                                     onNavigate = go,
                                 )
                             }
@@ -234,7 +240,7 @@ fun FerroxApp(client: FerroxClient) {
                                 DnsScreen(client, state)
                             }
                             composable("logs") {
-                                LogsScreen(client, onHome = { go("home") })
+                                LogsScreen(client)
                             }
                             composable("settings") {
                                 SettingsScreen(client)

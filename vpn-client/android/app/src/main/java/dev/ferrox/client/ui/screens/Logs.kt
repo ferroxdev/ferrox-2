@@ -4,6 +4,7 @@ import dev.ferrox.client.ui.copySensitive
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,13 +20,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,7 +60,7 @@ import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.formatClock
 
 @Composable
-fun LogsScreen(client: FerroxClient, onHome: () -> Unit) {
+fun LogsScreen(client: FerroxClient) {
     val state by client.state.collectAsStateWithLifecycle()
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val context = LocalContext.current
@@ -66,6 +69,7 @@ fun LogsScreen(client: FerroxClient, onHome: () -> Unit) {
     var follow by remember { mutableStateOf(true) }
     var exportText by remember { mutableStateOf("") }
     var confirmingClear by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
     val filtered = remember(state.logs, level, query) {
         state.logs.filter {
             (level == null || it.level == level) &&
@@ -89,9 +93,10 @@ fun LogsScreen(client: FerroxClient, onHome: () -> Unit) {
     val listState = rememberLazyListState()
     val currentFiltered by rememberUpdatedState(filtered)
     LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex }.collect { index ->
-            val list = currentFiltered
-            if (follow && list.isNotEmpty() && index < list.lastIndex - 2) follow = false
+        snapshotFlow {
+            Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, currentFiltered.size)
+        }.collect { (index, scrolling, count) ->
+            if (follow && scrolling && count > 3 && index < count - 3) follow = false
         }
     }
     LaunchedEffect(filtered.size, follow) {
@@ -99,43 +104,69 @@ fun LogsScreen(client: FerroxClient, onHome: () -> Unit) {
     }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                t("logs"),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(onClick = onHome) {
-                Icon(Icons.Filled.Home, contentDescription = t("home"))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    t("logs"),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Text(
+                    "${filtered.size} / ${state.logs.size}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             IconButton(onClick = { follow = !follow }) {
                 Icon(
                     if (follow) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     contentDescription = if (follow) t("pause_scroll") else t("resume_scroll"),
+                    tint = if (follow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = {
-                copySensitive(context, "Ferrox logs", logsText(filtered))
-            }) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = t("copy"))
-            }
-            IconButton(onClick = {
-                val send = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, logsText(filtered))
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = t("more"))
                 }
-                context.startActivity(Intent.createChooser(send, t("share")))
-            }) {
-                Icon(Icons.Filled.Share, contentDescription = t("share"))
-            }
-            IconButton(onClick = {
-                exportText = logsText(filtered)
-                exportLogs.launch("ferrox-logs.txt")
-            }) {
-                Icon(Icons.Filled.FileDownload, contentDescription = "Export")
-            }
-            IconButton(onClick = { confirmingClear = true }) {
-                Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear")
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(t("copy")) },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            copySensitive(context, "Ferrox logs", logsText(filtered))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("share")) },
+                        leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, logsText(filtered))
+                            }
+                            context.startActivity(Intent.createChooser(send, t("share")))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("export")) },
+                        leadingIcon = { Icon(Icons.Filled.FileDownload, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            exportText = logsText(filtered)
+                            exportLogs.launch("ferrox-logs.txt")
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("clear")) },
+                        leadingIcon = { Icon(Icons.Filled.DeleteSweep, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            confirmingClear = true
+                        },
+                    )
+                }
             }
         }
         SearchField(query, { query = it }, t("search"))

@@ -3,7 +3,6 @@ package dev.ferrox.client.ui.screens
 import dev.ferrox.client.ui.copySensitive
 
 import android.Manifest
-import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.Intent
@@ -15,6 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,6 +51,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.ferrox.client.data.bestEffort
@@ -210,6 +211,9 @@ fun SettingsScreen(client: FerroxClient) {
     ) { result ->
         vpnGranted = VpnService.prepare(context) == null
     }
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { notifGranted = notificationsGranted() }
     val exportProfilesFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
@@ -446,9 +450,10 @@ fun SettingsScreen(client: FerroxClient) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
-                OutlinedButton(onClick = {
-                    VpnService.prepare(context)?.let(vpnPermission::launch)
-                }) { Text(t("grant_vpn_permission")) }
+                OutlinedButton(
+                    onClick = { VpnService.prepare(context)?.let(vpnPermission::launch) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(t("grant_vpn_permission"), textAlign = TextAlign.Center) }
             } else {
                 Text(
                     t("permission_granted"),
@@ -460,7 +465,7 @@ fun SettingsScreen(client: FerroxClient) {
                 bestEffort {
                     context.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
                 }
-            }) { Text(t("open_vpn_settings")) }
+            }, modifier = Modifier.fillMaxWidth()) { Text(t("open_vpn_settings"), textAlign = TextAlign.Center) }
             if (!batteryIgnored) {
                 Text(
                     t("battery_hint"),
@@ -479,7 +484,7 @@ fun SettingsScreen(client: FerroxClient) {
                             )
                         }
                     }
-                }) { Text(t("exempt_battery")) }
+                }, modifier = Modifier.fillMaxWidth()) { Text(t("exempt_battery"), textAlign = TextAlign.Center) }
             }
             if (!notifGranted) {
                 Text(
@@ -488,11 +493,10 @@ fun SettingsScreen(client: FerroxClient) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedButton(onClick = {
-                    (context as? Activity)?.requestPermissions(
-                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                        7,
-                    )
-                }) { Text(t("allow_notifications")) }
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }, modifier = Modifier.fillMaxWidth()) { Text(t("allow_notifications"), textAlign = TextAlign.Center) }
             }
         }
 
@@ -511,16 +515,16 @@ fun SettingsScreen(client: FerroxClient) {
                 onSelect = { persist(draft.copy(perAppMode = it)) },
                 enabled = draft.perApp && !connected,
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
-                    Text(t("choose_apps"))
-                }
-                Text(
-                    "  ${draft.perAppPackages.size} " + t("selected_count"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            OutlinedButton(
+                onClick = { showApps = true },
+                enabled = draft.perApp && !connected,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(t("choose_apps"), textAlign = TextAlign.Center) }
+            Text(
+                "${draft.perAppPackages.size} " + t("selected_count"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         SectionCard(title = t("automation")) {
@@ -611,12 +615,35 @@ fun SettingsScreen(client: FerroxClient) {
                 if (state.foxyEmail.isBlank()) t("not_signed_in") else state.foxyEmail,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { showFoxy = true }) {
-                    Text(if (state.foxyEmail.isBlank()) t("sign_in") else t("update"))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { showFoxy = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        if (state.foxyEmail.isBlank()) t("sign_in") else t("update"),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (state.foxyEmail.isNotBlank()) {
-                    TextButton(onClick = { client.foxyLogout() }) { Text(t("sign_out")) }
+                    TextButton(
+                        onClick = { client.foxyLogout() },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            t("sign_out"),
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -631,40 +658,86 @@ fun SettingsScreen(client: FerroxClient) {
         }
 
         SectionCard(title = t("backup")) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { pendingExport = BackupExport.CLIPBOARD }) {
-                    Text(t("export"))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { pendingExport = BackupExport.CLIPBOARD },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        t("export"),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                OutlinedButton(onClick = {
-                    val text = readClipboard(context)
-                    if (text.isBlank()) {
-                        Toast.makeText(context, t("clipboard_empty"), Toast.LENGTH_SHORT).show()
-                    } else {
-                        pendingRestore = text
-                    }
-                }) { Text(t("restore")) }
-            }
-            OutlinedButton(onClick = { pendingExport = BackupExport.SHARE }) {
-                Text(t("share_backup"))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { pendingExport = BackupExport.FILE }) {
-                    Text(t("export_file"))
+                OutlinedButton(
+                    onClick = {
+                        val text = readClipboard(context)
+                        if (text.isBlank()) {
+                            Toast.makeText(context, t("clipboard_empty"), Toast.LENGTH_SHORT).show()
+                        } else {
+                            pendingRestore = text
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        t("restore"),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                OutlinedButton(onClick = { importBackupFile.launch(arrayOf("*/*")) }) {
-                    Text(t("restore_file"))
+            }
+            OutlinedButton(
+                onClick = { pendingExport = BackupExport.SHARE },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(t("share_backup"), textAlign = TextAlign.Center) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { pendingExport = BackupExport.FILE },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        t("export_file"),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { importBackupFile.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        t("restore_file"),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
-            OutlinedButton(onClick = { exportProfilesFile.launch("ferrox-profiles.txt") }) {
-                Text(t("export_profiles"))
-            }
+            OutlinedButton(
+                onClick = { exportProfilesFile.launch("ferrox-profiles.txt") },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(t("export_profiles"), textAlign = TextAlign.Center) }
         }
 
         SectionCard(title = t("diagnostics")) {
             OutlinedButton(onClick = {
                 copySensitive(context, "Ferrox diagnostics", diagnostics(state, client.state.value.logs, version))
                 Toast.makeText(context, t("diagnostics_copied"), Toast.LENGTH_SHORT).show()
-            }) { Text(t("copy_diagnostics")) }
+            }, modifier = Modifier.fillMaxWidth()) { Text(t("copy_diagnostics"), textAlign = TextAlign.Center) }
             Text(
                 t("diagnostics_hint"),
                 style = MaterialTheme.typography.bodySmall,

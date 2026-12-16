@@ -269,6 +269,7 @@ object I18n {
         "sort_favorite" to listOf("Favorites first", "علاقه‌مندی‌ها اول", "收藏优先", "Избранные сначала", "Favoritos primero", "المفضلة أولاً"),
         "scan_profile" to listOf("Scan a Ferrox profile", "پروفایل فروکس را اسکن کنید", "扫描 Ferrox 配置", "Сканируйте профиль Ferrox", "Escanea un perfil de Ferrox", "امسح ملف Ferrox"),
         "link_copied" to listOf("Link copied", "لینک کپی شد", "链接已复制", "Ссылка скопирована", "Enlace copiado", "تم نسخ الرابط"),
+        "copied" to listOf("Copied", "کپی شد", "已复制", "Скопировано", "Copiado", "تم النسخ"),
         "share_profile" to listOf("Share profile", "اشتراک پروفایل", "共享配置", "Поделиться профилем", "Compartir perfil", "مشاركة الملف"),
         "credential" to listOf("Credential", "اعتبارنامه", "凭据", "Учётные данные", "Credencial", "بيانات الاعتماد"),
         "credential_uuid" to listOf("Credential (UUID)", "اعتبارنامه (UUID)", "凭据 (UUID)", "Учётные данные (UUID)", "Credencial (UUID)", "بيانات الاعتماد (UUID)"),

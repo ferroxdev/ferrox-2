@@ -1,11 +1,11 @@
 package dev.ferrox.client.ui.screens
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -45,15 +45,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -99,6 +100,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,6 +124,7 @@ import dev.ferrox.client.ui.components.SettingsGroup
 import dev.ferrox.client.ui.components.Sparkline
 import dev.ferrox.client.ui.components.TrafficChart
 import dev.ferrox.client.ui.components.passwordVisualTransformation
+import dev.ferrox.client.ui.copyPlain
 import dev.ferrox.client.ui.formatBytes
 import dev.ferrox.client.ui.formatClock
 import dev.ferrox.client.ui.formatDuration
@@ -193,15 +196,15 @@ fun HomeScreen(
         else -> t("add_profile")
     }
 
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {}
     val requestNotifications: () -> Unit = {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            (context as? Activity)?.requestPermissions(
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                7,
-            )
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
     var permissionDenied by remember { mutableStateOf(false) }
@@ -629,25 +632,58 @@ private fun ConnectionCore(
                 MetricBlock(
                     label = latencyLabel,
                     value = latency?.let { "$it ms" } ?: "—",
-                    detail = modeLabel,
                     icon = Icons.Filled.Speed,
                     modifier = Modifier.weight(1f),
                 )
                 MetricBlock(
                     label = uptimeLabel,
                     value = UptimeText(uptimeStart),
-                    detail = "",
                     icon = Icons.Filled.CloudDone,
                     modifier = Modifier.weight(1f),
                 )
-                MetricBlock(
-                    label = if (exitCountry.isNullOrBlank()) exitLabel else "$exitLabel · $exitCountry",
-                    value = exitIp ?: "—",
-                    detail = "",
-                    icon = Icons.Filled.Public,
-                    modifier = Modifier.weight(1f),
-                    onClick = onCheckExit,
-                )
+            }
+            Surface(
+                onClick = onCheckExit,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.8.dp, ferrox.cardBorder),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Public,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            if (exitCountry.isNullOrBlank()) exitLabel else "$exitLabel · $exitCountry",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            exitIp ?: "—",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = exitLabel,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }
@@ -914,6 +950,7 @@ private fun LocalProxyCard(
     httpPort: Int,
 ) {
     val t: (String) -> String = { I18n.t(language, it) }
+    val context = LocalContext.current
     val ferrox = LocalFerroxColors.current
     val host by produceState(
         initialValue = if (allowLan) "0.0.0.0" else "127.0.0.1",
@@ -928,34 +965,93 @@ private fun LocalProxyCard(
             }
         }
     }
-    val endpoints = listOfNotNull(
-        socksPort.takeIf { it > 0 }?.let { "SOCKS $host:$it" },
-        httpPort.takeIf { it > 0 }?.let { "HTTP $host:$it" },
-    ).joinToString(" · ")
+    val endpoints = buildList {
+        socksPort.takeIf { it > 0 }?.let { add("SOCKS" to "$host:$it") }
+        httpPort.takeIf { it > 0 }?.let { add("HTTP" to "$host:$it") }
+    }
+    fun copied(label: String, text: String) {
+        copyPlain(context, label, text)
+        Toast.makeText(context, t("copied"), Toast.LENGTH_SHORT).show()
+    }
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(0.8.dp, ferrox.cardBorder),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                t("local_proxy"),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.weight(1f))
-            SelectionContainer {
-                Text(
-                    endpoints,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Public,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
                 )
+                Text(
+                    t("local_proxy"),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (endpoints.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            copied(t("local_proxy"), endpoints.joinToString("\n") { "${it.first} ${it.second}" })
+                        },
+                    ) {
+                        Icon(
+                            Icons.Filled.ContentCopy,
+                            contentDescription = t("copy"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+            endpoints.forEach { (protocol, endpoint) ->
+                Surface(
+                    onClick = { copied(protocol, endpoint) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        ) {
+                            Text(
+                                protocol,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Text(
+                            endpoint,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            Icons.Filled.ContentCopy,
+                            contentDescription = t("copy"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1168,20 +1264,22 @@ private fun SessionCard(
 private fun InfoLine(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             label,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
         )
         Text(
             value,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.End,
-            maxLines = 1,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }

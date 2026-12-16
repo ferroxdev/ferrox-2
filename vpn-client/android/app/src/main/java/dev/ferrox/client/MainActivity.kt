@@ -5,7 +5,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -46,6 +45,9 @@ class MainActivity : FragmentActivity() {
             client.autoConnect()
         }
     }
+    private val notificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -235,8 +237,10 @@ class MainActivity : FragmentActivity() {
 
     private fun requestNotifications() {
         if (Build.VERSION.SDK_INT < 33) return
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
-        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun authenticate(onSuccess: () -> Unit) {
@@ -303,7 +307,6 @@ class MainActivity : FragmentActivity() {
     }
 
     companion object {
-        private const val NOTIFICATION_REQUEST = 7
         private const val STATE_PROCESSED = "processed_intent"
         private const val STATE_PENDING = "pending_intent"
         private const val MAX_SAVED_INTENT_CHARS = 256 * 1024
