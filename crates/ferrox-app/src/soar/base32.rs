@@ -4,8 +4,8 @@ const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 pub(super) fn encode(data: &[u8]) -> String {
     let mut out = Vec::with_capacity((data.len() * 8).div_ceil(5));
-    let mut chunks = data.chunks_exact(5);
-    for chunk in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<5>();
+    for chunk in chunks {
         let n = (u64::from(chunk[0]) << 32)
             | (u64::from(chunk[1]) << 24)
             | (u64::from(chunk[2]) << 16)
@@ -22,7 +22,6 @@ pub(super) fn encode(data: &[u8]) -> String {
             ALPHABET[(n & 0x1F) as usize],
         ]);
     }
-    let rest = chunks.remainder();
     let mut buffer = 0u32;
     let mut bits = 0u32;
     for &byte in rest {
@@ -45,8 +44,8 @@ pub(super) fn encode(data: &[u8]) -> String {
 pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() * 5 / 8);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
         let mut n = 0u64;
         for &byte in chunk {
             n = (n << 5) | u64::from(value_of(byte)?);
@@ -61,7 +60,7 @@ pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
     }
     let mut buffer = 0u32;
     let mut bits = 0u32;
-    for &byte in chunks.remainder() {
+    for &byte in rest {
         buffer = (buffer << 5) | u32::from(value_of(byte)?);
         bits += 5;
         if bits >= 8 {
