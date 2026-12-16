@@ -336,31 +336,36 @@ impl FragmentReassembler {
         }
         self.incoming_sequence = sequence;
         let incoming_sequence = self.incoming_sequence;
-        let mut removed = 0usize;
-        self.buffers.retain(|buffered, buffer| {
-            let buffered_difference = fragment_sequence_difference(*buffered, incoming_sequence);
-            let keep = buffered_difference > -FRAGMENT_RECEIVE_WINDOW && buffered_difference <= 0;
-            if !keep {
-                removed += buffer.bytes;
+        let mut stale = [0u8; FRAGMENT_RECEIVE_WINDOW as usize];
+        let mut stale_count = 0usize;
+        for &buffered in self.buffers.keys() {
+            let buffered_difference = fragment_sequence_difference(buffered, incoming_sequence);
+            if buffered_difference <= -FRAGMENT_RECEIVE_WINDOW || buffered_difference > 0 {
+                stale[stale_count] = buffered;
+                stale_count += 1;
             }
-            keep
-        });
-        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
+        }
+        for &buffered in &stale[..stale_count] {
+            self.delete(buffered);
+        }
     }
 
     fn expire(&mut self, now: u64) {
         let timeout_seconds = self.timeout_seconds;
-        let mut removed = 0usize;
-        self.buffers.retain(|_, buffer| {
-            let keep = buffer
+        let mut stale = [0u8; FRAGMENT_RECEIVE_WINDOW as usize];
+        let mut stale_count = 0usize;
+        for (&sequence, buffer) in &self.buffers {
+            if !buffer
                 .updated
-                .is_some_and(|updated| now.saturating_sub(updated) < timeout_seconds);
-            if !keep {
-                removed += buffer.bytes;
+                .is_some_and(|updated| now.saturating_sub(updated) < timeout_seconds)
+            {
+                stale[stale_count] = sequence;
+                stale_count += 1;
             }
-            keep
-        });
-        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
+        }
+        for &sequence in &stale[..stale_count] {
+            self.delete(sequence);
+        }
     }
 
     fn oldest(&self, exclude: u8) -> Option<u8> {

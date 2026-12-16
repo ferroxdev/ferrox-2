@@ -87,22 +87,30 @@ impl OutgoingReliableState {
         {
             self.pending_acknowledgment_ids.insert(packet.id);
         }
-        for &acknowledged_id in &packet.acknowledgment_ids {
-            let index = self
-                .in_flight_packets
-                .partition_point(|entry| entry.packet.id < acknowledged_id);
-            for in_flight in &mut self.in_flight_packets[..index] {
-                in_flight.higher_packet_acknowledges =
-                    in_flight.higher_packet_acknowledges.saturating_add(1);
+        let acknowledgments = &packet.acknowledgment_ids;
+        let mut kept = 0usize;
+        let mut read = 0usize;
+        while read < self.in_flight_packets.len() {
+            let packet_id = self.in_flight_packets[read].packet.id;
+            if !acknowledgments.contains(&packet_id) {
+                let mut higher = 0u32;
+                for &acknowledged_id in acknowledgments {
+                    if acknowledged_id > packet_id {
+                        higher = higher.saturating_add(1);
+                    }
+                }
+                self.in_flight_packets[read].higher_packet_acknowledges = self.in_flight_packets
+                    [read]
+                    .higher_packet_acknowledges
+                    .saturating_add(higher);
+                if kept != read {
+                    self.in_flight_packets.swap(kept, read);
+                }
+                kept += 1;
             }
-            while self
-                .in_flight_packets
-                .get(index)
-                .is_some_and(|entry| entry.packet.id == acknowledged_id)
-            {
-                self.in_flight_packets.remove(index);
-            }
+            read += 1;
         }
+        self.in_flight_packets.truncate(kept);
     }
 
     #[must_use]
@@ -177,8 +185,7 @@ impl OutgoingReliableState {
     /// Schedule and return every packet whose timer expired or that a fast
     /// retransmission threshold armed.
     pub fn packets_ready_to_send(&mut self, now: Duration) -> Vec<&Packet> {
-        let mut ready = [0usize; RELIABLE_SEND_BUFFER_SIZE];
-        let mut ready_count = 0usize;
+        let mut ready = 0u64;
         for (index, in_flight) in self.in_flight_packets.iter_mut().enumerate() {
             let expired = in_flight
                 .retransmission_deadline
@@ -187,12 +194,13 @@ impl OutgoingReliableState {
                 in_flight.higher_packet_acknowledges >= RELIABLE_FAST_RETRANSMISSION_ACK_THRESHOLD;
             if expired || fast {
                 in_flight.schedule_for_retransmission(now);
-                ready[ready_count] = index;
-                ready_count += 1;
+                ready |= 1u64 << index;
             }
         }
-        let mut packets = Vec::with_capacity(ready_count);
-        for &index in &ready[..ready_count] {
+        let mut packets = Vec::with_capacity(ready.count_ones() as usize);
+        while ready != 0 {
+            let index = ready.trailing_zeros() as usize;
+            ready &= ready - 1;
             packets.push(&self.in_flight_packets[index].packet);
         }
         packets

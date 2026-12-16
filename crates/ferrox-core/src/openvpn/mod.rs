@@ -482,6 +482,39 @@ impl StaticKey {
         } else {
             text
         };
+        if body.is_ascii() {
+            let mut material = [0u8; 256];
+            let mut high = 0u8;
+            let mut digits = 0usize;
+            let mut valid = true;
+            for &byte in body.as_bytes() {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                let nibble = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    b'A'..=b'F' => byte - b'A' + 10,
+                    _ => {
+                        valid = false;
+                        0
+                    }
+                };
+                if digits & 1 == 0 {
+                    high = nibble;
+                } else if let Some(slot) = material.get_mut(digits >> 1) {
+                    *slot = (high << 4) | nibble;
+                }
+                digits += 1;
+            }
+            if digits != 512 {
+                return Err("static key must contain exactly 256 bytes");
+            }
+            if !valid {
+                return Err("static key has a non-hex digit");
+            }
+            return Ok(Self::from_material(&material));
+        }
         let hex_len: usize = body.split_whitespace().map(str::len).sum();
         if hex_len != 512 {
             return Err("static key must contain exactly 256 bytes");
@@ -608,15 +641,19 @@ fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
     hmac_sha1_prefixed(key, None, parts)
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let mut context = ring::hmac::Context::with_key(&key);
+fn hmac_sha256_with_key(key: &ring::hmac::Key, parts: &[&[u8]]) -> [u8; 32] {
+    let mut context = ring::hmac::Context::with_key(key);
     for part in parts {
         context.update(part);
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(context.sign().as_ref());
     out
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    hmac_sha256_with_key(&key, parts)
 }
 
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
@@ -788,12 +825,25 @@ pub struct CryptKeys {
     pub auth: [u8; 32],
 }
 
+#[derive(Clone, Debug)]
+struct CryptDirection {
+    keys: CryptKeys,
+    auth: ring::hmac::Key,
+}
+
+impl CryptDirection {
+    fn new(keys: CryptKeys) -> Self {
+        let auth = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &keys.auth);
+        Self { keys, auth }
+    }
+}
+
 /// The `tls-crypt` control-channel wrapper: the body encrypted under a tag
 /// derived from its own HMAC, packet id in the clear.
 #[derive(Clone, Debug)]
 pub struct ControlCrypt {
-    send: CryptKeys,
-    receive: Vec<CryptKeys>,
+    send: CryptDirection,
+    receive: Vec<CryptDirection>,
     send_state: LongPacketId,
     receive_state: ReplayWindow,
 }
@@ -810,10 +860,14 @@ impl ControlCrypt {
     #[must_use]
     pub fn new(key: &StaticKey, direction: i8) -> Self {
         let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
-        let send = crypt_keys_from_slot(&key.slots[send_slot]);
-        let mut receive = vec![crypt_keys_from_slot(&key.slots[receive_slot])];
+        let send = CryptDirection::new(crypt_keys_from_slot(&key.slots[send_slot]));
+        let mut receive = vec![CryptDirection::new(crypt_keys_from_slot(
+            &key.slots[receive_slot],
+        ))];
         if fallback_slot != receive_slot {
-            receive.push(crypt_keys_from_slot(&key.slots[fallback_slot]));
+            receive.push(CryptDirection::new(crypt_keys_from_slot(
+                &key.slots[fallback_slot],
+            )));
         }
         Self {
             send,
@@ -830,7 +884,7 @@ impl ControlCrypt {
         let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
         let packet_id = self.send_state.next(now_seconds);
-        let tag = hmac_sha256(&self.send.auth, &[header, packet_id.as_slice(), body]);
+        let tag = hmac_sha256_with_key(&self.send.auth, &[header, packet_id.as_slice(), body]);
         let mut tag_iv = [0u8; 16];
         tag_iv.copy_from_slice(&tag[..16]);
         let mut out = Vec::with_capacity(header.len() + packet_id.len() + tag.len() + body.len());
@@ -839,7 +893,7 @@ impl ControlCrypt {
         out.extend_from_slice(&tag);
         out.extend_from_slice(body);
         ctr_aes256_in_place(
-            &self.send.encrypt,
+            &self.send.keys.encrypt,
             &tag_iv,
             &mut out[header.len() + packet_id.len() + tag.len()..],
         );
@@ -864,11 +918,12 @@ impl ControlCrypt {
         let mut out = Vec::with_capacity(header.len() + ciphertext.len());
         out.extend_from_slice(header);
         out.extend_from_slice(ciphertext);
-        for keys in &self.receive {
-            ctr_aes256_in_place(&keys.encrypt, &tag_iv, &mut out[header.len()..]);
-            let expected = hmac_sha256(&keys.auth, &[header, packet_id, &out[header.len()..]]);
+        for direction in &self.receive {
+            ctr_aes256_in_place(&direction.keys.encrypt, &tag_iv, &mut out[header.len()..]);
+            let expected =
+                hmac_sha256_with_key(&direction.auth, &[header, packet_id, &out[header.len()..]]);
             if !constant_time_equal(tag, &expected) {
-                ctr_aes256_in_place(&keys.encrypt, &tag_iv, &mut out[header.len()..]);
+                ctr_aes256_in_place(&direction.keys.encrypt, &tag_iv, &mut out[header.len()..]);
                 continue;
             }
             let sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
