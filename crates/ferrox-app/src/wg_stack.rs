@@ -4893,7 +4893,7 @@ mod tests {
         stack.flows[0].pending_up = vec![b'u'; 512];
         stack.flows[0].pending_up_at = 0;
         assert!(
-            !client_turn(&mut stack, &packets),
+            !client_turn(&mut stack, &packets, None),
             "a live tunnel keeps the client turning"
         );
         assert!(

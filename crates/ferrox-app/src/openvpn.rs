@@ -932,6 +932,7 @@ fn run_client(
         stop: Arc::clone(stop),
         dns_servers,
         packets: packets_tx,
+        wake: stack_wake,
     });
     {
         let (lock, condvar) = &**ready;
@@ -1077,7 +1078,7 @@ fn process_inbound(
             Ok(Some(reassembled)) => {
                 buffer = reassembled;
                 let offset = 0usize;
-                return finish_inbound(buffer, offset, data, packets, shared, stop);
+                return finish_inbound(buffer, offset, data, packets, wake, shared, stop);
             }
             Ok(None) => return,
             Err(error) => {
@@ -1086,7 +1087,7 @@ fn process_inbound(
             }
         }
     }
-    finish_inbound(buffer, offset, data, packets, shared, stop);
+    finish_inbound(buffer, offset, data, packets, wake, shared, stop);
 }
 
 fn finish_inbound(
