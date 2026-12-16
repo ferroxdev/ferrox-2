@@ -29435,11 +29435,10 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
     }
     #[cfg(any(unix, windows))]
     {
-        let raw = session.get_ref();
-        if !raw.idle_pending() {
+        if !session.get_ref().idle_pending() {
             return false;
         }
-        if raw.set_nonblocking(true).is_err() {
+        if session.get_ref().set_nonblocking(true).is_err() {
             return true;
         }
         let mut byte = [0u8; 1];
@@ -29457,7 +29456,7 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
             }
             Err(_) => true,
         };
-        let _ = raw.set_nonblocking(false);
+        let _ = session.get_ref().set_nonblocking(false);
         dead
     }
     #[cfg(not(any(unix, windows)))]
