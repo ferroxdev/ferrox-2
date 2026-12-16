@@ -12,14 +12,12 @@ use ferrox_core::alloc_count::{Counting, Counts, measure};
 use ferrox_core::openvpn::{
     AllowCompression, AuthDigest, CBC_BLOCK_SIZE, CbcCipher, CbcDataCodec, CompressionSettings,
     ControlAuth, ControlChannel, ControlCrypt, ControlProtection, DEFAULT_REPLAY_WINDOW,
-    FragmentReassembler, IncomingReliableState, KeyMethod2Message, KeySource, Opcode,
-    OutgoingReliableState, Packet, PushedOptions, SessionId, StaticKey, StreamCipher,
-    StreamDataCodec, TlsProtocol, client_peer_info, fragment_payload, openvpn_prf,
-    push_reply_options, push_reply_value, server_peer_info, tls_options_string,
+    IncomingReliableState, KeyMethod2Message, KeySource, Opcode, OutgoingReliableState, Packet,
+    PushedOptions, SessionId, StaticKey, StreamCipher, StreamDataCodec, TlsProtocol,
+    client_peer_info, fragment_payload, openvpn_prf, push_reply_options, push_reply_value,
+    server_peer_info, tls_options_string,
 };
 
-const FRAGMENT_PARTIAL: u8 = 1;
-const FRAGMENT_LAST: u8 = 2;
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
@@ -212,24 +210,6 @@ fn control_raw(payload_len: usize) -> Vec<u8> {
     packet.local_session_id = SessionId([1, 2, 3, 4, 5, 6, 7, 8]);
     packet.id = 9;
     packet.serialize().unwrap()
-}
-
-fn fragment_frame(
-    fragment_type: u8,
-    sequence: u8,
-    fragment_id: u8,
-    max_size: usize,
-    payload: &[u8],
-) -> Vec<u8> {
-    let size = u32::try_from(max_size >> 2).unwrap_or(0) & 0x3fff;
-    let flags = u32::from(fragment_type)
-        | (u32::from(sequence) << 2)
-        | (u32::from(fragment_id) << 10)
-        | (size << 15);
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&flags.to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
 }
 
 fn packet_parse() -> Bench {
