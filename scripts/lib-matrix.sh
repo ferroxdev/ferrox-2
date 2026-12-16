@@ -1717,6 +1717,7 @@ standard_scenarios() {
   echo "vless-raw-setup-1k download 1 1000 8"
   echo "vless-encryption-raw-down-8 download 8 256 65536"
   echo "vless-tls-raw-down-8 download 8 256 65536"
+  echo "vless-tls-raw-setup-1k download 1 1000 8"
   echo "vless-encryption-tls-raw-down-8 download 8 256 65536"
   echo "vless-tls-raw-up-1 upload 1 2048 65536"
   echo "vless-tls-raw-duplex-8 full-duplex 8 128 65536"
