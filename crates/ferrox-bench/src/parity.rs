@@ -1097,6 +1097,20 @@ struct Engine {
 
 impl Engine {
     fn reap(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: the pid is a live child this process spawned, and SIGTERM has no pointer arguments.
+            let sent = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            if sent == 0 {
+                for _ in 0..40 {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

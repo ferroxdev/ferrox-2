@@ -221,8 +221,13 @@ def ipv4_addresses(namespace):
         if fields[2] != "inet":
             continue
         address = fields[3].split("/")[0]
-        if address == CLIENT and fields[1].startswith(("tun", "utun")):
-            return fields[1]
+        if fields[1].startswith(("tun", "utun")):
+            try:
+                pool = ipaddress.ip_network("10.8.0.0/24")
+                if ipaddress.ip_address(address) in pool and address != SINK:
+                    return fields[1]
+            except ValueError:
+                pass
     return None
 
 
@@ -282,11 +287,15 @@ class NetnsConnector:
         self.control = control
         self.lock = threading.Lock()
 
+    def register(self, pid):
+        with self.lock:
+            self.control.sendall(b"p" + pid.to_bytes(4, "big"))
+
     def connect(self, host, port):
         encoded = host.encode()
         if len(encoded) > 65535:
             raise OSError("host name is too long")
-        request = len(encoded).to_bytes(2, "big") + encoded + port.to_bytes(2, "big")
+        request = b"c" + len(encoded).to_bytes(2, "big") + encoded + port.to_bytes(2, "big")
         with self.lock:
             self.control.sendall(request)
             status, fds = receive_with_fd(self.control, 1)
@@ -319,9 +328,16 @@ def netns_helper(control_path):
                 raise
             time.sleep(0.05)
     control.sendall(b"ok")
+    child = None
     try:
         while True:
             try:
+                kind = read_exact(control, 1)
+                if kind == b"p":
+                    child = int.from_bytes(read_exact(control, 4), "big")
+                    continue
+                if kind != b"c":
+                    return
                 length = int.from_bytes(read_exact(control, 2), "big")
                 host = read_exact(control, length).decode()
                 port = int.from_bytes(read_exact(control, 2), "big")
@@ -343,6 +359,14 @@ def netns_helper(control_path):
                 return
             remote.close()
     finally:
+        if child is not None:
+            try:
+                os.killpg(child, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except OSError:
+                    pass
         control.close()
 
 
@@ -418,7 +442,7 @@ class Server(socketserver.ThreadingTCPServer):
         super().__init__(address, Socks)
 
 
-def terminate_group(process, sig=signal.SIGTERM):
+def terminate_group(process, sig=signal.SIGKILL):
     if process is None or process.poll() is not None:
         return
     try:
@@ -492,8 +516,13 @@ def client(config, config_path):
             ),
             start_new_session=True,
         )
+        connector = NetnsConnector(control)
+        try:
+            connector.register(process.pid)
+        except OSError:
+            fail("the openvpn3 netns helper could not track the client")
         wait_tunnel(process, namespace)
-        server = Server(("127.0.0.1", int(socks_port)), NetnsConnector(control))
+        server = Server(("127.0.0.1", int(socks_port)), connector)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         while process.poll() is None and not stopping.is_set():
