@@ -3055,13 +3055,32 @@ pub(crate) fn deliver(to_stack: &SyncSender<Packet>, routes: &UdpRoutes, packet:
         }
         Some(Delivery::Stack) => {
             let _ = to_stack.try_send(Packet {
-                peer: [0u8; 32],
+                peer: reassembly_peer(packet),
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
             });
         }
         None => {}
     }
+}
+
+/// The reassembly account an inner packet is charged to: its fragments share one identity so each packet, not the whole proxy tunnel, holds a peer budget.
+fn reassembly_peer(packet: &[u8]) -> [u8; 32] {
+    let mut peer = [0u8; 32];
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            peer[..4].copy_from_slice(&packet[12..16]);
+            peer[4..8].copy_from_slice(&packet[16..20]);
+            peer[8] = packet[9];
+            peer[9..11].copy_from_slice(&packet[4..6]);
+        }
+        Some(6) if packet.len() >= 48 => {
+            peer[..16].copy_from_slice(&packet[8..24]);
+            peer[16..20].copy_from_slice(&packet[44..48]);
+        }
+        _ => {}
+    }
+    peer
 }
 
 /// Hand a datagram's inner packet to the stack or a UDP lane, retaining the prefix the stack records as its offset.
@@ -3071,6 +3090,7 @@ pub(crate) fn deliver_owned(
     datagram: bytes::Bytes,
     offset: usize,
 ) {
+    let peer = reassembly_peer(&datagram[offset..]);
     let Some(to) = delivery(routes, &datagram[offset..]) else {
         return;
     };
@@ -3084,7 +3104,7 @@ pub(crate) fn deliver_owned(
         }
         Delivery::Stack => {
             let _ = to_stack.try_send(Packet {
-                peer: [0u8; 32],
+                peer,
                 bytes: datagram.into(),
                 at: offset,
             });
@@ -6295,6 +6315,40 @@ mod tests {
         deliver(&to_stack, &routes, &later);
         let delivered = stack_rx.recv().expect("a later fragment reaches the stack");
         assert_eq!(delivered.bytes, later);
+    }
+
+    #[test]
+    fn fragments_are_charged_to_their_own_packet_not_one_zero_peer() {
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
+        let routes = Arc::new(Mutex::new(HashMap::new()));
+        let mut first = ipv4_packet([10, 14, 0, 2], [192, 0, 2, 1]);
+        first[4..6].copy_from_slice(&7u16.to_be_bytes());
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        let mut later = first.clone();
+        later[6..8].copy_from_slice(&((1_344 / 8) as u16).to_be_bytes());
+        let mut other = first.clone();
+        other[4..6].copy_from_slice(&8u16.to_be_bytes());
+        deliver(&to_stack, &routes, &first);
+        deliver(&to_stack, &routes, &later);
+        deliver(&to_stack, &routes, &other);
+        let a = stack_rx.recv().expect("first fragment");
+        let b = stack_rx.recv().expect("later fragment");
+        let c = stack_rx.recv().expect("other packet");
+        assert_eq!(a.peer, b.peer, "fragments of one packet share a budget");
+        assert_ne!(a.peer, c.peer, "one packet's budget is another's");
+        assert_ne!(
+            a.peer, [0u8; 32],
+            "fragments are not all charged to one peer"
+        );
+        let mut v6 = ipv6_fragment();
+        v6[44..48].copy_from_slice(&9u32.to_be_bytes());
+        let mut v6_other = v6.clone();
+        v6_other[44..48].copy_from_slice(&10u32.to_be_bytes());
+        deliver(&to_stack, &routes, &v6);
+        deliver(&to_stack, &routes, &v6_other);
+        let a = stack_rx.recv().expect("v6 fragment");
+        let c = stack_rx.recv().expect("v6 other packet");
+        assert_ne!(a.peer, c.peer, "IPv6 packets carry their own budget");
     }
 
     #[test]
