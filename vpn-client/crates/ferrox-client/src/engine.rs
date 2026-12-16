@@ -319,6 +319,7 @@ pub fn start(
         let parent_pid = i32::try_from(std::process::id()).unwrap_or(-1);
         unsafe {
             command.pre_exec(move || {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
