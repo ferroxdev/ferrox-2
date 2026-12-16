@@ -15732,63 +15732,29 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     let (chained, h2) = match sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, false) {
         Sniffed::Ready(chained, h2) => (chained, h2),
         Sniffed::Closed => return,
-        // A silent preface means the packet-up GET waits on a POST that needs a setup lane itself; park the wait on the socket so no worker is held until the peer speaks, then serve once it does.
+        // A silent preface means the packet-up GET waits on a POST that needs a setup lane itself; parking the wait on a lane would queue that POST behind it, so the wait keeps its carried thread.
         Sniffed::Deferred(read) => {
             let settings = settings.clone();
             let users: Arc<[VlessUser]> = Arc::from(users);
             let decryption = decryption.cloned();
-            let sealed = decryption.is_some();
-            let deadline = Instant::now() + budgets::handshake();
-            let mut carried = Some(CarriedContext::capture());
-            let mut read = Some(read);
-            let mut write = Some(write);
-            let mut arm = arm;
-            lane_pool::submit(
-                Box::new(move || {
-                    let Some(pending) = read.take() else {
-                        return Next::Done;
-                    };
-                    if Instant::now() >= deadline {
-                        return Next::Done;
-                    }
-                    match sniff_xhttp_outcome(pending, sealed, &mut arm, false) {
-                        Sniffed::Deferred(pending) => {
-                            read = Some(pending);
-                            if let Some(fd) = wake_fd {
-                                note_wait_fd(fd);
-                            }
-                            Next::Idle
-                        }
-                        Sniffed::Closed => Next::Done,
-                        Sniffed::Ready(chained, h2) => {
-                            let Some(write) = write.take() else {
-                                return Next::Done;
-                            };
-                            let Some(carried) = carried.take() else {
-                                return Next::Done;
-                            };
-                            let settings = settings.clone();
-                            let users = Arc::clone(&users);
-                            let decryption = decryption.clone();
-                            carried.spawn(move || {
-                                serve_xhttp_classified(
-                                    chained,
-                                    h2,
-                                    write,
-                                    &settings,
-                                    &users,
-                                    freedom,
-                                    decryption.as_ref(),
-                                    true,
-                                    wake_fd,
-                                );
-                            });
-                            Next::Done
-                        }
-                    }
-                }),
-                Box::new(|| {}),
-            );
+            spawn_carried(move || {
+                let mut arm = arm;
+                if let Sniffed::Ready(chained, h2) =
+                    sniff_xhttp_outcome(read, decryption.is_some(), &mut arm, true)
+                {
+                    serve_xhttp_classified(
+                        chained,
+                        h2,
+                        write,
+                        &settings,
+                        &users,
+                        freedom,
+                        decryption.as_ref(),
+                        true,
+                        None,
+                    );
+                }
+            });
             return;
         }
     };
