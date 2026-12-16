@@ -475,7 +475,8 @@ pub(crate) fn yaml_value_budgeted(text: &str) -> Result<serde_yaml_ng::Value, St
             budget: &budget,
             depth: 0,
         }
-        .deserialize(document)?;
+        .deserialize(document)
+        .map_err(|error| error.to_string())?;
     }
     serde_yaml_ng::from_str(text).map_err(|error| error.to_string())
 }
