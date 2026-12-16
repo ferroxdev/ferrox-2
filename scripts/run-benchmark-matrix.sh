@@ -1260,6 +1260,15 @@ PY
 )"
           client_args+=(--outbound-config-for "ferrox-splice=$splice_client")
           ;;
+        zeronet)
+          python3 scripts/zeronet-config.py \
+            "$celldir/client.json" "$celldir/client-zeronet.json" || {
+            cells_failed+=("$cell (could not normalize the zeronet client config)")
+            status=1
+            continue 2
+          }
+          client_args+=(--outbound-config-for "zeronet=$(cat "$celldir/client-zeronet.json")")
+          ;;
         sing-box)
           if [[ "$id" == wireguard-raw-* ]]; then
             python3 scripts/xray-to-singbox.py \

@@ -108,7 +108,6 @@ build() {
   binary="$engine_dir/$name$(exe_suffix)"
   if cached="$(built "$binary")" &&
     { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; } &&
-    { [[ "$name" != zeronet ]] || built "$engine_dir/zeronet-bin" >/dev/null; } &&
     { [[ "$name" != ours ]] || built "$engine_dir/ours-bin" >/dev/null; } &&
     { [[ "$name" != aerion ]] || built "$engine_dir/aerion-bin" >/dev/null; } &&
     { [[ "$name" != clash-rs ]] || built "$engine_dir/clash-rs-bin" >/dev/null; } &&
@@ -122,7 +121,6 @@ build() {
       # A cache hit carries another lane's adapter beside its runtime: the one
       # script this tree edits is copied over it, or the cell runs the stale one.
       [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
-      [[ "$name" != zeronet ]] || cp scripts/run-zeronet.py "$binary" || return 1
       [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
       [[ "$name" != mihomo ]] || cp scripts/run-clash.py "$binary" || return 1
@@ -165,9 +163,7 @@ build() {
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked -p zray-cli --bin zray) || return 1
       local zray_bin
       zray_bin="$(built "$engine_dir/zeronet-target/release/zray")" || return 1
-      cp "$zray_bin" "$engine_dir/zeronet-bin$(exe_suffix)" || return 1
-      cp scripts/run-zeronet.py "$binary" || return 1
-      chmod +x "$binary"
+      cp "$zray_bin" "$binary" || return 1
       ;;
     xray-rs)
       note "building the pinned xray-rs at $rev"
