@@ -12652,8 +12652,6 @@ fn mux_window_identity() -> (usize, usize) {
 /// The session's framing buffer reads a batch of frames in one call, so eight uploads cost one
 /// read instead of eight.
 const MUX_SESSION_ROOM: usize = 8 * READ_SLICE;
-#[cfg(target_os = "linux")]
-const MUX_REACTOR_BUDGET: usize = 32;
 const MUX_UPLOAD_POOL_MAX: usize = 64;
 static MUX_UPLOAD_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -13402,7 +13400,7 @@ impl MuxUdpReactor {
                     continue;
                 }
                 let _step = RelayStep::enter();
-                let alive = session.pump();
+                let alive = session.pump(false);
                 if !alive {
                     *guard = None;
                 }
@@ -13467,7 +13465,7 @@ impl MuxUdpReactor {
                 continue;
             };
             let _step = RelayStep::enter();
-            let alive = session.pump();
+            let alive = session.pump(true);
             if !alive {
                 *guard = None;
             }
@@ -14125,49 +14123,48 @@ impl MuxSession {
         self.dirty
     }
 
+    /// Drain what the carrier already holds; `read_ready` is the reactor's descriptor verdict, so a
+    /// dirty turn never enters a timed read that parks every other session behind its poll.
     #[cfg(target_os = "linux")]
-    fn pump(&mut self) -> bool {
-        let mut reads = 0usize;
-        let mut read_any = false;
-        loop {
-            self.compact();
-            match self.drain_frames() {
-                Err(()) => {
-                    self.teardown();
-                    return false;
-                }
-                Ok(true) => {
-                    self.dirty = crate::reverse::TunnelRead::has_buffered(&*self.read);
-                    return true;
-                }
-                Ok(false) => {}
+    fn pump(&mut self, read_ready: bool) -> bool {
+        self.compact();
+        match self.drain_frames() {
+            Err(()) => {
+                self.teardown();
+                return false;
             }
-            if read_any {
+            Ok(true) => {
                 self.dirty = crate::reverse::TunnelRead::has_buffered(&*self.read);
                 return true;
             }
-            if reads >= MUX_REACTOR_BUDGET {
-                self.dirty = true;
-                return true;
+            Ok(false) => {}
+        }
+        if !read_ready && !crate::reverse::TunnelRead::has_pending(&*self.read) {
+            self.dirty = false;
+            return true;
+        }
+        crate::reverse::TunnelRead::arm_relay_poll(&mut *self.read);
+        match self.read_step() {
+            Ok(0) => {
+                self.teardown();
+                false
             }
-            crate::reverse::TunnelRead::arm_relay_poll(&mut *self.read);
-            match self.read_step() {
-                Ok(0) => {
+            Ok(_) => {
+                if self.drain_frames().is_err() {
                     self.teardown();
-                    return false;
+                    false
+                } else {
+                    self.dirty = crate::reverse::TunnelRead::has_buffered(&*self.read);
+                    true
                 }
-                Ok(_) => {
-                    reads += 1;
-                    read_any = true;
-                }
-                Err(error) if is_timeout(&error) => {
-                    self.dirty = false;
-                    return true;
-                }
-                Err(_) => {
-                    self.teardown();
-                    return false;
-                }
+            }
+            Err(error) if is_timeout(&error) => {
+                self.dirty = false;
+                true
+            }
+            Err(_) => {
+                self.teardown();
+                false
             }
         }
     }
@@ -105011,5 +105008,117 @@ mod math_order13_tag_cost {
         let right = [2u8; 32];
         assert_eq!(tag_fast(&left, &right, 4), tag_old_probe(&left, &right, 4));
         assert!(!constant_time_eq(&left, &right));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mux_reactor_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NeverRead(Arc<AtomicUsize>);
+
+    impl Read for NeverRead {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
+    impl crate::reverse::TunnelRead for NeverRead {}
+
+    struct Pending {
+        reads: Arc<AtomicUsize>,
+        bytes: &'static [u8],
+    }
+
+    impl Read for Pending {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
+    impl crate::reverse::TunnelRead for Pending {
+        fn has_pending(&self) -> bool {
+            true
+        }
+
+        fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf[..self.bytes.len()].copy_from_slice(self.bytes);
+            Ok(self.bytes.len())
+        }
+    }
+
+    /// A dirty turn drains what is buffered and returns; it must not enter the carrier's timed read,
+    /// which is what parked every other session behind one session's poll.
+    #[test]
+    fn a_dirty_session_pump_does_not_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader: Box<dyn crate::reverse::TunnelRead> = Box::new(NeverRead(Arc::clone(&reads)));
+        let writer: Box<dyn Write + Send> = Box::new(Vec::new());
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new_poll(reader, writer, close));
+        let dial: MuxDial = Arc::new(|_| None);
+        let udp: MuxUdpOk = Arc::new(|_| true);
+        let mut session = MuxSession::new(&wire, &dial, &udp, None, &[], None, false)
+            .expect("builds the session");
+        assert!(session.pump(false), "a dirty turn keeps the session alive");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "a dirty turn read the carrier"
+        );
+    }
+
+    /// A batch wider than the framing room leaves decoded bytes inside the reader; a dirty turn
+    /// hands them over without asking the carrier for more.
+    #[test]
+    fn a_dirty_session_pump_drains_pending_bytes() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader: Box<dyn crate::reverse::TunnelRead> = Box::new(Pending {
+            reads: Arc::clone(&reads),
+            bytes: &[0xab],
+        });
+        let writer: Box<dyn Write + Send> = Box::new(Vec::new());
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new_poll(reader, writer, close));
+        let dial: MuxDial = Arc::new(|_| None);
+        let udp: MuxUdpOk = Arc::new(|_| true);
+        let mut session = MuxSession::new(&wire, &dial, &udp, None, &[], None, false)
+            .expect("builds the session");
+        assert!(session.pump(false), "a dirty turn keeps the session alive");
+        assert_eq!(session.buf, [0xab], "the pending byte reached the session");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "a dirty turn read the carrier"
+        );
+    }
+
+    /// A ready turn reads a frame and must run it in the same pump; the old shape left it in the
+    /// buffer until the descriptor signalled again, which a request carrying one frame never does.
+    #[test]
+    fn a_ready_session_pump_drains_what_it_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader: Box<dyn crate::reverse::TunnelRead> = Box::new(Pending {
+            reads: Arc::clone(&reads),
+            bytes: &[0, 4, 0, 0, 0x04, 0],
+        });
+        let writer: Box<dyn Write + Send> = Box::new(Vec::new());
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new_poll(reader, writer, close));
+        let dial: MuxDial = Arc::new(|_| None);
+        let udp: MuxUdpOk = Arc::new(|_| true);
+        let mut session = MuxSession::new(&wire, &dial, &udp, None, &[], None, false)
+            .expect("builds the session");
+        assert!(session.pump(true), "a ready turn keeps the session alive");
+        assert_eq!(session.at, 6, "the frame the step read was left undrained");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "the step read the carrier"
+        );
     }
 }

@@ -179,6 +179,12 @@ pub(crate) trait TunnelRead: Read + Send {
     fn has_buffered(&self) -> bool {
         false
     }
+
+    /// Decoded bytes a step can hand over without touching the carrier again.
+    #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        false
+    }
 }
 
 impl TunnelRead for Box<dyn Read + Send> {}
@@ -242,6 +248,11 @@ impl TunnelRead for TunnelReader {
     #[cfg(target_os = "linux")]
     fn has_buffered(&self) -> bool {
         self.0.lock().is_ok_and(|reader| reader.has_buffered())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        self.0.lock().is_ok_and(|reader| reader.has_pending())
     }
 }
 

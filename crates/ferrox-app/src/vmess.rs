@@ -1507,6 +1507,11 @@ impl<R: Read + Send + crate::proxy::RelayPoll> crate::reverse::TunnelRead for Ca
     }
 
     #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        self.at < self.pending.len()
+    }
+
+    #[cfg(target_os = "linux")]
     fn read_step(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
@@ -3002,6 +3007,8 @@ pub(crate) fn serve(mut stream: Connection, users: &Users, freedom: bool) {
         return;
     }
     if cmd == 3 {
+        #[cfg(target_os = "linux")]
+        let _ = stream.set_write_timeout(Some(crate::budgets::RELAY_RESPONSE_IDLE));
         if stream.write_all(&prefix).is_err() {
             return;
         }
@@ -6209,6 +6216,46 @@ mod tests {
         assert!(
             after - before < 8,
             "eight live sessions added {} threads",
+            after - before
+        );
+        drop(held);
+    }
+
+    /// Eight command-3 sessions park on the one shared mux reactor: a fallback to the blocking
+    /// session would add a thread each, and the old per-session loop is what this test fails on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eight_vmess_mux_sessions_share_the_reactor() {
+        if !crate::conn::in_a_quiet_process(
+            "vmess::tests::eight_vmess_mux_sessions_share_the_reactor",
+        ) {
+            return;
+        }
+        let id = [0x93u8; 16];
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let before = crate::conn::live_threads();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
+            let (request, ..) = client_request(
+                &id,
+                Cipher::Auto,
+                false,
+                false,
+                &crate::proxy::Destination::Name("v1.mux.cool".to_owned(), 666),
+                3,
+            )
+            .expect("builds the mux request");
+            client.write_all(&request).expect("writes the request");
+            let (stream, _) = listener.accept().expect("accepts");
+            super::serve(stream, &Users::single(id), true);
+            held.push(client);
+        }
+        let after = crate::conn::live_threads();
+        assert!(
+            after - before < 2,
+            "eight mux sessions added {} threads",
             after - before
         );
         drop(held);
