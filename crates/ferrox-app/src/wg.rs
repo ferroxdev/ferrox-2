@@ -1268,6 +1268,7 @@ fn poll_wait(left: Duration) -> Option<Duration> {
 /// Open one handshake against a candidate endpoint and ask a DNS question
 /// through it, without the stack, so a sweep does not spend two threads per
 /// edge.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn verify_endpoint(
     private: [u8; 32],
     peer: [u8; 32],

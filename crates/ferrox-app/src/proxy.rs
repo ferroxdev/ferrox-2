@@ -60965,7 +60965,7 @@ mod tests {
         let (cmd, target) =
             decode_trojan_request(&mut second, &keys).expect("the second client authenticates");
         assert_eq!(cmd, 1);
-        assert_eq!(target.socket_client().expect("address").port(), 8080);
+        assert_eq!(target.socket().expect("address").port(), 8080);
         assert_eq!(keys.len(), 2, "one key per client");
         let mut stranger = std::io::Cursor::new(ask("nobody-lists-this"));
         assert!(

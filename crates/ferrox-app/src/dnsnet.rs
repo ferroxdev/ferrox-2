@@ -462,7 +462,7 @@ fn connect(
 /// must not ride the system resolver a hijacked network answers with a private
 /// address. The name still authenticates the TLS transport above.
 fn dial_host(host: &str) -> Cow<'_, str> {
-    dial_host_checked(host).unwrap_or_else(|| Cow::Borrowed(host))
+    dial_host_checked(host).unwrap_or(Cow::Borrowed(host))
 }
 
 /// Fail-closed twin: a public resolver hostname with an installed resolver configured must reach a bootstrap peer, never fall back to the system stub (which would leak the name and could poison the resolver address). Returns `None` exactly when the borrowed fallback would have been taken for a public name.
