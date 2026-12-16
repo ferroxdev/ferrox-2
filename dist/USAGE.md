@@ -18,6 +18,21 @@ On Windows the native launcher keeps config and account files under `%APPDATA%\f
 
 `ferrox-cli.sh`, this page and `README.md` are tracked so the release job can ship them; everything else under `dist/` — any locally built bundle or lane config — stays git-ignored, and so does every file that carries an account.
 
+## Desktop apps
+
+The release also ships graphical frontends beside the same `ferrox-app` engine. The `-slint` package carries `ferrox-gui-slint` (`.exe` on Windows); Linux `-gtk` and macOS `-native` packages carry `ferrox-gui-native`. Launch the frontend from the unpacked folder so it finds the engine beside it:
+
+```bash
+./ferrox-gui-slint          # Slint, Linux or macOS package
+./ferrox-gui-native         # GTK 4 on Linux, AppKit on macOS
+```
+
+```powershell
+.\ferrox-gui-slint.exe      # Slint, Windows package
+```
+
+The Linux GTK 4 frontend needs the GTK 4 runtime (`libgtk-4-1` on Debian/Ubuntu, `gtk4` on Fedora). The macOS frontend is unsigned; if Gatekeeper blocks it, right-click the binary and choose Open. Android APKs carry the same engine version in the app and are installed by sideloading.
+
 ## 1. The account
 
 The Foxy lane needs a Firefox account, and it is the only credential this tool holds — an email and a password, with no server to name: the edge comes from Mozilla's catalogue. The simplest way in is the connect command itself: the first `up --foxy` notices there is no account stored, asks for the email and the password (hidden), saves them once, and connects:

@@ -12,8 +12,8 @@ name: release
 # Nothing here dials a connection: the job compiles, smoke-runs the binary's
 # own version line, and packages. Whether a lane carries bytes is gated by
 # foxy-relay.yml, veepn-relay.yml and the parity matrix, never by a release
-# build. The release opens first, each platform builds without a write token,
-# and one publish job attaches whatever the matrix produced.
+# build. Every platform builds and packages without a write token, the release
+# opens only after all packages exist, and one publish job attaches them.
 
 on:
   push:
@@ -65,7 +65,7 @@ jobs:
 
   build:
     name: ${{ matrix.target }}
-    needs: [plan, start]
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -240,7 +240,7 @@ jobs:
 
   android:
     name: android apk
-    needs: [plan, start]
+    needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -355,7 +355,7 @@ jobs:
 
   gui-build:
     name: gui build ${{ matrix.pkg }}
-    needs: [plan, start]
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -447,7 +447,7 @@ jobs:
 
   gui:
     name: gui ${{ matrix.pkg }}
-    needs: [plan, start, build, gui-build]
+    needs: [plan, build, gui-build]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -531,7 +531,7 @@ jobs:
 
   native-build:
     name: native build ${{ matrix.pkg }}
-    needs: [plan, start]
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -595,7 +595,7 @@ jobs:
 
   native:
     name: native ${{ matrix.pkg }}
-    needs: [plan, start, build, native-build]
+    needs: [plan, build, native-build]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -671,8 +671,8 @@ jobs:
 
   publish:
     name: attach ${{ needs.plan.outputs.version }}
-    needs: [plan, start, build, android, gui, native]
-    if: always() && needs.start.result == 'success'
+    needs: [plan, start]
+    if: needs.start.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -704,7 +704,7 @@ jobs:
 
   start:
     name: open ${{ needs.plan.outputs.version }}
-    needs: [plan]
+    needs: [plan, build, android, gui, native]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -745,6 +745,21 @@ jobs:
             ```
 
             Swap `--psiphon` for `--veepn` (anonymous), `--foxy` (Firefox account), `--warp`, a `--link 'SCHEME://...'` share link, or `--config mine.json`. Without `--vpn`, the lane serves loopback fronts only; `ferrox-cli ports` prints them.
+
+            ### Desktop and Android apps
+
+            The desktop packages keep the frontend and `ferrox-app` side by side; launch from the unpacked folder and the frontend starts the engine itself:
+
+            ```bash
+            ./ferrox-gui-slint          # Slint frontend, Linux or macOS packages
+            ./ferrox-gui-native         # Linux GTK 4 or macOS AppKit package
+            ```
+
+            ```powershell
+            .\ferrox-gui-slint.exe      # Slint frontend, Windows package
+            ```
+
+            The Linux GTK 4 build needs the GTK 4 runtime (`libgtk-4-1` on Debian/Ubuntu, `gtk4` on Fedora). The macOS build is unsigned; if Gatekeeper blocks it, right-click the binary and choose Open. Android ships universal frontend APKs for arm64-v8a and x86_64: sideload the APK matching your device and allow installs from the file manager when prompted.
 
             ### Versions and the CLI
 

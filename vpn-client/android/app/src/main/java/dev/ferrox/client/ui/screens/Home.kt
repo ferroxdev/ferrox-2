@@ -371,7 +371,7 @@ fun HomeScreen(
                 }
             }
         }
-        if (connected && (state.socksPort > 0 || state.httpPort > 0)) {
+        if (connected && (state.socksPort > 0 || state.httpPort > 0 || state.mixedPort > 0)) {
             item(key = "local-proxy") {
                 LocalProxyCard(
                     language = settings.language,
@@ -379,6 +379,7 @@ fun HomeScreen(
                     connected = connected,
                     socksPort = state.socksPort,
                     httpPort = state.httpPort,
+                    mixedPort = state.mixedPort,
                 )
             }
         }
@@ -949,6 +950,7 @@ private fun LocalProxyCard(
     connected: Boolean,
     socksPort: Int,
     httpPort: Int,
+    mixedPort: Int,
 ) {
     val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
@@ -969,6 +971,7 @@ private fun LocalProxyCard(
     val endpoints = buildList {
         socksPort.takeIf { it > 0 }?.let { add("SOCKS" to "$host:$it") }
         httpPort.takeIf { it > 0 }?.let { add("HTTP" to "$host:$it") }
+        mixedPort.takeIf { it > 0 }?.let { add("MIXED" to "$host:$it") }
     }
     fun copied(label: String, text: String) {
         copyPlain(context, label, text)
