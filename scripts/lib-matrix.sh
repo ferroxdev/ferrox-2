@@ -13,22 +13,6 @@ SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
-matrix_srvport() {
-  python3 -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()'
-}
-
-matrix_udp_srvport() {
-  python3 -c 'import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()'
-}
-
 # A base port whose `$1` successors are all free at once, for a lane that opens one
 # inbound per shard on consecutive ports. The plain allocator returns a single port and
 # its neighbours may be taken, so a sharded lane asks for the whole run in one bind.
@@ -37,7 +21,7 @@ matrix_srvport_range() {
 n = int(sys.argv[1])
 kind = socket.SOCK_DGRAM if len(sys.argv) > 2 and sys.argv[2] == "udp" else socket.SOCK_STREAM
 for _ in range(200):
-    base = random.randint(20000, 60000 - n)
+    base = random.randint(20000, 45000 - n)
     held = []
     try:
         for i in range(n):
@@ -55,32 +39,24 @@ else:
     sys.exit(1)' "$1" "${2:-tcp}"
 }
 
-matrix_udp_srvport_range() {
-  matrix_srvport_range "$1" udp
+matrix_srvport() {
+  matrix_srvport_range 1 tcp
 }
 
-# Shadowsocks listens on TCP and UDP under one port; a port free for only one
-# protocol fails the cell at bind time.
+# The windows UDP socket keeps a closed allocator bind reserved, so the server gets
+# the first UDP bind: pick the port in the non-ephemeral band without binding it.
+matrix_udp_srvport() {
+  python3 -c 'import random; print(random.randint(20000, 45000))'
+}
+
+matrix_udp_srvport_range() {
+  python3 -c 'import random, sys; n = int(sys.argv[1]); print(random.randint(20000, 45000 - n))' "$1"
+}
+
+# Shadowsocks listens on TCP and UDP under one port; the server binds both, so pick a
+# single non-ephemeral port without binding it here.
 matrix_tcp_udp_srvport() {
-  python3 -c 'import socket
-import sys
-for _ in range(100):
-    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tcp.bind(("127.0.0.1", 0))
-    port = tcp.getsockname()[1]
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        udp.bind(("127.0.0.1", port))
-    except OSError:
-        udp.close()
-        tcp.close()
-        continue
-    print(port)
-    tcp.close()
-    udp.close()
-    break
-else:
-    sys.exit(1)'
+  python3 -c 'import random; print(random.randint(20000, 45000))'
 }
 
 matrix_udp_carrier() {
@@ -204,7 +180,7 @@ matrix_engine_skip_reason() {
     esac
   fi
   if [[ "$id" == shadowtls-* ]]; then
-    if [[ "$engine" != ferrox && "$engine" != sing-box ]]; then
+    if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
       if [[ "$role" == server ]]; then
         printf '%s\n' "$engine cannot serve ShadowTLS at this pin"
       else
@@ -213,7 +189,7 @@ matrix_engine_skip_reason() {
       return 0
     fi
   fi
-  if [[ "$engine" == clash-rs || "$engine" == corduit ]]; then
+  if [[ "$engine" == clash-rs || "$engine" == corduit || "$engine" == mihomo ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "$engine is a client-only comparator"
       return 0
@@ -326,6 +302,52 @@ matrix_engine_skip_reason() {
     case "$id" in
       vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
         printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
+    esac
+    return 1
+  fi
+  if [[ "$engine" == mihomo ]]; then
+    case "$id" in
+      *-mux-*)
+        printf '%s\n' "mihomo expresses no Mux.Cool"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "mihomo has no QUIC transport for this protocol"; return 0 ;;
+      hysteria-*|hysteria2-*|*-hysteria-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's Hysteria outbound yet"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's KCP transport yet"; return 0 ;;
+      *-httpupgrade-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's HTTPUpgrade transport yet"; return 0 ;;
+      *-xhttp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's xhttp transport yet"; return 0 ;;
+      *-grpc-multi-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's gRPC multi-mode yet"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's VLESS encryption field yet"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's MASQUE or WARP carrier yet"; return 0 ;;
+      shadowtls-*|snell-*|tuic-*|ssh-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's ShadowTLS, Snell, TUIC or SSH outbound yet"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "mihomo's WireGuard needs the per-engine identity the matrix does not mint for it yet"; return 0 ;;
+      http-raw-*|socks-raw-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's HTTP or SOCKS outbound yet"; return 0 ;;
+      trojan-raw-*|trojan-grpc-*|trojan-ws-*|trojan-xhttp-*|trojan-tls-xhttp-*|trojan-tls-httpupgrade-*)
+        printf '%s\n' "mihomo's Trojan is TLS-only and the shared Clash adapter does not wire its xhttp or HTTPUpgrade variants"; return 0 ;;
+      vless-reality-grpc-*)
+        printf '%s\n' "mihomo's REALITY-gRPC combination is not exercised by this matrix yet"; return 0 ;;
+      vless-grpc-*|vmess-grpc-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's cleartext gRPC yet"; return 0 ;;
+      *-ws-ed-*)
+        printf '%s\n' "the shared Clash adapter does not wire mihomo's WebSocket early data yet"; return 0 ;;
+      vless-*-down-*|vless-*-idle-*)
+        printf '%s\n' "mihomo's VLESS writes its request header on the first client write, and a download or held-open row never writes"; return 0 ;;
+      shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
+        printf '%s\n' "mihomo's Shadowsocks writes its target address on the first client write, and a download or held-open row never writes"; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *) printf '%s\n' "mihomo's Shadowsocks has no stream layer"; return 0 ;;
+        esac ;;
     esac
     return 1
   fi
@@ -503,6 +525,16 @@ matrix_engine_skip_reason() {
       fi ;;
     xray-core-rust:warp-*|sing-box:warp-*|xray-rust:warp-*)
       printf '%s\n' "$engine at this pin has no WARP carrier" ;;
+    aerion:vmess-reality-*|aerion:*-encryption-*|shar-core:*-encryption-*)
+      printf '%s\n' "$engine at this pin has no VMess REALITY or VLESS encryption field" ;;
+    aerion:*-xhttp-h3-*|shar-core:*-xhttp-h3-*)
+      printf '%s\n' "$engine at this pin dials XHTTP over TCP, not HTTP/3" ;;
+    ours:*-kcp-*|ours:*-quic-*|ours:*-hysteria-*|ours:*-xhttp-h2c-*|ours:*-grpc-multi-*)
+      printf '%s\n' "ours at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
+    aerion:*-kcp-*|aerion:*-quic-*|aerion:*-hysteria-*|aerion:*-xhttp-h2c-*|aerion:*-grpc-multi-*)
+      printf '%s\n' "aerion at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
+    shar-core:*-kcp-*|shar-core:*-quic-*|shar-core:*-hysteria-*|shar-core:*-xhttp-h2c-*|shar-core:*-httpupgrade-*)
+      printf '%s\n' "shar-core at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or HTTPUpgrade transport" ;;
     *)
       return 1 ;;
   esac
@@ -1469,6 +1501,9 @@ protocol_scenario() {
     shadowsocks) srv="$(shadowsocks_server)"; cli="$(shadowsocks_client "$port")" ;;
     shadowsocks2022) srv="$(shadowsocks2022_server)"; cli="$(shadowsocks2022_client "$port")" ;;
     *) echo "::error::unknown protocol $proto" >&2; return 1 ;;
+  esac
+  case "$carrier" in
+    kcp | hysteria | tls-xhttp-h3 | quic) srv="${srv/\"network\": \"tcp,udp\"/\"network\": \"tcp\"}" ;;
   esac
   if [[ "$mux" == mux ]]; then cli="$cli, $(mux_json)"; fi
   if [[ "$carrier" == reality-raw ]]; then

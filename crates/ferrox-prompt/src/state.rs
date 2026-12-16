@@ -674,6 +674,13 @@ mod tests {
         let pins = pins_from_text(include_str!("../../../upstream/pins.toml"));
         assert!(pins.len() >= 13, "expected at least the thirteen pins");
         assert!(pins.iter().any(|pin| pin.name == "xray-core-rust"));
+        let mihomo = pins
+            .iter()
+            .find(|pin| pin.name == "mihomo")
+            .expect("the Mihomo kernel is pinned");
+        assert!(!mihomo.always);
+        assert!(mihomo.relevant_to("| 58 | tun2socks engine |"));
+        assert!(!mihomo.relevant_to("| 13 | VLESS over QUIC |"));
         // The always set is the three same-format cores, and nothing else claims it.
         let always: Vec<&str> = pins
             .iter()
@@ -694,7 +701,13 @@ mod tests {
         let refs = references_for(&pins, &quic.text).to_ascii_lowercase();
         assert!(refs.contains("quiche"), "{refs}");
         assert!(refs.contains("xray-core"), "core set always rides: {refs}");
-        for unrelated in ["clash-rs", "slipstream", "mqvpn", "amnezia-client"] {
+        for unrelated in [
+            "clash-rs",
+            "mihomo",
+            "slipstream",
+            "mqvpn",
+            "amnezia-client",
+        ] {
             assert!(
                 !refs.contains(unrelated),
                 "{unrelated} rode into a QUIC row: {refs}"
@@ -706,6 +719,7 @@ mod tests {
             .expect("the tun2socks row is in the matrix");
         let tun_refs = references_for(&pins, &tun.text).to_ascii_lowercase();
         assert!(tun_refs.contains("clash-rs"), "{tun_refs}");
+        assert!(tun_refs.contains("mihomo"), "{tun_refs}");
         assert!(
             !tun_refs.contains("quiche"),
             "quiche rode into a tun row: {tun_refs}"

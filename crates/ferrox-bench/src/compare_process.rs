@@ -497,7 +497,10 @@ fn row_json(row: &stats::Row) -> Json {
 
 /// The matrix runs these only when a cell names them, so their verdict is published without deciding the gated engine's job.
 fn opt_in_comparator(engine: &str) -> bool {
-    matches!(engine, "clash-rs" | "corduit")
+    matches!(
+        engine,
+        "clash-rs" | "corduit" | "xray-rs" | "rxray" | "ours" | "aerion" | "shar-core"
+    )
 }
 
 /// The relay implementations under test: both are published, but neither is a peer the other must beat.
@@ -1570,7 +1573,9 @@ fn carries(engine: &str, carrier: &str) -> bool {
         (engine, carrier),
         ("xray-rust" | "zeronet", "kcp" | "hysteria")
             | ("sing-box", "kcp" | "hysteria" | "xhttp")
+            | ("mihomo", "kcp" | "hysteria" | "xhttp" | "quic")
             | ("xray-core" | "xray-rust" | "zeronet", "quic")
+            | ("ours" | "aerion" | "shar-core", "kcp" | "hysteria" | "quic")
     )
 }
 
@@ -4090,6 +4095,15 @@ mod tests {
                 .all(|row| !row.label.contains("ferrox vs ferrox-splice")),
             "the two relay implementations are both measured, not pitted against each other"
         );
+    }
+
+    #[test]
+    fn mihomo_is_a_default_comparator_with_the_transport_floor_the_adapter_serves() {
+        assert!(!opt_in_comparator("mihomo"));
+        assert!(carries("mihomo", "raw"));
+        for carrier in ["kcp", "hysteria", "xhttp", "quic"] {
+            assert!(!carries("mihomo", carrier), "mihomo declares no {carrier}");
+        }
     }
 
     #[test]

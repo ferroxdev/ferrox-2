@@ -337,6 +337,15 @@ pub(crate) fn hysteria_client_cid(
 
 pub(crate) const MAX_DATAGRAM: usize = 1350;
 
+/// A datagram larger than the reader's room: `EMSGSIZE` is `InvalidData` on unix but `Uncategorized` (`WSAEMSGSIZE`) on Windows.
+pub(crate) fn oversized_datagram(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    let code = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
+    #[cfg(unix)]
+    let code = libc::EMSGSIZE;
+    error.raw_os_error() == Some(code) || error.kind() == std::io::ErrorKind::InvalidData
+}
+
 /// A datagram buffer reused from a thread-local pool: a new size pays one zero pass, a returned buffer pays none, and every slice names initialized bytes.
 pub(crate) struct Unfilled<const N: usize> {
     bytes: Vec<u8>,
@@ -1764,10 +1773,24 @@ pub(crate) fn send_h3_server_opening(conn: &mut QuicheConnection, sock: &Datagra
 }
 
 /// The most datagrams one pump takes before it hands the connection back, so a busy socket cannot hold the lock from the other flows.
-const PUMP_BURST: usize = 64;
+pub(crate) const PUMP_BURST: usize = 64;
 
 /// How long a pump waits for a datagram once it has taken the one it came for: long enough to catch what is already in flight, far shorter than the caller's own deadline.
 pub(crate) const PUMP_TAIL: Duration = Duration::from_millis(1);
+
+/// Whether another datagram is already queued on a socket whose readiness answers for `recv_from`; never blocks, so a tail costs no wait the platform rounds up.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ready_now(sock: &Datagram) -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        sock.waits_here().is_some() && sock.wait_readable(Duration::ZERO).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = sock;
+        false
+    }
+}
 
 pub(crate) fn pump_once(
     conn: &mut QuicheConnection,
@@ -1822,12 +1845,17 @@ pub(crate) fn pump_once(
             // A socket that coalesces must not be read one segment wide.
             Drain::Unreadable => return false,
         }
+        #[cfg(not(target_os = "linux"))]
+        if taken > 0 && sock.waits_here().is_some() && !ready_now(sock) {
+            break;
+        }
         match sock.recv_from(buf) {
             Ok((n, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut buf[..n], info);
                 taken += 1;
                 // Re-armed once the packet the visit waited for lands: what follows is queued and costs no wait, or is not coming yet and the caller's deadline should wait for it; a failed re-arm leaves the first arm in place. No early egress sweep here: this read takes one datagram per visit, so a sweep per datagram buys nothing the round trip does not, and a rewritten lane pays it per packet.
+                #[cfg(target_os = "linux")]
                 if taken == 1 {
                     let _ = sock.refresh_read_timeout(PUMP_TAIL);
                 }
@@ -2874,6 +2902,12 @@ struct Held {
 /// drained by the next sweep, so a peer this far behind is not coming back.
 const HELD_LIMIT: usize = 256;
 
+/// The out-of-buffer code is a Winsock error on Windows, not the C runtime's `ENOBUFS`.
+#[cfg(not(windows))]
+const NO_BUFFER: i32 = libc::ENOBUFS;
+#[cfg(windows)]
+const NO_BUFFER: i32 = 10055;
+
 /// A write the kernel refused for a reason that clears: a non-blocking socket with a
 /// full path, or a full queue on the far side. Any other error is the path ending.
 fn refused(error: &std::io::Error) -> bool {
@@ -2882,7 +2916,7 @@ fn refused(error: &std::io::Error) -> bool {
         std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::Interrupted
             | std::io::ErrorKind::TimedOut
-    ) || error.raw_os_error() == Some(libc::ENOBUFS)
+    ) || error.raw_os_error() == Some(NO_BUFFER)
 }
 
 /// One datagram send that cannot wait in the kernel: a relay lane parks on a full send buffer
@@ -5141,6 +5175,20 @@ fn pump(
                 Some((n, from)) => {
                     let info = quiche::RecvInfo { from, to: *local };
                     let _ = conn.recv(&mut buf[..n], info);
+                    #[cfg(not(target_os = "linux"))]
+                    if drain == Drain::Unbatchable {
+                        let mut taken = 1usize;
+                        while taken < PUMP_BURST && ready_now(sock) {
+                            match sock.recv_from(buf) {
+                                Ok((n, from)) => {
+                                    let info = quiche::RecvInfo { from, to: *local };
+                                    let _ = conn.recv(&mut buf[..n], info);
+                                    taken += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                 }
                 None if timed_out => conn.on_timeout(),
                 None => {}
@@ -7176,7 +7224,7 @@ mod tests {
         for clears in [
             std::io::Error::from(std::io::ErrorKind::WouldBlock),
             std::io::Error::from(std::io::ErrorKind::Interrupted),
-            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            std::io::Error::from_raw_os_error(NO_BUFFER),
         ] {
             assert!(refused(&clears), "{clears} clears");
         }

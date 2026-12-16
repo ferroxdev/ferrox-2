@@ -65,6 +65,23 @@ exe_suffix() {
   esac
 }
 
+shar_core_lib_name() {
+  case "$(uname -s)" in
+    Darwin) printf 'libsharcore.dylib' ;;
+    MINGW* | MSYS* | CYGWIN* | Windows_NT) printf 'sharcore.dll' ;;
+    *) printf 'libsharcore.so' ;;
+  esac
+}
+
+engine_platform_supported() {
+  case "$1" in
+    ours) [[ "$(uname -s)" == Linux ]] ;;
+    aerion | shar-core) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
+    mihomo) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
+}
+
 built() {
   # `download-artifact` records the mode in its zip and restores 0644, so a
   # binary handed over from the build job arrives non-executable and would be
@@ -90,13 +107,23 @@ build() {
   rev="$(pin_of "$name")"
   binary="$engine_dir/$name$(exe_suffix)"
   if cached="$(built "$binary")" &&
-    { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; }; then
+    { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; } &&
+    { [[ "$name" != ours ]] || built "$engine_dir/ours-bin" >/dev/null; } &&
+    { [[ "$name" != aerion ]] || built "$engine_dir/aerion-bin" >/dev/null; } &&
+    { [[ "$name" != clash-rs ]] || built "$engine_dir/clash-rs-bin" >/dev/null; } &&
+    { [[ "$name" != corduit ]] || built "$engine_dir/corduit-bin" >/dev/null; } &&
+    { [[ "$name" != mihomo ]] || built "$engine_dir/mihomo-bin" >/dev/null; } &&
+    { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
       # script this tree edits is copied over it, or the cell runs the stale one.
       [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
       [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
+      [[ "$name" != mihomo ]] || cp scripts/run-clash.py "$binary" || return 1
+      [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
+      [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
+      [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
       echo "$cached"
       return 0
     fi
@@ -124,6 +151,30 @@ build() {
       (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-sing-box.py" . &&
         GOENV=off GOWORK=off CGO_ENABLED=0 \
         go build -tags "with_utls,with_quic,with_wireguard" -o "$OLDPWD/$binary" ./cmd/sing-box) || return 1
+      ;;
+    zeronet)
+      note "building the pinned Zray-Core at $rev"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/zeronet-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked -p zray-cli --bin zray) || return 1
+      local zray_bin
+      zray_bin="$(built "$engine_dir/zeronet-target/release/zray")" || return 1
+      cp "$zray_bin" "$binary" || return 1
+      ;;
+    xray-rs)
+      note "building the pinned xray-rs at $rev"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rs-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin xray) || return 1
+      local xray_rs_bin
+      xray_rs_bin="$(built "$engine_dir/xray-rs-target/release/xray")" || return 1
+      cp "$xray_rs_bin" "$binary" || return 1
+      ;;
+    rxray)
+      note "building the pinned rxray at $rev"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/rxray-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin rxray) || return 1
+      local rxray_bin
+      rxray_bin="$(built "$engine_dir/rxray-target/release/rxray")" || return 1
+      cp "$rxray_bin" "$binary" || return 1
       ;;
     xray-rust)
       note "building the pinned xray-rust at $rev (long: aws-lc-rs, quinn, prost)"
@@ -212,6 +263,61 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       cp scripts/run-corduit.py "$binary" || return 1
       chmod +x "$binary"
       ;;
+    mihomo)
+      note "building the pinned Mihomo at $rev"
+      (cd "upstream/$name" && GOENV=off GOWORK=off CGO_ENABLED=0 \
+        go build -trimpath -o "$OLDPWD/$engine_dir/mihomo-bin$(exe_suffix)" .) || return 1
+      cp scripts/run-clash.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    ours)
+      engine_platform_supported ours || {
+        note "ours is a Linux proxy platform"
+        return 1
+      }
+      note "building the pinned ours at $rev (long: many workspace crates)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/ours-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked -p ours --bin ours) || return 1
+      local ours_bin
+      ours_bin="$(built "$engine_dir/ours-target/release/ours")" || return 1
+      cp "$ours_bin" "$engine_dir/ours-bin" || return 1
+      cp scripts/run-ours.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    aerion)
+      engine_platform_supported aerion || {
+        note "aerion's benchmark adapter is POSIX-only"
+        return 1
+      }
+      note "building the pinned Aerion at $rev (long: BoringSSL)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/aerion-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked --bin aerion) || return 1
+      local aerion_bin
+      aerion_bin="$(built "$engine_dir/aerion-target/release/aerion")" || return 1
+      cp "$aerion_bin" "$engine_dir/aerion-bin" || return 1
+      cp scripts/run-aerion.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    shar-core)
+      engine_platform_supported shar-core || {
+        note "shar-core's benchmark adapter is POSIX-only"
+        return 1
+      }
+      note "building the pinned SharCore ffid at $rev (long: BoringSSL)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/shar-core-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked -p sc-ffi) || return 1
+      local shar_name shar_lib
+      shar_name="$(shar_core_lib_name)"
+      chmod +x "$engine_dir/shar-core-target/release/$shar_name" 2>/dev/null || true
+      shar_lib="$(built "$engine_dir/shar-core-target/release/$shar_name")" || return 1
+      cp "$shar_lib" "$engine_dir/$shar_name" || return 1
+      chmod +x "$engine_dir/$shar_name" 2>/dev/null || true
+      cp scripts/run-shar-core.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
     *)
       fail "unknown engine source `$name`"
       ;;
@@ -224,6 +330,9 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
 config_arg_for() {
   case "$1" in
     sing-box) echo short ;;
+    zeronet) echo positional ;;
+    xray-rs | rxray) echo short ;;
+    ours) echo short ;;
     *) echo long ;;
   esac
 }

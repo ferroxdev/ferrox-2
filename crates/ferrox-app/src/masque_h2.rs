@@ -112,6 +112,140 @@ impl ferrox_core::finalmask::Deadline for Deadline {
     }
 }
 
+/// Posts a wake to a parked h2 reader when the stack or dispatcher queues egress. One post per
+/// idle-to-busy edge keeps a burst to one descriptor write.
+pub(crate) struct Wake {
+    pipe: crate::proxy::lane_pool::WakePipe,
+    pending: AtomicBool,
+}
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wake")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Wake {
+    pub(crate) fn new() -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            pipe: crate::proxy::lane_pool::WakePipe::new()?,
+            pending: AtomicBool::new(false),
+        }))
+    }
+
+    pub(crate) fn post(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            self.pipe.post();
+        }
+    }
+
+    fn take(&self) {
+        self.pending.store(false, Ordering::Release);
+        self.pipe.drain();
+    }
+}
+
+enum Readiness {
+    Socket,
+    Wake,
+    Timeout,
+}
+
+fn poll_millis(timeout: Duration) -> i32 {
+    if timeout.is_zero() {
+        return 0;
+    }
+    i32::try_from(timeout.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX)
+}
+
+#[cfg(unix)]
+fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    use std::os::fd::AsRawFd;
+    let mut rows = [
+        libc::pollfd {
+            fd: io.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.pipe.key(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let millis = poll_millis(timeout);
+    loop {
+        // SAFETY: two live descriptors this connection and wake hold; poll writes only `revents`.
+        let ready = unsafe { libc::poll(rows.as_mut_ptr(), 2, millis) };
+        if ready > 0 {
+            if rows[0].revents != 0 {
+                return Ok(Readiness::Socket);
+            }
+            if rows[1].revents != 0 {
+                wake.take();
+                return Ok(Readiness::Wake);
+            }
+            return Ok(Readiness::Timeout);
+        }
+        if ready == 0 {
+            return Ok(Readiness::Timeout);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+    let mut rows = [
+        WSAPOLLFD {
+            fd: io.as_raw_socket() as SOCKET,
+            events: POLLIN | POLLRDNORM,
+            revents: 0,
+        },
+        WSAPOLLFD {
+            fd: wake.pipe.key() as SOCKET,
+            events: POLLIN | POLLRDNORM,
+            revents: 0,
+        },
+    ];
+    let millis = poll_millis(timeout);
+    // SAFETY: two live sockets this connection and wake hold; WSAPoll writes only `revents`.
+    let ready = unsafe { WSAPoll(rows.as_mut_ptr(), 2, millis) };
+    if ready < 0 {
+        let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return wait_ready(io, wake, timeout);
+        }
+        return Err(error);
+    }
+    if ready == 0 {
+        return Ok(Readiness::Timeout);
+    }
+    let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+    if rows[0].revents & readable != 0 {
+        return Ok(Readiness::Socket);
+    }
+    if rows[1].revents & readable != 0 {
+        wake.take();
+        return Ok(Readiness::Wake);
+    }
+    Ok(Readiness::Timeout)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_ready(_io: &Connection, _wake: &Wake, _timeout: Duration) -> std::io::Result<Readiness> {
+    Ok(Readiness::Socket)
+}
+
 pub(crate) struct DeadlineStream {
     io: Connection,
     deadline: Deadline,
@@ -120,6 +254,7 @@ pub(crate) struct DeadlineStream {
     landed: std::cell::Cell<bool>,
     read_tight: std::cell::Cell<bool>,
     write_tight: std::cell::Cell<bool>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl DeadlineStream {
@@ -132,7 +267,14 @@ impl DeadlineStream {
             landed: std::cell::Cell::new(false),
             read_tight: std::cell::Cell::new(false),
             write_tight: std::cell::Cell::new(false),
+            wake: None,
         }
+    }
+
+    /// Park the reader on both the socket and the egress wake, so the stack's reply leaves immediately.
+    fn with_wake(mut self, wake: Option<Arc<Wake>>) -> Self {
+        self.wake = wake;
+        self
     }
 
     /// Set the steady-state read wait unless the handshake clock is tight.
@@ -223,6 +365,31 @@ fn handshake_stream_at(tcp: Connection, deadline: Deadline) -> DeadlineStream {
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.prepare_read()?;
+        if let Some(wake) = &self.wake {
+            if wake.pending.load(Ordering::Acquire) {
+                wake.take();
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let mut wait = if self.landed.get() {
+                self.read_wait.get().min(READ_TAIL)
+            } else {
+                self.read_wait.get()
+            };
+            if let Some(left) = self.deadline.remaining() {
+                wait = wait.min(left);
+            }
+            match wait_ready(&self.io, wake, wait)? {
+                Readiness::Wake => return Err(std::io::ErrorKind::WouldBlock.into()),
+                // A timeout still reads: the TLS layer may hold plaintext the poll cannot see.
+                Readiness::Socket => {}
+                Readiness::Timeout => {
+                    if wake.pending.load(Ordering::Acquire) {
+                        wake.take();
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
+                }
+            }
+        }
         let read = self.io.read(buf);
         self.landed.set(matches!(&read, Ok(n) if *n > 0));
         read
@@ -352,7 +519,8 @@ fn connection(
         .map(|chain| chain.clone().with_deadline(&mask_deadline));
     let io = Connection::from(stream)
         .with_mask_role(mask.as_ref(), ferrox_core::finalmask::MaskRole::Server);
-    let io = DeadlineStream::new(io, deadline.clone());
+    let wake = Wake::new();
+    let io = DeadlineStream::new(io, deadline.clone()).with_wake(wake.clone());
     let cap = handshake_cap(&deadline);
     let Ok(mut tls) = ferrox_core::tls::accept(identity, io) else {
         return;
@@ -380,7 +548,9 @@ fn connection(
         deadline,
     };
     if wire.preface() {
-        Session::new(shared, spec, stop).run(&mut wire);
+        Session::new(shared, spec, stop)
+            .with_wake(wake)
+            .run(&mut wire);
         wire.quiet();
     }
 }
@@ -444,19 +614,23 @@ fn connection_cleartext(
         spec.tcp_mask.as_ref(),
         ferrox_core::finalmask::MaskRole::Server,
     );
-    let mut wire = cleartext_wire(stream);
+    let wake = Wake::new();
+    let mut wire = cleartext_wire(stream, wake.as_ref());
     let cap = handshake_cap(&wire.deadline);
     let ready = wire.preface();
     drop(cap);
     if ready {
-        Session::new(shared, spec, stop).run(&mut wire);
+        Session::new(shared, spec, stop)
+            .with_wake(wake)
+            .run(&mut wire);
         wire.quiet();
     }
 }
 
 /// Wrap a cleartext TCP stream in the same clock the TLS carrier uses.
-fn cleartext_wire(stream: Connection) -> Wire {
+fn cleartext_wire(stream: Connection, wake: Option<&Arc<Wake>>) -> Wire {
     let (io, deadline) = handshake_stream(stream);
+    let io = io.with_wake(wake.cloned());
     io.set_read_timeout(Some(READ_WAIT));
     Wire {
         stream: Box::new(io),
@@ -720,6 +894,7 @@ pub(crate) struct Client {
     warp: bool,
     end: bool,
     last_frame: Instant,
+    wake: Option<Arc<Wake>>,
 }
 
 /// An edge still binding refuses the first dial the way a QUIC handshake loses it, so a refused dial is retried for a second.
@@ -799,9 +974,11 @@ fn request_fields<'a>(
 }
 
 /// Write settings and CONNECT, wait for 2xx, then bind or request addresses.
+#[allow(clippy::too_many_arguments)]
 fn handshake(
     stream: Box<dyn ReadWrite + Send>,
     deadline: Deadline,
+    wake: Option<Arc<Wake>>,
     warp: Option<&masque::Warp>,
     authority: &str,
     path: &str,
@@ -840,6 +1017,7 @@ fn handshake(
         warp: warp.is_some(),
         end: false,
         last_frame: Instant::now(),
+        wake,
     };
     let mut settings = Vec::with_capacity(12);
     settings.extend_from_slice(&SETTINGS_ENABLE_CONNECT.to_be_bytes());
@@ -929,6 +1107,10 @@ fn apply_settings_window(
 }
 
 impl Client {
+    pub(crate) fn wake(&self) -> Option<Arc<Wake>> {
+        self.wake.clone()
+    }
+
     /// Dial the edge over TLS, negotiate h2, and handshake.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dial(
@@ -960,7 +1142,8 @@ impl Client {
         let mask = cut.as_ref().or(mask.as_ref());
         let tcp =
             Connection::from(tcp).with_mask_role(mask, ferrox_core::finalmask::MaskRole::Client);
-        let tcp = handshake_stream_at(tcp, deadline.clone());
+        let wake = Wake::new();
+        let tcp = handshake_stream_at(tcp, deadline.clone()).with_wake(wake.clone());
         let cap = handshake_cap(&deadline);
         let owned = warp_tls(tls_config, warp);
         let mut tls = ferrox_core::tls::connect(owned.as_ref().unwrap_or(tls_config), tcp)
@@ -978,6 +1161,7 @@ impl Client {
         handshake(
             Box::new(tls),
             deadline,
+            wake,
             warp,
             authority,
             path,
@@ -1000,8 +1184,9 @@ impl Client {
         let _ = tcp.set_write_timeout(Some(HANDSHAKE));
         let tcp =
             Connection::from(tcp).with_mask_role(mask, ferrox_core::finalmask::MaskRole::Client);
+        let wake = Wake::new();
         let (tcp, deadline) = handshake_stream(tcp);
-        let mut tcp = tcp;
+        let mut tcp = tcp.with_wake(wake.clone());
         tcp.set_read_timeout(Some(READ_WAIT));
         let cap = handshake_cap(&deadline);
         tcp.write_all(h2::MAGIC)
@@ -1009,6 +1194,7 @@ impl Client {
         let answer = handshake(
             Box::new(tcp),
             deadline,
+            wake,
             None,
             authority,
             path,
@@ -1500,6 +1686,7 @@ struct Session {
     udp_quiet: Option<Instant>,
     teardown: Option<Instant>,
     end: bool,
+    wake: Option<Arc<Wake>>,
 }
 
 impl Session {
@@ -1521,8 +1708,8 @@ impl Session {
             send_window: DEFAULT_WINDOW,
             connection_window: DEFAULT_WINDOW,
             peer_window: DEFAULT_WINDOW,
-            recv_conn: DEFAULT_WINDOW,
-            recv_stream: DEFAULT_WINDOW,
+            recv_conn: i64::from(h2::WINDOW),
+            recv_stream: i64::from(h2::WINDOW),
             granted: None,
             addrs: Vec::new(),
             udp: None,
@@ -1531,7 +1718,13 @@ impl Session {
             udp_quiet: None,
             teardown: None,
             end: false,
+            wake: None,
         }
+    }
+
+    fn with_wake(mut self, wake: Option<Arc<Wake>>) -> Self {
+        self.wake = wake;
+        self
     }
 
     /// A trailer block ends the request body; decoding it keeps the HPACK table the next field block reads.
@@ -1571,7 +1764,11 @@ impl Session {
         settings.extend_from_slice(&1u32.to_be_bytes());
         settings.extend_from_slice(&SETTINGS_ENABLE_CONNECT.to_be_bytes());
         settings.extend_from_slice(&1u32.to_be_bytes());
+        settings.extend_from_slice(&h2::S_WINDOW.to_be_bytes());
+        settings.extend_from_slice(&h2::WINDOW.to_be_bytes());
         wire.send(h2::T_SETTINGS, 0, 0, &settings);
+        let raised = h2::WINDOW - u32::try_from(DEFAULT_WINDOW).expect("a positive window");
+        wire.send(h2::T_WINDOW, 0, 0, &raised.to_be_bytes());
         while !wire.closed && !self.end {
             if self
                 .stop
@@ -1806,6 +2003,7 @@ impl Session {
         self.end = true;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn request(&mut self, wire: &mut Wire, id: u32, block: &[u8]) {
         self.last_stream = self.last_stream.max(id);
         let mut fields = Vec::new();
@@ -1884,7 +2082,10 @@ impl Session {
             return;
         };
         let (sender, outgoing) = mpsc::sync_channel::<Vec<u8>>(masque::H2_INBOX);
-        let queue = masque::TunnelQueue::new(sender, None);
+        let queue = match &self.wake {
+            Some(wake) => masque::TunnelQueue::new_woken(sender, Arc::clone(wake)),
+            None => masque::TunnelQueue::new(sender, None),
+        };
         let Some(granted) = masque::register(&self.shared, &addrs, &queue) else {
             masque::release(&self.shared, &addrs);
             self.reply(wire, id, 503, false);
@@ -2422,6 +2623,7 @@ mod tests {
             warp: false,
             end: false,
             last_frame: Instant::now(),
+            wake: None,
         }
     }
 
@@ -3380,7 +3582,7 @@ mod tests {
         let address = listener.local_addr().expect("an address");
         let client = TcpStream::connect(address).expect("a client");
         let (server, _) = listener.accept().expect("a server");
-        let wire = cleartext_wire(server.into());
+        let wire = cleartext_wire(server.into(), None);
         assert!(
             wire.deadline
                 .remaining()
@@ -3446,7 +3648,7 @@ mod tests {
         assert!(session.end, "the handshake clock ended the session");
         assert_eq!(
             out.lock().expect("a recorder").len(),
-            21,
+            40,
             "the due clock stopped before the ping was answered"
         );
     }
@@ -3507,7 +3709,7 @@ mod tests {
         assert!(session.end, "the handshake clock ended the session");
         assert_eq!(
             out.lock().expect("a gate").len(),
-            38,
+            57,
             "the due clock stopped before the second ping was answered"
         );
     }

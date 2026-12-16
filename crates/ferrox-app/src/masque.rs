@@ -1076,6 +1076,7 @@ fn open(spec: &ClientSpec, probe: bool) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         alive,
+        None,
         move |from_tunnel, to_stack, routes, _stop| {
             io(
                 lane,
@@ -1137,12 +1138,14 @@ fn open_h2(spec: &ClientSpec) -> Result<Inner, String> {
     let addresses = client.addresses.clone();
     let mtu = client.mtu.min(spec.mtu);
     let initial = std::mem::take(&mut client.packets);
+    let wake = client.wake();
     Ok(assemble(
         addresses,
         mtu,
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        wake.as_ref(),
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1176,6 +1179,7 @@ fn open_h1(spec: &ClientSpec) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        None,
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, &stop);
         },
@@ -1199,12 +1203,14 @@ fn open_h2c(spec: &ClientSpec) -> Result<Inner, String> {
     let addresses = client.addresses.clone();
     let mtu = client.mtu.min(spec.mtu);
     let initial = std::mem::take(&mut client.packets);
+    let wake = client.wake();
     Ok(assemble(
         addresses,
         mtu,
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        wake.as_ref(),
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1229,6 +1235,7 @@ fn assemble(
     large_segments: bool,
     initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
+    wake: Option<&Arc<crate::masque_h2::Wake>>,
     run: impl FnOnce(Receiver<Vec<u8>>, SyncSender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
     let config = Arc::new(DeviceConfig {
@@ -1247,7 +1254,14 @@ fn assemble(
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
     let stack_config = Arc::clone(&config);
-    let stack_tunnel = to_tunnel.clone();
+    let stack_tunnel = match wake {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+        None => wg_stack::ToTunnel::from(to_tunnel.clone()),
+    };
+    let inner_tunnel = match wake {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+        None => wg_stack::ToTunnel::from(to_tunnel.clone()),
+    };
     let stack_routes = Arc::clone(&routes);
     std::thread::spawn(move || {
         wg_stack::client(
@@ -1279,7 +1293,7 @@ fn assemble(
     Inner {
         config,
         flows,
-        to_tunnel: to_tunnel.into(),
+        to_tunnel: inner_tunnel,
         routes,
         alive,
         retire: Arc::new(AtomicBool::new(false)),
@@ -2937,8 +2951,12 @@ fn io(
             match send_datagram(&mut conn, stream, &packet) {
                 Emission::Queued => {}
                 Emission::Full => {
+                    let queued = conn.dgram_send_queue_len();
+                    quic::flush_egress(&mut conn, sock);
                     unsent = Some(packet);
-                    break;
+                    if conn.dgram_send_queue_len() >= queued {
+                        break;
+                    }
                 }
                 Emission::TooLarge(icmp) => {
                     let _ = to_stack.try_send(Packet {
@@ -3037,13 +3055,32 @@ pub(crate) fn deliver(to_stack: &SyncSender<Packet>, routes: &UdpRoutes, packet:
         }
         Some(Delivery::Stack) => {
             let _ = to_stack.try_send(Packet {
-                peer: [0u8; 32],
+                peer: reassembly_peer(packet),
                 bytes: bytes::Bytes::copy_from_slice(packet).into(),
                 at: 0,
             });
         }
         None => {}
     }
+}
+
+/// The reassembly account an inner packet is charged to: its fragments share one identity so each packet, not the whole proxy tunnel, holds a peer budget.
+fn reassembly_peer(packet: &[u8]) -> [u8; 32] {
+    let mut peer = [0u8; 32];
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            peer[..4].copy_from_slice(&packet[12..16]);
+            peer[4..8].copy_from_slice(&packet[16..20]);
+            peer[8] = packet[9];
+            peer[9..11].copy_from_slice(&packet[4..6]);
+        }
+        Some(6) if packet.len() >= 48 => {
+            peer[..16].copy_from_slice(&packet[8..24]);
+            peer[16..20].copy_from_slice(&packet[44..48]);
+        }
+        _ => {}
+    }
+    peer
 }
 
 /// Hand a datagram's inner packet to the stack or a UDP lane, retaining the prefix the stack records as its offset.
@@ -3065,8 +3102,9 @@ pub(crate) fn deliver_owned(
             });
         }
         Delivery::Stack => {
+            let peer = reassembly_peer(&datagram[offset..]);
             let _ = to_stack.try_send(Packet {
-                peer: [0u8; 32],
+                peer,
                 bytes: datagram.into(),
                 at: offset,
             });
@@ -3696,6 +3734,7 @@ pub(crate) struct TunnelQueue {
     sender: SyncSender<Vec<u8>>,
     wake: Option<SyncSender<Arrival>>,
     pending: Arc<AtomicBool>,
+    pipe: Option<Arc<crate::masque_h2::Wake>>,
 }
 
 impl TunnelQueue {
@@ -3704,6 +3743,25 @@ impl TunnelQueue {
             sender,
             wake,
             pending: Arc::new(AtomicBool::new(false)),
+            pipe: None,
+        }
+    }
+
+    pub(crate) fn new_woken(
+        sender: SyncSender<Vec<u8>>,
+        pipe: Arc<crate::masque_h2::Wake>,
+    ) -> Self {
+        Self {
+            sender,
+            wake: None,
+            pending: Arc::new(AtomicBool::new(false)),
+            pipe: Some(pipe),
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(pipe) = &self.pipe {
+            pipe.post();
         }
     }
 }
@@ -4071,7 +4129,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                             if std::time::Instant::now() < deadline =>
                         {
                             packet = p;
-                            std::thread::sleep(Duration::from_micros(100));
+                            std::thread::yield_now();
                         }
                         Err(_) => break false,
                     }
@@ -4086,6 +4144,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                 {
                     let _ = wake.try_send(Arrival::Ready);
                 }
+                tunnel.notify();
             }
         }
     }
@@ -4273,7 +4332,11 @@ fn sweep_due_timer(conn: &mut QuicheConnection) {
     }
 }
 
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn worker(
     mut conn: QuicheConnection,
     sock: Arc<Datagram>,
@@ -4322,10 +4385,20 @@ fn worker(
             Ok(Arrival::Datagram(mut bytes, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut bytes, info);
+                for _ in 1..quic::PUMP_BURST {
+                    match rx.try_recv() {
+                        Ok(Arrival::Datagram(mut bytes, from)) => {
+                            let info = quiche::RecvInfo { from, to: local };
+                            let _ = conn.recv(&mut bytes, info);
+                        }
+                        Ok(Arrival::Ready) => {}
+                        Ok(Arrival::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
             }
-            Ok(Arrival::Ready) => tunnel.queue.pending.store(false, Ordering::Release),
+            Ok(Arrival::Ready) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Arrival::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         sweep_due_timer(&mut conn);
         if conn.is_closed() {
@@ -4342,6 +4415,7 @@ fn worker(
                 flush_flow(&mut conn, &mut tunnel, stream);
             }
         }
+        tunnel.queue.pending.store(false, Ordering::Release);
         'packets: while let Some(mut packet) = tunnel
             .unsent
             .take()
@@ -4350,7 +4424,6 @@ fn worker(
             let Some(stream) = tunnel.stream else {
                 continue;
             };
-            let mut flushed = false;
             loop {
                 match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
                 {
@@ -4363,14 +4436,14 @@ fn worker(
                         });
                         break;
                     }
-                    OwnedSend::Full(again) if !flushed => {
-                        quic::flush_egress(&mut conn, &sock);
-                        flushed = true;
-                        packet = again;
-                    }
                     OwnedSend::Full(again) => {
-                        tunnel.unsent = Some(again);
-                        break 'packets;
+                        let queued = conn.dgram_send_queue_len();
+                        quic::flush_egress(&mut conn, &sock);
+                        if conn.dgram_send_queue_len() >= queued {
+                            tunnel.unsent = Some(again);
+                            break 'packets;
+                        }
+                        packet = again;
                     }
                 }
             }
@@ -5109,7 +5182,7 @@ fn read_datagrams(
 }
 
 enum Forward {
-    Tunnel(SyncSender<Vec<u8>>),
+    Tunnel(TunnelQueue),
     Stack,
 }
 
@@ -5131,7 +5204,7 @@ fn forward_to(
         && let Some(other) = tunnels.get(&destination)
     {
         if !addrs.contains(&destination) {
-            return Some(Forward::Tunnel(other.sender.clone()));
+            return Some(Forward::Tunnel(other.clone()));
         }
         return None;
     }
@@ -5144,7 +5217,9 @@ fn forward_to(
 pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr], packet: &[u8]) {
     match forward_to(shared, spec, addrs, packet) {
         Some(Forward::Tunnel(other)) => {
-            let _ = other.try_send(stack_packet(packet));
+            if other.sender.try_send(stack_packet(packet)).is_ok() {
+                other.notify();
+            }
         }
         Some(Forward::Stack) => {
             let _ = shared.packets.try_send(Packet {
@@ -5177,7 +5252,13 @@ fn forward_owned(
     };
     match to {
         Forward::Tunnel(other) => {
-            let _ = other.try_send(stack_packet(&datagram[offset..]));
+            if other
+                .sender
+                .try_send(stack_packet(&datagram[offset..]))
+                .is_ok()
+            {
+                other.notify();
+            }
         }
         Forward::Stack => {
             let _ = shared.packets.try_send(Packet {
@@ -5428,6 +5509,7 @@ mod tests {
             false,
             Vec::new(),
             Arc::new(AtomicBool::new(true)),
+            None,
             move |from_tunnel, _to_stack, _routes, _stop| {
                 let _ = held.recv();
                 for _ in from_tunnel.iter().take(QUEUE + 1) {}
@@ -6233,6 +6315,40 @@ mod tests {
         deliver(&to_stack, &routes, &later);
         let delivered = stack_rx.recv().expect("a later fragment reaches the stack");
         assert_eq!(delivered.bytes, later);
+    }
+
+    #[test]
+    fn fragments_are_charged_to_their_own_packet_not_one_zero_peer() {
+        let (to_stack, stack_rx) = mpsc::sync_channel(QUEUE);
+        let routes = Arc::new(Mutex::new(HashMap::new()));
+        let mut first = ipv4_packet([10, 14, 0, 2], [192, 0, 2, 1]);
+        first[4..6].copy_from_slice(&7u16.to_be_bytes());
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        let mut later = first.clone();
+        later[6..8].copy_from_slice(&((1_344 / 8) as u16).to_be_bytes());
+        let mut other = first.clone();
+        other[4..6].copy_from_slice(&8u16.to_be_bytes());
+        deliver(&to_stack, &routes, &first);
+        deliver(&to_stack, &routes, &later);
+        deliver(&to_stack, &routes, &other);
+        let a = stack_rx.recv().expect("first fragment");
+        let b = stack_rx.recv().expect("later fragment");
+        let c = stack_rx.recv().expect("other packet");
+        assert_eq!(a.peer, b.peer, "fragments of one packet share a budget");
+        assert_ne!(a.peer, c.peer, "one packet's budget is another's");
+        assert_ne!(
+            a.peer, [0u8; 32],
+            "fragments are not all charged to one peer"
+        );
+        let mut v6 = ipv6_fragment();
+        v6[44..48].copy_from_slice(&9u32.to_be_bytes());
+        let mut v6_other = v6.clone();
+        v6_other[44..48].copy_from_slice(&10u32.to_be_bytes());
+        deliver(&to_stack, &routes, &v6);
+        deliver(&to_stack, &routes, &v6_other);
+        let a = stack_rx.recv().expect("v6 fragment");
+        let c = stack_rx.recv().expect("v6 other packet");
+        assert_ne!(a.peer, c.peer, "IPv6 packets carry their own budget");
     }
 
     #[test]

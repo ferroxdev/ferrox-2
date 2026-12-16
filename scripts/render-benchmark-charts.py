@@ -112,6 +112,7 @@ ENGINE_ORDER = [
     "sing-box",
     "xray-rust",
     "clash-rs",
+    "mihomo",
     "corduit",
 ]
 PALETTE = {
@@ -124,6 +125,7 @@ PALETTE = {
     "sing-box": "#B279A2",
     "xray-rust": "#E45756",
     "clash-rs": "#54A24B",
+    "mihomo": "#8C564B",
     "corduit": "#EECA3B",
 }
 MISSING = "#BBBBBB"
@@ -139,7 +141,7 @@ def load_cells(input_dir):
     cells = {}
     for path in sorted(Path(input_dir).glob("*/cell.json")):
         try:
-            with open(path) as handle:
+            with open(path, encoding="utf-8") as handle:
                 doc = json.load(handle)
         except (OSError, ValueError) as exc:
             sys.exit(f"unreadable cell {path}: {exc}")
@@ -154,7 +156,7 @@ def parse_manifest(path):
     """manifest.txt lines into a dict; unknown lines are kept, not dropped."""
     meta = {"raw": []}
     try:
-        lines = Path(path).read_text().splitlines()
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         sys.exit(f"unreadable manifest {path}: {exc}")
     meta["raw"] = lines
@@ -397,7 +399,7 @@ def load_setup_index(cells_dir):
     index = {}
     for path in sorted(Path(cells_dir).glob("*/runs/*/result.json")):
         try:
-            with open(path) as handle:
+            with open(path, encoding="utf-8") as handle:
                 doc = json.load(handle)
         except (OSError, ValueError):
             continue
@@ -1801,9 +1803,9 @@ def write_table_files(input_dir, results):
     markdown_path = Path(input_dir) / "table.md"
     csv_path = Path(input_dir) / "table.csv"
     distribution_path = Path(input_dir) / "distribution.csv"
-    markdown_path.write_text(table_markdown(results) + "\n")
-    csv_path.write_text(table_csv(results))
-    distribution_path.write_text(distribution_csv(results))
+    markdown_path.write_text(table_markdown(results) + "\n", encoding="utf-8")
+    csv_path.write_text(table_csv(results), encoding="utf-8")
+    distribution_path.write_text(distribution_csv(results), encoding="utf-8")
     print(
         f"table written to {markdown_path}, {csv_path} and {distribution_path}"
     )
@@ -1999,7 +2001,7 @@ def write_bundle_markdown(input_dir, results, made=None, charts_dir=None):
         Path(charts_dir) if charts_dir is not None else Path(input_dir) / "charts",
         Path(input_dir),
     )
-    path.write_text(matrix_markdown(results, prefix, made))
+    path.write_text(matrix_markdown(results, prefix, made), encoding="utf-8")
     print(f"bundle document written to {path}")
 
 
@@ -2008,7 +2010,7 @@ def update_readme(readme_path, results, charts_dir, runner, made=None):
     del charts_dir
     img = f"docs/benchmarks/charts/latest/{runner}"
     try:
-        text = Path(readme_path).read_text()
+        text = Path(readme_path).read_text(encoding="utf-8")
     except OSError as exc:
         sys.exit(f"unreadable README {readme_path}: {exc}")
     start = "<!-- benchmark-matrix:start -->"
@@ -2022,7 +2024,7 @@ def update_readme(readme_path, results, charts_dir, runner, made=None):
     before, _, rest = text.partition(start)
     area, _, after = rest.partition(end)
     area = replace_runner_block(area, runner, section)
-    Path(readme_path).write_text(before + start + "\n" + area + end + after)
+    Path(readme_path).write_text(before + start + "\n" + area + end + after, encoding="utf-8")
     print(f"README section rewritten in {readme_path}")
 
 
@@ -2096,7 +2098,7 @@ def main(argv=None):
 
     results = assemble(input_dir / "cells", meta)
     if args.previous:
-        previous = json.loads(Path(args.previous).read_text())
+        previous = json.loads(Path(args.previous).read_text(encoding="utf-8"))
         results["changes"] = benchstats.compare_results(
             results, previous, args.change_threshold
         )
@@ -2106,7 +2108,7 @@ def main(argv=None):
         text = json.dumps(results, indent=2, sort_keys=True, allow_nan=False)
     except ValueError as exc:
         sys.exit(f"refusing to write non-finite results: {exc}")
-    with open(args.results, "w") as handle:
+    with open(args.results, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
     write_table_files(input_dir, results)
 

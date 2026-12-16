@@ -288,7 +288,7 @@ impl<R: Read> ChainReader<R> {
         }
     }
     /// Put the bytes that rode in with the last request but belong to the next one back on the front.
-    fn set_carry(&mut self, carry: Vec<u8>) {
+    pub(crate) fn set_carry(&mut self, carry: Vec<u8>) {
         self.prefix = carry;
         self.at = 0;
     }
@@ -2728,8 +2728,10 @@ fn map_upload_error(
 
 /// Records that the upload ended without ending the session's downlink.
 fn note_upload_done(session: &Session) {
-    session.state.lock().expect("session lock").upload_done = true;
+    let mut st = session.state.lock().expect("session lock");
+    st.upload_done = true;
     session.cv.notify_all();
+    drop(st);
 }
 
 /// A poll grain is the reader's own wake-up, not a socket deadline, so it ends no session.
@@ -3085,6 +3087,7 @@ pub(crate) fn accept_split_with_settings<
     write: W,
     settings: &XhttpSettings,
     fd: Option<crate::proxy::WaitFd>,
+    keep_fd: Option<crate::proxy::WaitFd>,
     on_session: S,
 ) -> Option<(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter)> {
     let mut read = ChainReader::new(Vec::new(), read);
@@ -3100,11 +3103,20 @@ pub(crate) fn accept_split_with_settings<
         Served::Session(reader, writer) => Some((reader, writer)),
         Served::Refused | Served::Closed | Served::Deferred => None,
         Served::Again(next, next_write, carry) => {
-            // The request is served, so the rest of this connection is a keep-alive tail: a pooled connection left idle waits up to the head budget, and that wait belongs to a goroutine, not a setup lane.
             let settings = settings.clone();
-            crate::proxy::spawn_carried(move || {
-                keep_alive_tail(next, next_write, &settings, carry, on_session);
-            });
+            // A socket a lane can poll parks the pooled connection off the workers; one that cannot keeps the carried thread.
+            match keep_fd {
+                Some(fd) => {
+                    crate::proxy::park_keep_alive(
+                        next, next_write, settings, carry, on_session, fd,
+                    );
+                }
+                None => {
+                    crate::proxy::spawn_carried(move || {
+                        keep_alive_tail(next, next_write, &settings, carry, on_session);
+                    });
+                }
+            }
             None
         }
     }
@@ -6585,7 +6597,7 @@ mod tests {
                 return;
             };
             let (mut reader, writer) =
-                accept_split_with_settings(read, stream, &settings, None, |_, _| {})
+                accept_split_with_settings(read, stream, &settings, None, None, |_, _| {})
                     .expect("the hub served the dial");
             let mut buf = [0u8; 4];
             reader.read_exact(&mut buf).expect("reads the uplink");
@@ -6664,7 +6676,7 @@ mod tests {
                 return;
             };
             let Some((mut reader, _writer)) =
-                accept_split_with_settings(read, stream, &settings, None, |_, _| {})
+                accept_split_with_settings(read, stream, &settings, None, None, |_, _| {})
             else {
                 return;
             };
@@ -6774,7 +6786,7 @@ mod tests {
                 return;
             };
             let began = std::time::Instant::now();
-            let served = accept_split_with_settings(read, stream, &settings, None, |_, _| {});
+            let served = accept_split_with_settings(read, stream, &settings, None, None, |_, _| {});
             let _ = tx.send((served.is_none(), began.elapsed()));
         });
         let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -7748,6 +7760,7 @@ mod tests {
             Sink(Arc::clone(&seen)),
             &settings,
             None,
+            None,
             |_, _| {},
         );
         // The requests after the first run on a carried thread, so the second answer is waited for rather than assumed.
@@ -7953,6 +7966,7 @@ mod tests {
             ),
             Sink(Arc::clone(&seen)),
             &settings,
+            None,
             None,
             |_, _| {},
         );

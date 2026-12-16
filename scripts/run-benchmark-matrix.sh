@@ -20,11 +20,16 @@ ab=0
 selftest=0
 gool_shards=1
 cpu_class="any"
+wildcard=""
+all_clients=0
+engines_typed=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tier) tier="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
-    --engines) engines_list="$2"; shift 2 ;;
+    --engines) engines_list="$2"; engines_typed=1; shift 2 ;;
+    --wildcard) wildcard="$2"; shift 2 ;;
+    --all-clients) all_clients=1; shift ;;
     --repeats) repeats="$2"; shift 2 ;;
     --bench-bin) bench_bin="$2"; shift 2 ;;
     --ferrox-bin) ferrox_bin="$2"; shift 2 ;;
@@ -43,6 +48,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$gool_shards" =~ ^[1-9][0-9]*$ ]] || { echo "::error::--shards needs a positive integer, got $gool_shards" >&2; exit 2; }
+[[ -z "$wildcard" || "$wildcard" =~ ^[0-9]+$ ]] || { echo "::error::--wildcard needs a non-negative integer, got $wildcard" >&2; exit 2; }
 export MATRIX_GOOL_SHARDS="$gool_shards"
 case "$tier" in
   smoke | standard | full) ;;
@@ -68,6 +74,15 @@ cell_iterations() {
   else
     echo 1
   fi
+}
+
+# The ratio baselines are filed on Linux; another OS publishes the gate's number
+# without letting an unfiled baseline decide the job.
+matrix_gate_fatal() {
+  case "${1:-$(uname -s)}" in
+    Linux) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 scenario_kept() {
@@ -120,7 +135,19 @@ load_gap_bases() {
 # Give a server a bounded grace period to exit on SIGTERM, then terminate and reap it,
 # so a wrapper that ignores the signal cannot block the next cell or the summary.
 matrix_graceful_stop() {
-  local pid="$1" i
+  local pid="$1" i native
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      # Only an msys child has a winpid here; a native server has none, and killing
+      # the msys pid as a native pid would hit an unrelated image. matrix_stop_server
+      # reaps the server image and the udp owner instead.
+      native="$(cat "/proc/$pid/winpid" 2>/dev/null || true)"
+      if [[ -n "$native" ]]; then
+        taskkill.exe //PID "$native" //T //F >/dev/null 2>&1 || true
+      fi
+      return 0
+      ;;
+  esac
   kill "$pid" 2>/dev/null || true
   for ((i = 0; i < 20; i++)); do
     kill -0 "$pid" 2>/dev/null || return 0
@@ -131,7 +158,7 @@ matrix_graceful_stop() {
 }
 
 selftest_gaps() {
-  local base ids unfiled filed unreached=0 failed=0 stubborn started
+  local base ids unfiled filed unreached=0 failed=0 stubborn started port
   load_gap_bases
   ((${#gap_bases[@]})) || { echo "selftest: scripts/leg-gaps.txt files no scenario bases" >&2; return 1; }
   ids="$(scenarios full | awk '{print $1}')"
@@ -361,6 +388,22 @@ selftest_gaps() {
   matrix_engine_skip_reason corduit http-raw-down-8 client \
     | grep -q "HTTP" \
     || { echo "selftest: the corduit HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-tls-raw-up-1 server \
+    | grep -q "client-only" \
+    || { echo "selftest: the mihomo server-role skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-xhttp-down-8 client \
+    | grep -q "xhttp" \
+    || { echo "selftest: the mihomo xhttp skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo http-raw-down-8 client \
+    | grep -q "HTTP" \
+    || { echo "selftest: the mihomo HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vmess-reality-raw-up-1 client >/dev/null \
+    && { echo "selftest: the mihomo VMess REALITY client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo trojan-reality-raw-up-1 client >/dev/null \
+    && { echo "selftest: the mihomo Trojan REALITY client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo vless-reality-raw-down-8 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the mihomo VLESS lazy-header skip lost its reason" >&2; failed=1; }
   # A server that ignores SIGTERM must not hold the matrix open past the grace period.
   bash -c 'trap "" TERM; sleep 60' & stubborn=$!
   started=$SECONDS
@@ -369,6 +412,16 @@ selftest_gaps() {
   [[ "$(cell_iterations 2048)" == 512 && "$(cell_iterations 8)" == 2 \
     && "$(cell_iterations 1)" == 1 ]] \
     || { echo "selftest: the A/B byte divisor is not a quarter with a floor of one" >&2; failed=1; }
+  for port in "$(matrix_srvport)" "$(matrix_udp_srvport)" "$(matrix_tcp_udp_srvport)"; do
+    [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 20000 && port <= 45000)) \
+      || { echo "selftest: a server port left the 20000-45000 band ($port)" >&2; failed=1; }
+  done
+  if ! matrix_gate_fatal Linux; then
+    echo "selftest: the Linux gate is not fatal" >&2; failed=1
+  fi
+  if matrix_gate_fatal Darwin || matrix_gate_fatal MINGW64_NT-10.0; then
+    echo "selftest: a non-Linux gate is fatal without a filed baseline" >&2; failed=1
+  fi
   ((failed == 0)) || return 1
   echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact, stop bounded"
 }
@@ -377,6 +430,40 @@ if ((selftest)); then
   selftest_gaps
   exit $?
 fi
+
+# The clients a normal run leaves out. The wildcard adds the measured strongest
+# of them; --all-clients adds the whole set for a run that refreshes the ranks.
+optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core)
+
+engine_in_list() {
+  local want="$1" have
+  for have in ${engines_list//,/ }; do
+    [[ "${have%%=*}" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+append_engine() {
+  local want="$1"
+  engine_in_list "$want" && return 0
+  engines_list="${engines_list:+$engines_list,}$want"
+}
+
+resolve_wildcard() {
+  local want="$1" picked=0 engine _ratio _basis
+  (( want > 0 )) || return 0
+  [[ -f scripts/bench-wildcard.tsv ]] || return 0
+  while read -r engine _ratio _basis; do
+    [[ -z "$engine" || "$engine" == \#* ]] && continue
+    engine_in_list "$engine" && continue
+    engine_platform_supported "$engine" || continue
+    append_engine "$engine"
+    note "wildcard: adding $engine (measured fastest outside the default set)"
+    picked=$((picked + 1))
+    (( picked >= want )) && break
+  done <scripts/bench-wildcard.tsv
+  (( picked )) || note "wildcard: no measured candidate is buildable; run --all-clients to refresh scripts/bench-wildcard.tsv"
+}
 
 main() {
 mkdir -p "$out" "$engine_dir"
@@ -402,8 +489,15 @@ if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
     engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust"
+    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo"
   fi
+fi
+if ((all_clients)); then
+  for engine in "${optional_clients[@]}"; do append_engine "$engine"; done
+elif [[ -n "$wildcard" ]]; then
+  resolve_wildcard "$wildcard"
+elif [[ "$engines_typed" == 0 && "$tier" != "smoke" ]]; then
+  resolve_wildcard 1
 fi
 if [[ -z "$repeats" ]]; then
   if [[ "$tier" == "full" ]]; then repeats=5; else repeats=3; fi
@@ -433,6 +527,10 @@ for entry in $engine_list; do
   label="${entry%%=*}"
   source="${entry#*=}"
   [[ "$label" != "$entry" ]] || label="$source"
+  if ! engine_platform_supported "$label"; then
+    skipped+=("$label (not wired on this platform yet)")
+    continue
+  fi
   if [[ "$label" == "ferrox" || "$label" == "ferrox-splice" ]]; then
     path="$ferrox_bin"
   elif [[ "$source" == /* ]]; then
@@ -462,7 +560,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet sing-box xray-rust clash-rs corduit; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo corduit shar-core; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -521,7 +619,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust aether clash-rs corduit; do
+    for pin in xray-core xray-core-rust sing-box xray-rust mihomo aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -534,6 +632,7 @@ runner_slug() {
   case "$sys" in
     Linux) sys="linux" ;;
     Darwin) sys="macos" ;;
+    MINGW* | MSYS* | CYGWIN*) sys="windows" ;;
     *) sys="unknown" ;;
   esac
   case "$machine" in
@@ -595,6 +694,7 @@ cpu_count() {
 status=0
 cells_run=0
 cells_skipped=0
+cells_reported=()
 cells_failed=()
 skipped_cells=()
 
@@ -694,13 +794,16 @@ PY
 # An MSYS pid is not a Windows pid: the sampler opens the process natively, so translate once.
 matrix_native_pid() {
   local native
-  native=$(cat "/proc/$1/winpid" 2>/dev/null) && [ -n "$native" ] || native="$1"
+  native=$(cat "/proc/$1/winpid" 2>/dev/null) && [ -n "$native" ] || \
+    native=$(ps -W 2>/dev/null | awk -v pid="$1" '$1 == pid { print $4; exit }')
+  [ -n "$native" ] || native="$1"
   printf '%s' "$native"
 }
 
 matrix_start_server() {
   local label="$1" bin="$2" config="$3" logdir="$4"
   local -a args=()
+  server_bin="$bin"
   case "$(config_arg_for "$label")" in
     long) args=(run -config "$config") ;;
     short) args=(run -c "$config") ;;
@@ -743,6 +846,7 @@ matrix_start_sshd() {
   chmod 600 "$dir/authorized_keys"
   bin="$(command -v sshd || true)"
   [[ -n "$bin" ]] || bin=/usr/sbin/sshd
+  server_bin="$bin"
   "$bin" -D -f "$dir/sshd_config" -E "$dir/sshd.log" >>"$logdir/server.log" 2>&1 &
   server_pid=$!
 }
@@ -780,11 +884,81 @@ sys.exit(1)
 PY
 }
 
+# taskkill asks Windows to terminate the server; the UDP socket can outlive the
+# request, so wait for the port itself before the next server reuses it.
+matrix_wait_udp_free() {
+  python3 - "$1" "$2" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+deadline = time.time() + 10
+while time.time() < deadline:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((host, port))
+        sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+    finally:
+        probe.close()
+sys.exit(1)
+PY
+}
+
 server_pid=""
+matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
+  local image owners owner pwsh list
+  local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
   matrix_graceful_stop "$server_pid"
-  wait "$server_pid" 2>/dev/null || true
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) ;;
+    *) wait "$server_pid" 2>/dev/null || true ;;
+  esac
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      pwsh="$(command -v powershell.exe || command -v powershell || true)"
+      list="$(IFS=,; printf '%s' "${images[*]}")"
+      # The msys pid is not the native pid and the client image can outlive the
+      # server, so reap every engine image before the next cell reuses the port.
+      if [[ -n "$pwsh" ]]; then
+        "$pwsh" -NoProfile -NonInteractive -Command \
+          "Get-Process -Name $list -ErrorAction SilentlyContinue | Stop-Process -Force" \
+          >/dev/null 2>&1 || true
+      else
+        for image in "${images[@]}"; do
+          taskkill.exe //IM "$image.exe" //F >/dev/null 2>&1 || true
+        done
+      fi
+      owners=""
+      if [[ -n "$matrix_stop_udp_port" ]]; then
+        if [[ -n "$pwsh" ]]; then
+          owners="$("$pwsh" -NoProfile -NonInteractive -Command \
+            "(Get-NetUDPEndpoint -LocalPort ${matrix_stop_udp_port} -ErrorAction SilentlyContinue).OwningProcess" \
+            2>/dev/null | tr -d '\r' | awk 'NF {print $1}' | sort -u)"
+          for owner in $owners; do
+            [[ "$owner" =~ ^[0-9]+$ ]] || continue
+            "$pwsh" -NoProfile -NonInteractive -Command \
+              "Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue" \
+              >/dev/null 2>&1 || true
+          done
+        else
+          owners="$(netstat.exe -ano -p UDP 2>/dev/null \
+            | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
+          for owner in $owners; do
+            [[ "$owner" =~ ^[0-9]+$ ]] || continue
+            taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
+          done
+        fi
+        matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
+      fi
+      wait "$server_pid" 2>/dev/null || true
+      {
+        echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} pwsh=${pwsh:-none} images=$list owners=${owners:-}"
+      } >>"${celldir:-${out:-/tmp}}/stop.log" 2>/dev/null || true
+      ;;
+  esac
+  matrix_stop_udp_port=""
   server_pid=""
 }
 trap 'matrix_stop_server' EXIT
@@ -839,62 +1013,6 @@ while read -r id traffic connections iterations payload duration_ms; do
   if [[ "$id" == warp-gool-* ]] && (( shard_count > 1 )); then
     gool_sharded=1
   fi
-  if (( gool_sharded )); then
-    srvport="$(matrix_udp_srvport_range "$shard_count")"
-  elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
-    srvport="$(matrix_tcp_udp_srvport)"
-  elif matrix_udp_carrier "$id"; then
-    srvport="$(matrix_udp_srvport)"
-  else
-    srvport="$(matrix_srvport)"
-  fi || {
-    cells_failed+=("$id (could not allocate a server port)")
-    status=1
-    continue
-  }
-  readyport="$(matrix_srvport)" || {
-    cells_failed+=("$id (could not allocate a readiness port)")
-    status=1
-    continue
-  }
-  coverport=""
-  if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
-    coverport="$(matrix_srvport)" || {
-      cells_failed+=("$id (could not allocate a cover port)")
-      status=1
-      continue
-    }
-    if [[ "$id" == *reality* ]]; then
-      export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
-    else
-      unset MATRIX_REALITY_DEST
-    fi
-  else
-    unset MATRIX_REALITY_DEST
-  fi
-  innerport=""
-  if [[ "$id" == shadowtls-* ]]; then
-    innerport="$(matrix_srvport)" || {
-      cells_failed+=("$id (could not allocate a ShadowTLS inner port)")
-      status=1
-      continue
-    }
-  elif matrix_nested_carrier "$id"; then
-    if (( gool_sharded )); then
-      innerport="$(matrix_udp_srvport_range "$shard_count")"
-    else
-      innerport="$(matrix_udp_srvport)"
-    fi || {
-      cells_failed+=("$id (could not allocate an inner server port)")
-      status=1
-      continue
-    }
-  fi
-  config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
-    cells_failed+=("$id (unknown scenario)")
-    status=1
-    continue
-  }
   cell_engines=(${engines[@]+"${engines[@]}"})
   if [[ "$id" == hysteria-v1-* ]]; then
     cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
@@ -923,6 +1041,64 @@ while read -r id traffic connections iterations payload duration_ms; do
     celldir="$out/cells/$cell"
     rm -rf "$celldir"
     mkdir -p "$celldir"
+    # A fresh port per server keeps a lingering windows socket from failing the
+    # next variant's bind; the client is rebuilt against this variant's port.
+    if (( gool_sharded )); then
+      srvport="$(matrix_udp_srvport_range "$shard_count")"
+    elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
+      srvport="$(matrix_tcp_udp_srvport)"
+    elif matrix_udp_carrier "$id"; then
+      srvport="$(matrix_udp_srvport)"
+    else
+      srvport="$(matrix_srvport)"
+    fi || {
+      cells_failed+=("$cell (could not allocate a server port)")
+      status=1
+      continue
+    }
+    readyport="$(matrix_srvport)" || {
+      cells_failed+=("$cell (could not allocate a readiness port)")
+      status=1
+      continue
+    }
+    coverport=""
+    if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
+      coverport="$(matrix_srvport)" || {
+        cells_failed+=("$cell (could not allocate a cover port)")
+        status=1
+        continue
+      }
+      if [[ "$id" == *reality* ]]; then
+        export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
+      else
+        unset MATRIX_REALITY_DEST
+      fi
+    else
+      unset MATRIX_REALITY_DEST
+    fi
+    innerport=""
+    if [[ "$id" == shadowtls-* ]]; then
+      innerport="$(matrix_srvport)" || {
+        cells_failed+=("$cell (could not allocate a ShadowTLS inner port)")
+        status=1
+        continue
+      }
+    elif matrix_nested_carrier "$id"; then
+      if (( gool_sharded )); then
+        innerport="$(matrix_udp_srvport_range "$shard_count")"
+      else
+        innerport="$(matrix_udp_srvport)"
+      fi || {
+        cells_failed+=("$cell (could not allocate an inner server port)")
+        status=1
+        continue
+      }
+    fi
+    config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
+      cells_failed+=("$cell (unknown scenario)")
+      status=1
+      continue
+    }
     echo "$config" >"$celldir/engine-config.json"
     matrix_split_config "$celldir/engine-config.json" "$celldir/server.json" "$celldir/client.json" "$readyport" || {
       cells_failed+=("$cell (could not split the config)")
@@ -1075,6 +1251,7 @@ PY
       continue
     fi
     if [[ "$server" == sshd ]]; then
+      matrix_stop_udp_port=""
       matrix_start_sshd "$celldir" "$srvport"
       if ! matrix_wait_tcp 127.0.0.1 "$srvport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (sshd never listened on $srvport)")
@@ -1088,6 +1265,8 @@ PY
       fi
     else
       server_bin="$(engine_path "$server")"
+      matrix_stop_udp_port=""
+      matrix_udp_carrier "$id" && matrix_stop_udp_port="$srvport"
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
       if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")
@@ -1155,6 +1334,9 @@ PY
     fi
     if ((code == 0)); then
       cells_run=$((cells_run + 1))
+    elif ((code == 1)) && ! matrix_gate_fatal; then
+      cells_reported+=("$cell (gate reported, not fatal on $(uname -s))")
+      echo "::notice::$cell: the process gate reported a deficit; no $(uname -s) baseline is filed, so the cell publishes without deciding the job" >&2
     else
       cells_failed+=("$cell (exit $code)")
       status=1
@@ -1192,12 +1374,14 @@ done < <(scenarios "$tier")
 {
   echo "cells run: $cells_run"
   echo "cells skipped: $cells_skipped"
+  echo "cells reported: ${#cells_reported[@]}"
   echo "cells failed: ${#cells_failed[@]}"
+  for f in "${cells_reported[@]+"${cells_reported[@]}"}"; do echo "reported: $f"; done
   for f in "${cells_failed[@]+"${cells_failed[@]}"}"; do echo "failed: $f"; done
   for s in "${skipped_cells[@]+"${skipped_cells[@]}"}"; do echo "skipped: $s"; done
   for s in "${skipped[@]+"${skipped[@]}"}"; do echo "skipped engine: $s"; done
 } | tee "$out/summary.txt" >&2
-if ((cells_run == 0 && cells_skipped == 0)); then
+if ((cells_run == 0 && cells_skipped == 0 && ${#cells_reported[@]} == 0)); then
   echo "::error::no cells ran or skipped; the filters matched nothing, so this is not a passing run" >&2
   status=1
 fi

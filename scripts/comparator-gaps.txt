@@ -19,14 +19,14 @@ anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
 http-raw-down-8--srv-ferrox|sing-box|0.89|359
 http-raw-down-8--srv-xray-core|sing-box|0.86|359
 # ShadowTLS v1 runs the same relay splice pump as vless-raw: on the self-pair the ferrox
-# server's threads/CPU dominate (#696), on a sing-box server the ferrox client leg (#387).
-shadowtls-v1-tls-raw-down-1--srv-ferrox|sing-box|0.47|696
+# server's threads/CPU dominate, on a sing-box server the ferrox client leg (#387).
+shadowtls-v1-tls-raw-down-1--srv-ferrox|sing-box|0.47|
 shadowtls-v1-tls-raw-down-1--srv-sing-box|sing-box|0.89|387
-shadowtls-v1-tls-raw-down-8--srv-ferrox|sing-box|0.45|696
+shadowtls-v1-tls-raw-down-8--srv-ferrox|sing-box|0.45|
 shadowtls-v1-tls-raw-down-8--srv-sing-box|sing-box|0.80|387
-shadowtls-v1-tls-raw-duplex-8--srv-ferrox|sing-box|0.43|696
+shadowtls-v1-tls-raw-duplex-8--srv-ferrox|sing-box|0.43|
 shadowtls-v1-tls-raw-duplex-8--srv-sing-box|sing-box|0.81|387
-shadowtls-v1-tls-raw-up-1--srv-ferrox|sing-box|0.48|696
+shadowtls-v1-tls-raw-up-1--srv-ferrox|sing-box|0.48|
 socks-raw-down-8--srv-ferrox|sing-box|0.89|359
 socks-raw-down-8--srv-xray-core|sing-box|0.86|359
 trojan-httpupgrade-down-8--srv-ferrox|sing-box|0.76|359
@@ -74,3 +74,7 @@ vmess-tls-xhttp-h2-down-8--srv-ferrox|xray-rust|0.86|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.79|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-rust|0.79|359
 vmess-xhttp-down-8--srv-xray-core|xray-rust|0.73|359
+# zeronet restored from matrix #46 (docs/benchmarks/zeronet-losses.md): the three cells it still outran ferrox after the TUIC and Mux.Cool fixes.
+vless-grpc-bulk-down-1--srv-xray-core|zeronet|0.92|359
+vless-tls-httpupgrade-down-8--srv-ferrox|zeronet|0.88|359
+vless-tls-httpupgrade-ed-down-8--srv-ferrox|zeronet|0.87|359

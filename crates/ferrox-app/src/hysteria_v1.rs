@@ -61,9 +61,9 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
             };
             let room = HEAD_CAP - head.len();
             match conn.stream_recv_buf(stream, (&mut head).limit(room)) {
-                Ok((0, _)) => return None,
+                Ok((0, true)) => return None,
+                Ok((0, false)) | Err(quiche::Error::Done) => false,
                 Ok((_, _)) => true,
-                Err(quiche::Error::Done) => false,
                 Err(_) => return None,
             }
         };
@@ -74,11 +74,15 @@ fn read_until(session: &Session, stream: u64, want: impl Fn(&[u8]) -> bool) -> O
 }
 
 fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
-    if dial.config.insecure {
+    let mut config = if dial.config.insecure {
         crate::quic::quiche_config_insecure_alpn(None, &[wire::ALPN])
     } else {
         crate::quic::quiche_config_alpn(roots, None, &[wire::ALPN])
+    }?;
+    if dial.config.quic.is_none() {
+        crate::quic::apply_path_mtu(&mut config, false);
     }
+    Some(config)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -102,6 +106,7 @@ fn connect(dial: &Dial) -> Option<Session> {
         crate::quic::apply_hysteria_quic(&mut config, params, false);
         crate::quic::apply_hysteria_pacing(&mut config, params);
     }
+    config.set_initial_congestion_window_packets(400);
     config.enable_dgram(true, 1024, 1024);
     let Ok(mut conn) = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
         Some(&dial.host),
@@ -728,17 +733,17 @@ fn server_config(
     let mut config = crate::quic::tls_config(identity)?;
     config.set_application_protos(&[wire::ALPN]).ok()?;
     crate::quic::apply_lane_congestion(&mut config, Some(cc), quic)?;
+    config.set_initial_congestion_window_packets(400);
     config.enable_dgram(true, 1024, 1024);
-    config.set_max_idle_timeout(30_000);
-    config.set_initial_max_data(20 * 1024 * 1024);
-    config.set_initial_max_stream_data_bidi_local(8 * 1024 * 1024);
-    config.set_initial_max_stream_data_bidi_remote(8 * 1024 * 1024);
-    config.set_initial_max_stream_data_uni(8 * 1024 * 1024);
-    config.set_initial_max_streams_bidi(crate::quic::MAX_STREAMS);
-    config.set_initial_max_streams_uni(crate::quic::MAX_STREAMS);
+    // The lane reads into `RECV_ROOM`; quiche's 65527 default lets a peer overrun it and fail recv_from on Windows.
+    config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM);
+    config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM);
     if let Some(params) = quic {
         crate::quic::apply_hysteria_quic(&mut config, params, true);
         crate::quic::apply_hysteria_pacing(&mut config, params);
+    } else {
+        crate::quic::tune_transport(&mut config);
+        crate::quic::apply_path_mtu(&mut config, false);
     }
     Some(config)
 }
@@ -1111,6 +1116,8 @@ struct Inbound {
     udp: Arc<Mutex<UdpLane>>,
     next_udp: u32,
     initial_dcid: Vec<u8>,
+    /// Source ids this lane issued, so a peer rotating its destination id still reaches it.
+    source_ids: Vec<Vec<u8>>,
     peer: SocketAddr,
 }
 
@@ -1967,10 +1974,11 @@ fn authenticate(
     let mut finished = false;
     loop {
         match conn.stream_recv(0, room.as_mut()) {
-            Ok((0, _)) => {
+            Ok((0, true)) => {
                 finished = true;
                 break;
             }
+            Ok((0, false)) | Err(_) => break,
             Ok((n, _)) => {
                 if !keep_chunk(&mut inbound.auth_buf, &room.as_mut()[..n]) {
                     let _ = conn.close(false, 1, b"protocol error");
@@ -1978,7 +1986,6 @@ fn authenticate(
                     return None;
                 }
             }
-            Err(_) => break,
         }
     }
     let hello = match wire::decode_client_hello(&inbound.auth_buf) {
@@ -2098,14 +2105,31 @@ impl Router<'_> {
             })),
             next_udp: 1,
             initial_dcid: initial_dcid.to_vec(),
+            source_ids: Vec::new(),
             peer: from,
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
-            forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid, old.peer);
+            forget_route(
+                &mut self.by_initial_dcid,
+                &key,
+                &old.initial_dcid,
+                old.peer,
+                &old.source_ids,
+            );
         }
         if !initial_dcid.is_empty() {
             self.by_initial_dcid
-                .insert((initial_dcid.to_vec(), from), key);
+                .insert((initial_dcid.to_vec(), from), key.clone());
+        }
+        if let Some(inbound) = self.routes.get_mut(&key)
+            && let Ok(guard) = inbound.conn.lock()
+        {
+            let ids: Vec<_> = guard.source_ids().map(|id| id.as_ref().to_vec()).collect();
+            for raw in ids {
+                self.by_initial_dcid
+                    .insert((raw.clone(), from), key.clone());
+                inbound.source_ids.push(raw);
+            }
         }
     }
 
@@ -2118,7 +2142,7 @@ impl Router<'_> {
             .cloned()
     }
 
-    fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) {
+    fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) -> bool {
         let Self {
             routes,
             sock,
@@ -2128,21 +2152,21 @@ impl Router<'_> {
             ..
         } = self;
         let Some(inbound) = routes.get_mut(dcid) else {
-            return;
+            return false;
         };
         let shared = Arc::clone(&inbound.conn);
         let info = quiche::RecvInfo { from, to: *local };
         {
             let Ok(mut conn) = shared.lock() else {
-                return;
+                return true;
             };
             if conn.recv(packet, info).is_err() {
-                return;
+                return true;
             }
             crate::quic::flush_egress(&mut conn, sock);
             inbound.send.bump();
             if !conn.is_established() || conn.is_closed() {
-                return;
+                return true;
             }
             if authenticate(
                 inbound,
@@ -2154,7 +2178,7 @@ impl Router<'_> {
             )
             .is_none()
             {
-                return;
+                return true;
             }
             if inbound.wakes.len() > 1024 {
                 prune_finished_wakes(&mut inbound.wakes, &mut inbound.served);
@@ -2208,6 +2232,7 @@ impl Router<'_> {
             relay_datagrams(inbound, sock, &shared, &mut conn);
             crate::quic::flush_egress(&mut conn, sock);
         }
+        true
     }
 
     fn idle(&mut self) {
@@ -2228,7 +2253,13 @@ impl Router<'_> {
                 return true;
             };
             if conn.is_closed() {
-                forget_route(by_initial_dcid, key, &inbound.initial_dcid, inbound.peer);
+                forget_route(
+                    by_initial_dcid,
+                    key,
+                    &inbound.initial_dcid,
+                    inbound.peer,
+                    &inbound.source_ids,
+                );
                 if let Ok(mut lane) = inbound.udp.lock() {
                     for flow in lane.flows.values() {
                         flow.stop.store(true, Ordering::Relaxed);
@@ -2423,11 +2454,14 @@ fn serve_socket(
                     idle_at = Instant::now();
                 }
             }
-            Err(ref error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(ref error) if crate::quic::oversized_datagram(error) => {}
             Err(ref error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
                 ) =>
             {
                 router.idle();
@@ -2443,6 +2477,7 @@ fn forget_route(
     key: &[u8],
     initial_dcid: &[u8],
     peer: SocketAddr,
+    source_ids: &[Vec<u8>],
 ) {
     if !initial_dcid.is_empty()
         && by_initial_dcid
@@ -2450,6 +2485,14 @@ fn forget_route(
             .is_some_and(|held| held.as_slice() == key)
     {
         by_initial_dcid.remove(&(initial_dcid.to_vec(), peer));
+    }
+    for id in source_ids {
+        if by_initial_dcid
+            .get(&(id.clone(), peer))
+            .is_some_and(|held| held.as_slice() == key)
+        {
+            by_initial_dcid.remove(&(id.clone(), peer));
+        }
     }
 }
 
@@ -2473,16 +2516,13 @@ fn route_packet(
     let mut dcid_buf = [0u8; 20];
     dcid_buf[..dcid.len()].copy_from_slice(dcid);
     let dcid = &dcid_buf[..dcid.len()];
-    if initial {
-        if router.routes.contains_key(dcid) {
-            router.drive(dcid, packet, from);
-        } else if let Some(key) = router.initial_route(dcid, from) {
-            router.drive(&key, packet, from);
-        } else {
-            router.accept(packet, from, template, dcid);
-        }
-    } else {
-        router.drive(dcid, packet, from);
+    if router.drive(dcid, packet, from) {
+        return;
+    }
+    if let Some(key) = router.initial_route(dcid, from) {
+        router.drive(&key, packet, from);
+    } else if initial {
+        router.accept(packet, from, template, dcid);
     }
 }
 
@@ -2885,6 +2925,7 @@ mod tests {
                 udp: Arc::new(Mutex::new(UdpLane::default())),
                 next_udp: 1,
                 initial_dcid: initial,
+                source_ids: Vec::new(),
                 peer: "127.0.0.1:1".parse().expect("peer"),
             }
         };
@@ -2927,6 +2968,67 @@ mod tests {
             None,
             "the same initial DCID from another peer cannot ride this route"
         );
+    }
+
+    #[test]
+    fn a_rotated_client_cid_reaches_the_lane_it_names() {
+        let (identity, _) = minted_identity();
+        let mut template = server_config(&identity, ferrox_core::hysteria::Congestion::Bbr, None)
+            .expect("configures");
+        let local: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let peer: SocketAddr = "127.0.0.1:1".parse().expect("addr");
+        let mut client = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        client
+            .set_application_protos(&[wire::ALPN])
+            .expect("negotiates");
+        let client_scid = [5u8; SCID_LEN];
+        let mut conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &quiche::ConnectionId::from_ref(&client_scid),
+            local,
+            peer,
+            &mut client,
+        )
+        .expect("connects");
+        let mut initial = [0u8; crate::quic::MAX_DATAGRAM];
+        let (n, _) = conn.send(&mut initial).expect("sends");
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let auths: Vec<String> = Vec::new();
+        let handler: Serve = Arc::new(|_, _, _| {});
+        let mut router = Router {
+            sock: Arc::new(crate::quic::Datagram::plain(sock)),
+            local,
+            auths: &auths,
+            serve: &handler,
+            udp_idle: Duration::from_secs(60),
+            brutal_up: 0,
+            brutal_down: 0,
+            plan: None,
+            routes: HashMap::new(),
+            by_initial_dcid: HashMap::new(),
+        };
+        router.accept(&mut initial[..n], peer, &mut template, &client_scid);
+        let key = router
+            .initial_route(&client_scid, peer)
+            .expect("the initial DCID names its lane");
+        let ids: Vec<Vec<u8>> = router
+            .routes
+            .get(&key)
+            .expect("accepted")
+            .conn
+            .lock()
+            .expect("lock")
+            .source_ids()
+            .map(|id| id.as_ref().to_vec())
+            .collect();
+        assert!(!ids.is_empty(), "the server issues source ids to the peer");
+        for id in ids {
+            assert_eq!(
+                router.initial_route(&id, peer),
+                Some(key.clone()),
+                "a peer that rotates onto a server source id reaches its lane"
+            );
+        }
     }
 
     #[test]
@@ -2983,6 +3085,7 @@ mod tests {
                     udp: Arc::new(Mutex::new(lane)),
                     next_udp: 2,
                     initial_dcid: vec![3u8; 8],
+                    source_ids: Vec::new(),
                     peer,
                 },
             );
@@ -3139,12 +3242,9 @@ mod tests {
         assert_eq!(&buf[..n], b"valid");
     }
 
-    fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
+    fn minted_identity() -> (ferrox_core::tls::TlsServerConfig, Vec<Vec<u8>>) {
         let minted =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("mints");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
         let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
         let identity = ferrox_core::tls::TlsServerConfig {
             certs: vec![ferrox_core::tls::CertEntry {
@@ -3168,6 +3268,14 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         };
+        (identity, roots)
+    }
+
+    fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let (identity, roots) = minted_identity();
         let address = format!("127.0.0.1:{port}");
         let serve: Serve = Arc::new(|_, _, _| {});
         std::thread::spawn(move || {
@@ -3240,6 +3348,82 @@ mod tests {
             socket2::SockRef::from(&sock)
                 .only_v6()
                 .expect("reads the option")
+        );
+    }
+
+    #[test]
+    fn a_v1_server_advertises_the_room_it_reads() {
+        let (identity, _) = minted_identity();
+        let mut server = server_config(&identity, ferrox_core::hysteria::Congestion::Bbr, None)
+            .expect("a server config");
+        let mut client_config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        client_config.verify_peer(false);
+        client_config
+            .set_application_protos(&[wire::ALPN])
+            .expect("negotiates");
+        client_config.set_max_send_udp_payload_size(1452);
+        let client_addr = "127.0.0.1:50002".parse().expect("addr");
+        let server_addr = "127.0.0.1:443".parse().expect("addr");
+        let client_cid = [9u8; SCID_LEN];
+        let server_cid = [10u8; SCID_LEN];
+        let mut client = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &quiche::ConnectionId::from_ref(&client_cid),
+            client_addr,
+            server_addr,
+            &mut client_config,
+        )
+        .expect("connects");
+        let mut server = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &quiche::ConnectionId::from_ref(&server_cid),
+            None,
+            server_addr,
+            client_addr,
+            &mut server,
+        )
+        .expect("accepts");
+        let mut up = Unfilled::<{ crate::quic::MAX_DATAGRAM }>::new();
+        let mut down = Unfilled::<{ crate::quic::MAX_DATAGRAM }>::new();
+        for _ in 0..8 {
+            while let Ok((n, _)) = client.send(up.as_mut()) {
+                server
+                    .recv(
+                        &mut up.as_mut()[..n],
+                        quiche::RecvInfo {
+                            from: client_addr,
+                            to: server_addr,
+                        },
+                    )
+                    .expect("drives the server");
+            }
+            while let Ok((n, _)) = server.send(down.as_mut()) {
+                client
+                    .recv(
+                        &mut down.as_mut()[..n],
+                        quiche::RecvInfo {
+                            from: server_addr,
+                            to: client_addr,
+                        },
+                    )
+                    .expect("drives the client");
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(client.is_established() && server.is_established());
+        let params = client
+            .peer_transport_params()
+            .expect("the server's shape arrived");
+        assert_eq!(
+            params.max_udp_payload_size,
+            crate::quic::MAX_DATAGRAM as u64,
+            "the server advertises the payload room its reader keeps"
+        );
+        assert_eq!(
+            server.max_send_udp_payload_size(),
+            crate::quic::MAX_DATAGRAM,
+            "the server sends within that same room"
         );
     }
 

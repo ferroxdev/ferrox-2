@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Translate the matrix's Xray-dialect client config into the Clash document the pinned clash-rs runs."""
+"""Translate the matrix's Xray-dialect client config into the Clash document the pinned Clash client runs."""
 
 import json
 import os
@@ -81,12 +81,16 @@ def carrier(stream):
         if opts:
             proxy["h2-opts"] = opts
     else:
-        fail(f"clash-rs has no {network} transport for this row")
+        fail(f"the Clash adapter has no {network} transport for this row")
     return proxy
 
 
 def main():
-    """Read the matrix client config, write a Clash document, and exec the pinned clash-rs."""
+    """Read the matrix client config, write a Clash document, and exec the pinned Clash client."""
+    engine = pathlib.Path(sys.argv[0]).name
+    if engine.endswith(".exe"):
+        engine = engine[: -len(".exe")]
+    mihomo = engine.startswith("mihomo")
     args = sys.argv[1:]
     if len(args) != 3 or args[0] != "run" or args[1] not in ("-config", "--config"):
         fail("expected `run -config <path>`")
@@ -110,7 +114,7 @@ def main():
         None,
     )
     if outbound is None:
-        fail("the config has no outbound clash-rs speaks")
+        fail("the config has no outbound the Clash adapter speaks")
     protocol = outbound["protocol"]
     settings = outbound.get("settings") or {}
     stream = outbound.get("streamSettings") or {}
@@ -128,10 +132,10 @@ def main():
         proxy.update({
             "type": "vmess",
             "uuid": user.get("id"),
-            "alter-id": user.get("alterId") or 0,
             "cipher": "auto",
             "udp": True,
         })
+        proxy["alterId" if mihomo else "alter-id"] = user.get("alterId") or 0
         proxy.update(carrier(stream))
         proxy.pop("alpn", None)
     elif protocol == "trojan":
@@ -163,15 +167,30 @@ def main():
         "proxies": [proxy],
         "rules": ["MATCH,proxy"],
     }
+    if mihomo:
+        clash["dns"] = {"enable": False}
+        clash["find-process-mode"] = "off"
     out = cfg_path.with_suffix(".clash.json").resolve()
     out.write_text(json.dumps(clash))
+    env = os.environ.copy()
+    if mihomo:
+        real = pathlib.Path(
+            env.get("MIHOMO_BIN")
+            or pathlib.Path(__file__).resolve().with_name("mihomo-bin")
+        )
+        if not real.exists():
+            exe = real.with_name(real.name + ".exe")
+            if not exe.exists():
+                fail(f"the pinned Mihomo binary is missing at {real}")
+            real = exe
+        os.execve(str(real), [str(real), "-d", str(out.parent), "-f", str(out)], env)
     real = pathlib.Path(
-        os.environ.get("CLASH_RS_BIN")
+        env.get("CLASH_RS_BIN")
         or pathlib.Path(__file__).resolve().with_name("clash-rs-bin")
     )
     if not real.exists():
         fail(f"the pinned clash-rs binary is missing at {real}")
-    os.execve(str(real), [str(real), "-f", str(out)], os.environ.copy())
+    os.execve(str(real), [str(real), "-f", str(out)], env)
 
 
 if __name__ == "__main__":
