@@ -26,6 +26,9 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLLS: usize = 4;
 const SEND_CAP: usize = 256 << 10;
 const MAX_INFLIGHT: usize = 32;
+const LATE_GRACE: Duration = Duration::from_secs(3);
+const MAX_LATE: usize = 512;
+const DEAD_SESSION: Duration = Duration::from_secs(15);
 const LIVE_POLLS: usize = 2;
 const FLOW_QUOTA: usize = 64;
 const HEAD: u8 = (5 << 4) | 15;
@@ -39,11 +42,15 @@ pub(crate) struct SoarClient {
     srtt: Option<Duration>,
     rttvar: Duration,
     inflight: HashMap<u16, (u64, Instant, bool)>,
+    late: HashMap<u16, (u64, Instant, Instant)>,
+    server_key: [u8; 32],
+    dead: bool,
     tcp: Option<TcpStream>,
     tcp_buf: Vec<u8>,
     session: Session,
     recv: HashMap<u64, Vec<u8>>,
     last_data: Instant,
+    last_auth: Instant,
     last_poll: Instant,
     backlog: usize,
     wake: Arc<AtomicBool>,
@@ -78,11 +85,15 @@ impl SoarClient {
             srtt: None,
             rttvar: Duration::ZERO,
             inflight: HashMap::new(),
+            late: HashMap::new(),
+            server_key,
+            dead: false,
             tcp: None,
             tcp_buf: Vec::new(),
             session,
             recv: HashMap::new(),
             last_data: Instant::now(),
+            last_auth: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
             wake: Arc::new(AtomicBool::new(false)),
@@ -144,6 +155,9 @@ impl SoarClient {
             if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
+            if self.session.closed() {
+                return Err("soar: session closed".to_owned());
+            }
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
@@ -165,6 +179,9 @@ impl SoarClient {
             }
             if let Some(error) = self.take_reset(id) {
                 return Err(error);
+            }
+            if self.session.closed() {
+                return Err("soar: session closed".to_owned());
             }
             if Instant::now() > deadline {
                 return Err("soar: read timeout".to_owned());
@@ -194,6 +211,9 @@ impl SoarClient {
             }
             if let Some(error) = self.take_reset(id) {
                 return Err(error);
+            }
+            if self.session.closed() {
+                return Err("soar: session closed".to_owned());
             }
             if Instant::now() >= deadline {
                 return Ok(0);
@@ -230,6 +250,9 @@ impl SoarClient {
             if let Some(error) = self.take_reset(id) {
                 return Err(error);
             }
+            if self.session.closed() {
+                return Err("soar: session closed".to_owned());
+            }
             self.pump(deadline.min(Instant::now() + POLL))?;
         }
         Ok(())
@@ -256,7 +279,7 @@ impl SoarClient {
     fn next_txn(&mut self) -> u16 {
         loop {
             self.txn = self.txn.wrapping_add(1);
-            if !self.inflight.contains_key(&self.txn) {
+            if !self.inflight.contains_key(&self.txn) && !self.late.contains_key(&self.txn) {
                 return self.txn;
             }
         }
@@ -287,6 +310,9 @@ impl SoarClient {
     }
 
     fn send(&mut self, budget: usize) -> Res<()> {
+        if self.dead {
+            return Err("soar: session expired".to_owned());
+        }
         let poll = !self.session.has_data();
         let (pn, wire) = self.session.build(&[HEAD], budget, Instant::now(), 0);
         let txn = self.next_txn();
@@ -361,9 +387,25 @@ impl SoarClient {
     }
 
     fn answer(&mut self, bytes: &[u8]) -> bool {
+        if self.dead {
+            return false;
+        }
         let Ok(answer) = dns::parse_answer(bytes) else {
             return false;
         };
+        if answer.rcode == 3 {
+            if answer.has_txt
+                && answer.txt.len() == super::SIG
+                && super::crypto::verify(
+                    &self.server_key,
+                    &super::crypto::unknown_session_msg(&answer.question),
+                    &answer.txt,
+                )
+            {
+                self.dead = true;
+            }
+            return false;
+        }
         if answer.rcode == 5 && self.qtype == dns::TYPE_TXT {
             self.qtype = dns::TYPE_AAAA;
             if let Some((pn, _, _)) = self.inflight.remove(&answer.txn) {
@@ -380,19 +422,28 @@ impl SoarClient {
             }
             return false;
         }
-        let Some(&(pn, sent, _)) = self.inflight.get(&answer.txn) else {
+        let Some((pn, sent)) = self
+            .inflight
+            .get(&answer.txn)
+            .map(|&(pn, sent, _)| (pn, sent))
+            .or_else(|| self.late.get(&answer.txn).map(|&(pn, sent, _)| (pn, sent)))
+        else {
             return false;
         };
         if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
             return false;
         }
-        let Some((_, _, age, backlog)) = self.session.receive(&answer.txt, pn, 2) else {
+        let Some((_, fresh, _, age, backlog)) = self.session.receive(&answer.txt, pn, 2) else {
             return false;
         };
         self.backlog = usize::from(backlog);
         let rtt = Instant::now().saturating_duration_since(sent);
         self.sample_rtt(rtt.saturating_sub(Duration::from_millis(u64::from(age) * 10)));
         self.inflight.remove(&answer.txn);
+        self.late.remove(&answer.txn);
+        if fresh {
+            self.last_auth = Instant::now();
+        }
         self.session.ack_upstream(pn);
         let mut progress = false;
         for id in self.session.ids() {
@@ -415,21 +466,30 @@ impl SoarClient {
         let mut progress = false;
         let mut built = 0usize;
         let now = Instant::now();
+        if !self.inflight.is_empty() && now.duration_since(self.last_auth) >= DEAD_SESSION {
+            self.dead = true;
+            return Err("soar: session expired".to_owned());
+        }
         let rto = self.timeout(false);
         let polled = self.timeout(true);
         let mut stale = Vec::new();
-        self.inflight.retain(|_, (pn, at, poll)| {
+        self.inflight.retain(|txn, (pn, at, poll)| {
             let timeout = if *poll { polled } else { rto };
             if now.duration_since(*at) < timeout {
                 true
             } else {
-                stale.push(*pn);
+                stale.push((*txn, *pn, *at));
                 false
             }
         });
-        for pn in stale {
+        for (txn, pn, at) in stale {
             self.session.declare_lost(pn);
+            if self.late.len() >= MAX_LATE {
+                self.late.clear();
+            }
+            self.late.insert(txn, (pn, at, now + LATE_GRACE));
         }
+        self.late.retain(|_, (_, _, until)| *until > now);
         self.session.expire(now, polled);
         let finished: Vec<u64> = self
             .session
@@ -447,6 +507,9 @@ impl SoarClient {
         }
         for message in self.take_tcp_messages() {
             progress |= self.answer(&message);
+        }
+        if self.dead {
+            return Err("soar: session expired".to_owned());
         }
         let active = self.session.pending_data()
             || self.recv.values().any(|pending| !pending.is_empty())
@@ -512,6 +575,9 @@ impl SoarClient {
             Ok((n, from)) => {
                 if from == self.resolver {
                     progress |= self.answer(&buf[..n]);
+                }
+                if self.dead {
+                    return Err("soar: session expired".to_owned());
                 }
                 Ok(progress)
             }
@@ -612,11 +678,15 @@ mod tests {
             srtt: None,
             rttvar: Duration::ZERO,
             inflight: HashMap::new(),
+            late: HashMap::new(),
+            server_key: [0u8; 32],
+            dead: false,
             tcp: None,
             tcp_buf: Vec::new(),
             session: Session::client(sid, keys),
             recv: HashMap::new(),
             last_data: Instant::now() - IDLE,
+            last_auth: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
             wake: Arc::new(AtomicBool::new(false)),
@@ -649,6 +719,49 @@ mod tests {
                 .is_some()
         );
         assert!(observer.abandoned(41));
+    }
+
+    #[test]
+    fn an_expired_query_waits_for_a_late_answer() {
+        let (sid, client_keys, _) = keys();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
+        client.socket.set_nonblocking(true).unwrap();
+        client
+            .inflight
+            .insert(9, (41, Instant::now() - 3 * INITIAL_RTO, false));
+        client
+            .pump(Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        assert!(!client.inflight.contains_key(&9));
+        assert!(client.late.contains_key(&9));
+    }
+
+    #[test]
+    fn a_signed_unknown_session_ends_the_client() {
+        let (sid, client_keys, _) = keys();
+        let seed = [7u8; 32];
+        let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut server_key = [0u8; 32];
+        server_key.copy_from_slice(signer.public_key().as_ref());
+        let zone = Zone::parse("h.example.com").unwrap();
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
+        client.server_key = server_key;
+        let question = dns::parse_query(
+            &dns::append_query(9, &[], &zone, dns::TYPE_TXT, 1232),
+            &zone,
+        )
+        .unwrap();
+        let signature = crate::soar::crypto::sign(
+            &seed,
+            &crate::soar::crypto::unknown_session_msg(&question.question),
+        )
+        .unwrap();
+        let mut answer = Vec::new();
+        dns::append_answer(&mut answer, &question, 3, Some(&signature));
+        assert!(!client.answer(&answer));
+        assert!(client.dead);
     }
 
     #[test]
@@ -698,7 +811,7 @@ mod tests {
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
         let query = dns::parse_query(&buf[..n], &zone).unwrap();
-        let (up, _, _, _) = observer
+        let (up, _, _, _, _) = observer
             .receive(query.payload.as_deref().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[255, 0], 1200, Instant::now(), up);
@@ -719,7 +832,7 @@ mod tests {
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
         let query = dns::parse_query(&buf[..n], &zone).unwrap();
-        let (up, _, _, _) = observer
+        let (up, _, _, _, _) = observer
             .receive(query.payload.as_deref().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[0, 0], 1200, Instant::now(), up);

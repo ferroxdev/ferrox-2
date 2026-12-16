@@ -249,7 +249,6 @@ impl SoarServer {
 
     fn handle(&mut self, message: &[u8], addr: SocketAddr) {
         let Ok(mut q) = dns::parse_query(message, &self.zone) else {
-            self.tick();
             return;
         };
         if !q.in_zone {
@@ -413,15 +412,17 @@ impl SoarServer {
         payload: &[u8],
         entry: &mut Entry,
     ) -> Reply {
-        entry.last_seen = Instant::now();
         let shared = Arc::clone(&entry.session);
         let mut session = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((up, data, head, _)) = session.receive(payload, 0, 1) else {
+        let Some((up, fresh, data, head, _)) = session.receive(payload, 0, 1) else {
             drop(session);
             return Reply::NoData(q);
         };
+        if fresh {
+            entry.last_seen = Instant::now();
+        }
         if session.abandoned(up) {
             let (_, wire) = session.empty(up);
             drop(session);

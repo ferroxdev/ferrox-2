@@ -23,6 +23,14 @@ on:
         description: "fail when the reference's resident anonymous memory over ours falls below this"
         required: false
         type: string
+      min_query_ratio:
+        description: "fail when the reference's queries per KiB over ours falls below this"
+        required: false
+        type: string
+      engines:
+        description: "comma-separated implementations to measure; empty means every registered one"
+        required: false
+        type: string
 
 concurrency:
   group: soar-${{ github.ref }}
@@ -111,7 +119,7 @@ jobs:
             nproc 2>/dev/null || echo "logical CPUs: unavailable"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: every pairing against one digest
+      - name: every pairing against the received bytes
         shell: bash
         env:
           TRIALS: ${{ inputs.trials }}
@@ -124,7 +132,7 @@ jobs:
             SOAR="$(cygpath -u "$RUNNER_TEMP")/soar-parity.exe"
           fi
           TRIALS=${TRIALS:-2}
-          SIZES=${SIZES:-4096}
+          SIZES=${SIZES:-4096,102400}
           "$SOAR" parity -ferrox "$BIN" -trials "$TRIALS" -sizes "$SIZES" -log target/soar-parity | tee target/soar-report.md
       - name: publish the table
         if: always()
@@ -140,7 +148,7 @@ jobs:
             cat target/soar-report.md
             echo '```'
             echo
-            echo "The reference server and client are the pinned getlantern/soar build"
+            echo "The reference server and client are the pinned getlantern/soar build,"
             echo "behind a scripted recursive resolver; a digest mismatch means a"
             echo "pairing does not interoperate."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -204,7 +212,7 @@ jobs:
             nproc 2>/dev/null || echo "logical CPUs: unavailable"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: warm median, CPU and resident anonymous memory against the reference
+      - name: speed, memory and query economy against the reference
         shell: bash
         env:
           TRIALS: ${{ inputs.trials }}
@@ -212,17 +220,18 @@ jobs:
           MIN_SPEED: ${{ inputs.min_speed }}
           MIN_CPU: ${{ inputs.min_cpu_ratio }}
           MIN_MEM: ${{ inputs.min_mem_ratio }}
+          MIN_QUERY: ${{ inputs.min_query_ratio }}
+          ENGINES: ${{ inputs.engines }}
         run: |
           TRIALS=${TRIALS:-6}
           SIZES=${SIZES:-4096,102400}
           MIN_SPEED=${MIN_SPEED:-1.0}
           MIN_CPU=${MIN_CPU:-1.0}
           MIN_MEM=${MIN_MEM:-1.0}
-          "$RUNNER_TEMP/soar-parity" bench \
-            -ferrox target/release/ferrox-app \
-            -trials "$TRIALS" -sizes "$SIZES" \
-            -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-mem-ratio "$MIN_MEM" \
-            -log target/soar-bench | tee target/soar-bench-report.md
+          MIN_QUERY=${MIN_QUERY:-1.0}
+          ARGS=(-ferrox target/release/ferrox-app -trials "$TRIALS" -sizes "$SIZES" -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-mem-ratio "$MIN_MEM" -min-query-ratio "$MIN_QUERY" -log target/soar-bench)
+          if [ -n "$ENGINES" ]; then ARGS+=(-engines "$ENGINES"); fi
+          "$RUNNER_TEMP/soar-parity" bench "${ARGS[@]}" | tee target/soar-bench-report.md
       - name: publish the table
         if: always()
         shell: bash

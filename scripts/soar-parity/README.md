@@ -21,9 +21,11 @@ pairing passes only when both engines speak the same wire.
 - `parity` runs all four pairings — reference/reference, ferrox/ferrox,
   reference/ferrox, ferrox/reference — against one payload digest. A digest
   mismatch means the two implementations do not interoperate in that direction.
-- `bench` runs reference/reference and ferrox/ferrox over the same relay and
-  gates the warm fetch median, the client+server CPU time and the client+server
-  resident anonymous memory. Peak RSS is reported beside the gates: it is
+- `bench` runs reference/reference and every registered contender against the
+  reference over the same relay. It gates the cold start, the warm median at
+  each configured size, the client+server CPU time, the client+server resident
+  anonymous memory and the queries per KiB. Peak RSS is reported beside the
+  gates: it is
   dominated by the host binary's read-only pages (ferrox-app idles at 13-14 MiB
   per role before any flow, the Go harness at 7.5 MiB), not by the tunnel. The
   floors are flags, so a run can demand more than parity.
@@ -39,13 +41,16 @@ seams and the tunnel all run in the process under test.
 # from the repository root, after ./scripts/fetch-upstream.sh --only soar
 cd scripts/soar-parity && go build -o /tmp/soar-parity . && cd ../..
 
-# four pairings, one digest
-/tmp/soar-parity parity -ferrox target/release/ferrox-app -trials 2 -sizes 4096
+# every pairing of the registered contenders, one digest per size
+/tmp/soar-parity parity -ferrox target/release/ferrox-app -trials 2 -sizes 4096,102400
 
 # the ratio gates (Linux only: memory is RssAnon from /proc/<pid>/status)
 /tmp/soar-parity bench -ferrox target/release/ferrox-app \
   -trials 6 -sizes 4096,102400 \
-  -min-speed 1.0 -min-cpu-ratio 1.0 -min-mem-ratio 1.0
+  -min-speed 1.0 -min-cpu-ratio 1.0 -min-mem-ratio 1.0 -min-query-ratio 1.0
+
+# measure only named contenders
+/tmp/soar-parity bench -ferrox target/release/ferrox-app -engines ferrox
 ```
 
 The individual roles are also runnable (`origin`, `relay`, `ref-server`,
@@ -55,6 +60,9 @@ measures one direction only.
 
 CI runs this as `.github/workflows/soar.yml`: `parity` on every platform, and
 `bench` on Linux with the ratio floors as the gate.
+
+The contender registry is `contenders` in `main.go`; adding an implementation
+means adding its two role starters and its name there, with no empty matrix row.
 
 ## What it does not prove
 

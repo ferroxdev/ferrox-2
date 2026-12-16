@@ -9,7 +9,7 @@ use super::frames::{self, Frame, Ranges};
 use super::{INITIAL_WINDOW, MIN_PLAIN, Res, packet, varint};
 
 const REPLAY: u64 = 1 << 14;
-const CLIENT_WINDOW: u64 = 1 << 20;
+const CLIENT_WINDOW: u64 = 256 << 10;
 const SERVER_WINDOW: u64 = 64 << 10;
 const EXPIRE_EVERY: Duration = Duration::from_millis(100);
 const MAX_ACK: usize = 16;
@@ -236,6 +236,7 @@ pub(super) struct Session {
     streams: BTreeMap<u64, Stream>,
     next_stream: u64,
     peer_next: u64,
+    peer_gaps: Ranges,
     rotate: usize,
     pub(super) close_code: Option<u64>,
 }
@@ -260,6 +261,7 @@ impl Session {
             streams: BTreeMap::new(),
             next_stream: 0,
             peer_next: 0,
+            peer_gaps: Ranges::new(),
             rotate: 0,
             close_code: None,
         }
@@ -309,13 +311,29 @@ impl Session {
     }
 
     fn ensure_stream(&mut self, id: u64) {
-        if self.client || self.streams.contains_key(&id) {
+        if self.client || self.streams.contains_key(&id) || self.closed() {
             return;
         }
-        if self.streams.len() >= SERVER_STREAMS || id >= self.peer_next + SERVER_STREAMS as u64 {
+        if id >= self.peer_next + SERVER_STREAMS as u64 {
             return;
         }
-        self.peer_next = self.peer_next.max(id + 1);
+        if id < self.peer_next {
+            if !frames::contains(&self.peer_gaps, id) {
+                return;
+            }
+            frames::remove(&mut self.peer_gaps, id, id + 1);
+        } else {
+            frames::add(&mut self.peer_gaps, self.peer_next, id);
+            self.peer_next = id + 1;
+            let floor = self.peer_next.saturating_sub(2 * SERVER_STREAMS as u64);
+            if floor > 0 {
+                frames::trim_below(&mut self.peer_gaps, floor);
+            }
+        }
+        if self.streams.len() >= SERVER_STREAMS {
+            self.ctrl(frames::RESET, id, 0, 0);
+            return;
+        }
         self.insert_stream(id);
     }
 
@@ -396,12 +414,19 @@ impl Session {
     }
 
     pub(super) fn ack_upstream(&mut self, pn: u64) {
-        if let Some(Sent { ranges, .. }) = self.sent.remove(&pn) {
-            for range in ranges {
-                if let Some(stream) = self.streams.get_mut(&range.id) {
-                    stream.on_acked(range.lo, range.hi, range.fin);
-                }
+        if let Some(packet) = self.sent.remove(&pn) {
+            self.acked(packet);
+        }
+    }
+
+    fn acked(&mut self, packet: Sent) {
+        for range in packet.ranges {
+            if let Some(stream) = self.streams.get_mut(&range.id) {
+                stream.on_acked(range.lo, range.hi, range.fin);
             }
+        }
+        for (lo, hi) in packet.ack {
+            frames::remove(&mut self.to_ack, lo, hi);
         }
     }
 
@@ -612,15 +637,14 @@ impl Session {
             packet.ctrls.push(self.ctrl_q.remove(0));
         }
         if self.client && !self.lost_q.is_empty() && budget > b.len() + 4 {
-            let mut pns = self.lost_q.clone();
-            pns.sort_unstable();
-            pns.dedup();
-            pns.reverse();
-            let mut take = pns.len().min(frames::MAX_LOST);
+            self.lost_q.sort_unstable();
+            self.lost_q.dedup();
+            self.lost_q.reverse();
+            let mut take = self.lost_q.len().min(frames::MAX_LOST);
             let mut encoded = Vec::new();
             while take > 0 {
                 encoded.clear();
-                frames::append_lost(&mut encoded, &pns[..take]);
+                frames::append_lost(&mut encoded, &self.lost_q[..take]);
                 if encoded.len() <= budget - b.len() {
                     break;
                 }
@@ -628,7 +652,7 @@ impl Session {
             }
             if take > 0 {
                 b.extend_from_slice(&encoded);
-                packet.lost.extend_from_slice(&pns[..take]);
+                packet.lost.extend_from_slice(&self.lost_q[..take]);
                 self.lost_q.drain(..take);
             }
         }
@@ -639,7 +663,6 @@ impl Session {
             }
             if !ranges.is_empty() {
                 frames::append_ack(&mut b, &ranges);
-                self.to_ack.clear();
                 packet.ack = ranges;
             }
         }
@@ -695,7 +718,7 @@ impl Session {
         wire: &[u8],
         up_pn: u64,
         head: usize,
-    ) -> Option<(u64, bool, u8, u8)> {
+    ) -> Option<(u64, bool, bool, u8, u8)> {
         let opened = if self.client {
             packet::open_down(&self.recv, wire, up_pn, self.peer_largest)
         } else {
@@ -716,7 +739,13 @@ impl Session {
                     .any(|frame| !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping)),
                 Err(_) => true,
             };
-            return Some((pn, data, plain[0], if head >= 2 { plain[1] } else { 0 }));
+            return Some((
+                pn,
+                false,
+                data,
+                plain[0],
+                if head >= 2 { plain[1] } else { 0 },
+            ));
         }
         frames::add(&mut self.peer_seen, pn, pn + 1);
         if self.peer_largest.is_none_or(|largest| pn > largest) {
@@ -743,11 +772,7 @@ impl Session {
                                 if self.reply_of.get(&packet.reply_to) == Some(&pn) {
                                     self.reply_of.remove(&packet.reply_to);
                                 }
-                                for range in packet.ranges {
-                                    if let Some(stream) = self.streams.get_mut(&range.id) {
-                                        stream.on_acked(range.lo, range.hi, range.fin);
-                                    }
-                                }
+                                self.acked(packet);
                             }
                         }
                     }
@@ -803,7 +828,13 @@ impl Session {
                 self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
             }
         }
-        Some((pn, data, plain[0], if head >= 2 { plain[1] } else { 0 }))
+        Some((
+            pn,
+            true,
+            data,
+            plain[0],
+            if head >= 2 { plain[1] } else { 0 },
+        ))
     }
 
     pub(super) fn abandoned(&self, pn: u64) -> bool {
@@ -824,5 +855,60 @@ impl Session {
 
     fn wants_send(&self) -> bool {
         self.streams.values().any(Stream::wants_send)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::soar::crypto::{Cipher, Keys};
+
+    fn keys() -> Keys {
+        Keys {
+            up: Cipher::from_parts([1; 32], [2; 12], [3; 32]),
+            down: Cipher::from_parts([4; 32], [5; 12], [6; 32]),
+        }
+    }
+
+    #[test]
+    fn the_client_window_matches_the_reference() {
+        assert_eq!(Session::client(1, keys()).window(), 256 << 10);
+    }
+
+    #[test]
+    fn a_late_open_fills_its_gap_but_a_closed_id_stays_closed() {
+        let mut session = Session::server(1, keys());
+        session.ensure_stream(3);
+        assert!(session.streams.contains_key(&3));
+        session.ensure_stream(1);
+        assert!(session.streams.contains_key(&1));
+        session.remove(1);
+        session.ensure_stream(1);
+        assert!(!session.streams.contains_key(&1));
+    }
+
+    #[test]
+    fn a_lost_report_drains_the_packets_it_encodes() {
+        let mut session = Session::client(1, keys());
+        session.lost_q = vec![127, 128, 300];
+        session.build(&[], 5, Instant::now(), 0);
+        assert_eq!(session.lost_q, vec![127, 128]);
+    }
+
+    #[test]
+    fn an_acked_packet_removes_its_ack_ranges() {
+        let mut session = Session::client(1, keys());
+        session.to_ack = vec![(3, 4), (7, 8)];
+        session.acked(Sent {
+            at: Instant::now(),
+            reply_to: 0,
+            ranges: Vec::new(),
+            ack: vec![(3, 4)],
+            ctrls: Vec::new(),
+            lost: Vec::new(),
+        });
+        assert_eq!(session.to_ack, vec![(7, 8)]);
     }
 }

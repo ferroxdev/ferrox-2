@@ -46,6 +46,33 @@ const (
 	alive = 30 * time.Second
 )
 
+var contenders = []string{"ferrox"}
+
+func isEngine(name string) bool {
+	if name == "ref" {
+		return true
+	}
+	for _, contender := range contenders {
+		if name == contender {
+			return true
+		}
+	}
+	return false
+}
+
+func selected(p *pairConfig) ([]string, error) {
+	names := p.engines
+	if len(names) == 0 {
+		names = contenders
+	}
+	for _, name := range names {
+		if name == "ref" || !isEngine(name) {
+			return nil, fmt.Errorf("unknown contender %q", name)
+		}
+	}
+	return names, nil
+}
+
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	log.SetPrefix("soar-parity: ")
@@ -99,23 +126,30 @@ func main() {
 }
 
 type pairConfig struct {
-	ferrox string
-	server string
-	client string
-	sizes  []int
-	trials int
-	logDir string
+	ferrox  string
+	server  string
+	client  string
+	engines []string
+	sizes   []int
+	trials  int
+	logDir  string
 }
 
 func pairFlags(fs *flag.FlagSet) func() *pairConfig {
 	ferrox := fs.String("ferrox", "target/release/ferrox-app", "ferrox-app binary")
-	server := fs.String("server", "ferrox", "ref or ferrox")
-	client := fs.String("client", "ferrox", "ref or ferrox")
+	server := fs.String("server", "ferrox", "ref or a registered implementation")
+	client := fs.String("client", "ferrox", "ref or a registered implementation")
+	engines := fs.String("engines", "", "comma-separated contenders; empty means every registered one")
 	sizes := fs.String("sizes", "4096,102400", "fetch sizes in bytes")
 	trials := fs.Int("trials", 4, "fetches per size; the first is the cold start")
 	logDir := fs.String("log", "target/soar-parity", "child logs")
 	return func() *pairConfig {
 		p := &pairConfig{ferrox: *ferrox, server: *server, client: *client, trials: *trials, logDir: *logDir}
+		for _, name := range strings.Split(*engines, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				p.engines = append(p.engines, name)
+			}
+		}
 		for _, size := range strings.Split(*sizes, ",") {
 			if n, err := strconv.Atoi(strings.TrimSpace(size)); err == nil && n > 0 {
 				p.sizes = append(p.sizes, n)
@@ -126,19 +160,26 @@ func pairFlags(fs *flag.FlagSet) func() *pairConfig {
 }
 
 // report is one pairing's measurement, printed as a single JSON line.
+type sizeResult struct {
+	Size   int     `json:"size"`
+	WarmMS float64 `json:"warm_ms"`
+	Speed  float64 `json:"speed_mib_s"`
+}
+
 type report struct {
-	Pair      string  `json:"pair"`
-	Digest    string  `json:"digest"`
-	ColdMS    float64 `json:"cold_ms"`
-	WarmMS    float64 `json:"warm_ms"`
-	SpeedMB   float64 `json:"speed_mib_s"`
-	KB        float64 `json:"kb"`
-	Queries   int64   `json:"queries"`
-	UpBytes   int64   `json:"up_bytes"`
-	DownBytes int64   `json:"down_bytes"`
-	CPUTime   float64 `json:"cpu_ms"`
-	MemKiB    int64   `json:"mem_kib"`
-	RSSKiB    int64   `json:"rss_kib"`
+	Pair      string       `json:"pair"`
+	Digest    string       `json:"digest"`
+	ColdMS    float64      `json:"cold_ms"`
+	WarmMS    float64      `json:"warm_ms"`
+	Sizes     []sizeResult `json:"sizes"`
+	SpeedMB   float64      `json:"speed_mib_s"`
+	KB        float64      `json:"kb"`
+	Queries   int64        `json:"queries"`
+	UpBytes   int64        `json:"up_bytes"`
+	DownBytes int64        `json:"down_bytes"`
+	CPUTime   float64      `json:"cpu_ms"`
+	MemKiB    int64        `json:"mem_kib"`
+	RSSKiB    int64        `json:"rss_kib"`
 }
 
 func emit(r report) {
@@ -264,11 +305,11 @@ func waitTCP(addr string, within time.Duration) error {
 func (p *process) usage() (time.Duration, int64) { return childUsage(p.cmd) }
 
 func runPair(p *pairConfig) (report, error) {
-	if p.server != "ref" && p.server != "ferrox" {
-		return report{}, fmt.Errorf("-server must be ref or ferrox")
+	if !isEngine(p.server) {
+		return report{}, fmt.Errorf("-server names unknown implementation %q", p.server)
 	}
-	if p.client != "ref" && p.client != "ferrox" {
-		return report{}, fmt.Errorf("-client must be ref or ferrox")
+	if !isEngine(p.client) {
+		return report{}, fmt.Errorf("-client names unknown implementation %q", p.client)
 	}
 	if len(p.sizes) == 0 {
 		return report{}, fmt.Errorf("-sizes names no size")
@@ -327,10 +368,11 @@ func runPair(p *pairConfig) (report, error) {
 		return report{}, fmt.Errorf("%s: cold fetch: %w", name, err)
 	}
 	digest := cold.digest()
-	var warm []float64
+	warm := make(map[int][]float64, len(p.sizes))
 	total := cold.size
+	trials := max(p.trials-1, 1)
 	for _, size := range p.sizes {
-		for trial := 0; trial < p.trials-1; trial++ {
+		for trial := 0; trial < trials; trial++ {
 			got, err := fetch(clientAddr, origin.addr, size)
 			if err != nil {
 				return report{}, fmt.Errorf("%s: %d-byte fetch: %w", name, size, err)
@@ -338,19 +380,34 @@ func runPair(p *pairConfig) (report, error) {
 			if got.digest() != digestFor(size) {
 				return report{}, fmt.Errorf("%s: %d-byte payload mismatch", name, size)
 			}
-			warm = append(warm, got.ms)
+			warm[size] = append(warm[size], got.ms)
 			total += size
 		}
 	}
-	if len(warm) == 0 {
-		warm = []float64{coldMS}
+	results := make([]sizeResult, 0, len(p.sizes))
+	var totals float64
+	var weights int
+	for _, size := range p.sizes {
+		values := warm[size]
+		if len(values) == 0 {
+			values = []float64{coldMS}
+		}
+		sort.Float64s(values)
+		median := values[len(values)/2]
+		results = append(results, sizeResult{Size: size, WarmMS: median, Speed: (float64(size) / (1 << 20)) / (median / 1000)})
+		totals += median * float64(len(values))
+		weights += len(values)
 	}
-	sort.Float64s(warm)
+	median := coldMS
+	if weights > 0 {
+		median = totals / float64(weights)
+	}
 
 	var mem int64
-	if server, ok := anonymousKiB(serverPeer); ok {
-		client, _ := anonymousKiB(clientPeer)
-		mem = server + client
+	serverMem, serverOK := anonymousKiB(serverPeer)
+	clientMem, clientOK := anonymousKiB(clientPeer)
+	if serverOK && clientOK {
+		mem = serverMem + clientMem
 	}
 	relay.stop()
 	clientPeer.stop()
@@ -360,8 +417,12 @@ func runPair(p *pairConfig) (report, error) {
 		Up      int64 `json:"up"`
 		Down    int64 `json:"down"`
 	}
-	if raw, err := os.ReadFile(statsPath); err == nil {
-		_ = json.Unmarshal(raw, &counters)
+	raw, err := os.ReadFile(statsPath)
+	if err != nil {
+		return report{}, fmt.Errorf("%s: read relay counters: %w", name, err)
+	}
+	if err := json.Unmarshal(raw, &counters); err != nil {
+		return report{}, fmt.Errorf("%s: decode relay counters: %w", name, err)
 	}
 	cpu := time.Duration(0)
 	var rss int64
@@ -370,10 +431,6 @@ func runPair(p *pairConfig) (report, error) {
 		cpu += peerCPU
 		rss += peerRSS
 	}
-	if mem <= 0 {
-		mem = rss
-	}
-	median := warm[len(warm)/2]
 	seconds := median / 1000
 	kb := float64(total) / 1024
 	queriesPerKB := float64(counters.Queries)
@@ -385,6 +442,7 @@ func runPair(p *pairConfig) (report, error) {
 		Digest:    digest,
 		ColdMS:    coldMS,
 		WarmMS:    median,
+		Sizes:     results,
 		SpeedMB:   (kb / 1024) / seconds,
 		KB:        queriesPerKB,
 		Queries:   counters.Queries,
@@ -804,7 +862,7 @@ type fetched struct {
 	sum  []byte
 }
 
-func (f fetched) digest() string { return digestOf(pattern(f.size)) }
+func (f fetched) digest() string { return digestOf(f.sum) }
 
 // fetch opens one SOCKS5 flow through the client peer, asks the origin for
 // size bytes and reads them back.
@@ -973,51 +1031,94 @@ func digestFor(size int) string { return digestOf(pattern(size)) }
 
 // --- bench and parity --------------------------------------------------
 
-func runBench(p *pairConfig, minSpeed, minCPU, minMem float64) {
+func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
+	if len(p.sizes) == 0 {
+		log.Fatal("-sizes names no size")
+	}
+	engines, err := selected(p)
+	if err != nil {
+		log.Fatal(err)
+	}
 	ref, err := runPair(withPair(p, "ref", "ref"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	ours, err := runPair(withPair(p, "ferrox", "ferrox"))
-	if err != nil {
-		log.Fatal(err)
+	if ref.MemKiB <= 0 {
+		log.Fatal("no resident anonymous memory measurement for the reference")
 	}
-	if ref.Digest != ours.Digest {
-		log.Fatalf("payload digest diverged: ref %s ferrox %s", ref.Digest, ours.Digest)
-	}
-	speed := ratio(ref.WarmMS, ours.WarmMS)
-	cpu := ratio(ref.CPUTime, ours.CPUTime)
-	mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
-	rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
-	table := func(label string, ref, ours float64, ratio, floor float64) string {
-		return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
-			label, ref, ours, ratio, floor, verdict(ratio, floor))
-	}
-	fmt.Println("| metric | reference | ferrox | ratio | floor | verdict |")
-	fmt.Println("| --- | --- | --- | --- | --- | --- |")
-	fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, ratio(ref.ColdMS, ours.ColdMS), 1))
-	fmt.Print(table("warm fetch (ms)", ref.WarmMS, ours.WarmMS, speed, minSpeed))
-	fmt.Print(table("CPU, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
-	fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
-	fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
-	fmt.Print(table("queries per KiB", ref.KB, ours.KB, ratio(ref.KB, ours.KB), 1))
 	emit(ref)
-	emit(ours)
-	if speed < minSpeed {
-		log.Fatalf("slower than the reference: %.2fx on the warm median, floor %.2fx", speed, minSpeed)
-	}
-	if cpu < minCPU {
-		log.Fatalf("more CPU than the reference: %.2fx, floor %.2fx", cpu, minCPU)
-	}
-	if mem < minMem {
-		log.Fatalf("more resident anonymous memory than the reference: %.2fx, floor %.2fx", mem, minMem)
+	for _, name := range engines {
+		ours, err := runPair(withPair(p, name, name))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if ref.Digest != ours.Digest {
+			log.Fatalf("payload digest diverged: ref %s %s %s", ref.Digest, name, ours.Digest)
+		}
+		if ours.MemKiB <= 0 {
+			log.Fatalf("no resident anonymous memory measurement for %s", name)
+		}
+		fmt.Printf("\n### %s\n", name)
+		cpu := ratio(ref.CPUTime, ours.CPUTime)
+		mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
+		rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
+		table := func(label string, ref, ours float64, ratio, floor float64) string {
+			return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
+				label, ref, ours, ratio, floor, verdict(ratio, floor))
+		}
+		fmt.Println("| metric | reference | " + name + " | ratio | floor | verdict |")
+		fmt.Println("| --- | --- | --- | --- | --- | --- |")
+		cold := ratio(ref.ColdMS, ours.ColdMS)
+		fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, cold, 1))
+		for _, size := range ours.Sizes {
+			var reference *sizeResult
+			for i := range ref.Sizes {
+				if ref.Sizes[i].Size == size.Size {
+					reference = &ref.Sizes[i]
+					break
+				}
+			}
+			if reference == nil {
+				log.Fatalf("the reference did not fetch %d bytes", size.Size)
+			}
+			speed := ratio(reference.WarmMS, size.WarmMS)
+			fmt.Print(table(fmt.Sprintf("warm fetch %d B (ms)", size.Size), reference.WarmMS, size.WarmMS, speed, minSpeed))
+			if speed < minSpeed {
+				log.Fatalf("%s is slower than the reference at %d bytes: %.2fx, floor %.2fx", name, size.Size, speed, minSpeed)
+			}
+		}
+		fmt.Print(table("CPU, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
+		fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
+		fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
+		queries := ratio(ref.KB, ours.KB)
+		fmt.Print(table("queries per KiB", ref.KB, ours.KB, queries, minQuery))
+		emit(ours)
+		if cold < 1 {
+			log.Fatalf("%s started slower than the reference: %.2fx", name, cold)
+		}
+		if cpu < minCPU {
+			log.Fatalf("more CPU than the reference: %.2fx, floor %.2fx", cpu, minCPU)
+		}
+		if mem < minMem {
+			log.Fatalf("more resident anonymous memory than the reference: %.2fx, floor %.2fx", mem, minMem)
+		}
+		if queries < minQuery {
+			log.Fatalf("more queries per KiB than the reference: %.2fx, floor %.2fx", queries, minQuery)
+		}
 	}
 }
 
 func runParity(p *pairConfig) {
-	pairs := [][2]string{
-		{"ref", "ref"}, {"ferrox", "ferrox"},
-		{"ref", "ferrox"}, {"ferrox", "ref"},
+	if len(p.sizes) == 0 {
+		log.Fatal("-sizes names no size")
+	}
+	engines, err := selected(p)
+	if err != nil {
+		log.Fatal(err)
+	}
+	pairs := [][2]string{{"ref", "ref"}}
+	for _, name := range engines {
+		pairs = append(pairs, [2]string{name, name}, [2]string{"ref", name}, [2]string{name, "ref"})
 	}
 	want := digestFor(p.sizes[0])
 	bad := 0
@@ -1026,7 +1127,7 @@ func runParity(p *pairConfig) {
 	for _, engine := range pairs {
 		got, err := runPair(withPair(p, engine[0], engine[1]))
 		if err != nil {
-			fmt.Printf("| %s | - | - | - | - | FAIL: %v |\n", engine[0]+"/"+engine[1], err)
+			fmt.Printf("| %s/%s | - | - | - | - | FAIL: %v |\n", engine[0], engine[1], err)
 			bad++
 			continue
 		}

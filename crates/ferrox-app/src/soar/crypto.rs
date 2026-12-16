@@ -113,6 +113,9 @@ pub(super) fn server_hello(
     let server_eph = public(&secret);
     let peer = PublicKey::from(*client_eph);
     let ee = diffie(&secret, &peer);
+    if ee.iter().all(|&byte| byte == 0) {
+        return Err(wrong("soar: low-order client key"));
+    }
     let tr = transcript(client_eph, server_eph.as_bytes(), sid);
     let keys = derive(&ee, &tr).ok_or_else(|| wrong("soar: key schedule"))?;
     let signature = sign(seed, &tr)?;
@@ -139,6 +142,9 @@ pub(super) fn client_finish(
         return Err(wrong("soar: server signature verification failed"));
     }
     let ee = diffie(secret, &PublicKey::from(server_eph));
+    if ee.iter().all(|&byte| byte == 0) {
+        return Err(wrong("soar: low-order server key"));
+    }
     let keys = derive(&ee, &tr).ok_or_else(|| wrong("soar: key schedule"))?;
     Ok((sid, keys))
 }
@@ -200,4 +206,29 @@ pub(super) fn decode_pn(largest: Option<u64>, truncated: u16) -> Option<u64> {
         return Some(candidate - 0x10000);
     }
     Some(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::signature::KeyPair as _;
+    use x25519_dalek::StaticSecret;
+
+    use super::*;
+
+    #[test]
+    fn low_order_ephemeral_keys_are_refused() {
+        let seed = [7u8; 32];
+        let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut server_public = [0u8; 32];
+        server_public.copy_from_slice(signer.public_key().as_ref());
+        assert!(server_hello(&seed, &[0u8; 32], 7).is_err());
+
+        let secret = StaticSecret::from([3u8; 32]);
+        let transcript = transcript(public(&secret).as_bytes(), &[0u8; 32], 7);
+        let signature = sign(&seed, &transcript).unwrap();
+        let mut reply = vec![0u8; PUB];
+        reply.extend_from_slice(&7u16.to_be_bytes());
+        reply.extend_from_slice(&signature);
+        assert!(client_finish(&server_public, &secret, &reply).is_err());
+    }
 }
