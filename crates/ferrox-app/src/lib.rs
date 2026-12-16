@@ -96,6 +96,7 @@ mod shutdown;
 mod singmux;
 mod snell;
 mod sniff;
+mod soar;
 mod sockopt;
 mod socks;
 mod ssh;

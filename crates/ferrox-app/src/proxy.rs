@@ -271,6 +271,21 @@ fn dokodemo_destination(host: &str, port: u16) -> Destination {
     }
 }
 
+/// A destination the tunnel's client named, as the routed dialer takes it.
+fn soar_destination(authority: &str) -> Option<Destination> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?.parse::<u16>().ok()?)
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (host, port.parse::<u16>().ok()?)
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(dokodemo_destination(host, port))
+}
+
 fn dokodemo_with_port(dest: &Destination, port: u16) -> Destination {
     match dest {
         Destination::Name(host, _) => Destination::Name(host.clone(), port),
@@ -1259,6 +1274,66 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("masque inbound {address}: {reason}"),
                         }
                     }
+                    "soar" => {
+                        let settings = inbound.get("settings");
+                        let zone = settings
+                            .and_then(|s| s.get("zone"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("");
+                        let seed = settings
+                            .and_then(|s| s.get("seed"))
+                            .and_then(Json::as_str)
+                            .and_then(decode_hex32);
+                        let (Some(zone), Some(seed)) =
+                            (Some(zone).filter(|z| !z.trim().is_empty()), seed)
+                        else {
+                            eprintln!(
+                                "soar inbound {address}: settings need a zone and a 64-hex seed"
+                            );
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let dial: crate::soar::SoarDial = std::sync::Arc::new(move |dest: &str| {
+                            let target = soar_destination(dest)?;
+                            let (lane, tag) = out.resolved_lane_with_protocol(
+                                &target,
+                                crate::router::Network::Tcp,
+                                None,
+                                FlowFacts::default(),
+                            );
+                            if let Some(stream) =
+                                direct_freedom_stream(&lane, tag.as_ref(), &target)
+                            {
+                                return Some(stream);
+                            }
+                            bridge_tunnel(
+                                lane.into_owned(),
+                                target,
+                                tag.map(std::borrow::Cow::into_owned),
+                            )
+                        });
+                        match crate::soar::SoarServer::bind(zone, seed, address.as_str(), dial) {
+                            Ok(mut server) => {
+                                thread::spawn(move || {
+                                    let _ = server.run();
+                                });
+                                inbounds += 1;
+                            }
+                            Err(reason) => eprintln!("soar inbound {address}: {reason}"),
+                        }
+                    }
                     _ => eprintln!("unsupported inbound protocol `{protocol}` in {label}"),
                 }
                 if inbounds > was && wake_stream {
@@ -1405,7 +1480,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "wireguard" => (false, true),
+        "hysteria" | "tuic" | "wireguard" | "soar" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -1626,7 +1701,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 21] = [
+const SERVED_INBOUNDS: [&str; 22] = [
     "vless",
     "trojan",
     "vmess",
@@ -1643,6 +1718,7 @@ const SERVED_INBOUNDS: [&str; 21] = [
     "tun",
     "wireguard",
     "masque",
+    "soar",
     "dokodemo-door",
     "redirect",
     "tproxy",
@@ -2916,6 +2992,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Veepn(_)
         | Outbound::Route(_)
         | Outbound::Block(_)
+        | Outbound::Soar(_)
         | Outbound::Metrics { .. }
         | Outbound::Api(_) => false,
     }
@@ -4069,6 +4146,8 @@ pub(crate) enum Outbound {
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
+    /// The flow rides a Soar DNS tunnel: the queries carry one stream through the zone.
+    Soar(Arc<crate::soar::SoarOut>),
     /// WARP's two halves: `WireGuard` and MASQUE, with the first data-plane answer
     /// in auto mode deciding which one carries the flows.
     Warp(Arc<crate::warp::WarpOut>),
@@ -4112,6 +4191,7 @@ impl Outbound {
                 edge
             }
             Self::Masque(masque) => masque.edge(),
+            Self::Soar(soar) => resolve_outbound(&soar.address, soar.port),
             Self::Warp(warp) => warp.edge(),
             Self::Psiphon(lane) => Some(lane.endpoint()),
             Self::Metrics { address } => Some(*address),
@@ -4165,6 +4245,13 @@ impl Outbound {
                 {
                     if !edges.contains(address) {
                         edges.push(*address);
+                    }
+                }
+            }
+            Self::Soar(soar) => {
+                for edge in soar.link.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
                     }
                 }
             }
@@ -6129,6 +6216,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Ssh(_) => true,
         Outbound::WireGuard(_)
         | Outbound::Warp(_)
+        | Outbound::Soar(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::Naive(_)
@@ -36180,6 +36268,107 @@ fn serve_connect_at(
     dial_socks_outbound(&client, out, &server, asked);
 }
 
+fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destination) {
+    let dest = match target {
+        Destination::Address(address) => address.to_string(),
+        Destination::Name(host, port) => format!("{host}:{port}"),
+    };
+    let (tunnel, id) = match out.link.open_queued(&dest) {
+        Ok(opened) => opened,
+        Err(reason) => {
+            eprintln!("soar: {reason}");
+            return;
+        }
+    };
+    let lock = || {
+        tunnel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let waker = lock().waker();
+    let Ok(mut reader) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut writer) = client.try_clone() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        let wake = || {
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        };
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    wake();
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut half_closed = false;
+    let mut aborted = false;
+    let mut buf = [0u8; 16384];
+    'bridge: {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if !half_closed {
+                            let _ = lock().close_write(id);
+                            half_closed = true;
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if !pending.is_empty() {
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
+                Ok(0) => {}
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if lock().eof(id) {
+                break 'bridge;
+            }
+        }
+    }
+    if aborted {
+        lock().reset(id);
+    } else {
+        let _ = lock().close_write(id);
+    }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 fn dial_socks_outbound(
     client: &Connection,
     out: &Outbound,
@@ -36251,6 +36440,9 @@ fn dial_socks_outbound(
                 &destination,
                 budgets::PSIPHON_DIAL,
             );
+        }
+        Outbound::Soar(soar) => {
+            dial_soar(client, soar, target);
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -51060,6 +51252,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     if let Some(masque) = find_masque_outbound(root)? {
         return Ok(Some(Outbound::Masque(Arc::new(masque))));
     }
+    if let Some(soar) = find_soar_outbound(root)? {
+        return Ok(Some(Outbound::Soar(Arc::new(soar))));
+    }
     if let Some(warp) = find_warp_outbound(root, test)? {
         return Ok(Some(Outbound::Warp(Arc::new(warp))));
     }
@@ -51160,6 +51355,118 @@ fn find_masque_outbound(root: &Json) -> Result<Option<crate::masque::MasqueOut>,
             .map_err(|reason| format!("masque outbound: {reason}"));
     }
     Ok(None)
+}
+
+/// The Soar outbound's zone, key and resolver, read once so a bad key refuses the config.
+fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "soar"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("soar outbound has no settings")?;
+    let zone = settings
+        .get("zone")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no zone")?
+        .trim();
+    if zone.is_empty() {
+        return Err("soar outbound names no zone".to_owned());
+    }
+    let key = settings
+        .get("publicKey")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no publicKey")
+        .and_then(|key| {
+            decode_hex32(key).ok_or("soar outbound publicKey is not 64 hex characters")
+        })?;
+    let address = settings
+        .get("address")
+        .and_then(Json::as_str)
+        .ok_or("soar outbound names no address")?
+        .trim()
+        .to_owned();
+    if address.is_empty() {
+        return Err("soar outbound names no address".to_owned());
+    }
+    let port = match settings.get("port") {
+        None | Some(Json::Null) => 53,
+        Some(value) => {
+            let port = value
+                .as_u32()
+                .ok_or("soar outbound port must be an integer in 0..=65535")?;
+            u16::try_from(port)
+                .map_err(|_| format!("soar outbound port {port} is outside 0..=65535"))?
+        }
+    };
+    let mut candidates = vec![format!("{address}:{port}")];
+    if let Some(resolvers) = settings.get("resolvers") {
+        let resolvers = resolvers
+            .as_arr()
+            .ok_or("soar outbound resolvers must be an array")?;
+        for resolver in resolvers {
+            let resolver = resolver
+                .as_str()
+                .ok_or("soar outbound resolver must be a string")?
+                .trim();
+            if resolver.is_empty() {
+                continue;
+            }
+            let ported = resolver
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+            if ported || resolver.parse::<std::net::SocketAddr>().is_ok() {
+                candidates.push(resolver.to_owned());
+            } else {
+                candidates.push(format!("{resolver}:53"));
+            }
+        }
+    }
+    let zone = zone.to_owned();
+    let link = std::sync::Arc::new(crate::soar::SoarLink::new(&zone, key, candidates));
+    Ok(Some(crate::soar::SoarOut {
+        zone,
+        key,
+        address,
+        port,
+        link,
+    }))
+}
+
+fn decode_hex32(input: &str) -> Option<[u8; 32]> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        *slot = hi << 4 | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// A redirect outbound names its target on the outbound itself; the xray-shaped `settings`
@@ -55580,6 +55887,25 @@ mod tests {
         shared.remove_outbound("nobody");
         shared.remove_outbound("default");
         assert!(matches!(&*plan.default_lane().0, Outbound::Block(_)));
+    }
+
+    /// The Soar outbound tries its own resolver first, then each `resolvers` entry on port 53
+    /// unless the entry names one.
+    #[test]
+    fn the_soar_outbound_orders_its_resolver_candidates() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"soar","settings":{"zone":"z.example",
+                "publicKey":"0000000000000000000000000000000000000000000000000000000000000000",
+                "address":"192.0.2.1","port":53,
+                "resolvers":["192.0.2.9","dns.example:5353",""]}}]}"#,
+        )
+        .expect("parses");
+        let soar = find_soar_outbound(&root).expect("parses").expect("some");
+        let candidates: Vec<&str> = soar.link.candidates().iter().map(String::as_str).collect();
+        assert_eq!(
+            candidates,
+            ["192.0.2.1:53", "192.0.2.9:53", "dns.example:5353"]
+        );
     }
 
     /// A masque outbound the management API adds binds its retained options to the same table its
