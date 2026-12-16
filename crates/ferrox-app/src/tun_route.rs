@@ -1793,8 +1793,8 @@ fn default_metric(route: &Route) -> u32 {
 }
 
 #[cfg(target_os = "macos")]
-fn default_metric(route: &Route) -> u32 {
-    route.metric().unwrap_or(0)
+fn default_metric(_route: &Route) -> u32 {
+    0
 }
 
 #[cfg(target_os = "linux")]
