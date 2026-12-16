@@ -54,9 +54,13 @@ impl UdpSession {
         options: Option<&SocketOptions>,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let dial = dial_host_checked(host).ok_or_else(|| {
-            format!("dns server {host} has no bootstrap peer; refusing the system resolver for it")
-        })?;
+        let dial = if crate::dnsapp::installed().is_some() && !crate::dnsapp::in_lookup() {
+            dial_host_checked(host).ok_or_else(|| {
+                format!("dns server {host} has no bootstrap peer or hosts pin; refusing the system resolver for it")
+            })?
+        } else {
+            dial_host(host)
+        };
         let addr = crate::sockopt::resolve_datagram(options, &dial, port)?;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let routes = crate::tun_route::route_read();
@@ -440,7 +444,7 @@ fn connect(
     let timeout = left(deadline);
     let dial = if crate::dnsapp::installed().is_some() && !crate::dnsapp::in_lookup() {
         dial_host_checked(host).ok_or_else(|| {
-            format!("dns server {host} has no bootstrap peer; refusing the system resolver for it")
+            format!("dns server {host} has no bootstrap peer or hosts pin; refusing the system resolver for it")
         })?
     } else {
         dial_host(host)
@@ -471,6 +475,13 @@ fn dial_host_checked(host: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(host));
     }
     if let Some(ip) = crate::dnsapp::bootstrap_peer(host) {
+        return Some(Cow::Owned(ip.to_string()));
+    }
+    // An operator hosts pin is the resolution: return its first address (pins stand even when private) instead of failing closed behind a bootstrap miss. Pin-only lookup is cycle-safe when nested.
+    if let Some(ip) = crate::dnsapp::installed()
+        .and_then(|resolver| resolver.hosts_ips(host))
+        .and_then(|ips| ips.into_iter().next())
+    {
         return Some(Cow::Owned(ip.to_string()));
     }
     crate::dnsapp::Resolver::bootstrap_lookup(host)
