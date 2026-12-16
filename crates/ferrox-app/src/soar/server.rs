@@ -49,7 +49,7 @@ struct Entry {
     lanes: HashMap<u64, Lane>,
     hello_key: [u8; 32],
     sid: u16,
-    held: VecDeque<Held>,
+    held: Arc<Mutex<VecDeque<Held>>>,
     last_seen: Instant,
 }
 
@@ -185,14 +185,72 @@ impl Limiter {
     }
 }
 
+struct Sender {
+    socket: UdpSocket,
+    limit: Mutex<Limiter>,
+}
+
+impl Sender {
+    fn new(socket: &UdpSocket) -> io::Result<Self> {
+        Ok(Sender {
+            socket: socket.try_clone()?,
+            limit: Mutex::new(Limiter::new()),
+        })
+    }
+
+    fn reply(&self, q: &Query, addr: SocketAddr, rcode: u8, payload: Option<&[u8]>) {
+        let mut message = Vec::with_capacity(512);
+        dns::append_answer(&mut message, q, rcode, payload);
+        if message.len() > q.size
+            && !self
+                .limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .answer(addr, message.len() - q.size)
+        {
+            return;
+        }
+        let _ = self.socket.send_to(&message, addr);
+    }
+
+    fn no_data(&self, q: &Query, zone: &Zone, addr: SocketAddr) {
+        let mut message = Vec::with_capacity(256);
+        dns::append_no_data(&mut message, q, zone);
+        if message.len() > q.size
+            && !self
+                .limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .answer(addr, message.len() - q.size)
+        {
+            return;
+        }
+        let _ = self.socket.send_to(&message, addr);
+    }
+
+    fn sign(&self) -> bool {
+        self.limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sign()
+    }
+
+    fn hello(&self) -> bool {
+        self.limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hello()
+    }
+}
+
 pub(crate) struct SoarServer {
     zone: Zone,
     seed: [u8; 32],
     socket: UdpSocket,
+    sender: Arc<Sender>,
     sessions: HashMap<u16, Entry>,
     hellos: HashMap<[u8; 32], (u16, Vec<u8>)>,
     dial: SoarDial,
-    limit: Limiter,
     ticks: u64,
     streams: usize,
     wake: Option<WakeHandle>,
@@ -205,14 +263,15 @@ impl SoarServer {
         let zone = Zone::parse(zone)?;
         let socket = UdpSocket::bind(addr).map_err(io_string)?;
         let wake = make_wake(&socket)?;
+        let sender = Arc::new(Sender::new(&socket).map_err(io_string)?);
         Ok(SoarServer {
             zone,
             seed,
             socket,
+            sender,
             sessions: HashMap::new(),
             hellos: HashMap::new(),
             dial,
-            limit: Limiter::new(),
             ticks: 0,
             streams: 0,
             wake,
@@ -287,19 +346,19 @@ impl SoarServer {
             return;
         };
         if !q.in_zone {
-            reply(&self.socket, &mut self.limit, &q, addr, 5, None);
+            self.sender.reply(&q, addr, 5, None);
             return;
         }
         if q.qtype != dns::TYPE_TXT && q.qtype != dns::TYPE_AAAA {
-            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+            self.sender.no_data(&q, &self.zone, addr);
             return;
         }
         let Some(payload) = q.payload.take() else {
-            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+            self.sender.no_data(&q, &self.zone, addr);
             return;
         };
         if payload.len() < 2 {
-            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+            self.sender.no_data(&q, &self.zone, addr);
             return;
         }
         let sid = u16::from_be_bytes([payload[0], payload[1]]);
@@ -308,28 +367,21 @@ impl SoarServer {
             return;
         }
         let Some(entry) = self.sessions.get_mut(&sid) else {
-            if !self.limit.sign() {
-                no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+            if !self.sender.sign() {
+                self.sender.no_data(&q, &self.zone, addr);
                 return;
             }
             let signature = sign(&self.seed, &unknown_session_msg(&q.question)).ok();
-            reply(
-                &self.socket,
-                &mut self.limit,
-                &q,
-                addr,
-                3,
-                signature.as_ref().map(|s| s.as_slice()),
-            );
+            self.sender
+                .reply(&q, addr, 3, signature.as_ref().map(|s| s.as_slice()));
             return;
         };
         if payload.len() < 16 {
-            no_data(&self.socket, &mut self.limit, &q, &self.zone, addr);
+            self.sender.no_data(&q, &self.zone, addr);
             return;
         }
         let answer = Self::data(
-            &self.socket,
-            &mut self.limit,
+            &self.sender,
             &self.dial,
             self.tls_port,
             self.record_wait,
@@ -347,12 +399,16 @@ impl SoarServer {
                     let Some(entry) = self.sessions.get_mut(&sid) else {
                         return;
                     };
-                    let overflow = if entry.held.len() >= MAX_HELD {
-                        entry.held.pop_front()
+                    let mut queue = entry
+                        .held
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let overflow = if queue.len() >= MAX_HELD {
+                        queue.pop_front()
                     } else {
                         None
                     };
-                    entry.held.push_back(held);
+                    queue.push_back(held);
                     overflow
                 };
                 if let Some(old) = overflow {
@@ -360,14 +416,14 @@ impl SoarServer {
                 }
                 self.flush_session(sid);
             }
-            Reply::NoData(q) => no_data(&self.socket, &mut self.limit, &q, &self.zone, addr),
+            Reply::NoData(q) => self.sender.no_data(&q, &self.zone, addr),
             Reply::Sent => {}
         }
     }
 
     fn hello(&mut self, q: &Query, addr: SocketAddr, eph: &[u8]) {
         if eph.len() < 32 {
-            no_data(&self.socket, &mut self.limit, q, &self.zone, addr);
+            self.sender.no_data(q, &self.zone, addr);
             return;
         }
         let mut client_eph = [0u8; 32];
@@ -376,11 +432,11 @@ impl SoarServer {
             && self.sessions.contains_key(sid)
         {
             let cached = cached.clone();
-            reply(&self.socket, &mut self.limit, q, addr, 0, Some(&cached));
+            self.sender.reply(q, addr, 0, Some(&cached));
             return;
         }
-        if !self.limit.hello() {
-            reply(&self.socket, &mut self.limit, q, addr, 5, None);
+        if !self.sender.hello() {
+            self.sender.reply(q, addr, 5, None);
             return;
         }
         if self.sessions.len() >= MAX_SESSIONS {
@@ -393,7 +449,7 @@ impl SoarServer {
             match idle {
                 Some(sid) => self.drop_session(sid),
                 None => {
-                    reply(&self.socket, &mut self.limit, q, addr, 5, None);
+                    self.sender.reply(q, addr, 5, None);
                     return;
                 }
             }
@@ -407,7 +463,7 @@ impl SoarServer {
             }
         }
         if sid == 0 {
-            reply(&self.socket, &mut self.limit, q, addr, 5, None);
+            self.sender.reply(q, addr, 5, None);
             return;
         }
         match server_hello(&self.seed, &client_eph, sid) {
@@ -419,28 +475,20 @@ impl SoarServer {
                         lanes: HashMap::new(),
                         hello_key: client_eph,
                         sid,
-                        held: VecDeque::new(),
+                        held: Arc::new(Mutex::new(VecDeque::new())),
                         last_seen: Instant::now(),
                     },
                 );
                 self.hellos.insert(client_eph, (sid, reply_bytes.clone()));
-                reply(
-                    &self.socket,
-                    &mut self.limit,
-                    q,
-                    addr,
-                    0,
-                    Some(&reply_bytes),
-                );
+                self.sender.reply(q, addr, 0, Some(&reply_bytes));
             }
-            Err(_) => no_data(&self.socket, &mut self.limit, q, &self.zone, addr),
+            Err(_) => self.sender.no_data(q, &self.zone, addr),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn data(
-        socket: &UdpSocket,
-        limit: &mut Limiter,
+        sender: &Sender,
         dial: &SoarDial,
         tls_port: u16,
         record_wait: Duration,
@@ -465,7 +513,7 @@ impl SoarServer {
         if session.abandoned(up) {
             let (_, wire) = session.empty(up);
             drop(session);
-            reply(socket, limit, &q, addr, 0, Some(&wire));
+            sender.reply(&q, addr, 0, Some(&wire));
             return Reply::Sent;
         }
         let (ids, pumped) = advance(
@@ -476,6 +524,7 @@ impl SoarServer {
             entry,
             &mut session,
             wake,
+            sender,
         );
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
@@ -501,7 +550,7 @@ impl SoarServer {
         let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
         retire_finished(entry, &shared, &ids, active);
-        reply(socket, limit, &q, addr, 0, Some(&wire));
+        sender.reply(&q, addr, 0, Some(&wire));
         Reply::Sent
     }
 
@@ -521,6 +570,7 @@ impl SoarServer {
             entry,
             &mut session,
             self.wake.as_ref(),
+            &self.sender,
         );
         drop(session);
         retire_finished(entry, &shared, &ids, &mut self.streams);
@@ -541,7 +591,14 @@ impl SoarServer {
         let sids: Vec<u16> = self
             .sessions
             .iter()
-            .filter(|(_, entry)| !entry.held.is_empty() || !entry.lanes.is_empty())
+            .filter(|(_, entry)| {
+                !entry
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+                    || !entry.lanes.is_empty()
+            })
             .map(|(&sid, _)| sid)
             .collect();
         for sid in sids {
@@ -551,40 +608,12 @@ impl SoarServer {
     }
 
     fn flush_session(&mut self, sid: u16) {
-        loop {
-            let (due, shared) = {
-                let Some(entry) = self.sessions.get(&sid) else {
-                    return;
-                };
-                let Some(front) = entry.held.front() else {
-                    return;
-                };
-                (front.due <= Instant::now(), Arc::clone(&entry.session))
-            };
-            let mut expired = due;
-            let outgoing = if expired {
-                false
-            } else {
-                let mut session = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                session.expire(Instant::now(), LOSS_TIMEOUT);
-                let live = session.ids().iter().any(|&id| !session.finished(id));
-                expired = !live;
-                session.has_data()
-            };
-            if !expired && !outgoing {
-                return;
-            }
-            let held = self
-                .sessions
-                .get_mut(&sid)
-                .and_then(|entry| entry.held.pop_front());
-            let Some(held) = held else {
-                return;
-            };
-            self.answer(held);
-        }
+        let Some(entry) = self.sessions.get(&sid) else {
+            return;
+        };
+        let shared = Arc::clone(&entry.session);
+        let held = Arc::clone(&entry.held);
+        flush_held(&shared, &held, &self.sender);
     }
 
     fn answer(&mut self, held: Held) {
@@ -596,25 +625,7 @@ impl SoarServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         session.expire(Instant::now(), LOSS_TIMEOUT);
-        let capacity = dns::capacity(&held.q, held.limit);
-        let frames = capacity.saturating_sub(2 + super::TAG + 2);
-        let backlog = if capacity > 2 + super::TAG {
-            (session.pending_bytes() / (capacity - 2 - super::TAG)).min(255) as u8
-        } else {
-            0
-        };
-        let age = held.at.elapsed().as_millis() / 10;
-        let head = [u8::try_from(age).unwrap_or(255), backlog];
-        let (_, wire) = session.build(&head, frames, Instant::now(), held.up);
-        drop(session);
-        reply(
-            &self.socket,
-            &mut self.limit,
-            &held.q,
-            held.addr,
-            0,
-            Some(&wire),
-        );
+        answer_held(&self.sender, &mut session, held);
     }
 
     fn sweep(&mut self) {
@@ -651,6 +662,7 @@ fn advance(
     entry: &mut Entry,
     session: &mut Session,
     wake: Option<&WakeHandle>,
+    sender: &Arc<Sender>,
 ) -> (Vec<u64>, bool) {
     let shared = Arc::clone(&entry.session);
     let ids = session.ids();
@@ -717,8 +729,9 @@ fn advance(
                     dial: Arc::clone(dial),
                     target,
                 });
-                let wake = clone_wake(wake);
-                thread::spawn(move || relay(writer, stream, rx, count, first, id, wake));
+                let held = Arc::clone(&entry.held);
+                let sender = Arc::clone(sender);
+                thread::spawn(move || relay(writer, stream, rx, count, first, id, held, sender));
                 if let Some(lane) = entry.lanes.get_mut(&id) {
                     lane.dest = Dest::Ready(Out {
                         tx,
@@ -736,7 +749,11 @@ fn advance(
             None => {}
         }
     }
-    entry.held.retain(|held| !session.abandoned(held.up));
+    entry
+        .held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|held| !session.abandoned(held.up));
     let mut inbound = Vec::new();
     let mut finishing = Vec::new();
     for &id in &ids {
@@ -853,7 +870,8 @@ fn pump_read(
     shared: Arc<Mutex<Session>>,
     mut reader: Connection,
     id: u64,
-    wake: Option<WakeHandle>,
+    held: Arc<Mutex<VecDeque<Held>>>,
+    sender: Arc<Sender>,
 ) {
     let mut buf = [0u8; 16384];
     loop {
@@ -872,20 +890,58 @@ fn pump_read(
         }
         match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => match shared.lock() {
-                Ok(mut session) => {
-                    session.write(id, &buf[..n]);
-                    nudge(&wake);
+            Ok(n) => {
+                match shared.lock() {
+                    Ok(mut session) => session.write(id, &buf[..n]),
+                    Err(_) => return,
                 }
-                Err(_) => return,
-            },
+                flush_held(&shared, &held, &sender);
+            }
             Err(_) => break,
         }
     }
     if let Ok(mut session) = shared.lock() {
         session.finish(id);
     }
-    nudge(&wake);
+    flush_held(&shared, &held, &sender);
+}
+
+fn flush_held(shared: &Arc<Mutex<Session>>, held: &Mutex<VecDeque<Held>>, sender: &Sender) {
+    loop {
+        let mut session = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        session.expire(now, LOSS_TIMEOUT);
+        let mut queue = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(front) = queue.front() else {
+            return;
+        };
+        let due = front.due <= now;
+        let live = session.ids().iter().any(|&id| !session.finished(id));
+        if !due && live && !session.has_data() {
+            return;
+        }
+        let held = queue.pop_front().expect("a queued poll");
+        drop(queue);
+        answer_held(sender, &mut session, held);
+    }
+}
+
+fn answer_held(sender: &Sender, session: &mut Session, held: Held) {
+    let capacity = dns::capacity(&held.q, held.limit);
+    let frames = capacity.saturating_sub(2 + super::TAG + 2);
+    let backlog = if capacity > 2 + super::TAG {
+        (session.pending_bytes() / (capacity - 2 - super::TAG)).min(255) as u8
+    } else {
+        0
+    };
+    let age = held.at.elapsed().as_millis() / 10;
+    let head = [u8::try_from(age).unwrap_or(255), backlog];
+    let (_, wire) = session.build(&head, frames, Instant::now(), held.up);
+    sender.reply(&held.q, held.addr, 0, Some(&wire));
 }
 
 struct FirstRecord {
@@ -945,7 +1001,8 @@ fn relay(
     queued: Arc<AtomicUsize>,
     mut first: Option<First>,
     id: u64,
-    wake: Option<WakeHandle>,
+    held: Arc<Mutex<VecDeque<Held>>>,
+    sender: Arc<Sender>,
 ) {
     let mut fin = false;
     if let Some(first) = first.as_mut() {
@@ -996,8 +1053,7 @@ fn relay(
     }
     if let Ok(reader) = dest.try_clone() {
         let shared = Arc::clone(&shared);
-        let wake = clone_wake(wake.as_ref());
-        thread::spawn(move || pump_read(shared, reader, id, wake));
+        thread::spawn(move || pump_read(shared, reader, id, held, sender));
     }
     if fin {
         let _ = dest.shutdown(Shutdown::Write);
@@ -1020,31 +1076,6 @@ fn relay(
         }
     }
     let _ = dest.shutdown(Shutdown::Both);
-}
-
-fn reply(
-    socket: &UdpSocket,
-    limit: &mut Limiter,
-    q: &Query,
-    addr: SocketAddr,
-    rcode: u8,
-    payload: Option<&[u8]>,
-) {
-    let mut message = Vec::with_capacity(512);
-    dns::append_answer(&mut message, q, rcode, payload);
-    if message.len() > q.size && !limit.answer(addr, message.len() - q.size) {
-        return;
-    }
-    let _ = socket.send_to(&message, addr);
-}
-
-fn no_data(socket: &UdpSocket, limit: &mut Limiter, q: &Query, zone: &Zone, addr: SocketAddr) {
-    let mut message = Vec::with_capacity(256);
-    dns::append_no_data(&mut message, q, zone);
-    if message.len() > q.size && !limit.answer(addr, message.len() - q.size) {
-        return;
-    }
-    let _ = socket.send_to(&message, addr);
 }
 
 fn io_string(error: io::Error) -> String {
@@ -1141,7 +1172,7 @@ mod tests {
             server.handle(&query, addr);
             first.push(txn);
         }
-        for held in &mut server.sessions.get_mut(&sid).unwrap().held {
+        for held in &mut server.sessions.get_mut(&sid).unwrap().held.lock().unwrap() {
             held.due = Instant::now();
         }
         server.tick();
@@ -1159,7 +1190,7 @@ mod tests {
             server.handle(&query, addr);
             last.push(txn);
         }
-        assert_eq!(server.sessions[&sid].held.len(), MAX_HELD);
+        assert_eq!(server.sessions[&sid].held.lock().unwrap().len(), MAX_HELD);
         let mut overflow = Vec::new();
         socket.set_nonblocking(true).unwrap();
         while let Ok((n, _)) = socket.recv_from(&mut buf) {
