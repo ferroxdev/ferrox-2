@@ -64,6 +64,14 @@ jobs:
             macOS) brew install protobuf ;;
             Windows) choco install protoc -y --no-progress || echo "protoc already installed" ;;
           esac
+      - name: install the OpenVPN build inputs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
+            libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
+            liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: upstream-trees
@@ -71,7 +79,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py') }}
+          key: matrix-engines-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py') }}
       - name: build every engine without moving traffic
         shell: bash
         env:
@@ -160,7 +168,14 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py') }}
+          key: matrix-engines-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py') }}
+      - name: install the OpenVPN runtime libraries
+        if: runner.os == 'Linux' && contains(inputs.cells, 'openvpn-')
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq liblz4-1 libjsoncpp25 libxxhash0 libcap2 \
+            liblzo2-2 libcap-ng0 libnl-3-200 libnl-genl-3-200
       - name: allow the kernel WireGuard client to open a link
         if: runner.os == 'Linux' && contains(inputs.cells, 'wireguard-kernel')
         shell: bash

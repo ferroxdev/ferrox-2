@@ -999,6 +999,19 @@ pub fn bulk_pattern_template(payload_size: usize) -> Vec<u8> {
 }
 
 pub fn local_non_loopback_ipv4() -> Result<Ipv4Addr, Error> {
+    if let Ok(raw) = std::env::var("FERROX_BENCH_SINK_IP") {
+        let ip: Ipv4Addr = raw.parse().map_err(|_| {
+            Error::Invalid(format!(
+                "FERROX_BENCH_SINK_IP is not an IPv4 address: {raw}"
+            ))
+        })?;
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return Err(Error::Invalid(format!(
+                "FERROX_BENCH_SINK_IP must name a usable unicast IPv4 address, got {ip}"
+            )));
+        }
+        return Ok(ip);
+    }
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(io("binding the probe socket"))?;
     socket

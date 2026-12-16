@@ -106,6 +106,12 @@ impl ControlChannel {
         self.outgoing.pending_acknowledgment_count() > 0
     }
 
+    /// The acknowledgments a frame may carry.
+    #[must_use]
+    pub fn pending_acknowledgment_count(&self) -> usize {
+        self.outgoing.pending_acknowledgment_count()
+    }
+
     /// Whether a payload is ready for the TLS reader.
     #[must_use]
     pub fn has_readable(&self) -> bool {

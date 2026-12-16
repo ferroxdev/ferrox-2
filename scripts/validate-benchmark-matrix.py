@@ -54,6 +54,8 @@ THROUGHPUT_ENGINES = [
     "mihomo",
     "concord",
     "corduit",
+    "openvpn",
+    "openvpn3",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",

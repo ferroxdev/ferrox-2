@@ -1518,3 +1518,7 @@ openvpn ops-retired-instructions UNBLESSED scripts/count-ops.sh
 openvpn syscalls-per-connect UNBLESSED scripts/count-ops.sh
 openvpn payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 openvpn nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
+openconnect ops-retired-instructions UNBLESSED scripts/count-ops.sh
+openconnect syscalls-per-connect UNBLESSED scripts/count-ops.sh
+openconnect payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+openconnect nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml

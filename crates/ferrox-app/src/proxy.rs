@@ -2970,6 +2970,8 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Tuic(_)
         | Outbound::Foxy(_)
         | Outbound::WireGuard(_)
+        | Outbound::OpenVpn(_)
+        | Outbound::OpenConnect(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
@@ -4143,6 +4145,10 @@ pub(crate) enum Outbound {
     /// The flow rides a `WireGuard` tunnel: the userspace stack dials the
     /// destination the rules chose and encrypts every inner packet.
     WireGuard(Arc<crate::wg::WireGuardOut>),
+    /// The flow rides an `OpenVPN` tunnel.
+    OpenVpn(Arc<crate::openvpn::OpenVpnOut>),
+    /// The flow rides an `OpenConnect` `AnyConnect` tunnel.
+    OpenConnect(Arc<crate::openconnect::OpenConnectOut>),
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
@@ -4206,6 +4212,8 @@ impl Outbound {
             | Self::Block(_)
             | Self::Dns(_)
             | Self::ReversePortal(_)
+            | Self::OpenVpn(_)
+            | Self::OpenConnect(_)
             | Self::Api(_) => None,
         }
     }
@@ -6215,6 +6223,8 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Snell(_)
         | Outbound::Ssh(_) => true,
         Outbound::WireGuard(_)
+        | Outbound::OpenVpn(_)
+        | Outbound::OpenConnect(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Hysteria(_)
@@ -36134,6 +36144,14 @@ fn serve_connect_at(
         wireguard.serve_tcp(client, asked, prefix);
         return;
     }
+    if let Outbound::OpenVpn(openvpn) = out {
+        openvpn.serve_tcp(client, asked, prefix);
+        return;
+    }
+    if let Outbound::OpenConnect(openconnect) = out {
+        openconnect.serve_tcp(client, asked, prefix);
+        return;
+    }
     if let Outbound::Masque(masque) = out {
         masque.serve_tcp(client, asked, prefix, None);
         return;
@@ -36489,6 +36507,8 @@ fn dial_socks_outbound(
         | Outbound::Dns(_)
         | Outbound::ReversePortal(_)
         | Outbound::WireGuard(_)
+        | Outbound::OpenVpn(_)
+        | Outbound::OpenConnect(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Metrics { .. }
@@ -38586,6 +38606,10 @@ fn serve_udp_lane_with(
             _ => serve_socks_udp_foxy(relay, foxy, associate, peer),
         },
         Outbound::WireGuard(wireguard) => wireguard.serve_udp(relay, associate, peer, stop),
+        Outbound::OpenVpn(openvpn) => openvpn.serve_udp(relay, associate, peer, stop),
+        Outbound::OpenConnect(openconnect) => {
+            openconnect.serve_udp(relay, associate, peer, stop);
+        }
         Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
         Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
@@ -51114,19 +51138,10 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         }
         // The chain's refusals carry their one line already; groups resolve before this.
         "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
-        | "urltest" => None,
+        | "urltest" | "openconnect" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
-        // The wire primitives are in `ferrox-core`; the TLS control channel and the endpoint are the open half.
-        "openvpn" => Some(
-            "the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"
-                .to_owned(),
-        ),
-        "openconnect" => Some(
-            "the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"
-                .to_owned(),
-        ),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
 }
@@ -51281,6 +51296,12 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     if let Some(naive) = crate::naive::outbound(root)? {
         return Ok(Some(Outbound::Naive(Arc::new(naive))));
     }
+    if let Some(openvpn) = find_openvpn_outbound(root)? {
+        return Ok(Some(Outbound::OpenVpn(Arc::new(openvpn))));
+    }
+    if let Some(openconnect) = find_openconnect_outbound(root)? {
+        return Ok(Some(Outbound::OpenConnect(Arc::new(openconnect))));
+    }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
     }
@@ -51309,6 +51330,58 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
         return Err(reason);
     }
     Ok(None)
+}
+
+fn find_openvpn_outbound(root: &Json) -> Result<Option<crate::openvpn::OpenVpnOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "openvpn"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("openvpn outbound has no settings")?;
+    crate::openvpn::OpenVpnOut::new(settings)
+        .map(Some)
+        .map_err(|reason| format!("openvpn outbound: {reason}"))
+}
+
+fn find_openconnect_outbound(
+    root: &Json,
+) -> Result<Option<crate::openconnect::OpenConnectOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "openconnect"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("openconnect outbound has no settings")?;
+    crate::openconnect::OpenConnectOut::new(settings)
+        .map(Some)
+        .map_err(|reason| format!("openconnect outbound: {reason}"))
 }
 
 /// The `WireGuard` outbound's device config, built once at startup so a bad key or
@@ -56068,6 +56141,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn openconnect_is_not_refused_by_name() {
+        let outbound =
+            crate::json::parse(r#"{"protocol":"openconnect","settings":{}}"#).expect("parses");
+        assert_eq!(outbound_refusal(&outbound, "openconnect"), None);
+    }
+
     /// A naming refusal is not a silent drop: the lane that cannot build says the outbound,
     /// and the field the build stopped at is the refusal's own word.
     #[test]
@@ -56086,13 +56166,13 @@ mod tests {
         assert_eq!(
             diagnose(r#"{"outbounds":[{"protocol":"openvpn","settings":{}}]}"#),
             [
-                "outbound `<untagged>` (openvpn) cannot be built: the OpenVPN endpoint is not carried: packet framing, tls-auth, tls-crypt, key-method 2 and the AEAD data channel are in ferrox-core, the TLS control channel is open"
+                "outbound `<untagged>` (openvpn) cannot be built: openvpn outbound: openvpn: missing `server` or `servers`"
             ]
         );
         assert_eq!(
             diagnose(r#"{"outbounds":[{"protocol":"openconnect","settings":{}}]}"#),
             [
-                "outbound `<untagged>` (openconnect) cannot be built: the OpenConnect endpoint is not carried: no AnyConnect/GlobalProtect/Fortinet/F5/Pulse flavour is parsed"
+                "outbound `<untagged>` (openconnect) cannot be built: openconnect outbound: openconnect: no `server`"
             ]
         );
         assert_eq!(diagnose(r#"{"outbounds":[]}"#), [] as [String; 0]);

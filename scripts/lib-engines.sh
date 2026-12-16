@@ -114,7 +114,9 @@ build() {
     { [[ "$name" != corduit ]] || built "$engine_dir/corduit-bin" >/dev/null; } &&
     { [[ "$name" != mihomo ]] || built "$engine_dir/mihomo-bin" >/dev/null; } &&
     { [[ "$name" != concord ]] || built "$engine_dir/concord-bin" >/dev/null; } &&
-    { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; }; then
+    { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; } &&
+    { [[ "$name" != openvpn ]] || built "$engine_dir/openvpn-bin" >/dev/null; } &&
+    { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
       # script this tree edits is copied over it, or the cell runs the stale one.
@@ -126,6 +128,7 @@ build() {
       [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
       [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
+      [[ "$name" != openvpn && "$name" != openvpn3 ]] || cp scripts/run-openvpn.py "$binary" || return 1
       echo "$cached"
       return 0
     fi
@@ -333,6 +336,28 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       cp "$shar_lib" "$engine_dir/$shar_name" || return 1
       chmod +x "$engine_dir/$shar_name" 2>/dev/null || true
       cp scripts/run-shar-core.py "$binary" || return 1
+      ;;
+    openvpn)
+      [[ "$(uname -s)" == Linux ]] || { note "official OpenVPN matrix cells are Linux-only"; return 1; }
+      note "building the pinned OpenVPN at $rev"
+      (cd "upstream/$name" && cmake -S . -B build-matrix -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_LZO=OFF -DENABLE_LZ4=OFF -DENABLE_PKCS11=OFF -DUSE_WERROR=OFF &&
+        cmake --build build-matrix --target openvpn --parallel) || return 1
+      local openvpn_bin
+      openvpn_bin="$(built "upstream/$name/build-matrix/openvpn")" || return 1
+      cp "$openvpn_bin" "$engine_dir/openvpn-bin" || return 1
+      cp scripts/run-openvpn.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    openvpn3)
+      [[ "$(uname -s)" == Linux ]] || { note "official OpenVPN 3 matrix cells are Linux-only"; return 1; }
+      note "building the pinned OpenVPN 3 at $rev"
+      (cd "upstream/$name" && cmake -S . -B build-matrix -GNinja -DCMAKE_BUILD_TYPE=Release \
+        -DUSE_WERROR=OFF && cmake --build build-matrix --target ovpncli --parallel) || return 1
+      local openvpn3_bin
+      openvpn3_bin="$(built "upstream/$name/build-matrix/test/ovpncli/ovpncli")" || return 1
+      cp "$openvpn3_bin" "$engine_dir/openvpn3-bin" || return 1
+      cp scripts/run-openvpn.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     *)
