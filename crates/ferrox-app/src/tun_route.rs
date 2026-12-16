@@ -681,7 +681,14 @@ impl Guard {
             }
             let pins = match keep_edges(&mut manager, *destination, *prefix, &captures) {
                 Ok(pins) if pins.is_empty() => {
-                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                    retire(
+                        &mut manager,
+                        &mut added,
+                        &mut pinned,
+                        &adopted,
+                        &replaced,
+                        false,
+                    );
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
                         format!("no route carries the excluded prefix {destination}/{prefix}"),
@@ -692,7 +699,14 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not read the route for {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                    retire(
+                        &mut manager,
+                        &mut added,
+                        &mut pinned,
+                        &adopted,
+                        &replaced,
+                        false,
+                    );
                     return Err(error);
                 }
             };
@@ -709,7 +723,14 @@ impl Guard {
                             kept.push((destination, prefix));
                         } else {
                             // The kept prefix already has a route this plan did not install and no live guard owns: proceeding would silently not honour the exclusion, so fail the install like the pins loop does.
-                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                            retire(
+                                &mut manager,
+                                &mut added,
+                                &mut pinned,
+                                &adopted,
+                                &replaced,
+                                false,
+                            );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!(
@@ -722,7 +743,14 @@ impl Guard {
                         eprintln!(
                             "tun inbound: could not keep {destination}/{prefix} on its own route: {error}"
                         );
-                        retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                        retire(
+                            &mut manager,
+                            &mut added,
+                            &mut pinned,
+                            &adopted,
+                            &replaced,
+                            false,
+                        );
                         return Err(error);
                     }
                 }
@@ -790,7 +818,14 @@ impl Guard {
                                     ));
                                 }
                             } else {
-                                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                                retire(
+                                    &mut manager,
+                                    &mut added,
+                                    &mut pinned,
+                                    &adopted,
+                                    &replaced,
+                                    false,
+                                );
                                 return Err(io::Error::new(
                                     io::ErrorKind::AlreadyExists,
                                     format!(
@@ -800,7 +835,14 @@ impl Guard {
                             }
                         }
                         None => {
-                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                            retire(
+                                &mut manager,
+                                &mut added,
+                                &mut pinned,
+                                &adopted,
+                                &replaced,
+                                false,
+                            );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!(
@@ -814,7 +856,14 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not pin the server edge {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                    retire(
+                        &mut manager,
+                        &mut added,
+                        &mut pinned,
+                        &adopted,
+                        &replaced,
+                        false,
+                    );
                     return Err(error);
                 }
             }
@@ -845,14 +894,28 @@ impl Guard {
             if let Some(holder) = capture_holder(*destination, *prefix)
                 && holder != interface
             {
-                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                retire(
+                    &mut manager,
+                    &mut added,
+                    &mut pinned,
+                    &adopted,
+                    &replaced,
+                    firewall_installed,
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already captured by {holder}"),
                 ));
             }
             if let Some(holder) = foreign_route(&mut manager, *destination, *prefix, interface) {
-                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                retire(
+                    &mut manager,
+                    &mut added,
+                    &mut pinned,
+                    &adopted,
+                    &replaced,
+                    firewall_installed,
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already routed via {holder}"),
@@ -867,7 +930,14 @@ impl Guard {
                         if let Some(holder) =
                             foreign_route(&mut manager, *destination, *prefix, interface)
                         {
-                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                            retire(
+                                &mut manager,
+                                &mut added,
+                                &mut pinned,
+                                &adopted,
+                                &replaced,
+                                firewall_installed,
+                            );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!("{destination}/{prefix} is already routed via {holder}"),
@@ -888,7 +958,14 @@ impl Guard {
                         added.push(route);
                     } else {
                         // AlreadyExists with no live holder, no pending delete, and no same-device route: a foreign route owns this prefix (possibly read back index-only, invisible to the name checks above). Fail the install instead of reporting up while traffic leaks around the tunnel.
-                        retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                        retire(
+                            &mut manager,
+                            &mut added,
+                            &mut pinned,
+                            &adopted,
+                            &replaced,
+                            firewall_installed,
+                        );
                         return Err(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             format!("{destination}/{prefix} is already routed elsewhere"),
@@ -896,7 +973,14 @@ impl Guard {
                     }
                 }
                 Err(error) => {
-                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
+                    retire(
+                        &mut manager,
+                        &mut added,
+                        &mut pinned,
+                        &adopted,
+                        &replaced,
+                        firewall_installed,
+                    );
                     return Err(io::Error::new(
                         error.kind(),
                         format!("could not route {destination}/{prefix} into {interface}: {error}"),
@@ -1362,10 +1446,15 @@ fn retire(
     pinned: &mut HashMap<(IpAddr, u8), Route>,
     adopted: &[Route],
     replaced: &HashMap<(IpAddr, u8), Route>,
+    nft_installed: bool,
 ) {
-    // A failed install that already installed the strict nft table must not strand it: rollback deletes it here (the next successful install sweeps any residue regardless).
+    // A failed install that already installed the strict nft table must not strand it: rollback deletes it here, but only when THIS install created it (deleting unconditionally could drop a concurrent guard's table).
     #[cfg(target_os = "linux")]
-    nft_delete();
+    if nft_installed {
+        nft_delete();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = nft_installed;
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .map_or_default(|slot| slot.iter().filter_map(Weak::upgrade).collect());

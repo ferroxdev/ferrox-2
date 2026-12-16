@@ -808,7 +808,10 @@ fn start_elevated_windows(
     ) {
         Ok(handle) => vec![handle],
         Err(error) => {
+            // Wait for the stop-file shutdown before cleanup deletes the file: deleting it first races the elevated engine's 100 ms watcher and orphans it.
             let _ = fs::write(stop_path, b"stop");
+            let mut child = EngineChild::Elevated { handle };
+            let _ = child.wait();
             cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
             return Err(format!("cannot start engine log pump: {error}"));
         }
