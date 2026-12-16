@@ -809,6 +809,7 @@ impl Guard {
                                         &mut pinned,
                                         &adopted,
                                         &replaced,
+                                        false,
                                     );
                                     return Err(io::Error::new(
                                         io::ErrorKind::AlreadyExists,
@@ -868,6 +869,8 @@ impl Guard {
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let firewall_installed = false;
         #[cfg(target_os = "linux")]
         let mut firewall_installed = false;
         #[cfg(target_os = "linux")]
