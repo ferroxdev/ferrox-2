@@ -400,6 +400,8 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     if !test {
         crate::shutdown::watch();
     }
+    // A served lane keeps one TLS session ahead of the next flow; `-test` and unit dials stay literal.
+    TLS_WARM.store(!test, Ordering::Relaxed);
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
@@ -29398,6 +29400,189 @@ pub(crate) fn dial_tls_session(
     dial_tls_session_until(server, cfg, mask, None)
 }
 
+/// One reserved TLS session for the next flow that reaches the same edge under the same client
+/// config. The config stays in the entry so its address cannot be reused by a later trust store.
+struct WarmTls {
+    at: Instant,
+    _config: Arc<ferrox_core::tls::TlsConfig>,
+    session: ferrox_core::tls::ClientSession<Connection>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WarmKey {
+    server: SocketAddr,
+    config: usize,
+}
+
+static TLS_WARM_ON: AtomicBool = AtomicBool::new(false);
+static TLS_WARM: Mutex<Option<HashMap<WarmKey, WarmTls>>> = Mutex::new(None);
+static TLS_WARMING: Mutex<Option<HashSet<WarmKey>>> = Mutex::new(None);
+const WARM_MAX_AGE: Duration = Duration::from_secs(10);
+const WARM_MAX_ENTRIES: usize = 64;
+
+fn warm_key(server: &SocketAddr, cfg: &Arc<ferrox_core::tls::TlsConfig>) -> WarmKey {
+    WarmKey {
+        server: *server,
+        config: Arc::as_ptr(cfg) as usize,
+    }
+}
+
+/// A session the peer has already ended, or one that sent application bytes before a request, is
+/// not a carrier. Post-handshake tickets are consumed here and leave the session usable.
+fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) -> bool {
+    if session.closed() {
+        return true;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let raw = session.get_ref();
+        if !raw.idle_pending() {
+            return false;
+        }
+        if raw.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut byte = [0u8; 1];
+        let dead = match session.read(&mut byte) {
+            Ok(_) => true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        };
+        let _ = raw.set_nonblocking(false);
+        dead
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn warm_take(key: WarmKey) -> Option<ferrox_core::tls::ClientSession<Connection>> {
+    let mut pool = TLS_WARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = {
+        let pool = pool.get_or_insert_with(HashMap::new);
+        pool.remove(&key)
+    };
+    drop(pool);
+    let entry = entry?;
+    if entry.at.elapsed() > WARM_MAX_AGE {
+        return None;
+    }
+    let mut session = entry.session;
+    if warm_session_dead(&mut session) {
+        return None;
+    }
+    Some(session)
+}
+
+fn warm_put(
+    key: WarmKey,
+    config: Arc<ferrox_core::tls::TlsConfig>,
+    session: ferrox_core::tls::ClientSession<Connection>,
+) {
+    let mut session = session;
+    if warm_session_dead(&mut session) {
+        return;
+    }
+    let mut pool = TLS_WARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pool = pool.get_or_insert_with(HashMap::new);
+    pool.retain(|_, entry| entry.at.elapsed() <= WARM_MAX_AGE);
+    if pool.len() >= WARM_MAX_ENTRIES && !pool.contains_key(&key) {
+        if let Some(oldest) = pool
+            .iter()
+            .min_by_key(|(_, entry)| entry.at)
+            .map(|(key, _)| *key)
+        {
+            pool.remove(&oldest);
+        }
+    }
+    if !pool.contains_key(&key) {
+        pool.insert(
+            key,
+            WarmTls {
+                at: Instant::now(),
+                _config: config,
+                session,
+            },
+        );
+    }
+}
+
+/// Dial one session ahead of the next flow. The captured dial context carries `sendThrough`,
+/// socket options and the `dialerProxy` hop, so the idle session reaches the same edge as a flow.
+fn warm_refill(key: WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
+    if !TLS_WARM_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut warming = TLS_WARMING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !warming.get_or_insert_with(HashSet::new).insert(key) {
+            return;
+        }
+    }
+    let dial = FlowDial::capture();
+    let spawned = thread::Builder::new()
+        .name("ferrox-warm-tls".to_owned())
+        .spawn(move || {
+            if let Some(session) = dial.run(|| dial_tls_session(&key.server, config.as_ref(), None))
+            {
+                warm_put(key, config, session);
+            }
+            let mut warming = TLS_WARMING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(warming) = warming.as_mut() {
+                warming.remove(&key);
+            }
+        });
+    if spawned.is_err() {
+        let mut warming = TLS_WARMING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(warming) = warming.as_mut() {
+            warming.remove(&key);
+        }
+    }
+}
+
+/// A carrier's TLS open, with one reserved handshake ahead of it. Probe and masked dials stay on
+/// [`dial_tls_session`]: a probe owns a clock no idle session may carry, and a mask is per-flow.
+fn dial_tls_session_warm(
+    server: &SocketAddr,
+    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    mask: Option<&ferrox_core::finalmask::Chain>,
+) -> Option<ferrox_core::tls::ClientSession<Connection>> {
+    if TLS_WARM_ON.load(Ordering::Relaxed)
+        && mask.is_none()
+        && PROBE_DEADLINE.with(std::cell::Cell::get).is_none()
+    {
+        let key = warm_key(server, cfg);
+        if let Some(session) = warm_take(key) {
+            warm_refill(key, Arc::clone(cfg));
+            return Some(session);
+        }
+        let session = dial_tls_session(server, cfg, mask)?;
+        warm_refill(key, Arc::clone(cfg));
+        return Some(session);
+    }
+    dial_tls_session(server, cfg, mask)
+}
+
 pub(crate) fn dial_tls_session_until(
     server: &SocketAddr,
     cfg: &ferrox_core::tls::TlsConfig,
@@ -31597,7 +31782,7 @@ fn dial_vless_tls(
             }
         }
     }
-    let Some(mut session) = dial_tls_session(server, cfg, vless.carrier.tcp_mask()) else {
+    let Some(mut session) = dial_tls_session_warm(server, tls, vless.carrier.tcp_mask()) else {
         return;
     };
     // The session is this relay's one shared half: its read holds the lock the other direction's write wants, so it starts on the shared grain and the adaptive grain lengthens it once the flow is quiet.
@@ -31785,8 +31970,8 @@ fn tls_lane(
 ) -> Option<ferrox_core::tls::ClientSession<Connection>> {
     vless
         .tls
-        .as_deref()
-        .and_then(|cfg| dial_tls_session(server, cfg, vless.carrier.tcp_mask()))
+        .as_ref()
+        .and_then(|cfg| dial_tls_session_warm(server, cfg, vless.carrier.tcp_mask()))
 }
 
 fn reality_lane(
@@ -73492,6 +73677,37 @@ mod tests {
             },
             tls_ws_accept,
         );
+    }
+
+    /// The pool hands one live session to exactly one flow; a key never holds two and a taken
+    /// key is empty, so the refill thread is the only writer that can fill it again.
+    #[test]
+    fn a_warm_tls_session_is_handed_to_exactly_one_flow() {
+        let (server_config, client_config) = carried_tls_configs();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let (ready, accepted) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls = ferrox_core::tls::accept(&server_config, stream).expect("accepts tls");
+            tls.handshake().expect("handshakes");
+            let _ = ready.send(());
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+        let config = Arc::new(client_config);
+        let key = warm_key(&server, &config);
+        let session = dial_tls_session(&server, &config, None).expect("dialled");
+        accepted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server handshook");
+        warm_put(key, Arc::clone(&config), session);
+        let session = warm_take(key).expect("the reserved session is handed out");
+        assert_eq!(session.get_ref().peer_addr().ok(), Some(server));
+        assert!(warm_take(key).is_none(), "one reserved session, one flow");
+        drop(session);
+        let _ = release.send(());
+        serving.join().expect("joins");
     }
 
     #[test]
