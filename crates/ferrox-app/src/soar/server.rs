@@ -678,7 +678,6 @@ fn advance(
     wake: Option<&WakeHandle>,
     sender: &Arc<Wire>,
 ) -> (Vec<u64>, bool) {
-    let shared = Arc::clone(&entry.session);
     let ids = session.ids();
     for &id in &ids {
         if !session.has_dest(id)
