@@ -3416,6 +3416,36 @@ fn udp_request_addr_len(dest: &Destination) -> usize {
     }
 }
 
+fn write_udp_request_frame(
+    frame: &mut Vec<u8>,
+    dest: &Destination,
+    payload: &[u8],
+) -> Result<(), String> {
+    frame.clear();
+    frame.reserve(1 + udp_request_addr_len(dest) + payload.len());
+    frame.push(UDP_FORWARD);
+    write_udp_request_address(frame, dest)?;
+    frame.extend_from_slice(payload);
+    Ok(())
+}
+
+/// One reply datagram as the SOCKS5 UDP frame its client expects, in the reused buffer.
+fn write_udp_response_frame(packet: &mut Vec<u8>, source: SocketAddr, payload: &[u8]) {
+    packet.clear();
+    packet.reserve(3 + 19 + payload.len());
+    packet.extend_from_slice(&[0, 0, 0]);
+    packet.push(match source.ip() {
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 4,
+    });
+    match source.ip() {
+        IpAddr::V4(ip) => packet.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => packet.extend_from_slice(&ip.octets()),
+    }
+    packet.extend_from_slice(&source.port().to_be_bytes());
+    packet.extend_from_slice(payload);
+}
+
 fn write_udp_request_address(out: &mut Vec<u8>, dest: &Destination) -> Result<(), String> {
     match dest {
         Destination::Address(addr) => {
@@ -4245,6 +4275,7 @@ impl SnellOut {
         let mut pinned: Option<SocketAddr> = None;
         let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let mut buf = proxy::udp_buffer();
+        let mut frame = Vec::new();
         let idle = crate::budgets::udp_idle();
         let mut last = Instant::now();
         loop {
@@ -4293,12 +4324,9 @@ impl SnellOut {
                     None => return,
                 },
             };
-            let mut frame = Vec::with_capacity(1 + udp_request_addr_len(&dest) + payload.len());
-            frame.push(UDP_FORWARD);
-            if write_udp_request_address(&mut frame, &dest).is_err() {
+            if write_udp_request_frame(&mut frame, &dest, payload).is_err() {
                 continue;
             }
-            frame.extend_from_slice(payload);
             let written = {
                 let mut writer = tunnel.writer.lock().unwrap_or_else(PoisonError::into_inner);
                 writer.write_packet(&frame)
@@ -4365,6 +4393,7 @@ impl SnellOut {
             .name("ferrox-snell-udp-reply".to_owned())
             .spawn(move || {
                 let mut record: Vec<u8> = Vec::new();
+                let mut packet = Vec::new();
                 let mut guard = reply_reader.lock().unwrap_or_else(PoisonError::into_inner);
                 while let Ok(RecordEnd::Data) = guard.next_record(&mut record) {
                     if !v6 && record.len() < 8 {
@@ -4387,18 +4416,7 @@ impl SnellOut {
                     else {
                         continue;
                     };
-                    let mut packet = Vec::with_capacity(3 + 19 + record.len());
-                    packet.extend_from_slice(&[0, 0, 0]);
-                    packet.push(match source.ip() {
-                        IpAddr::V4(_) => 1,
-                        IpAddr::V6(_) => 4,
-                    });
-                    match source.ip() {
-                        IpAddr::V4(ip) => packet.extend_from_slice(&ip.octets()),
-                        IpAddr::V6(ip) => packet.extend_from_slice(&ip.octets()),
-                    }
-                    packet.extend_from_slice(&source.port().to_be_bytes());
-                    packet.extend_from_slice(&record[cursor..]);
+                    write_udp_response_frame(&mut packet, source, &record[cursor..]);
                     let _ = reply_relay.send_to(&packet, client);
                 }
                 drop(guard);
@@ -5344,7 +5362,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
             let _ = std::thread::Builder::new()
                 .name("ferrox-snell-packet-read".to_owned())
                 .spawn(move || {
-                    let mut buf = vec![0u8; 65535];
+                    let mut buf = crate::proxy::udp_buffer();
                     while !reply_done.load(Ordering::SeqCst) {
                         match reply_socket.recv_from(&mut buf) {
                             Ok((n, _)) => {
@@ -6331,6 +6349,36 @@ mod tests {
         ));
         let got = drive_flow(&out, echo_port, b"must not arrive");
         assert!(got.is_empty(), "wrong psk echoed {got:?}");
+    }
+
+    #[test]
+    fn udp_frames_grow_in_the_reused_buffers() {
+        let dest = Destination::Address("127.0.0.1:53".parse().expect("an address"));
+        let source: SocketAddr = "127.0.0.1:53".parse().expect("an address");
+        let payload = vec![7u8; 100];
+        let mut frame = Vec::new();
+        write_udp_request_frame(&mut frame, &dest, &payload).expect("a request frame");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            write_udp_request_frame(&mut frame, &dest, &payload).expect("a request frame");
+        });
+        assert_eq!(counts.allocs, 0, "the request frame reuses its buffer");
+        assert_eq!(frame.as_ptr(), base, "and holds its base pointer");
+        assert_eq!(frame.capacity(), capacity, "and its capacity");
+        let mut packet = Vec::new();
+        write_udp_response_frame(&mut packet, source, &payload);
+        let base = packet.as_ptr();
+        let capacity = packet.capacity();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            write_udp_response_frame(&mut packet, source, &payload);
+        });
+        assert_eq!(counts.allocs, 0, "the reply frame reuses its buffer");
+        assert_eq!(packet.as_ptr(), base, "and holds its base pointer");
+        assert_eq!(packet.capacity(), capacity, "and its capacity");
+        let parsed = proxy::parse_socks_udp(&packet).expect("a SOCKS frame");
+        assert_eq!(parsed.0, source);
+        assert_eq!(parsed.1, payload);
     }
 }
 

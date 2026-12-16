@@ -2493,7 +2493,7 @@ fn pump_connection(
     let mut generation = generation;
     let mut moved = false;
     let mut retry_at = Instant::now();
-    let mut buf = vec![0u8; 65535];
+    let mut buf = crate::proxy::udp_buffer();
     let mut control = ControlState::default();
     #[cfg(target_os = "linux")]
     let mut batch = quic::Batch::new();

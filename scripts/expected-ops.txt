@@ -370,7 +370,11 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # Re-blessed 49816876 by math-order4: the six new probe modules and their seeded
 # tests join the same ferrox-app bin, moving its thin-LTO layout by twelve
 # instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
-ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49816876 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
+# Re-blessed 49444140 by hot30: the ChaCha in-place path now writes through the
+# raw-pointer Dst instead of chunks slices in xor_groups_impl and the partial
+# tail, so the Shadowsocks ChaCha seal inside this probe costs 372736 fewer
+# instructions; the bytes are unchanged and the differential tests still pass.
+ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49444140 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
 # and only a non-closing terminator pays a second, CRLF-only pass; the line is

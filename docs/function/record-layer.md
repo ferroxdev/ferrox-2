@@ -84,7 +84,7 @@ graph TD
   'ferrox_core::record::fill_exact'
 ```
 
-`UNBLESSED`, as above: no measured instruction count is quoted for this rung.
+`UNBLESSED`: no gated instruction count is quoted for this rung; the `aead::seal_cost` probe readings above are informational, not a blessed row.
 
 ### What is counted here, and what is only argued
 
@@ -95,6 +95,7 @@ A number nobody can produce is not a number, so those four are not in the table.
 Two more removals belong beside them, argued and not counted, because the instrument that would count them is `count-ops.sh` — which needs `valgrind`, which does not exist on this `aarch64` machine at all — and a callgrind reading is the only number that would mean anything here.
 
 - **The 32 bytes of keystream the Poly1305 one-time key never used.** `poly_key` used to fill sixty-four bytes, take thirty-two and drop the rest: the same block is generated either way, so what went was the second half's store and a thirty-two-byte copy, plus the buffer itself. It now asks `fill_exact` for thirty-two bytes and the store loop writes two rows instead of four. The five backends agree that the first thirty-two bytes of block zero do not depend on the buffer length, and the two 5 000/6 000-case sweeps in `aead::tests` would fail on the first case if they did not.
+- **The zero fill before an uninitialized seal.** `chacha20_poly1305_seal_from_uninit` used to zero the whole destination before filling it, because the fill took a `&mut [u8]`; the destination is now carried as a pointer and length (`chacha::Dst`) through every backend, so the fill writes each byte once and no slice is formed over uninitialized memory. `aead::tests::sealing_from_a_source_is_the_in_place_seal_and_leaves_the_source_alone` requires the uninitialized seal to match the in-place seal and tag at every swept length. The `aead::seal_cost` probe pair (`scripts/method-ops.txt`) prices the removal over 64 seals of a 2 KiB payload on `ops.yml` (`method-ops` artefact, run `49607564655`): **1 039 769 Ir** for the old zero-filled shape against **1 030 043 Ir** for this one, 9 726 retired instructions fewer, about 152 a seal; the page's `ops-retired-instructions` row stays `UNBLESSED` because those probe rows are reported, not gated.
 - **A `base_state` rebuilt on the way to the tail, on `x86_64` only.** The AVX2 pass loop breaks on less than a pass, and a pass is the group loop's own budget of 512 bytes, so what it hands to `xor_ladder` can never reach that loop's body: the ladder was being called for the state it rebuilt, twelve loads and a sixty-four-byte store per fill. It now builds the rows once and calls `xor_tail` directly, the shape `chacha/soa.rs` has always had. `chacha::avx2::tests::the_eight_block_pass_is_the_ladder_at_every_length` reads the pass against that same ladder at every length to 1032 bytes across four start counters, so a one-block or one-counter divergence fails it. `aarch64` never had the second `base_state`, and this change does not touch it — so the row it would move is an `x86_64` row, and on `aarch64` the diff is empty.
 
 ## Time

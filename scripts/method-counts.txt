@@ -68,6 +68,7 @@ naive user-space-copies-per-byte-relayed UNBLESSED no copy checker yet
 naive seconds-per-relayed-megabyte UNBLESSED CI bench.yml (no tunnel cell yet)
 
 # --- Shadowsocks AEAD -------------------------------------------------------
+shadowsocks datagram-buffer-reallocations 0 ferrox-app-proxy::tests::a_shadowsocks_datagram_returns_to_the_relay_pool
 shadowsocks ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowsocks aead-calls-per-chunk 2 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
 shadowsocks maximum-payload-per-chunk 16383 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
@@ -158,6 +159,7 @@ vless request-parse-name-copies 0 ferrox-core-vless::tests::the_request_parse_al
 vless request-flow-decisions 1 ferrox-core-vless::tests::the_flow_is_named_without_building_a_string
 vless handshake-pump-buffer-reallocations 0 ferrox-app-proxy::tests::the_pump_forwards_its_buffer_by_pointer_and_holds_capacity_steady
 vless sealed-relay-min-window-bytes 16384 ferrox-app-proxy::tests::a_sealed_relay_reads_at_least_one_record
+vless udp-relay-buffer-reused 1 ferrox-app-proxy::tests::a_udp_buffer_returns_to_the_relay_pool
 vless sealed-record-read-buffers 1 ferrox-core-vless::tests::a_record_is_opened_in_the_buffer_it_landed_in
 vless sealed-record-buffer-moves 0 ferrox-core-vless::tests::a_record_is_opened_in_the_buffer_it_landed_in
 vless sealed-record-buffer-growth 0 ferrox-core-vless::tests::a_record_is_opened_in_the_buffer_it_landed_in
@@ -244,6 +246,11 @@ mux-variants packet-addr-protocols-round-trip 3 ferrox-app-singmux::tests::packe
 mux-variants carrier-protocols-round-trip 3 ferrox-app-proxy::tests::a_vless_singmux_carries_a_tcp_stream_on_each_protocol
 mux-variants absent-protocol-keeps-mux-cool 1 ferrox-app-proxy::tests::an_absent_mux_protocol_keeps_mux_cool_and_an_explicit_one_selects_singmux
 mux-variants frame-buffer-allocations-per-frame 0 ferrox-app-singmux::tests::a_mux_frame_is_read_into_the_sessions_own_buffer
+mux-variants delivered-frame-copies-per-frame 0 ferrox-app-singmux::tests::a_delivered_frame_keeps_the_buffer_the_parser_read
+mux-variants drained-frame-buffer-reused 1 ferrox-app-singmux::tests::a_drained_frame_returns_its_buffer_to_the_session
+mux-variants written-reply-frame-reused 1 ferrox-app-singmux::tests::a_recycled_reply_returns_its_frame_to_the_session
+mux-variants padded-frame-copies-per-frame 0 ferrox-app-singmux::tests::a_padded_h2_frame_compacts_in_the_sessions_own_buffer
+mux-variants padded-frame-write-allocations 0 ferrox-app-singmux::tests::a_padded_write_reuses_its_frame
 mux-variants carrier-writes-per-frame 1 ferrox-app-singmux::tests::a_frame_reaches_a_vectored_carrier_in_one_call
 mux-variants udp-packet-buffer-allocations-per-packet 0 ferrox-app-singmux::tests::a_mux_udp_packet_is_read_into_the_sessions_own_buffer
 
@@ -1225,6 +1232,7 @@ wireguard large-segment-fragments 4 ferrox-app-wg-stack::tests::a_large_inner_pa
 wireguard ipv4-fragment-round-trips 1 ferrox-app-wg-stack::tests::a_large_inner_packet_fragments_to_the_tunnel_and_reassembles
 wireguard download-bytes-reassembled 16384 ferrox-app-wg-stack::tests::a_server_download_leaves_as_fragments_the_client_reassembles
 wireguard ipv6-fragment-round-trips 1 ferrox-app-wg-stack::tests::an_ipv6_packet_fragments_and_reassembles_without_its_fragment_header
+wireguard ipv6-first-fragment-buffer-reused 1 ferrox-app-wg-stack::tests::an_ipv6_fragmented_packet_keeps_its_first_buffer
 wireguard syn-conservative-mss-bytes 1380 ferrox-app-wg-stack::tests::the_client_keeps_the_tunnel_mss_without_large_segments
 wireguard syn-advertised-mss-bytes 65495 ferrox-app-wg-stack::tests::the_client_advertises_the_inner_mss
 wireguard syn-ack-advertised-mss-bytes 1380 ferrox-app-wg-stack::tests::the_server_keeps_the_syn_mss_and_lowers_its_answer
@@ -1477,6 +1485,8 @@ snell ops-retired-instructions UNBLESSED scripts/count-ops.sh
 snell syscalls-per-connect UNBLESSED scripts/count-ops.sh
 snell payload-copies-per-record UNBLESSED scripts/count-ops.sh
 snell relay-window-allocations-per-pump 0 ferrox-app-snell::math_order11_pump_cost::the_relay_window_is_pooled
+snell udp-request-frame-allocations 0 ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers
+snell udp-reply-frame-allocations 0 ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers
 snell nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
 shadowtls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowtls syscalls-per-connect UNBLESSED scripts/count-ops.sh

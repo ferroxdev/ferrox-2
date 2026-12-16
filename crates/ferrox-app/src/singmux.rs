@@ -176,6 +176,7 @@ struct PaddedReader {
     count: u8,
     data_left: usize,
     padding_left: usize,
+    scratch: [u8; 256],
 }
 
 impl PaddedReader {
@@ -185,6 +186,7 @@ impl PaddedReader {
             count: 0,
             data_left: 0,
             padding_left: 0,
+            scratch: [0u8; 256],
         }
     }
 }
@@ -202,9 +204,8 @@ impl Read for PaddedReader {
                 return Ok(take);
             }
             if self.padding_left > 0 {
-                let mut scratch = [0u8; 256];
-                let take = self.padding_left.min(scratch.len());
-                crate::proxy::read_exact(&mut *self.inner, &mut scratch[..take])?;
+                let take = self.padding_left.min(self.scratch.len());
+                crate::proxy::read_exact(&mut *self.inner, &mut self.scratch[..take])?;
                 self.padding_left -= take;
                 continue;
             }
@@ -223,11 +224,16 @@ impl Read for PaddedReader {
 struct PaddedWriter {
     inner: Box<dyn Write + Send>,
     count: u8,
+    frame: Vec<u8>,
 }
 
 impl PaddedWriter {
     fn new(inner: Box<dyn Write + Send>) -> Self {
-        Self { inner, count: 0 }
+        Self {
+            inner,
+            count: 0,
+            frame: Vec::new(),
+        }
     }
 }
 
@@ -238,12 +244,17 @@ impl Write for PaddedWriter {
         }
         let take = data.len().min(u16::MAX as usize);
         let padding_len = 256 + random_u16()? % 512;
-        let mut frame = Vec::with_capacity(4 + take + padding_len);
-        frame.extend_from_slice(&(take as u16).to_be_bytes());
-        frame.extend_from_slice(&(padding_len as u16).to_be_bytes());
-        frame.extend_from_slice(&data[..take]);
-        frame.resize(4 + take + padding_len, 0);
-        self.inner.write_all(&frame)?;
+        let cap = 4 + take + 256 + 511;
+        self.frame.clear();
+        if self.frame.capacity() < cap {
+            self.frame.reserve(cap);
+        }
+        self.frame.extend_from_slice(&(take as u16).to_be_bytes());
+        self.frame
+            .extend_from_slice(&(padding_len as u16).to_be_bytes());
+        self.frame.extend_from_slice(&data[..take]);
+        self.frame.resize(4 + take + padding_len, 0);
+        self.inner.write_all(&self.frame)?;
         self.count += 1;
         Ok(take)
     }
@@ -583,6 +594,11 @@ impl Replies {
     pub(crate) fn settle(&self, credit: usize) {
         self.inner.credit(self.id, credit);
     }
+
+    /// Returns a written reply's frame buffer to the session for the parser's next frame.
+    pub(crate) fn recycle(&self, data: Vec<u8>) {
+        self.inner.return_frame(data);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -650,6 +666,7 @@ struct Inner {
     finished: AtomicBool,
     close: Arc<dyn Fn() + Send + Sync>,
     decoder: Mutex<h2::Decoder>,
+    frame_pool: Mutex<Vec<Vec<u8>>>,
     self_ref: OnceLock<Weak<Inner>>,
 }
 
@@ -701,6 +718,7 @@ impl Inner {
             finished: AtomicBool::new(false),
             close,
             decoder: Mutex::new(h2::Decoder::default()),
+            frame_pool: Mutex::new(Vec::new()),
             self_ref: OnceLock::new(),
         });
         let _ = inner.self_ref.set(Arc::downgrade(&inner));
@@ -1225,16 +1243,27 @@ impl Inner {
     }
 
     fn deliver(&self, id: u32, data: &[u8], end: bool) {
-        self.deliver_credit(id, data, end, data.len());
+        let _ = self.deliver_owned(id, data.to_vec(), end, data.len());
     }
 
+    #[cfg(test)]
     fn deliver_credit(&self, id: u32, data: &[u8], end: bool, credit: usize) {
+        let _ = self.deliver_owned(id, data.to_vec(), end, credit);
+    }
+
+    fn deliver_owned(
+        &self,
+        id: u32,
+        mut data: Vec<u8>,
+        end: bool,
+        credit: usize,
+    ) -> Option<Vec<u8>> {
         if self.protocol == Protocol::H2Mux
             && credit > 0
             && self.recv_window.take_now(credit) != credit
         {
             self.dead.store(true, Ordering::Relaxed);
-            return;
+            return Some(data);
         }
         let (queue, reset_stream, awaiting_status) = {
             let mut sinks = match self.sinks.lock() {
@@ -1244,7 +1273,7 @@ impl Inner {
             let Some(sink) = sinks.get_mut(&id) else {
                 drop(sinks);
                 self.defer_credit(credit);
-                return;
+                return Some(data);
             };
             let awaiting = sink.awaiting_status;
             if awaiting && (!data.is_empty() || end) {
@@ -1252,23 +1281,22 @@ impl Inner {
             }
             (Arc::clone(&sink.queue), Arc::clone(&sink.reset), awaiting)
         };
-        let mut data = data;
         let mut credit = if self.protocol == Protocol::Smux {
             0
         } else {
             credit
         };
         if awaiting_status {
-            match data.split_first() {
-                Some((0, rest)) => {
+            match data.first().copied() {
+                Some(0) => {
                     self.credit(id, 1);
                     credit = credit.saturating_sub(1);
-                    data = rest;
+                    data.drain(..1);
                 }
                 Some(_) => {
                     self.defer_credit(credit);
                     self.release(id);
-                    return;
+                    return Some(data);
                 }
                 None => {}
             }
@@ -1278,22 +1306,18 @@ impl Inner {
                 self.defer_credit(credit);
                 self.defer_reset(id, &reset_stream);
                 self.release(id);
-                return;
+                return Some(data);
             }
             self.credit(id, credit);
-            return;
+            return Some(data);
         }
         if self.queued_bytes.load(Ordering::Relaxed) + data.len() > SESSION_QUEUE_CAP {
             self.defer_credit(credit);
             self.defer_reset(id, &reset_stream);
             self.release(id);
-            return;
+            return Some(data);
         }
-        let msg = Msg {
-            data: data.to_vec(),
-            end,
-            credit,
-        };
+        let msg = Msg { data, end, credit };
         let pushed = if self.protocol == Protocol::Smux {
             queue.push_blocking(msg)
         } else {
@@ -1305,11 +1329,13 @@ impl Inner {
                     queue.close();
                     self.end_remote(id);
                 }
+                None
             }
             Push::Full | Push::Closed => {
                 self.defer_credit(credit);
                 self.defer_reset(id, &reset_stream);
                 self.release(id);
+                None
             }
         }
     }
@@ -1343,6 +1369,33 @@ impl Inner {
         }
         if self.protocol == Protocol::H2Mux {
             self.connection_window.add(size);
+        }
+    }
+
+    fn take_frame(&self) -> Vec<u8> {
+        match self.frame_pool.lock() {
+            Ok(mut pool) => pool.pop().unwrap_or_default(),
+            Err(poisoned) => poisoned.into_inner().pop().unwrap_or_default(),
+        }
+    }
+
+    fn return_frame(&self, mut data: Vec<u8>) {
+        data.clear();
+        if data.capacity() == 0 || data.capacity() > 64 * 1024 {
+            return;
+        }
+        match self.frame_pool.lock() {
+            Ok(mut pool) => {
+                if pool.len() < 8 {
+                    pool.push(data);
+                }
+            }
+            Err(poisoned) => {
+                let mut pool = poisoned.into_inner();
+                if pool.len() < 8 {
+                    pool.push(data);
+                }
+            }
         }
     }
 
@@ -1425,18 +1478,16 @@ impl Inner {
         true
     }
 
-    /// Read one frame payload in bounded chunks, appending only bytes actually received: a peer-declared length never pre-sizes (or zero-fills) the buffer.
+    /// Read one frame payload in bounded chunks, growing only as bytes arrive: a peer-declared length never pre-sizes (or zero-fills) the whole buffer.
     fn read_payload(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
         data.clear();
-        let mut scratch = [0u8; 16 * 1024];
-        let mut remaining = len;
-        while remaining > 0 {
-            let want = remaining.min(scratch.len());
-            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+        while data.len() < len {
+            let base = data.len();
+            let want = (len - base).min(16 * 1024);
+            data.resize(base + want, 0);
+            if crate::proxy::read_exact(read, &mut data[base..]).is_err() {
                 return false;
             }
-            data.extend_from_slice(&scratch[..want]);
-            remaining -= want;
         }
         true
     }
@@ -1453,6 +1504,9 @@ impl Inner {
             }
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
             let id = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+            if len > 0 && data.capacity() == 0 {
+                data = self.take_frame();
+            }
             if !Self::read_payload(&mut *read, len, &mut data) {
                 return;
             }
@@ -1469,7 +1523,12 @@ impl Inner {
                         self.defer_refusal(id);
                     }
                 }
-                SMUX_PSH => self.deliver(id, &data[..len], false),
+                SMUX_PSH => {
+                    let owned = std::mem::take(&mut data);
+                    if let Some(back) = self.deliver_owned(id, owned, false, len) {
+                        data = back;
+                    }
+                }
                 SMUX_FIN => self.deliver(id, &[], true),
                 SMUX_NOP => {}
                 _ => return,
@@ -1498,6 +1557,9 @@ impl Inner {
                 if len > H2_FRAME_CAP {
                     return;
                 }
+                if len > 0 && data.capacity() == 0 {
+                    data = self.take_frame();
+                }
                 if !Self::read_payload(&mut *read, len, &mut data) {
                     return;
                 }
@@ -1523,7 +1585,12 @@ impl Inner {
                     if flags & YAMUX_RST != 0 {
                         self.release(id);
                     } else {
-                        self.deliver(id, &data[..len], flags & YAMUX_FIN != 0);
+                        let owned = std::mem::take(&mut data);
+                        if let Some(back) =
+                            self.deliver_owned(id, owned, flags & YAMUX_FIN != 0, len)
+                        {
+                            data = back;
+                        }
                     }
                 }
                 YAMUX_WINDOW => {
@@ -1591,6 +1658,9 @@ impl Inner {
             if len > H2_FRAME_CAP {
                 return;
             }
+            if len > 0 && body.capacity() == 0 {
+                body = self.take_frame();
+            }
             if !Self::read_payload(&mut *read, len, &mut body) {
                 return;
             }
@@ -1633,8 +1703,21 @@ impl Inner {
                     }
                 }
                 h2::T_DATA => {
-                    let data = h2_data(flags, &body[..len]);
-                    self.deliver_credit(id, data, flags & h2::F_END != 0, len);
+                    let end = flags & h2::F_END != 0;
+                    if flags & h2::F_PADDED == 0 {
+                        let owned = std::mem::take(&mut body);
+                        if let Some(back) = self.deliver_owned(id, owned, end, len) {
+                            body = back;
+                        }
+                    } else {
+                        let (start, stop) = h2_data_range(flags, &body[..len]);
+                        let mut owned = std::mem::take(&mut body);
+                        owned.copy_within(start..stop, 0);
+                        owned.truncate(stop - start);
+                        if let Some(back) = self.deliver_owned(id, owned, end, len) {
+                            body = back;
+                        }
+                    }
                 }
                 h2::T_HEADERS => {
                     let block = h2_headers(flags, &body[..len]);
@@ -1803,18 +1886,18 @@ fn yamux_head(kind: u8, flags: u16, id: u32, len: u32) -> [u8; 12] {
     head
 }
 
-fn h2_data(flags: u8, body: &[u8]) -> &[u8] {
+fn h2_data_range(flags: u8, body: &[u8]) -> (usize, usize) {
     if flags & h2::F_PADDED == 0 {
-        return body;
+        return (0, body.len());
     }
     let Some((&pad, rest)) = body.split_first() else {
-        return &[];
+        return (0, 0);
     };
     let pad = usize::from(pad);
     if pad > rest.len() {
-        return &[];
+        return (0, 0);
     }
-    &rest[..rest.len() - pad]
+    (1, 1 + rest.len() - pad)
 }
 
 fn h2_headers(flags: u8, body: &[u8]) -> &[u8] {
@@ -1949,6 +2032,7 @@ impl Read for Stream {
                         self.read_done = true;
                     }
                     self.inner.credit(self.id, msg.credit);
+                    self.inner.return_frame(msg.data);
                     if self.read_done && state.buffer.is_empty() {
                         return Ok(0);
                     }
@@ -1968,6 +2052,7 @@ impl Read for Stream {
                         self.read_done = true;
                     }
                     self.inner.credit(self.id, msg.credit);
+                    self.inner.return_frame(msg.data);
                 }
                 return Ok(take);
             }
@@ -2003,12 +2088,16 @@ impl Drop for Stream {
                 Ok(state) => state,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            credit += state.buffer.drain(..).map(|msg| msg.credit).sum::<usize>();
+            for msg in state.buffer.drain(..) {
+                credit += msg.credit;
+                self.inner.return_frame(msg.data);
+            }
             state.at = 0;
         }
         if let Some(replies) = self.replies.take() {
             while let Some(msg) = replies.try_pop() {
                 credit += msg.credit;
+                self.inner.return_frame(msg.data);
             }
         }
         self.inner.defer_credit(credit);
@@ -2020,6 +2109,7 @@ impl Drop for Replies {
         let mut credit = 0;
         while let Some(msg) = self.queue.try_pop() {
             credit += msg.credit;
+            self.inner.return_frame(msg.data);
         }
         self.inner.defer_credit(credit);
     }
@@ -2460,6 +2550,47 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
             )))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod read_cost {
+    use super::Inner;
+    use std::io::{Cursor, Read};
+
+    fn old(read: &mut dyn Read, len: usize, data: &mut Vec<u8>) -> bool {
+        data.clear();
+        let mut scratch = [0u8; 16 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            if crate::proxy::read_exact(read, &mut scratch[..want]).is_err() {
+                return false;
+            }
+            data.extend_from_slice(&scratch[..want]);
+            remaining -= want;
+        }
+        true
+    }
+
+    #[test]
+    fn the_frame_read_costs_the_scratch_and_the_copy() {
+        let payload = [7u8; 64];
+        let mut data = Vec::new();
+        assert!(old(&mut Cursor::new(payload), payload.len(), &mut data));
+        assert_eq!(data, payload);
+    }
+
+    #[test]
+    fn the_frame_read_reads_into_the_owned_buffer() {
+        let payload = [7u8; 64];
+        let mut data = Vec::new();
+        assert!(Inner::read_payload(
+            &mut Cursor::new(payload),
+            payload.len(),
+            &mut data
+        ));
+        assert_eq!(data, payload);
     }
 }
 
@@ -3668,6 +3799,43 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_write_reuses_its_frame() {
+        let mut writer = PaddedWriter::new(Box::new(std::io::sink()));
+        let payload = vec![0x5a; 4096];
+        writer.write_all(&payload).expect("warmup");
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            for _ in 0..16 {
+                writer.write_all(&payload).expect("padded write");
+            }
+        });
+        assert_eq!(counts.allocs, 0, "the padded frame reallocated: {counts:?}");
+        assert_eq!(
+            counts.zeroed, 0,
+            "the padded frame hit the zeroed allocator: {counts:?}"
+        );
+    }
+
+    /// The growth asks for the next frame, not the next frame plus the last one still in the vector.
+    #[test]
+    fn a_padded_write_reserves_only_the_next_frame() {
+        let mut writer = PaddedWriter::new(Box::new(std::io::sink()));
+        writer.write_all(b"warmup").expect("warmup");
+        writer.frame = Vec::with_capacity(32);
+        writer.frame.extend_from_slice(&[0u8; 32]);
+        let payload = vec![0x5a; 4096];
+        let cap = 4 + payload.len() + 256 + 511;
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            writer.write_all(&payload).expect("padded write");
+        });
+        assert_eq!(counts.allocs, 1, "the frame should grow once: {counts:?}");
+        assert!(
+            counts.bytes <= cap,
+            "the growth reserved {} bytes for a {cap}-byte frame: {counts:?}",
+            counts.bytes
+        );
+    }
+
+    #[test]
     fn packet_addr_frames_each_datagram_with_its_destination() {
         for protocol in [Protocol::Smux, Protocol::Yamux, Protocol::H2Mux] {
             let (client, server) = pair();
@@ -3787,6 +3955,7 @@ mod tests {
             finished: AtomicBool::new(false),
             close: Arc::new(|| {}),
             decoder: Mutex::new(h2::Decoder::default()),
+            frame_pool: Mutex::new(Vec::new()),
             self_ref: OnceLock::new(),
         });
         let _ = inner.self_ref.set(Arc::downgrade(&inner));
@@ -3870,6 +4039,132 @@ mod tests {
                 "{protocol:?}: the old shape built one vector per frame, this one none"
             );
         }
+    }
+
+    /// A queued frame is the buffer the parser read, byte for byte and address for address.
+    #[test]
+    fn a_delivered_frame_keeps_the_buffer_the_parser_read() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let frame = Vec::with_capacity(64);
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        session.frame_pool.lock().expect("pool").push(frame);
+        let mut script = smux_head(SMUX_PSH, 1, 7).to_vec();
+        script.extend_from_slice(b"payload");
+        Arc::clone(&session).read_loop(Box::new(std::io::Cursor::new(script)));
+        {
+            let queue = stream.replies.as_ref().expect("replies");
+            let state = queue.state.lock().expect("state");
+            let front = state.messages.front().expect("queued");
+            assert_eq!(front.data.as_ptr(), base, "the frame was copied");
+            assert_eq!(front.data.len(), 7);
+            assert_eq!(front.data.capacity(), capacity);
+            assert_eq!(&front.data[..], b"payload");
+        }
+        let mut out = [0u8; 7];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"payload");
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the drained frame was not returned");
+        assert_eq!(reused.capacity(), capacity);
+    }
+
+    /// A padded h2mux frame compacts its payload inside the frame buffer it read, with no copy out of the padding.
+    #[test]
+    fn a_padded_h2_frame_compacts_in_the_sessions_own_buffer() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let frame = Vec::with_capacity(64);
+        let base = frame.as_ptr();
+        session.frame_pool.lock().expect("pool").push(frame);
+        let script = h2_frame(h2::T_DATA, h2::F_PADDED, 2, &[3, b'a', b'b', b'c', 0, 0, 0]);
+        Arc::clone(&session).read_loop(Box::new(std::io::Cursor::new(script)));
+        {
+            let queue = stream.replies.as_ref().expect("replies");
+            let state = queue.state.lock().expect("state");
+            let front = state.messages.front().expect("queued");
+            assert_eq!(
+                front.data.as_ptr(),
+                base,
+                "the padded frame allocated a copy"
+            );
+            assert_eq!(&front.data[..], b"abc");
+        }
+        let mut out = [0u8; 3];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"abc");
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base);
+        assert!(reused.capacity() >= 64);
+    }
+
+    /// Draining a delivered frame returns its allocation to the session, capacity and base intact.
+    #[test]
+    fn a_drained_frame_returns_its_buffer_to_the_session() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        let mut out = [0u8; 7];
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"payload");
+        let mut reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the frame allocation was not reused");
+        assert_eq!(reused.capacity(), capacity);
+        reused.clear();
+        reused.extend_from_slice(b"another");
+        assert_eq!(reused.as_ptr(), base);
+        assert_eq!(reused.capacity(), capacity);
+        assert!(session.deliver_owned(1, reused, false, 7).is_none());
+        stream.read_exact(&mut out).expect("read");
+        assert_eq!(&out, b"another");
+        let again = session.take_frame();
+        assert_eq!(
+            again.as_ptr(),
+            base,
+            "the push/drain cycle moved the buffer"
+        );
+        assert_eq!(again.capacity(), capacity);
+    }
+
+    /// A replies handle dropped with frames still queued gives those buffers back to the session,
+    /// including the last one, so the next read does not allocate.
+    #[test]
+    fn a_dropped_replies_handle_returns_its_frames() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        drop(replies);
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the dropped handle leaked its frame");
+        assert_eq!(reused.capacity(), capacity);
+    }
+
+    /// A reply the downlink wrote returns its frame to the session instead of the allocator.
+    #[test]
+    fn a_recycled_reply_returns_its_frame_to_the_session() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(1).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(b"payload");
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        assert!(session.deliver_owned(1, frame, false, 7).is_none());
+        let msg = replies.recv().expect("reply");
+        replies.recycle(msg.data);
+        let reused = session.take_frame();
+        assert_eq!(reused.as_ptr(), base, "the written frame was not recycled");
+        assert_eq!(reused.capacity(), capacity);
     }
 
     /// The mux UDP reader hands every payload over byte for byte, and its datagram buffer is the

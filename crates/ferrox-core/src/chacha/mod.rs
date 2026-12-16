@@ -3,6 +3,8 @@
     reason = "lane primitives are only sound inside the caller's target_feature function"
 )]
 
+use core::mem::MaybeUninit;
+
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
@@ -39,11 +41,78 @@ pub(crate) trait Lanes: Copy {
 
     fn rot_chunks(self, n: usize) -> Self;
 
-    fn xor_chunk(self, c: usize, dst: &mut [u8; 16]);
+    /// # Safety
+    /// `dst` must point to sixteen writable bytes, initialized for the in-place xor.
+    unsafe fn xor_chunk(self, c: usize, dst: *mut u8);
 
-    fn xor_chunk_from(self, c: usize, src: &[u8; 16], dst: &mut [u8; 16]);
+    /// # Safety
+    /// `dst` must point to sixteen writable bytes that do not overlap `src`.
+    unsafe fn xor_chunk_from(self, c: usize, src: &[u8; 16], dst: *mut u8);
 
     fn with_counters(self, first: u32) -> Self;
+}
+
+/// Destination bytes as a pointer and length, so a seal can write through uninitialized memory without a slice over it.
+#[derive(Clone, Copy)]
+pub(crate) struct Dst {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Dst {
+    #[inline(always)]
+    pub(crate) fn from_mut(bytes: &mut [u8]) -> Self {
+        Self {
+            ptr: bytes.as_mut_ptr(),
+            len: bytes.len(),
+        }
+    }
+
+    /// # Safety
+    /// `ptr` must be valid for writes of `len` bytes until every byte is written.
+    #[inline(always)]
+    pub(crate) unsafe fn from_ptr(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline(always)]
+    fn split_at(self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.len, "split past the destination");
+        (
+            Self {
+                ptr: self.ptr,
+                len: mid,
+            },
+            Self {
+                ptr: unsafe { self.ptr.add(mid) },
+                len: self.len - mid,
+            },
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn add(self, at: usize) -> Self {
+        assert!(at <= self.len, "offset past the destination");
+        Self {
+            ptr: unsafe { self.ptr.add(at) },
+            len: self.len - at,
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -192,12 +261,12 @@ fn rounds<V: Lanes, const NST: usize>(regs: &mut [[V; 4]; NST]) {
 const ZERO16: [u8; 16] = [0u8; 16];
 
 #[inline(always)]
-fn store<V: Lanes, const FROM: bool>(reg: V, initial: V, c: usize, src: &[u8], dst: &mut [u8; 16]) {
+fn store<V: Lanes, const FROM: bool>(reg: V, initial: V, c: usize, src: &[u8; 16], dst: *mut u8) {
     let reg = reg.add(initial);
     if FROM {
-        reg.xor_chunk_from(c, src.try_into().expect("a chunk is sixteen bytes"), dst);
+        unsafe { reg.xor_chunk_from(c, src, dst) };
     } else {
-        reg.xor_chunk(c, dst);
+        unsafe { reg.xor_chunk(c, dst) };
     }
 }
 
@@ -206,7 +275,7 @@ fn xor_groups_impl<V: Lanes, const NST: usize, const FROM: bool>(
     base: &Base<V>,
     start: u32,
     src: &[u8],
-    out: &mut [u8],
+    out: Dst,
     mut head: Option<&mut [u8; 32]>,
 ) -> u32 {
     debug_assert_eq!(
@@ -230,12 +299,12 @@ fn xor_groups_impl<V: Lanes, const NST: usize, const FROM: bool>(
             base.regs[3].with_counters(start),
         ];
         let state = &mut regs[0];
-        state[0].add(ff[0]).xor_chunk_from(0, &ZERO16, &mut h[0]);
-        state[1].add(ff[1]).xor_chunk_from(0, &ZERO16, &mut h[1]);
+        store::<V, true>(state[0], ff[0], 0, &ZERO16, h[0].as_mut_ptr());
+        store::<V, true>(state[1], ff[1], 0, &ZERO16, h[1].as_mut_ptr());
     }
 
-    let (blocks, partial) = out.as_chunks_mut::<64>();
-    let (src_blocks, src_partial) = src.as_chunks::<64>();
+    let whole = out.len() / 64;
+    let partial_len = out.len() % 64;
     let mut i = 0usize;
     'stores: for (s, state) in regs.iter_mut().enumerate() {
         let ff = [
@@ -248,47 +317,51 @@ fn xor_groups_impl<V: Lanes, const NST: usize, const FROM: bool>(
             if skips_first && s == 0 && c == 0 {
                 continue;
             }
-            let Some(block) = blocks.get_mut(i) else {
-                let (chunks, tail) = partial.as_chunks_mut::<16>();
-                let (sources, src_tail) = src_partial.as_chunks::<16>();
-                for (ci, (chunk, (reg, initial))) in chunks
-                    .iter_mut()
-                    .zip(state.iter().zip(ff.iter()))
-                    .enumerate()
-                {
-                    let src = if FROM {
-                        sources
-                            .get(ci)
-                            .expect("the source and the destination split alike")
+            if i >= whole {
+                let at = i * 64;
+                let chunks = partial_len / 16;
+                let tail_len = partial_len % 16;
+                for ci in 0..chunks {
+                    let chunk: &[u8; 16] = if FROM {
+                        src[at + ci * 16..at + ci * 16 + 16]
+                            .try_into()
+                            .expect("a chunk is sixteen bytes")
                     } else {
                         &ZERO16
                     };
-                    store::<V, FROM>(*reg, *initial, c, src, chunk);
+                    store::<V, FROM>(state[ci], ff[ci], c, chunk, unsafe {
+                        out.ptr().add(at + ci * 16)
+                    });
                 }
-                if !tail.is_empty() {
+                if tail_len > 0 {
                     let mut staged = [0u8; 16];
-                    let g = chunks.len();
-                    store::<V, FROM>(state[g], ff[g], c, &ZERO16, &mut staged);
-                    xor_last_bytes_from::<FROM>(tail, src_tail, &staged);
+                    let g = chunks;
+                    store::<V, FROM>(state[g], ff[g], c, &ZERO16, staged.as_mut_ptr());
+                    let src_tail = if FROM {
+                        &src[at + chunks * 16..]
+                    } else {
+                        &[][..]
+                    };
+                    xor_last_bytes_from::<FROM>(
+                        unsafe { out.add(at + chunks * 16) },
+                        src_tail,
+                        &staged,
+                    );
                 }
                 break 'stores;
-            };
-            let src_block = if FROM { src_blocks.get(i) } else { None };
-            let (chunks, _) = block.as_chunks_mut::<16>();
-            for (ci, (chunk, (reg, initial))) in chunks
-                .iter_mut()
-                .zip(state.iter().zip(ff.iter()))
-                .enumerate()
-            {
-                let src = if FROM {
-                    src_block.expect("the source and the destination split alike")
-                        [ci * 16..ci * 16 + 16]
+            }
+            let at = i * 64;
+            for ci in 0..4 {
+                let chunk: &[u8; 16] = if FROM {
+                    src[at + ci * 16..at + ci * 16 + 16]
                         .try_into()
                         .expect("a block is four chunks")
                 } else {
                     &ZERO16
                 };
-                store::<V, FROM>(*reg, *initial, c, src, chunk);
+                store::<V, FROM>(state[ci], ff[ci], c, chunk, unsafe {
+                    out.ptr().add(at + ci * 16)
+                });
             }
             i += 1;
         }
@@ -303,28 +376,44 @@ fn read_le(bytes: &[u8], width: usize) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-fn xor_last_bytes_from<const FROM: bool>(dst: &mut [u8], src: &[u8], staged: &[u8; 16]) {
+#[inline(always)]
+unsafe fn read_raw_le(ptr: *const u8, width: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    for (i, byte) in buf.iter_mut().enumerate().take(width) {
+        *byte = unsafe { *ptr.add(i) };
+    }
+    u64::from_le_bytes(buf)
+}
+
+#[inline(always)]
+unsafe fn write_raw_le(ptr: *mut u8, bytes: &[u8; 8], width: usize) {
+    for (i, byte) in bytes.iter().enumerate().take(width) {
+        unsafe { *ptr.add(i) = *byte };
+    }
+}
+
+fn xor_last_bytes_from<const FROM: bool>(dst: Dst, src: &[u8], staged: &[u8; 16]) {
     let mut at = 0usize;
     for width in [8usize, 4, 2, 1] {
         if dst.len() - at >= width {
-            let read = |bytes: &[u8]| read_le(bytes, width);
             let plain = if FROM {
-                read(&src[at..])
+                read_le(&src[at..], width)
             } else {
-                read(&dst[at..])
+                unsafe { read_raw_le(dst.ptr().add(at), width) }
             };
-            let mixed = plain ^ read(&staged[at..]);
+            let mixed = plain ^ read_le(&staged[at..], width);
             let bytes = mixed.to_le_bytes();
-            dst[at..at + width].copy_from_slice(&bytes[..width]);
+            unsafe { write_raw_le(dst.ptr().add(at), &bytes, width) };
             at += width;
         }
     }
     if at < dst.len() {
-        dst[at] = if FROM {
-            src[at] ^ staged[at]
+        let byte = if FROM {
+            src[at]
         } else {
-            dst[at] ^ staged[at]
-        };
+            unsafe { dst.ptr().add(at).read() }
+        } ^ staged[at];
+        unsafe { dst.ptr().add(at).write(byte) };
     }
 }
 
@@ -365,7 +454,7 @@ fn xor_tail_impl<V: Lanes, const FROM: bool>(
     start: u32,
     mut head: Option<&mut [u8; 32]>,
     src: &[u8],
-    buf: &mut [u8],
+    buf: Dst,
 ) -> u32 {
     let mut ctr = start;
     let mut src = src;
@@ -376,7 +465,7 @@ fn xor_tail_impl<V: Lanes, const FROM: bool>(
         let needed = (rest.len() + owed).div_ceil(64);
         let (states, take) = tail_group(rest.len(), owed, V::CHUNKS);
         let nominal = states * V::CHUNKS;
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         let (chunk_src, tail_src) = if FROM {
             src.split_at(take)
         } else {
@@ -399,7 +488,7 @@ fn xor_tail_impl<V: Lanes, const FROM: bool>(
     if !rest.is_empty() || head.is_some() {
         if let Some(h) = head.take() {
             let mut block = [0u8; 64];
-            blocks += one_block_impl::<false>(state, ctr, &[], &mut block);
+            blocks += one_block_impl::<false>(state, ctr, &[], Dst::from_mut(&mut block));
             h.copy_from_slice(&block[..32]);
             ctr = ctr.wrapping_add(1);
         }
@@ -416,7 +505,7 @@ fn xor_tail<V: Lanes>(
     base: &Base<V>,
     start: u32,
     head: Option<&mut [u8; 32]>,
-    buf: &mut [u8],
+    buf: Dst,
 ) -> u32 {
     xor_tail_impl::<V, false>(state, base, start, head, &[], buf)
 }
@@ -428,30 +517,20 @@ fn xor_tail_from<V: Lanes>(
     start: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    dst: &mut [u8],
+    dst: Dst,
 ) -> u32 {
     xor_tail_impl::<V, true>(state, base, start, head, src, dst)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn one_block_impl<const FROM: bool>(
-    state: &[u32; 16],
-    ctr: u32,
-    src: &[u8],
-    out: &mut [u8],
-) -> u32 {
+fn one_block_impl<const FROM: bool>(state: &[u32; 16], ctr: u32, src: &[u8], out: Dst) -> u32 {
     unsafe { xor_groups_impl::<sse2::S4, 1, FROM>(&base::<sse2::S4>(state), ctr, src, out, None) }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-fn one_block_impl<const FROM: bool>(
-    state: &[u32; 16],
-    ctr: u32,
-    src: &[u8],
-    out: &mut [u8],
-) -> u32 {
+fn one_block_impl<const FROM: bool>(state: &[u32; 16], ctr: u32, src: &[u8], out: Dst) -> u32 {
     if calibrate::verdict() {
         // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
         unsafe { xor_groups_impl::<Wide, 1, FROM>(&base::<Wide>(state), ctr, src, out, None) }
@@ -486,24 +565,25 @@ pub(crate) fn xor_blocks_from(
     src: &[u8],
     dst: &mut [u8],
 ) -> u32 {
-    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2") {
-        unsafe { avx512::xor_blocks_from(key, nonce, start, head, src, dst) }
-    } else if std::is_x86_feature_detected!("avx2") {
-        unsafe { avx2::xor_blocks_from(key, nonce, start, head, src, dst) }
-    } else {
-        unsafe { xor_ladder_from::<portable::U4>(key, nonce, start, head, src, dst) }
-    }
+    xor_blocks_from_dst(key, nonce, start, head, src, Dst::from_mut(dst))
 }
 
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn xor_blocks(
+#[cfg(target_arch = "x86_64")]
+fn xor_blocks_from_dst(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
     head: Option<&mut [u8; 32]>,
-    buf: &mut [u8],
+    src: &[u8],
+    dst: Dst,
 ) -> u32 {
-    soa::xor_blocks(key, nonce, start, head, buf)
+    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2") {
+        unsafe { avx512::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
+    } else if std::is_x86_feature_detected!("avx2") {
+        unsafe { avx2::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
+    } else {
+        unsafe { xor_ladder_from_dst::<portable::U4>(key, nonce, start, head, src, dst) }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -518,6 +598,54 @@ pub(crate) fn xor_blocks_from(
     soa::xor_blocks_from(key, nonce, start, head, src, dst)
 }
 
+#[cfg(target_arch = "aarch64")]
+fn xor_blocks_from_dst(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: Dst,
+) -> u32 {
+    soa::xor_blocks_from_dst(key, nonce, start, head, src, dst)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn xor_blocks_from(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: &mut [u8],
+) -> u32 {
+    xor_blocks_from_dst(key, nonce, start, head, src, Dst::from_mut(dst))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn xor_blocks_from_dst(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: Dst,
+) -> u32 {
+    // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
+    unsafe { xor_ladder_from_dst::<Wide>(key, nonce, start, head, src, dst) }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn xor_blocks(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    head: Option<&mut [u8; 32]>,
+    buf: &mut [u8],
+) -> u32 {
+    soa::xor_blocks(key, nonce, start, head, buf)
+}
+
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn xor_blocks(
     key: &[u8; 32],
@@ -530,17 +658,22 @@ pub(crate) fn xor_blocks(
     unsafe { xor_ladder::<Wide>(key, nonce, start, head, buf) }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn xor_blocks_from(
+pub(crate) fn xor_blocks_from_uninit(
     key: &[u8; 32],
     nonce: &[u8; 12],
     start: u32,
     head: Option<&mut [u8; 32]>,
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
 ) -> u32 {
-    // `Wide` is `N4` (NEON, baseline on aarch64) or `U4` (portable).
-    unsafe { xor_ladder_from::<Wide>(key, nonce, start, head, src, dst) }
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "the source and the destination are the same message"
+    );
+    // SAFETY: the destination is writable for its whole length, and the fill writes every byte before it returns.
+    let out = unsafe { Dst::from_ptr(dst.as_mut_ptr().cast::<u8>(), dst.len()) };
+    xor_blocks_from_dst(key, nonce, start, head, src, out)
 }
 
 /// The group loop, then the tail: on `aarch64` the pass always leaves less than `group_bytes`, so only tests reach the group — the independent ladder every pass is read against.
@@ -555,7 +688,7 @@ unsafe fn xor_ladder_impl<V: Lanes, const FROM: bool>(
     start: u32,
     mut head: Option<&mut [u8; 32]>,
     src: &[u8],
-    buf: &mut [u8],
+    buf: Dst,
 ) -> u32 {
     let state = base_state(key, nonce);
     let base = unsafe { base::<V>(&state) };
@@ -566,7 +699,7 @@ unsafe fn xor_ladder_impl<V: Lanes, const FROM: bool>(
     let mut owed = 64 * usize::from(head.is_some());
     while rest.len() + owed >= group_bytes::<V>() {
         let take = (group_bytes::<V>() - owed).min(rest.len());
-        let (chunk, tail) = rest.split_at_mut(take);
+        let (chunk, tail) = rest.split_at(take);
         let (chunk_src, tail_src) = if FROM {
             src.split_at(take)
         } else {
@@ -591,10 +724,10 @@ unsafe fn xor_ladder<V: Lanes>(
     head: Option<&mut [u8; 32]>,
     buf: &mut [u8],
 ) -> u32 {
-    unsafe { xor_ladder_impl::<V, false>(key, nonce, start, head, &[], buf) }
+    unsafe { xor_ladder_impl::<V, false>(key, nonce, start, head, &[], Dst::from_mut(buf)) }
 }
 
-#[cfg(any(not(target_arch = "aarch64"), test))]
+#[cfg(test)]
 #[inline(always)]
 unsafe fn xor_ladder_from<V: Lanes>(
     key: &[u8; 32],
@@ -603,6 +736,19 @@ unsafe fn xor_ladder_from<V: Lanes>(
     head: Option<&mut [u8; 32]>,
     src: &[u8],
     dst: &mut [u8],
+) -> u32 {
+    unsafe { xor_ladder_impl::<V, true>(key, nonce, start, head, src, Dst::from_mut(dst)) }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+unsafe fn xor_ladder_from_dst<V: Lanes>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    start: u32,
+    head: Option<&mut [u8; 32]>,
+    src: &[u8],
+    dst: Dst,
 ) -> u32 {
     unsafe { xor_ladder_impl::<V, true>(key, nonce, start, head, src, dst) }
 }
@@ -823,7 +969,7 @@ mod sse2_counter_tests {
 
 #[cfg(test)]
 mod tail_store_tests {
-    use super::xor_last_bytes_from;
+    use super::{Dst, xor_last_bytes_from};
 
     #[test]
     fn the_wide_tail_xor_is_the_byte_loop_it_replaced() {
@@ -833,7 +979,7 @@ mod tail_store_tests {
                 .map(|i| (i as u8).wrapping_mul(91).wrapping_add(5))
                 .collect();
             let mut wide = original.clone();
-            xor_last_bytes_from::<false>(&mut wide, &[], &staged);
+            xor_last_bytes_from::<false>(Dst::from_mut(&mut wide), &[], &staged);
             let mut bytes = original;
             for (dst, ks) in bytes.iter_mut().zip(staged) {
                 *dst ^= ks;
@@ -847,7 +993,7 @@ mod tail_store_tests {
         let staged: [u8; 16] = [0xFF; 16];
         for len in 1..=15usize {
             let mut buf = vec![0xA5u8; len + 8];
-            xor_last_bytes_from::<false>(&mut buf[..len], &[], &staged);
+            xor_last_bytes_from::<false>(Dst::from_mut(&mut buf[..len]), &[], &staged);
             assert!(
                 buf[len..].iter().all(|b| *b == 0xA5),
                 "len {len} wrote past the tail: {buf:?}"
@@ -864,7 +1010,7 @@ mod tail_store_tests {
                 .collect();
             let copy = src.clone();
             let mut dst = vec![0xA5u8; len];
-            xor_last_bytes_from::<true>(&mut dst, &src, &staged);
+            xor_last_bytes_from::<true>(Dst::from_mut(&mut dst), &src, &staged);
             for i in 0..len {
                 assert_eq!(dst[i], copy[i] ^ staged[i], "len {len} byte {i}");
             }
@@ -876,11 +1022,11 @@ mod tail_store_tests {
     fn a_single_tail_byte_is_xored_and_the_rest_is_not() {
         let staged = [0u8; 16];
         let mut buf = [0x5Au8];
-        xor_last_bytes_from::<false>(&mut buf, &[], &staged);
+        xor_last_bytes_from::<false>(Dst::from_mut(&mut buf), &[], &staged);
         assert_eq!(buf, [0x5Au8]);
         let staged = [0xFFu8; 16];
         let mut buf = [0x5Au8];
-        xor_last_bytes_from::<false>(&mut buf, &[], &staged);
+        xor_last_bytes_from::<false>(Dst::from_mut(&mut buf), &[], &staged);
         assert_eq!(buf, [0xA5u8]);
     }
 }

@@ -4237,7 +4237,6 @@ fn direct_socket(
 /// Poll interval for the loopback TLS relay: a direction with nothing to send yields so the
 /// other one can, without a socket read waiting on the peer.
 const TLS_POLL: Duration = Duration::from_millis(1);
-const TLS_BUFFER: usize = 64 * 1024;
 /// Decrypted bytes moved before the upload side is polled once, so a full download
 /// does not pay the peer poll per TLS record while an interactive write still lands.
 const TLS_DRAIN: usize = 1024 * 1024;
@@ -4450,8 +4449,8 @@ where
     peer.set_read_timeout(Some(TLS_POLL))?;
     peer.set_write_timeout(Some(IO_TIMEOUT))?;
     peer.set_nodelay(true)?;
-    let mut up = vec![0u8; TLS_BUFFER];
-    let mut down = vec![0u8; TLS_BUFFER];
+    let mut up = crate::proxy::RelayBuf::with_len(crate::proxy::RELAY_BUFFER);
+    let mut down = crate::proxy::RelayBuf::with_len(crate::proxy::RELAY_BUFFER);
     loop {
         // One peer poll per record capped a download at the poll interval; a bounded burst keeps upload responsive.
         let mut moved = 0usize;

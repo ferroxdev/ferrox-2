@@ -71,6 +71,7 @@ graph TD
 | ipv4-fragment-round-trips | 1 | ferrox-app-wg-stack::tests::a_large_inner_packet_fragments_to_the_tunnel_and_reassembles |
 | download-bytes-reassembled | 16384 | ferrox-app-wg-stack::tests::a_server_download_leaves_as_fragments_the_client_reassembles |
 | ipv6-fragment-round-trips | 1 | ferrox-app-wg-stack::tests::an_ipv6_packet_fragments_and_reassembles_without_its_fragment_header |
+| ipv6-first-fragment-buffer-reused | 1 | ferrox-app-wg-stack::tests::an_ipv6_fragmented_packet_keeps_its_first_buffer |
 | syn-conservative-mss-bytes | 1380 | ferrox-app-wg-stack::tests::the_client_keeps_the_tunnel_mss_without_large_segments |
 | syn-advertised-mss-bytes | 65495 | ferrox-app-wg-stack::tests::the_client_advertises_the_inner_mss |
 | syn-ack-advertised-mss-bytes | 1380 | ferrox-app-wg-stack::tests::the_server_keeps_the_syn_mss_and_lowers_its_answer |
@@ -148,7 +149,7 @@ The cookie, MAC1 and shared-secret zero checks folded one byte at a time; each n
 
 - **The second list every fragment merge built.** `merge_ranges` compacts the sorted range list in place, so the merge allocates nothing; payload and range-list growth may still allocate during `accept` (`merging_fragment_ranges_reuses_the_list`). The peer-scoped byte and set counts are a table keyed by peer, so `peer_usage` is one lookup instead of a scan (`the_peer_table_agrees_with_the_sets`). The timeout sweep compares against the earliest set's expiry, so an unexpired fragment does not walk the sets (`an_unexpired_fragment_does_not_walk_the_sets`).
 
-- **The first IPv4 fragment's second buffer.** `fragment_packet_owned` rewrites the caller's `Vec` in place for fragment zero and copies only the later pieces, so a fragmented inner packet no longer allocates a fresh buffer for its first fragment; `a_fragmented_packet_keeps_its_first_buffer` holds the pointer and capacity. The IPv6 path still builds every fragment fresh, and the later pieces are still copied.
+- **The first IPv4 and IPv6 fragments' second buffer.** `fragment_packet_owned` rewrites the caller's `Vec` in place for fragment zero and copies only the later pieces, so a fragmented inner packet no longer allocates a fresh buffer for its first fragment; `a_fragmented_packet_keeps_its_first_buffer` holds the pointer and capacity. The IPv6 path now does the same: it shifts the first payload piece eight bytes down its existing allocation for the fragment header, shortens the tail, and keeps the original buffer whenever its capacity covers the header (`ipv6-first-fragment-buffer-reused` 1); `an_ipv6_fragmented_packet_keeps_its_first_buffer` holds the pointer and capacity, and `an_ipv6_first_fragment_reuses_spare_capacity` covers the packet whose spare eight bytes are capacity rather than length. The later pieces are still copied.
 
 - **The per-datagram frame on the server datagram lane.** Its head is the lane's reused buffer and its payload the second iovec of one `sendmsg`, so the relay gets the SOCKS frame without a new `Vec` or copying the inner payload; on Windows the connected lane's `WSASend` does the same. The client lane still builds its reply in its reused buffer.
 

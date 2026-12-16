@@ -81,19 +81,21 @@ impl Lanes for U4 {
     }
 
     #[inline]
-    fn xor_chunk(self, _c: usize, dst: &mut [u8; 16]) {
-        let (words, _) = dst.as_chunks_mut::<4>();
-        for (d, w) in words.iter_mut().zip(self.0) {
-            *d = (u32::from_le_bytes(*d) ^ w).to_le_bytes();
+    unsafe fn xor_chunk(self, _c: usize, dst: *mut u8) {
+        for (i, w) in self.0.into_iter().enumerate() {
+            let at = unsafe { dst.add(i * 4) };
+            let mut cur = [0u8; 4];
+            unsafe { core::ptr::copy_nonoverlapping(at, cur.as_mut_ptr(), 4) };
+            let out = (u32::from_le_bytes(cur) ^ w).to_le_bytes();
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), at, 4) };
         }
     }
 
     #[inline]
-    fn xor_chunk_from(self, _c: usize, src: &[u8; 16], dst: &mut [u8; 16]) {
-        let (sources, _) = src.as_chunks::<4>();
-        let (words, _) = dst.as_chunks_mut::<4>();
-        for ((src, dst), w) in sources.iter().zip(words.iter_mut()).zip(self.0) {
-            *dst = (u32::from_le_bytes(*src) ^ w).to_le_bytes();
+    unsafe fn xor_chunk_from(self, _c: usize, src: &[u8; 16], dst: *mut u8) {
+        for (i, (src, w)) in src.as_chunks::<4>().0.iter().zip(self.0).enumerate() {
+            let out = (u32::from_le_bytes(*src) ^ w).to_le_bytes();
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), dst.add(i * 4), 4) };
         }
     }
 }
@@ -103,7 +105,7 @@ pub(crate) fn xor_block_impl<const FROM: bool>(
     state: &[u32; 16],
     counter: u32,
     src: &[u8],
-    out: &mut [u8],
+    out: super::Dst,
 ) -> u32 {
     let mut state = *state;
     state[12] = counter;
@@ -120,24 +122,25 @@ pub(crate) fn xor_block_impl<const FROM: bool>(
         regs[0][g] = regs[0][g].add(init[0][g]);
     }
 
-    let (chunks, tail) = out.as_chunks_mut::<16>();
-    let (sources, src_tail) = src.as_chunks::<16>();
-    for ((chunk, source), reg) in chunks
-        .iter_mut()
-        .zip(sources.iter().map(Some).chain(core::iter::repeat(None)))
-        .zip(regs[0].iter())
-    {
+    let chunks = out.len() / 16;
+    let tail_at = chunks * 16;
+    let rest = out.len() - tail_at;
+    for (ci, reg) in regs[0].iter().enumerate().take(chunks) {
+        let at = ci * 16;
+        let dst = unsafe { out.ptr().add(at) };
         if FROM {
-            reg.xor_chunk_from(0, source.unwrap_or(&[0u8; 16]), chunk);
+            let source: &[u8; 16] = src[at..at + 16]
+                .try_into()
+                .expect("the source and the destination split alike");
+            unsafe { reg.xor_chunk_from(0, source, dst) };
         } else {
-            reg.xor_chunk(0, chunk);
+            unsafe { reg.xor_chunk(0, dst) };
         }
     }
-    let rest = tail.len();
     for (i, word) in regs[0]
         .iter()
         .flat_map(|r| r.0.iter())
-        .skip(chunks.len() * 4)
+        .skip(chunks * 4)
         .enumerate()
     {
         let off = i * 4;
@@ -148,11 +151,13 @@ pub(crate) fn xor_block_impl<const FROM: bool>(
         let n = 4.min(rest - off);
         for j in 0..n {
             let k = ks[j];
-            tail[off + j] = if FROM {
-                src_tail[off + j] ^ k
+            let at = tail_at + off + j;
+            let byte = if FROM {
+                src[at] ^ k
             } else {
-                tail[off + j] ^ k
+                unsafe { out.ptr().add(at).read() ^ k }
             };
+            unsafe { out.ptr().add(at).write(byte) };
         }
     }
     1
@@ -161,7 +166,7 @@ pub(crate) fn xor_block_impl<const FROM: bool>(
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn xor_block(state: &[u32; 16], counter: u32, out: &mut [u8]) -> u32 {
-    xor_block_impl::<false>(state, counter, &[], out)
+    xor_block_impl::<false>(state, counter, &[], super::Dst::from_mut(out))
 }
 
 #[cfg(test)]
@@ -173,12 +178,12 @@ mod tests {
     fn every_destination_alignment_yields_the_same_stream() {
         let words = U4([0x0102_0304, 0xEFFF_7FFF, 0x8000_0001, 0xFFFF_FFFF]);
         let mut expected = [0u8; 16];
-        Lanes::xor_chunk(words, 0, &mut expected);
+        unsafe { Lanes::xor_chunk(words, 0, expected.as_mut_ptr()) };
         for offset in 0..16usize {
             let mut room = [0u8; 32];
             let tail = &mut room[offset..offset + 16];
             let dst: &mut [u8; 16] = tail.try_into().expect("sixteen bytes");
-            Lanes::xor_chunk(words, 0, dst);
+            unsafe { Lanes::xor_chunk(words, 0, dst.as_mut_ptr()) };
             assert_eq!(*dst, expected, "offset {offset} diverged");
         }
     }
