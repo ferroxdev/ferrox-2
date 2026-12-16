@@ -97,6 +97,7 @@ def server_profile(config, profile):
             f"""port {port}
 proto tcp-server
 dev tun
+duplicate-cn
 topology subnet
 server 10.8.0.0 {NETMASK}
 push "route {SINK} 255.255.255.255"
