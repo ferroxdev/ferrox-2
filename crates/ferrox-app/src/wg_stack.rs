@@ -683,7 +683,7 @@ impl ToTunnel {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
             Self::Bounded(sender) => sender.send(packet),
-            Self::Woken(sender, wake) => sender.send(packet).inspect(|_| wake.post()),
+            Self::Woken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
         }
     }
 
@@ -694,7 +694,7 @@ impl ToTunnel {
                 .send(packet)
                 .map_err(|error| mpsc::TrySendError::Disconnected(error.0)),
             Self::Bounded(sender) => sender.try_send(packet),
-            Self::Woken(sender, wake) => sender.try_send(packet).inspect(|_| wake.post()),
+            Self::Woken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
         }
     }
 
