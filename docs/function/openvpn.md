@@ -133,6 +133,27 @@ graph TD
 | nanoseconds-per-data-record | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
 
+The `.github/workflows/ci.yml` `openvpn-proof` job builds the base and head
+release binaries, and `scripts/openvpn-proof.py` compares six alternating
+repeats per scenario. In CI run `49933446134` all **21** rows were
+bit-identical, allocated no more and ran faster, with at least one allocation
+saved on every row: `packet_parse` 2.06x (4 → 2 allocations, 212 → 164 bytes),
+`packet_serialize` 2.16x (2 → 1, 351 → 186), `static_key_parse` 1.08x (1 → 0,
+529 → 0), `fragment_payload` 1.08x (36 → 33, 34 336 → 33 664),
+`pushed_options_parse` 1.47x (154 → 59, 5 695 → 4 372), `openvpn_prf` 1.26x
+(114 → 1, 12 649 → 256), `control_channel_decode_none` 1.41x (2 → 1,
+1 038 → 512), `control_auth_encode` 1.75x (2 → 1, 94 → 74),
+`control_crypt_encode` 1.37x (2 → 1, 187 → 118), `control_crypt_decode` 1.30x
+(2 → 1, 147 → 78), `push_reply_value` 3.81x (3 → 0, 448 → 0),
+`push_reply_options` 1.45x (3 → 1, 448 → 288), `tls_options_string` 1.50x
+(3 → 1, 249 → 192), `client_peer_info` 3.41x (9 → 1, 552 → 256),
+`server_peer_info` 4.44x (7 → 1, 329 → 128), `cbc_encode` 1.47x (4 → 1,
+316 → 120), `cbc_decode` 1.54x (3 → 1, 164 → 80), `stream_encode` 1.50x
+(4 → 1, 264 → 100), `key_method2_encode` 1.56x (3 → 1, 3 757 → 1 845),
+`incoming_reliable` 1.47x (10 → 6, 5 704 → 4 480), and `outgoing_reliable`
+1.23x (6 → 5, 1 408 → 1 336). Those figures price the operations in memory,
+not a network data record, so the four rows above stay `UNBLESSED`.
+
 ## What was removed
 
 OpenVPN is new here, so there is no earlier OpenVPN path to remove. The wire
