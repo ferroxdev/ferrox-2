@@ -344,9 +344,7 @@ impl YamlBudget {
     }
 }
 
-use ::serde::de::{
-    DeserializeSeed as _, EnumAccess as _, MapAccess as _, SeqAccess as _, VariantAccess as _,
-};
+use ::serde::de::{DeserializeSeed as _, MapAccess as _, SeqAccess as _, VariantAccess as _};
 
 struct BudgetSeed<'a> {
     budget: &'a YamlBudget,
@@ -444,7 +442,7 @@ impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
     fn visit_enum<A: ::serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
         self.budget.step().map_err(::serde::de::Error::custom)?;
         let (_variant, access) = data.variant::<String>()?;
-        access.newtype_seed(BudgetSeed {
+        access.newtype_variant_seed(BudgetSeed {
             budget: self.budget,
             depth: self.depth + 1,
         })
