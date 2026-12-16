@@ -1676,7 +1676,7 @@ fn receive_client(stack: &mut ClientStack, packet: Packet) {
 }
 
 /// Run the client stack until the outbound is dropped.
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn client(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
