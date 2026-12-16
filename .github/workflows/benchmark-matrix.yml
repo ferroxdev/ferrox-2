@@ -456,7 +456,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py') }}
+          key: matrix-engines-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py') }}
       - name: add the inner hop's loopback address
         if: runner.os == 'macOS'
         shell: bash

@@ -167,7 +167,8 @@ build() {
       ;;
     xray-rs)
       note "building the pinned xray-rs at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rs-target" \
+      (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-xray-rs.py" . &&
+        CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rs-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin xray) || return 1
       local xray_rs_bin
       xray_rs_bin="$(built "$engine_dir/xray-rs-target/release/xray")" || return 1

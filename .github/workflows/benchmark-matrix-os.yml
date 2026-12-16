@@ -79,7 +79,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-v2-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', '.github/workflows/benchmark-matrix-os.yml') }}
+          key: matrix-engines-v2-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', '.github/workflows/benchmark-matrix-os.yml') }}
       - name: build every engine without moving traffic
         shell: bash
         env:
@@ -168,7 +168,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-v2-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', '.github/workflows/benchmark-matrix-os.yml') }}
+          key: matrix-engines-v2-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', '.github/workflows/benchmark-matrix-os.yml') }}
       - name: install the OpenVPN runtime libraries
         if: runner.os == 'Linux' && contains(inputs.cells, 'openvpn-')
         shell: bash
