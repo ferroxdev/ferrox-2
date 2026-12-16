@@ -185,14 +185,14 @@ impl Limiter {
     }
 }
 
-struct Sender {
+struct Wire {
     socket: UdpSocket,
     limit: Mutex<Limiter>,
 }
 
-impl Sender {
+impl Wire {
     fn new(socket: &UdpSocket) -> io::Result<Self> {
-        Ok(Sender {
+        Ok(Wire {
             socket: socket.try_clone()?,
             limit: Mutex::new(Limiter::new()),
         })
@@ -247,7 +247,7 @@ pub(crate) struct SoarServer {
     zone: Zone,
     seed: [u8; 32],
     socket: UdpSocket,
-    sender: Arc<Sender>,
+    sender: Arc<Wire>,
     sessions: HashMap<u16, Entry>,
     hellos: HashMap<[u8; 32], (u16, Vec<u8>)>,
     dial: SoarDial,
@@ -263,7 +263,7 @@ impl SoarServer {
         let zone = Zone::parse(zone)?;
         let socket = UdpSocket::bind(addr).map_err(io_string)?;
         let wake = make_wake(&socket)?;
-        let sender = Arc::new(Sender::new(&socket).map_err(io_string)?);
+        let sender = Arc::new(Wire::new(&socket).map_err(io_string)?);
         Ok(SoarServer {
             zone,
             seed,
@@ -488,7 +488,7 @@ impl SoarServer {
 
     #[allow(clippy::too_many_arguments)]
     fn data(
-        sender: &Sender,
+        sender: &Wire,
         dial: &SoarDial,
         tls_port: u16,
         record_wait: Duration,
@@ -662,7 +662,7 @@ fn advance(
     entry: &mut Entry,
     session: &mut Session,
     wake: Option<&WakeHandle>,
-    sender: &Arc<Sender>,
+    sender: &Arc<Wire>,
 ) -> (Vec<u64>, bool) {
     let shared = Arc::clone(&entry.session);
     let ids = session.ids();
@@ -871,7 +871,7 @@ fn pump_read(
     mut reader: Connection,
     id: u64,
     held: Arc<Mutex<VecDeque<Held>>>,
-    sender: Arc<Sender>,
+    sender: Arc<Wire>,
 ) {
     let mut buf = [0u8; 16384];
     loop {
@@ -906,7 +906,7 @@ fn pump_read(
     flush_held(&shared, &held, &sender);
 }
 
-fn flush_held(shared: &Arc<Mutex<Session>>, held: &Mutex<VecDeque<Held>>, sender: &Sender) {
+fn flush_held(shared: &Arc<Mutex<Session>>, held: &Mutex<VecDeque<Held>>, sender: &Wire) {
     loop {
         let mut session = shared
             .lock()
@@ -930,7 +930,7 @@ fn flush_held(shared: &Arc<Mutex<Session>>, held: &Mutex<VecDeque<Held>>, sender
     }
 }
 
-fn answer_held(sender: &Sender, session: &mut Session, held: Held) {
+fn answer_held(sender: &Wire, session: &mut Session, held: Held) {
     let capacity = dns::capacity(&held.q, held.limit);
     let frames = capacity.saturating_sub(2 + super::TAG + 2);
     let backlog = if capacity > 2 + super::TAG {
@@ -1002,7 +1002,7 @@ fn relay(
     mut first: Option<First>,
     id: u64,
     held: Arc<Mutex<VecDeque<Held>>>,
-    sender: Arc<Sender>,
+    sender: Arc<Wire>,
 ) {
     let mut fin = false;
     if let Some(first) = first.as_mut() {
