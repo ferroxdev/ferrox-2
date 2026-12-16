@@ -617,6 +617,12 @@ fn hmac_sha1_with_key(key: &ring::hmac::Key, prefix: Option<&[u8]>, suffix: &[&[
     out
 }
 
+#[cfg(test)]
+fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    hmac_sha1_with_key(&key, None, parts)
+}
+
 fn hmac_sha256_with_key(key: &ring::hmac::Key, parts: &[&[u8]]) -> [u8; 32] {
     let mut context = ring::hmac::Context::with_key(key);
     for part in parts {
