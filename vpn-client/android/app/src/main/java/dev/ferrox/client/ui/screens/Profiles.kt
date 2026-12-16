@@ -5,6 +5,8 @@ import dev.ferrox.client.ui.copySensitive
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
@@ -38,9 +41,10 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -48,18 +52,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -85,10 +89,14 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Protocol
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.EmptyState
+import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.ToggleRow
 import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.formatTime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class ProfileSort(val key: String) {
     MANUAL("sort_manual"),
@@ -114,36 +122,90 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
     val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { client.importFromText(it) }
     }
-    val filtered = state.profiles
-        .filter { profile ->
-            query.isBlank() ||
-                profile.name.contains(query, ignoreCase = true) ||
-                profile.address.contains(query, ignoreCase = true) ||
-                profile.protocol.label.contains(query, ignoreCase = true)
-        }
-        .let { list ->
-            when (sort) {
-                ProfileSort.MANUAL -> list
-                ProfileSort.NAME -> list.sortedBy { it.name.lowercase() }
-                ProfileSort.LATENCY -> list.sortedWith(
-                    compareBy({ it.latencyMs == null }, { it.latencyMs ?: Int.MAX_VALUE }, { it.name.lowercase() }),
-                )
-                ProfileSort.PROTOCOL -> list.sortedWith(
-                    compareBy({ it.protocol.label }, { it.name.lowercase() }),
-                )
-                ProfileSort.RECENT -> list.sortedWith(
-                    compareBy({ it.lastUsed == null }, { -(it.lastUsed ?: 0L) }, { it.name.lowercase() }),
-                )
-                ProfileSort.FAVORITE -> list.sortedWith(
-                    compareByDescending<Profile> { it.favorite }.thenBy { it.name.lowercase() },
-                )
+    val filtered = remember(state.profiles, query, sort) {
+        state.profiles
+            .filter { profile ->
+                query.isBlank() ||
+                    profile.name.contains(query, ignoreCase = true) ||
+                    profile.address.contains(query, ignoreCase = true) ||
+                    profile.protocol.label.contains(query, ignoreCase = true)
             }
-        }
+            .let { list ->
+                when (sort) {
+                    ProfileSort.MANUAL -> list
+                    ProfileSort.NAME -> list.sortedBy { it.name.lowercase() }
+                    ProfileSort.LATENCY -> list.sortedWith(
+                        compareBy({ it.latencyMs == null }, { it.latencyMs ?: Int.MAX_VALUE }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.PROTOCOL -> list.sortedWith(
+                        compareBy({ it.protocol.label }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.RECENT -> list.sortedWith(
+                        compareBy({ it.lastUsed == null }, { -(it.lastUsed ?: 0L) }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.FAVORITE -> list.sortedWith(
+                        compareByDescending<Profile> { it.favorite }.thenBy { it.name.lowercase() },
+                    )
+                }
+            }
+    }
+    val selected = state.profiles.firstOrNull { it.id == state.settings.selectedProfile }
+    val enabledCount = state.profiles.count { it.enabled }
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    t("profiles"),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "$enabledCount ${t("enabled")}" + if (selected != null) " · ${selected.name}" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            PulseStatusPill(
+                "${state.profiles.size}",
+                MaterialTheme.colorScheme.primary,
+                active = state.profiles.isNotEmpty(),
+            )
+        }
         SearchField(query, { query = it }, t("search"))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ProfileSort.entries.forEach { option ->
+                val chosen = sort == option
+                AssistChip(
+                    onClick = { sort = option },
+                    label = { Text(t(option.key)) },
+                    leadingIcon = if (chosen) {
+                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                    } else {
+                        null
+                    },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = if (chosen) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        labelColor = if (chosen) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    ),
+                )
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { adding = true }, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Filled.Add, contentDescription = null)
@@ -165,16 +227,8 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                 scan.launch(options)
             }) {
                 Icon(Icons.Filled.QrCode, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("QR")
             }
         }
-        DropdownField(
-            label = "Sort",
-            value = sort,
-            options = ProfileSort.entries.map { t(it.key) to it },
-            onSelect = { sort = it },
-        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { client.testAllLatency() },
@@ -310,48 +364,86 @@ private fun ProfileRow(
     val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
-    Card(
+    val accent = if (profile.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
         onClick = onSelect,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = if (selected) {
-            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        shape = RoundedCornerShape(22.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.38f)
         } else {
-            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        border = if (selected) {
+            BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+        } else {
+            BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
         },
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            RadioButton(selected = selected, onClick = onSelect)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.7.dp, accent.copy(alpha = if (selected) 0f else 0.25f)),
+            ) {
+                Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                    if (selected) {
+                        Icon(
+                            Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(accent.copy(alpha = if (profile.enabled) 0.9f else 0.4f), RoundedCornerShape(50)),
+                        )
+                    }
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         profile.name,
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (profile.favorite) {
-                        Spacer(Modifier.width(4.dp))
                         Icon(
                             Icons.Filled.Star,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
                     }
+                    if (!profile.enabled) {
+                        PulseStatusPill(t("disabled"), MaterialTheme.colorScheme.error)
+                    }
                 }
+                Text(
+                    profile.endpoint(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        contentColor = MaterialTheme.colorScheme.primary,
+                        color = accent.copy(alpha = 0.12f),
+                        contentColor = accent,
                     ) {
                         Text(
                             profile.protocol.label,
@@ -360,50 +452,30 @@ private fun ProfileRow(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    Text(
-                        profile.endpoint(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val latency = profile.latencyMs
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = when {
-                            latency == null -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            latency <= 150 -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
-                            latency <= 400 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                            else -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
-                        },
-                    ) {
-                        Text(
-                            latency?.let { "$it ms" } ?: "—",
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when {
-                                latency == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    profile.latencyMs?.let { latency ->
+                        PulseStatusPill(
+                            "$latency ms",
+                            when {
                                 latency <= 150 -> MaterialTheme.colorScheme.tertiary
                                 latency <= 400 -> MaterialTheme.colorScheme.primary
                                 else -> MaterialTheme.colorScheme.error
                             },
                         )
                     }
-                    if (!profile.enabled) {
+                    if (profile.chosenOutbound >= 0) {
                         Text(
-                            "disabled",
+                            "${t("outbound_index")} ${profile.chosenOutbound}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
                         )
                     }
-                    if (profile.lastUsed != null) {
+                    profile.lastUsed?.let { used ->
                         Text(
-                            formatTime(profile.lastUsed),
+                            formatTime(used),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -415,13 +487,20 @@ private fun ProfileRow(
                     tint = if (profile.favorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            IconButton(onClick = onConnect, enabled = profile.enabled) {
+                Icon(
+                    Icons.Filled.PowerSettingsNew,
+                    contentDescription = t("connect"),
+                    tint = accent,
+                )
+            }
             Box {
                 IconButton(onClick = { menu = true }) {
                     Icon(Icons.Filled.MoreVert, contentDescription = null)
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
-                        text = { Text(if (profile.enabled) "Disable" else "Enable") },
+                        text = { Text(if (profile.enabled) t("disable") else t("enable")) },
                         onClick = {
                             menu = false
                             onToggleEnabled()
@@ -591,6 +670,9 @@ private fun ProfileEditorDialog(
     }
     var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
     var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
+    var outbound by remember(profile) {
+        mutableStateOf(profile?.chosenOutbound?.takeIf { it >= 0 }?.toString().orEmpty())
+    }
     var favorite by remember(profile) { mutableStateOf(profile?.favorite ?: false) }
     var enabled by remember(profile) { mutableStateOf(profile?.enabled ?: true) }
     val portValue = port.toIntOrNull()
@@ -759,6 +841,15 @@ private fun ProfileEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 8,
                 )
+                OutlinedTextField(
+                    value = outbound,
+                    onValueChange = { outbound = it.filter(Char::isDigit) },
+                    label = { Text(t("outbound_index")) },
+                    supportingText = { Text(t("outbound_hint")) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 ToggleRow(
                     title = I18n.t(language, "favorite"),
                     checked = favorite,
@@ -850,6 +941,7 @@ private fun ProfileEditorDialog(
                         } else {
                             raw.trim().takeIf { it.isNotEmpty() }
                         },
+                        chosenOutbound = outbound.toIntOrNull() ?: -1,
                         favorite = favorite,
                         enabled = enabled,
                     ),
@@ -875,25 +967,31 @@ private fun ImportDialog(
     var text by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
     val t: (String) -> String = { I18n.t(language, it) }
+    val scope = rememberCoroutineScope()
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-                    val buffer = CharArray(8192)
-                    val out = StringBuilder()
-                    var total = 0
-                    while (true) {
-                        val read = reader.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > 10 * 1024 * 1024) return@use null
-                        out.append(buffer, 0, read)
-                    }
-                    out.toString()
+            scope.launch {
+                val content = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                            val buffer = CharArray(8192)
+                            val out = StringBuilder()
+                            var total = 0
+                            while (true) {
+                                val read = reader.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > 10 * 1024 * 1024) return@use null
+                                out.append(buffer, 0, read)
+                            }
+                            out.toString()
+                        }
+                    }.getOrNull()
                 }
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
-                text = it
-                onClearValidate()
+                if (!content.isNullOrBlank()) {
+                    text = content
+                    onClearValidate()
+                }
             }
         }
     }
@@ -1011,24 +1109,31 @@ private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit
     val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     val text = profile.link ?: profile.raw
+    val qr by produceState<Result<android.graphics.Bitmap>?>(initialValue = null, key1 = text) {
+        val payload = text
+        value = if (payload.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) { runCatching { qrBitmap(payload, 640) } }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(profile.name, textAlign = TextAlign.Start) },
         text = {
-            if (text.isNullOrBlank()) {
-                Text(t("no_shareable_link"))
-            } else {
-                val bitmap = remember(text) { runCatching { qrBitmap(text, 640) }.getOrNull() }
-                if (bitmap != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "QR code",
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-                        contentScale = ContentScale.Fit,
-                    )
-                } else {
-                    Text(t("qr_could_not_render"))
+            val current = qr
+            when {
+                text.isNullOrBlank() -> Text(t("no_shareable_link"))
+                current == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
                 }
+                current != null && current.isSuccess -> androidx.compose.foundation.Image(
+                    bitmap = current.getOrThrow().asImageBitmap(),
+                    contentDescription = "QR code",
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    contentScale = ContentScale.Fit,
+                )
+                else -> Text(t("qr_could_not_render"))
             }
         },
         confirmButton = {
