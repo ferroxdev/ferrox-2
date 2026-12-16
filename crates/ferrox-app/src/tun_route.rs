@@ -76,6 +76,37 @@ fn pending_deletes() -> &'static Mutex<Vec<Route>> {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
+fn pending_replaced() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
+    static PENDING_REPLACED: std::sync::OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> =
+        std::sync::OnceLock::new();
+    PENDING_REPLACED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Put back pre-existing routes replaced by released pins, where nothing live covers the key now and no other guard holds it. AlreadyExists is success (someone restored first); a vanished gateway simply fails the re-add and is ignored.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn restore_replaced(
+    manager: &mut RouteManager,
+    replaced: Vec<((IpAddr, u8), Route)>,
+    others: &[Arc<Guard>],
+) {
+    if replaced.is_empty() {
+        return;
+    }
+    let live_keys: std::collections::HashSet<(IpAddr, u8)> =
+        manager.list().map_or_default(|routes| {
+            routes
+                .iter()
+                .filter(|route| is_main_table(route))
+                .map(|route| (route.destination(), route.prefix()))
+                .collect()
+        });
+    for (key, route) in replaced {
+        if should_restore_replaced(live_keys.contains(&key), another_pin_holds(key, others)) {
+            let _ = manager.add(&route);
+        }
+    }
+}
+
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -354,6 +385,7 @@ pub(crate) struct Plan {
     routes: Vec<(IpAddr, u8)>,
     keep: Vec<(IpAddr, u8)>,
     pins: Vec<(IpAddr, u8)>,
+    strict: bool,
     /// An explicit route or keep prefix named a family the device does not carry and was dropped.
     dropped: bool,
 }
@@ -368,6 +400,9 @@ impl Plan {
             routes: Vec::new(),
             keep: Vec::new(),
             pins: Vec::new(),
+            strict: false,
+            strict: false,
+            strict: false,
             dropped: false,
         };
         let kept = |address: IpAddr, prefix: u8| {
@@ -426,6 +461,15 @@ impl Plan {
 
     /// Name the server edges that may move when the host changes networks. They are pinned like a
     /// kept prefix before the capture lands, but a later dial may move them to the current underlay.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    pub(crate) fn strict(&self) -> bool {
+        self.strict
+    }
+
     pub(crate) fn with_pins(mut self, pins: &[(IpAddr, u8)]) -> Self {
         let mut kept = Vec::with_capacity(pins.len());
         for (address, prefix) in pins {
@@ -472,12 +516,136 @@ impl Plan {
     }
 }
 
+/// Linux `strict_route` kill-switch state: the `inet ferrox` table this guard installed. Deleting it is ordered after route deletes so there is never a window where capture stands but the firewall is already gone.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct NftState;
+
+#[cfg(target_os = "linux")]
+fn nft_binary() -> Option<std::path::PathBuf> {
+    ["/usr/sbin/nft", "/sbin/nft", "nft"]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| path.is_absolute() && path.exists())
+        .or_else(|| Some(std::path::PathBuf::from("nft")))
+}
+
+#[cfg(target_os = "linux")]
+fn nft_run(args: &[&str]) -> bool {
+    let Some(nft) = nft_binary() else {
+        return false;
+    };
+    std::process::Command::new(nft)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Install the strict table: output chain defaults to drop, loopback, the TUN interface, and every pinned/kept destination allowed. A previous crashed process's table is swept first (the sweep is also the crash-leak bound: a leftover table blocks egress until the next ferrox run or the manual remedy this prints).
+#[cfg(target_os = "linux")]
+fn nft_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) -> bool {
+    if !nft_run(&["--version"]) {
+        eprintln!(
+            "tun inbound: strict_route needs nftables (`nft` not usable); falling back to capture-retention semantics"
+        );
+        return false;
+    }
+    let _ = nft_run(&["delete", "table", "inet", "ferrox"]);
+    let mut ok = nft_run(&["add", "table", "inet", "ferrox"])
+        && nft_run(&[
+            "add", "chain", "inet", "ferrox", "output", "{", "type", "filter", "hook", "output",
+            "priority", "0;", "policy", "drop;", "}",
+        ])
+        && nft_run(&[
+            "add", "rule", "inet", "ferrox", "output", "iif", "\"lo\"", "accept",
+        ])
+        && nft_run(&[
+            "add",
+            "rule",
+            "inet",
+            "ferrox",
+            "output",
+            "oifname",
+            &format!("\"{interface}\""),
+            "accept",
+        ]);
+    if ok && !allowed_v4.is_empty() {
+        let joined = allowed_v4
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ok = nft_run(&[
+            "add",
+            "rule",
+            "inet",
+            "ferrox",
+            "output",
+            "ip",
+            "daddr",
+            &format!("{{ {joined} }}"),
+            "accept",
+        ]);
+    }
+    if ok && !allowed_v6.is_empty() {
+        let joined = allowed_v6
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ok = nft_run(&[
+            "add",
+            "rule",
+            "inet",
+            "ferrox",
+            "output",
+            "ip6",
+            "daddr",
+            &format!("{{ {joined} }}"),
+            "accept",
+        ]);
+    }
+    if !ok {
+        eprintln!(
+            "tun inbound: strict_route nft install failed; falling back to capture-retention semantics (manual remedy: nft delete table inet ferrox)"
+        );
+        let _ = nft_run(&["delete", "table", "inet", "ferrox"]);
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn nft_allow(address: IpAddr) {
+    let (family, value) = if address.is_ipv4() {
+        ("ip", address.to_string())
+    } else {
+        ("ip6", address.to_string())
+    };
+    let _ = nft_run(&[
+        "add", "rule", "inet", "ferrox", "output", family, "daddr", &value, "accept",
+    ]);
+}
+
+#[cfg(target_os = "linux")]
+fn nft_delete() {
+    let _ = nft_run(&["delete", "table", "inet", "ferrox"]);
+}
+
 /// The routes one device holds; dropping the guard puts the table back.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) struct Guard {
     manager: Mutex<RouteManager>,
     added: Mutex<Vec<Route>>,
     pinned: Mutex<HashMap<(IpAddr, u8), Route>>,
+    /// Pre-existing routes this guard replaced when installing its pins: restored on release (when no other guard holds the key and the table has no live route for it), so a tunnel that replaced a user's route does not leave the destination routeless when it closes.
+    replaced: Mutex<HashMap<(IpAddr, u8), Route>>,
+    /// Linux strict_route nft table state (probe succeeded and table installed); `None` on every other platform/plan and when the probe failed (park semantics then apply instead).
+    #[cfg(target_os = "linux")]
+    firewall: Mutex<Option<NftState>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
     pinning: Mutex<()>,
     plan: Plan,
@@ -497,6 +665,7 @@ impl Guard {
         let mut added: Vec<Route> =
             Vec::with_capacity(plan.routes.len() + plan.keep.len() + plan.pins.len());
         let mut pinned = HashMap::with_capacity(plan.pins.len());
+        let mut replaced: HashMap<(IpAddr, u8), Route> = HashMap::new();
         let mut kept = Vec::with_capacity(plan.keep.len());
         // Pre-existing routes adopted by the pins loop: a failed install's rollback must not delete routes it did not create.
         let mut adopted: Vec<Route> = Vec::new();
@@ -510,7 +679,7 @@ impl Guard {
             }
             let pins = match keep_edges(&mut manager, *destination, *prefix, &captures) {
                 Ok(pins) if pins.is_empty() => {
-                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
                         format!("no route carries the excluded prefix {destination}/{prefix}"),
@@ -521,7 +690,7 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not read the route for {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                     return Err(error);
                 }
             };
@@ -538,7 +707,7 @@ impl Guard {
                             kept.push((destination, prefix));
                         } else {
                             // The kept prefix already has a route this plan did not install and no live guard owns: proceeding would silently not honour the exclusion, so fail the install like the pins loop does.
-                            retire(&mut manager, &mut added, &mut pinned, &adopted);
+                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!(
@@ -551,7 +720,7 @@ impl Guard {
                         eprintln!(
                             "tun inbound: could not keep {destination}/{prefix} on its own route: {error}"
                         );
-                        retire(&mut manager, &mut added, &mut pinned, &adopted);
+                        retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                         return Err(error);
                     }
                 }
@@ -593,11 +762,18 @@ impl Guard {
                             // A stale pin from a dead predecessor (its gateway is gone after a network change): replace it once, as the runtime pin path does, instead of refusing every restart until the user deletes routes by hand. If the replacement cannot be installed the original route is put back before rolling back, so a failed install never destroys a pre-existing route.
                             if manager.delete(route).is_ok() {
                                 if manager.add(&pin).is_ok() {
+                                    replaced.insert((*destination, *prefix), route.clone());
                                     added.push(pin.clone());
                                     pinned.insert((*destination, *prefix), pin);
                                 } else {
                                     let _ = manager.add(route);
-                                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                    retire(
+                                        &mut manager,
+                                        &mut added,
+                                        &mut pinned,
+                                        &adopted,
+                                        &replaced,
+                                    );
                                     return Err(io::Error::new(
                                         io::ErrorKind::AlreadyExists,
                                         format!(
@@ -606,7 +782,7 @@ impl Guard {
                                     ));
                                 }
                             } else {
-                                retire(&mut manager, &mut added, &mut pinned, &adopted);
+                                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                                 return Err(io::Error::new(
                                     io::ErrorKind::AlreadyExists,
                                     format!(
@@ -616,7 +792,7 @@ impl Guard {
                             }
                         }
                         None => {
-                            retire(&mut manager, &mut added, &mut pinned, &adopted);
+                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!(
@@ -630,10 +806,25 @@ impl Guard {
                     eprintln!(
                         "tun inbound: could not pin the server edge {destination}/{prefix}: {error}"
                     );
-                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                     return Err(error);
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        let mut firewall_installed = false;
+        #[cfg(target_os = "linux")]
+        if plan.strict() {
+            let mut allowed_v4: Vec<IpAddr> = Vec::new();
+            let mut allowed_v6: Vec<IpAddr> = Vec::new();
+            for (address, _) in pinned.keys().chain(kept.iter()) {
+                if address.is_ipv4() {
+                    allowed_v4.push(*address);
+                } else {
+                    allowed_v6.push(*address);
+                }
+            }
+            firewall_installed = nft_install(interface, &allowed_v4, &allowed_v6);
         }
         for (destination, prefix) in plan.routes() {
             if local_covers(&mut manager, *destination, *prefix) {
@@ -646,14 +837,14 @@ impl Guard {
             if let Some(holder) = capture_holder(*destination, *prefix)
                 && holder != interface
             {
-                retire(&mut manager, &mut added, &mut pinned, &adopted);
+                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already captured by {holder}"),
                 ));
             }
             if let Some(holder) = foreign_route(&mut manager, *destination, *prefix, interface) {
-                retire(&mut manager, &mut added, &mut pinned, &adopted);
+                retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{destination}/{prefix} is already routed via {holder}"),
@@ -668,7 +859,7 @@ impl Guard {
                         if let Some(holder) =
                             foreign_route(&mut manager, *destination, *prefix, interface)
                         {
-                            retire(&mut manager, &mut added, &mut pinned, &adopted);
+                            retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
                                 format!("{destination}/{prefix} is already routed via {holder}"),
@@ -689,7 +880,7 @@ impl Guard {
                         added.push(route);
                     } else {
                         // AlreadyExists with no live holder, no pending delete, and no same-device route: a foreign route owns this prefix (possibly read back index-only, invisible to the name checks above). Fail the install instead of reporting up while traffic leaks around the tunnel.
-                        retire(&mut manager, &mut added, &mut pinned, &adopted);
+                        retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                         return Err(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             format!("{destination}/{prefix} is already routed elsewhere"),
@@ -697,7 +888,7 @@ impl Guard {
                     }
                 }
                 Err(error) => {
-                    retire(&mut manager, &mut added, &mut pinned, &adopted);
+                    retire(&mut manager, &mut added, &mut pinned, &adopted, &replaced);
                     return Err(io::Error::new(
                         error.kind(),
                         format!("could not route {destination}/{prefix} into {interface}: {error}"),
@@ -709,6 +900,9 @@ impl Guard {
             manager: Mutex::new(manager),
             added: Mutex::new(added),
             pinned: Mutex::new(pinned),
+            replaced: Mutex::new(replaced),
+            #[cfg(target_os = "linux")]
+            firewall: Mutex::new(firewall_installed.then_some(NftState)),
             kept: Mutex::new(kept),
             pinning: Mutex::new(()),
             plan: plan.clone(),
@@ -908,18 +1102,37 @@ impl Guard {
                     true
                 } else {
                     // No live guard holds this pin: the conflicting kernel route is a stale pin from a dead guard (its delete was deferred). Replace it — deleting the live route and retrying once — instead of re-keeping the stale route and refusing every dial to this edge until some later cleanup.
-                    if let Ok(Some(live_route)) = manager.find_route(&address) {
-                        let _ = manager.delete(&live_route);
+                    let mut replaced_route: Option<Route> = None;
+                    if let Ok(Some(live_route)) = manager.find_route(&address)
+                        && manager.delete(&live_route).is_ok()
+                    {
+                        replaced_route = Some(live_route);
                     }
                     if let Ok(mut global) = installed_pins().lock() {
                         global.remove(&key);
                     }
                     match manager.add(&route) {
-                        Ok(()) => true,
-                        Err(retry) if retry.kind() == io::ErrorKind::AlreadyExists => {
-                            held_by_another_except(address, bits, self)
+                        Ok(()) => {
+                            if let Some(original) = replaced_route
+                                && let Ok(mut held) = self.replaced.lock()
+                            {
+                                held.insert(key, original);
+                            }
+                            true
                         }
-                        Err(_) => false,
+                        Err(retry) if retry.kind() == io::ErrorKind::AlreadyExists => {
+                            let held = held_by_another_except(address, bits, self);
+                            if !held && let Some(original) = &replaced_route {
+                                let _ = manager.add(original);
+                            }
+                            held
+                        }
+                        Err(_) => {
+                            if let Some(original) = &replaced_route {
+                                let _ = manager.add(original);
+                            }
+                            false
+                        }
                     }
                 }
             }
@@ -998,7 +1211,30 @@ impl Guard {
         true
     }
 
+    /// Whether this guard installed the Linux strict nft table (kernel-persistent after exit, unlike capture routes): proxy park-vs-exit decisions key off it.
+    pub(crate) fn strict_firewall(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.firewall.lock().is_ok_and(|state| state.is_some())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn keep_pin(&self, key: (IpAddr, u8), address: IpAddr, bits: u8, route: Route) {
+        #[cfg(target_os = "linux")]
+        {
+            let newly = self
+                .pinned
+                .lock()
+                .is_ok_and(|held| !held.contains_key(&key));
+            let armed = self.firewall.lock().is_ok_and(|state| state.is_some());
+            if newly && armed {
+                nft_allow(address);
+            }
+        }
         if let Ok(mut global) = installed_pins().lock() {
             global.insert(key, route.clone());
         }
@@ -1028,7 +1264,15 @@ impl Guard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .collect();
-        let queue_pending = |routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>| {
+        let replaced: Vec<((IpAddr, u8), Route)> = self
+            .replaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .collect();
+        let queue_pending = |routes: Vec<Route>,
+                             pinned: Vec<((IpAddr, u8), Route)>,
+                             replaced: Vec<((IpAddr, u8), Route)>| {
             pending_deletes()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1037,17 +1281,21 @@ impl Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(pinned);
+            pending_replaced()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(replaced);
             schedule_retry();
         };
         // A dial holding `route_read` must not lose its routes mid-connect: defer to the retry cleanup when the write side is contended.
         let write = route_lock().try_write();
         if write.is_err() {
-            queue_pending(routes, pinned);
+            queue_pending(routes, pinned, replaced);
             return;
         }
         let _write = write.ok();
         let Ok(mut manager) = self.manager.lock() else {
-            queue_pending(routes, pinned);
+            queue_pending(routes, pinned, replaced);
             return;
         };
         if let Ok(mut global) = installed_pins().lock() {
@@ -1061,8 +1309,26 @@ impl Guard {
         for (_, route) in pinned {
             defer_delete(&mut manager, &route);
         }
+        restore_replaced(&mut manager, replaced, &[]);
+        // Firewall last: deleting it first would open a direct-leak window while capture routes still stand.
+        #[cfg(target_os = "linux")]
+        {
+            let armed = self
+                .firewall
+                .lock()
+                .is_ok_and(|mut state| state.take().is_some());
+            if armed {
+                nft_delete();
+            }
+        }
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether a replaced pre-existing route should be put back on release: only when no live route for the key remains in the table and no other guard holds the pin. Pure so the decision is unit-testable without a route table.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn should_restore_replaced(live_present: bool, held_by_other: bool) -> bool {
+    !live_present && !held_by_other
 }
 
 /// Delete the routes a failed install added, leaving routes another live capture already owns — and routes this install merely adopted (pre-existing, not created here), which a rollback must not delete.
@@ -1072,7 +1338,11 @@ fn retire(
     added: &mut Vec<Route>,
     pinned: &mut HashMap<(IpAddr, u8), Route>,
     adopted: &[Route],
+    replaced: &HashMap<(IpAddr, u8), Route>,
 ) {
+    // A failed install that already installed the strict nft table must not strand it: rollback deletes it here (the next successful install sweeps any residue regardless).
+    #[cfg(target_os = "linux")]
+    nft_delete();
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .map_or_default(|slot| slot.iter().filter_map(Weak::upgrade).collect());
@@ -1100,6 +1370,20 @@ fn retire(
         }
     }
     pinned.clear();
+    // Put back pre-existing routes this install replaced (only when nothing live now covers the key): a failed install must leave the table as it found it.
+    let live_keys: std::collections::HashSet<(IpAddr, u8)> =
+        manager.list().map_or_default(|routes| {
+            routes
+                .iter()
+                .filter(|route| is_main_table(route))
+                .map(|route| (route.destination(), route.prefix()))
+                .collect()
+        });
+    for (key, route) in replaced {
+        if should_restore_replaced(live_keys.contains(key), false) {
+            let _ = manager.add(route);
+        }
+    }
 }
 
 /// A listed main-table route for this prefix that leaves by another interface, so adding a second
@@ -1523,7 +1807,12 @@ fn retry_pending(manager: &mut RouteManager) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    cleanup_routes(manager, routes, pinned);
+    let replaced = std::mem::take(
+        &mut *pending_replaced()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    cleanup_routes(manager, routes, pinned, replaced);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1531,6 +1820,7 @@ fn cleanup_routes(
     manager: &mut RouteManager,
     routes: Vec<Route>,
     pinned: Vec<((IpAddr, u8), Route)>,
+    replaced: Vec<((IpAddr, u8), Route)>,
 ) {
     let others: Vec<Arc<Guard>> = capture()
         .lock()
@@ -1575,10 +1865,21 @@ fn cleanup_routes(
             }
         }
     }
+    drop(global);
+    restore_replaced(manager, replaced, &others);
+    // Last deferred cleanup for the final guard: the strict table goes with the routes (startup sweep bounds any residue if this is skipped by a crash).
+    #[cfg(target_os = "linux")]
+    if others.is_empty() {
+        nft_delete();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn deferred_cleanup(routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>) {
+fn deferred_cleanup(
+    routes: Vec<Route>,
+    pinned: Vec<((IpAddr, u8), Route)>,
+    replaced: Vec<((IpAddr, u8), Route)>,
+) {
     let _routes = route_write();
     let _operation = route_operation();
     let Ok(mut manager) = RouteManager::new() else {
@@ -1590,10 +1891,14 @@ fn deferred_cleanup(routes: Vec<Route>, pinned: Vec<((IpAddr, u8), Route)>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(pinned);
+        pending_replaced()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(replaced);
         schedule_retry();
         return;
     };
-    cleanup_routes(&mut manager, routes, pinned);
+    cleanup_routes(&mut manager, routes, pinned, replaced);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1673,10 +1978,18 @@ impl Drop for Guard {
                 .iter()
                 .map(|(key, route)| (*key, route.clone()))
                 .collect();
+            let replaced: Vec<((IpAddr, u8), Route)> = self
+                .replaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, route)| (*key, route.clone()))
+                .collect();
             let routes_queued = routes.clone();
             let pinned_queued = pinned.clone();
+            let replaced_queued = replaced.clone();
             if std::thread::Builder::new()
-                .spawn(move || deferred_cleanup(routes, pinned))
+                .spawn(move || deferred_cleanup(routes, pinned, replaced))
                 .is_err()
             {
                 pending_deletes()
@@ -1687,6 +2000,10 @@ impl Drop for Guard {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(pinned_queued);
+                pending_replaced()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(replaced_queued);
                 schedule_retry();
             }
             return;
@@ -1713,6 +2030,17 @@ impl Drop for Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(pinned);
+            let replaced: Vec<((IpAddr, u8), Route)> = self
+                .replaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, route)| (*key, route.clone()))
+                .collect();
+            pending_replaced()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(replaced);
             schedule_retry();
         };
         let Ok(mut manager) = self.manager.lock() else {
@@ -1742,6 +2070,25 @@ impl Drop for Guard {
                 for (_, route) in global.drain() {
                     defer_delete(&mut manager, &route);
                 }
+            }
+        }
+        drop(global);
+        let replaced: Vec<((IpAddr, u8), Route)> = self
+            .replaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .collect();
+        restore_replaced(&mut manager, replaced, &others);
+        #[cfg(target_os = "linux")]
+        {
+            let armed = self
+                .firewall
+                .lock()
+                .map(|mut state| state.take().is_some())
+                .unwrap_or(false);
+            if armed {
+                nft_delete();
             }
         }
     }

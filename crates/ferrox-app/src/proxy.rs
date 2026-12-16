@@ -25174,7 +25174,9 @@ fn tun_routes(
             pins.push((host, bits));
         }
     }
-    let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep).with_pins(&pins);
+    let plan = crate::tun_route::Plan::new(v4, v6, spec.route_address(), keep)
+        .with_strict(spec.strict_route())
+        .with_pins(&pins);
     if !plan.is_servable() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -25319,8 +25321,13 @@ fn serve_tun_inbound(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     drop(count);
-                    if strict_route && closed.is_none() {
-                        // strict_route in run mode: retain capture into the dead device (the kernel blackholes there) instead of restoring physical defaults and leaking direct. Supervised mode keeps the stop path below; the supervisor owns lifecycle.
+                    if strict_route
+                        && closed.is_none()
+                        && !route_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.strict_firewall())
+                    {
+                        // strict_route in run mode without a kernel-persistent firewall table: retain capture into the dead device (the kernel blackholes there) instead of restoring physical defaults and leaking direct. With the nft table installed the exit below is equally fail-closed (the table outlives the process) and lets a supervisor restart cleanly. Supervised mode keeps the stop path in both cases.
                         if let Some(route_guard) = route_guard {
                             std::mem::forget(route_guard);
                         }
@@ -25383,7 +25390,7 @@ fn serve_tun_inbound(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 drop(count);
-                if strict_route && stop.is_none() {
+                if strict_route && stop.is_none() && !err_route_guard.strict_firewall() {
                     std::mem::forget(err_route_guard);
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -25468,8 +25475,13 @@ fn serve_tun_non_native(
                         for worker in workers {
                             let _ = worker.join();
                         }
-                        if strict_route && stop.is_none() {
-                            // strict_route in run mode: keep capture routes pointing at the dead device (kernel blackholes) instead of restoring physical defaults and leaking direct.
+                        if strict_route
+                            && stop.is_none()
+                            && !route_guard
+                                .as_ref()
+                                .is_some_and(|guard| guard.strict_firewall())
+                        {
+                            // strict_route in run mode without a kernel-persistent firewall table: keep capture routes pointing at the dead device (kernel blackholes) instead of restoring physical defaults and leaking direct. With the nft table, exit below is equally fail-closed.
                             if let Some(route_guard) = route_guard {
                                 std::mem::forget(route_guard);
                             }
