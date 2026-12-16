@@ -83,7 +83,7 @@ fn pending_replaced() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     PENDING_REPLACED.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Put back pre-existing routes replaced by released pins, where nothing live covers the key now and no other guard holds it. AlreadyExists is success (someone restored first); a vanished gateway simply fails the re-add and is ignored.
+/// Put back pre-existing routes replaced by released pins, where nothing live covers the key now and no other guard holds it. `AlreadyExists` is success (someone restored first); a vanished gateway simply fails the re-add and is ignored.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn restore_replaced(
     manager: &mut RouteManager,
@@ -108,6 +108,7 @@ fn restore_replaced(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -465,6 +466,7 @@ impl Plan {
         self
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn strict(&self) -> bool {
         self.strict
     }
@@ -574,7 +576,7 @@ fn nft_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
     if ok && !allowed_v4.is_empty() {
         let joined = allowed_v4
             .iter()
-            .map(|ip| ip.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         ok = nft_run(&[
@@ -592,7 +594,7 @@ fn nft_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
     if ok && !allowed_v6.is_empty() {
         let joined = allowed_v6
             .iter()
-            .map(|ip| ip.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         ok = nft_run(&[
@@ -642,7 +644,7 @@ pub(crate) struct Guard {
     pinned: Mutex<HashMap<(IpAddr, u8), Route>>,
     /// Pre-existing routes this guard replaced when installing its pins: restored on release (when no other guard holds the key and the table has no live route for it), so a tunnel that replaced a user's route does not leave the destination routeless when it closes.
     replaced: Mutex<HashMap<(IpAddr, u8), Route>>,
-    /// Linux strict_route nft table state (probe succeeded and table installed); `None` on every other platform/plan and when the probe failed (park semantics then apply instead).
+    /// Linux `strict_route` nft table state (probe succeeded and table installed); `None` on every other platform/plan and when the probe failed (park semantics then apply instead).
     #[cfg(target_os = "linux")]
     firewall: Mutex<Option<NftState>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
@@ -1977,6 +1979,7 @@ fn schedule_retry() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Drop for Guard {
+    #[allow(clippy::too_many_lines)]
     fn drop(&mut self) {
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Poison recovery, not early return: drained routes must reach deletion or the pending queues, never vanish with this guard.
@@ -2104,8 +2107,7 @@ impl Drop for Guard {
             let armed = self
                 .firewall
                 .lock()
-                .map(|mut state| state.take().is_some())
-                .unwrap_or(false);
+                .is_ok_and(|mut state| state.take().is_some());
             if armed {
                 nft_delete();
             }

@@ -20,6 +20,41 @@ const LIMITED_READ_CHUNK: usize = 4 * 1024;
 const MIN_COOKIE_PADDING: usize = 16;
 const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
+
+/// Shared empty-poll backoff state machine for both meek relay loops: wait `interval` (or an immediate 1 ms repoll after data), grow x1.5 capped at MAX_POLL on empty+empty rounds, reset on any traffic. Behaviour-preserving extraction; jitter would need the reference shape (not readable in-tree), and `note` is the seam for it.
+#[derive(Debug, Clone, Copy)]
+struct Poll {
+    interval: Duration,
+    immediate: bool,
+}
+
+impl Poll {
+    fn new() -> Self {
+        Self {
+            interval: POLL,
+            immediate: false,
+        }
+    }
+
+    fn wait(&mut self) -> Duration {
+        let wait = if self.immediate {
+            Duration::from_millis(1)
+        } else {
+            self.interval
+        };
+        self.immediate = false;
+        wait
+    }
+
+    fn note(&mut self, body_empty: bool, reply_zero: bool) {
+        if body_empty && reply_zero {
+            self.interval = self.interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
+        } else {
+            self.interval = POLL;
+            self.immediate = true;
+        }
+    }
+}
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
 const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(12);
@@ -898,23 +933,17 @@ fn relay(
         .with_dns(dns.clone())
         .with_limit_buffer_sizes(limit_buffer_sizes);
     let mut buffer = vec![0u8; http.request_limit()];
-    let mut interval = POLL;
+    let mut poll_state = Poll::new();
     let trace = std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some();
     let id = RELAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut polls = 0u32;
-    let mut immediate = false;
     let mut applied_wait: Option<Duration> = None;
     if trace {
         eprintln!("psiphon: relay {id} start");
     }
     loop {
         // After data flowed, poll again at once instead of waiting out the poll interval.
-        let wait = if immediate {
-            Duration::from_millis(1)
-        } else {
-            interval
-        };
-        immediate = false;
+        let wait = poll_state.wait();
         if applied_wait != Some(wait) {
             local
                 .set_read_timeout(Some(wait))
@@ -945,12 +974,7 @@ fn relay(
                 eprintln!("psiphon: relay {id} poll {polls}");
             }
         }
-        if body.is_empty() && reply == 0 {
-            interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
-        } else {
-            interval = POLL;
-            immediate = true;
-        }
+        poll_state.note(body.is_empty(), reply == 0);
     }
     if trace {
         eprintln!("psiphon: relay {id} end");
@@ -972,16 +996,10 @@ fn relay_stream(
     let mut http = MeekHttp::new_over(meek.clone(), timeout, "/", transport)?
         .with_limit_buffer_sizes(limit_buffer_sizes);
     let mut buffer = vec![0u8; http.request_limit()];
-    let mut interval = POLL;
-    let mut immediate = false;
+    let mut poll_state = Poll::new();
     let mut applied_wait: Option<Duration> = None;
     loop {
-        let wait = if immediate {
-            Duration::from_millis(1)
-        } else {
-            interval
-        };
-        immediate = false;
+        let wait = poll_state.wait();
         if applied_wait != Some(wait) {
             local
                 .set_read_timeout(Some(wait))
@@ -1004,12 +1022,7 @@ fn relay_stream(
             Err(error) => return Err(format!("psiphon meek read: {error}")),
         };
         let reply = http.round_trip_to(body, &mut local)?;
-        if body.is_empty() && reply == 0 {
-            interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
-        } else {
-            interval = POLL;
-            immediate = true;
-        }
+        poll_state.note(body.is_empty(), reply == 0);
     }
     Ok(())
 }
@@ -1331,6 +1344,14 @@ pub(crate) struct MeekHttp {
     preconnected: bool,
     limit_buffer_sizes: bool,
     dns: crate::psiphon_dns::Config,
+    /// Dedicated header template built once at construction from the immutable `meek.headers` + profile defaults (excluding Host value `host` and Cookie): per-poll work is a clone, not a rebuild. Cookie rotates via `absorb_cookie` and is never templated.
+    header_template: Vec<(String, String)>,
+    /// Lower-cased-name form of the template for H3 (built once; Range/Cookie still append per request).
+    header_lowered: Vec<(String, String)>,
+    /// `host` override captured from templating (a Host header in the configured headers), or the dial host default applied at use.
+    header_host: Option<String>,
+    /// Joined Cookie parts that came from the configured headers themselves (the rotating session cookie appends after these).
+    own_cookie: String,
     /// Candidate addresses named by a test instead of a live resolver.
     #[cfg(test)]
     injected_addresses: Option<Vec<SocketAddr>>,
@@ -1396,6 +1417,54 @@ impl MeekFailure {
     }
 }
 
+/// Build the immutable header template + lowered form + host override + own-cookie join from a config's headers and profile. Excludes Host (returned separately) and Cookie (own parts joined, session cookie appended at use).
+fn build_header_template(
+    meek_headers: &[(String, String)],
+    profile: &Profile,
+) -> (
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Option<String>,
+    String,
+) {
+    let mut host: Option<String> = None;
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(meek_headers.len() + 4);
+    let mut cookie_parts: Vec<String> = Vec::new();
+    for (name, value) in meek_headers {
+        if name.eq_ignore_ascii_case("host") {
+            host = Some(value.clone());
+        } else if name.eq_ignore_ascii_case("user-agent") && value.is_empty() {
+            continue;
+        } else if name.eq_ignore_ascii_case("cookie") {
+            cookie_parts.push(value.clone());
+        } else if !headers
+            .iter()
+            .any(|(have, _)| have.eq_ignore_ascii_case(name))
+        {
+            headers.push((name.clone(), value.clone()));
+        }
+    }
+    for (name, value) in [
+        ("Content-Type", profile.content_type),
+        ("User-Agent", profile.user_agent.as_str()),
+        ("Accept", "*/*"),
+        ("Connection", "keep-alive"),
+    ] {
+        if !value.is_empty()
+            && !headers
+                .iter()
+                .any(|(have, _)| have.eq_ignore_ascii_case(name))
+        {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    let lowered = headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    (headers, lowered, host, cookie_parts.join("; "))
+}
+
 impl MeekHttp {
     /// Build a meek HTTP client from an entry and optional proxy.
     fn new(
@@ -1435,6 +1504,8 @@ impl MeekHttp {
         let cookie_header = cookie
             .as_ref()
             .map(|(name, value)| format!("{name}={value}"));
+        let (header_template, header_lowered, header_host, own_cookie) =
+            build_header_template(&meek.headers, &chosen);
         Ok(Self {
             meek,
             proxy,
@@ -1454,6 +1525,10 @@ impl MeekHttp {
             preconnected: false,
             limit_buffer_sizes: false,
             dns,
+            header_template,
+            header_lowered,
+            header_host,
+            own_cookie,
             #[cfg(test)]
             injected_addresses: None,
         })
@@ -1498,6 +1573,8 @@ impl MeekHttp {
         };
         let transform = http_transform(&meek);
         let dns = crate::psiphon_dns::Config::from_servers(&meek.dns);
+        let (header_template, header_lowered, header_host, own_cookie) =
+            build_header_template(&meek.headers, &chosen);
         Self {
             meek,
             proxy,
@@ -1517,6 +1594,10 @@ impl MeekHttp {
             preconnected: false,
             limit_buffer_sizes: false,
             dns,
+            header_template,
+            header_lowered,
+            header_host,
+            own_cookie,
             #[cfg(test)]
             injected_addresses: None,
         }
@@ -1558,6 +1639,8 @@ impl MeekHttp {
         let cookie_header = cookie
             .as_ref()
             .map(|(name, value)| format!("{name}={value}"));
+        let (header_template, header_lowered, header_host, own_cookie) =
+            build_header_template(&meek.headers, &chosen);
         Ok(Self {
             meek,
             proxy: None,
@@ -1577,6 +1660,10 @@ impl MeekHttp {
             preconnected: true,
             limit_buffer_sizes: false,
             dns,
+            header_template,
+            header_lowered,
+            header_host,
+            own_cookie,
             #[cfg(test)]
             injected_addresses: None,
         })
@@ -2157,80 +2244,47 @@ impl MeekHttp {
             self.open().map_err(MeekFailure::unsent)?;
         }
         let cookie = self.cookie_header.as_deref();
-        let mut host = self.meek.host.as_str();
-        let mut headers = Vec::with_capacity(self.meek.headers.len() + 5);
-        headers.extend(self.meek.headers.iter().filter_map(|(name, value)| {
-            if name.eq_ignore_ascii_case("host") {
-                host = value;
-                None
-            } else if name.eq_ignore_ascii_case("user-agent") && value.is_empty() {
-                None
+        let host: &str = self
+            .header_host
+            .as_deref()
+            .unwrap_or(self.meek.host.as_str());
+        // Per-request headers are the prebuilt template plus the rotating session cookie (own cookie parts first: the old combine order) plus Range below.
+        let mut appended_cookie: Option<String> = None;
+        if let Some(session) = cookie {
+            appended_cookie = Some(if self.own_cookie.is_empty() {
+                session.to_owned()
             } else {
-                Some((name.as_str(), value.as_str()))
-            }
-        }));
-        for (name, value) in [
-            ("Content-Type", self.profile.content_type),
-            ("User-Agent", self.profile.user_agent.as_str()),
-            ("Accept", "*/*"),
-            ("Connection", "keep-alive"),
-        ] {
-            if !value.is_empty()
-                && !headers
-                    .iter()
-                    .any(|(have, _)| have.eq_ignore_ascii_case(name))
-            {
-                headers.push((name, value));
-            }
+                format!("{}; {session}", self.own_cookie)
+            });
+        } else if !self.own_cookie.is_empty() {
+            appended_cookie = Some(self.own_cookie.clone());
         }
-        let combined_cookie;
-        if let Some(cookie) = cookie {
-            if let Some(index) = headers
-                .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-            {
-                combined_cookie = format!("{}; {cookie}", headers[index].1);
-                headers[index].1 = &combined_cookie;
-            } else {
-                headers.push(("Cookie", cookie));
-            }
+        let mut headers: Vec<(String, String)> = Vec::with_capacity(self.header_template.len() + 1);
+        headers.extend(self.header_template.iter().cloned());
+        if let Some(value) = &appended_cookie {
+            headers.push(("Cookie".to_owned(), value.clone()));
         }
-        let mut deduped: Vec<(&str, &str)> = Vec::with_capacity(headers.len());
-        let mut cookie_parts: Vec<&str> = Vec::new();
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("cookie") {
-                cookie_parts.push(value);
-                continue;
-            }
-            if deduped
-                .iter()
-                .any(|(held, _)| held.eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            deduped.push((name, value));
-        }
-        let cookie_joined = cookie_parts.join("; ");
-        if !cookie_parts.is_empty() {
-            deduped.push(("Cookie", &cookie_joined));
-        }
-        let mut headers = deduped;
         // A resumed retry asks for the unreceived tail only; the origin skips that many payload bytes it already sent.
         let range_value = range_from.map(|from| format!("bytes={from}-"));
         if let Some(range) = &range_value {
-            headers.push(("Range", range.as_str()));
+            headers.push(("Range".to_owned(), range.clone()));
         }
         let timeout = self.budget().map_err(MeekFailure::unsent)?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
-            let lowered: Vec<(String, &str)> = headers
+            // Lowered names come from the prebuilt template (hop-by-hop filtered, as the old per-request retain did); the appended Cookie/Range entries lower inline.
+            let mut lowered_refs: Vec<(&str, &str)> = self
+                .header_lowered
                 .iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+                .filter(|(name, _)| !is_hop_by_hop(name))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            let lowered_refs: Vec<(&str, &str)> = lowered
-                .iter()
-                .map(|(name, value)| (name.as_str(), *value))
-                .collect();
+            if let Some(value) = &appended_cookie {
+                lowered_refs.push(("cookie", value.as_str()));
+            }
+            if let Some(range) = &range_value {
+                lowered_refs.push(("range", range.as_str()));
+            }
             let mut body_sink = match self.response_padding.as_mut() {
                 Some(receiver) => BodySink::Strip(StripWriter {
                     receiver,
@@ -2274,8 +2328,12 @@ impl MeekHttp {
             self.absorb_cookie(&reply_headers);
             return Ok(());
         }
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         let mut head: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Owned(
-            crate::foxy_account::request_head("POST", host, self.path, &headers, total),
+            crate::foxy_account::request_head("POST", host, self.path, &header_refs, total),
         );
         if let Some(transform) = self.http_transform.as_deref().map(Vec::as_slice) {
             head = crate::psiphon_dns::apply_bytes_transform(transform, head)
