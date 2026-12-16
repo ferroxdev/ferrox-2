@@ -1820,7 +1820,7 @@ fn sample_for(
 }
 
 fn sample_at(host: Host, pid: u32, elapsed_ms: u128) -> Result<ps::Sample, Error> {
-    ps::sample(host, pid, elapsed_ms).map_err(|e| Error::Engine {
+    ps::sample_tree(host, pid, elapsed_ms).map_err(|e| Error::Engine {
         message: format!("cannot sample the engine: {e}"),
     })
 }
@@ -1838,7 +1838,7 @@ fn spawn_sampler(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            match ps::sample(host, pid, started.elapsed().as_millis()) {
+            match ps::sample_tree(host, pid, started.elapsed().as_millis()) {
                 Ok(sample) => {
                     if tx.send((Phase::Traffic, sample)).is_err() {
                         break;

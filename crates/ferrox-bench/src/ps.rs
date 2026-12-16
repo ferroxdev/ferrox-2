@@ -52,6 +52,21 @@ fn clock_ticks_per_second() -> u64 {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn page_size() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        Command::new("getconf")
+            .arg("PAGESIZE")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .filter(|t: &u64| *t > 0)
+            .unwrap_or(4096)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host {
     Linux,
@@ -221,6 +236,157 @@ pub fn sample(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleEr
         sample.threads = macos_thread_count(pid);
     }
     Ok(sample)
+}
+
+/// Sample a process and every descendant it owns as one engine: the wrapper,
+/// its privileged hop and the daemon underneath are one comparator.
+pub fn sample_tree(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        sample(host, pid, elapsed_ms)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if host != Host::Linux {
+            return sample(host, pid, elapsed_ms);
+        }
+        let mut pids = linux_tree_pids(pid);
+        if pids.is_empty() {
+            pids.push(pid);
+        }
+        let root = linux_proc_sample(pid, elapsed_ms).ok_or_else(|| SampleError::Cpu {
+            pid,
+            stderr: format!("no utime/stime in /proc/{pid}/stat"),
+        })?;
+        let mut total = root;
+        for child in pids.into_iter().filter(|child| *child != pid) {
+            let Some(sample) = linux_proc_sample(child, elapsed_ms) else {
+                continue;
+            };
+            total.rss_kib = total.rss_kib.saturating_add(sample.rss_kib);
+            total.pss_kib = match (total.pss_kib, sample.pss_kib) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            };
+            total.cpu_millis = total.cpu_millis.saturating_add(sample.cpu_millis);
+            total.user_millis = match (total.user_millis, sample.user_millis) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            };
+            total.sys_millis = match (total.sys_millis, sample.sys_millis) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            };
+            total.threads = match (total.threads, sample.threads) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            };
+            total.io = match (total.io, sample.io) {
+                (Some(left), Some(right)) => Some(Io {
+                    read_calls: left.read_calls.saturating_add(right.read_calls),
+                    write_calls: left.write_calls.saturating_add(right.write_calls),
+                    read_bytes: left.read_bytes.saturating_add(right.read_bytes),
+                    write_bytes: left.write_bytes.saturating_add(right.write_bytes),
+                }),
+                _ => None,
+            };
+        }
+        Ok(total)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_sample(pid: u32, elapsed_ms: u128) -> Option<Sample> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rec = proc_stat_record(&stat, clock_ticks_per_second())?;
+    let (user, sys) = (rec.user_millis, rec.sys_millis);
+    Some(Sample {
+        elapsed_ms,
+        rss_kib: rec.rss_kib,
+        pss_kib: proc_pss(pid),
+        cpu_millis: user.saturating_add(sys),
+        user_millis: Some(user),
+        sys_millis: Some(sys),
+        threads: Some(rec.threads),
+        io: proc_io(pid),
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct ProcStatRecord {
+    user_millis: u64,
+    sys_millis: u64,
+    threads: u64,
+    rss_kib: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat_record(stat: &str, ticks_per_second: u64) -> Option<ProcStatRecord> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let millis = |index: usize| {
+        fields
+            .get(index)?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1_000)?
+            .checked_div(ticks_per_second)
+    };
+    let threads = fields.get(17)?.parse::<u64>().ok()?;
+    let rss_pages = fields.get(21)?.parse::<u64>().ok()?;
+    Some(ProcStatRecord {
+        user_millis: millis(11)?,
+        sys_millis: millis(12)?,
+        threads,
+        rss_kib: rss_pages.saturating_mul(page_size()) / 1024,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tree_pids(root: u32) -> Vec<u32> {
+    let mut seen = vec![root];
+    let mut index = 0;
+    while index < seen.len() {
+        let parent = seen[index];
+        index += 1;
+        for child in linux_children(parent) {
+            if !seen.contains(&child) {
+                seen.push(child);
+            }
+        }
+        if seen.len() > 256 {
+            break;
+        }
+    }
+    seen
+}
+
+#[cfg(target_os = "linux")]
+fn linux_children(parent: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let tasks = std::fs::read_dir(format!("/proc/{parent}/task"));
+    if let Ok(tasks) = tasks {
+        for task in tasks.flatten() {
+            let Ok(text) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for raw in text.split_whitespace() {
+                if let Ok(pid) = raw.parse::<u32>() {
+                    children.push(pid);
+                }
+            }
+        }
+    }
+    if children.is_empty()
+        && let Ok(text) = std::fs::read_to_string(format!("/proc/{parent}/task/{parent}/children"))
+    {
+        for raw in text.split_whitespace() {
+            if let Ok(pid) = raw.parse::<u32>() {
+                children.push(pid);
+            }
+        }
+    }
+    children
 }
 
 /// Mach keeps the thread list behind `proc_pidinfo`: the flavour is not in `libc`, and `ps` has
@@ -1074,6 +1240,33 @@ mod tests {
             window.write_bytes
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_sample_includes_a_child_the_runner_spawned() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a child to sample");
+        let pid = std::process::id();
+        let root = sample_tree(Host::Linux, pid, 0).expect("this process is sampleable");
+        let child_sample =
+            sample_tree(Host::Linux, child.id(), 0).expect("the child is sampleable");
+        child.kill().expect("the child is still running");
+        let _ = child.wait();
+        assert!(
+            root.threads > child_sample.threads,
+            "the tree adds the child's thread to the parent's: {root:?} against {child_sample:?}"
+        );
+        assert!(
+            root.rss_kib >= child_sample.rss_kib,
+            "the tree carries at least the child's resident set"
+        );
+        assert!(
+            child_sample.pss_kib.is_some(),
+            "the child is owned by the sampler"
+        );
     }
 
     #[test]
