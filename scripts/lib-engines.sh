@@ -340,9 +340,10 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
     openvpn)
       [[ "$(uname -s)" == Linux ]] || { note "official OpenVPN matrix cells are Linux-only"; return 1; }
       note "building the pinned OpenVPN at $rev"
-      (cd "upstream/$name" && cmake -S . -B build-matrix -DCMAKE_BUILD_TYPE=Release \
-        -DENABLE_LZO=OFF -DENABLE_LZ4=OFF -DENABLE_PKCS11=OFF -DUSE_WERROR=OFF &&
-        cmake --build build-matrix --target openvpn --parallel) || return 1
+      (cd "upstream/$name" && cmake -S . -B build-matrix -DUNSUPPORTED_BUILDS=ON \
+        -DCMAKE_BUILD_TYPE=Release -DENABLE_LZO=OFF -DENABLE_LZ4=OFF \
+        -DENABLE_PKCS11=OFF -DUSE_WERROR=OFF &&
+        cmake --build build-matrix --target openvpn --parallel) >&2 || return 1
       local openvpn_bin
       openvpn_bin="$(built "upstream/$name/build-matrix/openvpn")" || return 1
       cp "$openvpn_bin" "$engine_dir/openvpn-bin" || return 1
@@ -353,7 +354,7 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       [[ "$(uname -s)" == Linux ]] || { note "official OpenVPN 3 matrix cells are Linux-only"; return 1; }
       note "building the pinned OpenVPN 3 at $rev"
       (cd "upstream/$name" && cmake -S . -B build-matrix -GNinja -DCMAKE_BUILD_TYPE=Release \
-        -DUSE_WERROR=OFF && cmake --build build-matrix --target ovpncli --parallel) || return 1
+        -DUSE_WERROR=OFF && cmake --build build-matrix --target ovpncli --parallel) >&2 || return 1
       local openvpn3_bin
       openvpn3_bin="$(built "upstream/$name/build-matrix/test/ovpncli/ovpncli")" || return 1
       cp "$openvpn3_bin" "$engine_dir/openvpn3-bin" || return 1
