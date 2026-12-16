@@ -285,6 +285,56 @@ selftest_gaps() {
     && { echo "selftest: the ZeroNet AnyTLS client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason sing-box anytls-tls-raw-down-8 client >/dev/null \
     && { echo "selftest: the sing-box AnyTLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ours anytls-tls-raw-down-8 client >/dev/null \
+    && { echo "selftest: the ours AnyTLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason aerion anytls-tls-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Aerion AnyTLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs anytls-tls-raw-down-8 client >/dev/null \
+    && { echo "selftest: the clash-rs AnyTLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ours tuic-raw-down-8 client >/dev/null \
+    && { echo "selftest: the ours TUIC client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason aerion shadowsocks-tls-ws-down-8 client \
+    | grep -q "raw TCP" \
+    || { echo "selftest: the Aerion non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ours shadowsocks-tls-ws-down-8 client \
+    | grep -q "raw TCP" \
+    || { echo "selftest: the ours non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason zeronet shadowsocks-tls-ws-down-8 client \
+    | grep -q "raw carrier" \
+    || { echo "selftest: the ZeroNet non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ours vmess-raw-down-8 client \
+    | grep -q "no VMess" \
+    || { echo "selftest: the ours VMess skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ours trojan-raw-down-8 client \
+    | grep -q "requires TLS" \
+    || { echo "selftest: the ours non-TLS Trojan skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ours trojan-reality-raw-down-8 client >/dev/null \
+    && { echo "selftest: the ours Trojan REALITY client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ours vless-tls-xhttp-h3-down-8 client >/dev/null \
+    && { echo "selftest: the ours VLESS XHTTP H3 client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ours trojan-tls-xhttp-h3-down-8 client \
+    | grep -q "HTTP/3" \
+    || { echo "selftest: the ours Trojan XHTTP H3 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason aerion vless-tls-xhttp-h2-streamone-mux-down-8 client \
+    | grep -q "xmux" \
+    || { echo "selftest: the Aerion XHTTP xmux skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs snell-raw-down-8 client \
+    | grep -q "no Snell or SSH" \
+    || { echo "selftest: the clash-rs Snell skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs ssh-raw-down-8 client \
+    | grep -q "no Snell or SSH" \
+    || { echo "selftest: the clash-rs SSH skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit ssh-raw-down-8 client \
+    | grep -q "no SSH" \
+    || { echo "selftest: the Corduit SSH skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason rxray warp-gool-down-8 client \
+    | grep -q "WARP profile" \
+    || { echo "selftest: the rxray WARP skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs masque-down-8 client \
+    | grep -q "no MASQUE" \
+    || { echo "selftest: the xray-rs MASQUE skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs hysteria-v1-down-8 client >/dev/null \
+    && { echo "selftest: the xray-rs Hysteria v1 client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason xray-core tuic-raw-down-8 client \
     | grep -q "no TUIC client" \
     || { echo "selftest: the xray-core TUIC client skip lost its reason" >&2; failed=1; }

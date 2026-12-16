@@ -132,6 +132,22 @@ def transport_block(stream):
             block["host"] = xhttp["host"]
         if xhttp.get("mode"):
             block["mode"] = xhttp["mode"]
+        xmux = xhttp.get("xmux")
+        if isinstance(xmux, dict):
+            mapped = {}
+            names = {
+                "maxConnections": "max_connections",
+                "maxConcurrency": "max_concurrency",
+                "cMaxReuseTimes": "max_reuse_times",
+                "hMaxRequestTimes": "max_request_times",
+            }
+            for source, target in names.items():
+                if source in xmux:
+                    mapped[target] = xmux[source]
+            if "hMaxReusableSecs" in xmux:
+                mapped["max_reusable"] = f"{xmux['hMaxReusableSecs']}s"
+            if mapped:
+                block["xmux"] = mapped
         return {"xhttp": block}
     if network == "h2":
         http = stream.get("httpSettings") or {}
@@ -144,7 +160,7 @@ def transport_block(stream):
     fail(f"ours has no {network} transport at this pin")
 
 
-def outbound_for(protocol, settings, stream):
+def outbound_for(protocol, settings, stream, mux=None):
     """Build the `ours` outbound body for one Xray protocol."""
     if protocol == "vless":
         vnext = first(settings.get("vnext"), "vnext server")
@@ -158,6 +174,16 @@ def outbound_for(protocol, settings, stream):
         encryption = user.get("encryption")
         if encryption and encryption != "none":
             body["encryption"] = encryption
+        if isinstance(mux, dict) and mux.get("enabled"):
+            block = {}
+            for source, target in (
+                ("concurrency", "concurrency"),
+                ("xudpConcurrency", "xudp_concurrency"),
+                ("xudpProxyUDP443", "xudp_proxy_udp_443"),
+            ):
+                if source in mux:
+                    block[target] = mux[source]
+            body["mux"] = {"xray": block}
     elif protocol == "trojan":
         server = first(settings.get("servers"), "trojan server")
         body = {
@@ -232,7 +258,9 @@ def main():
     stream = outbound.get("streamSettings") or {}
     config = {
         "inbounds": {"matrix": {"mixed": {"listen": f"127.0.0.1:{port}"}}},
-        "outbounds": {"proxy": {protocol: outbound_for(protocol, settings, stream)}},
+        "outbounds": {"proxy": {protocol: outbound_for(
+            protocol, settings, stream, outbound.get("mux")
+        )}},
         "route": {"final": {"outbound": "proxy"}},
     }
     out = cfg_path.with_suffix(".ours.yaml").resolve()

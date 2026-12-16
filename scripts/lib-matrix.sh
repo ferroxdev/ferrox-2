@@ -229,6 +229,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "clash-rs at this pin has no KCP transport"; return 0 ;;
       *-httpupgrade-*)
         printf '%s\n' "clash-rs at this pin has no HTTPUpgrade transport"; return 0 ;;
+      snell-*|ssh-*)
+        printf '%s\n' "clash-rs at this pin has no Snell or SSH client"; return 0 ;;
       *-encryption-*)
         printf '%s\n' "clash-rs at this pin has no VLESS encryption field"; return 0 ;;
       masque-*|warp-*)
@@ -307,6 +309,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "corduit's VMess has no REALITY"; return 0 ;;
       http-raw-*|socks-raw-*)
         printf '%s\n' "corduit's HTTP and SOCKS outbounds are not wired in this matrix yet"; return 0 ;;
+      ssh-*)
+        printf '%s\n' "corduit has no SSH outbound"; return 0 ;;
       *-ws-ed-*)
         printf '%s\n' "corduit's WebSocket early data is not wired in this matrix"; return 0 ;;
       vless-vision-*)
@@ -411,7 +415,7 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet) ;;
+        ferrox | sing-box | xray-core-rust | zeronet | ours | aerion | clash-rs | mihomo | concord) ;;
         *)
           printf '%s\n' "$engine at this pin has no AnyTLS client"
           return 0
@@ -426,7 +430,7 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet) ;;
+        ferrox | sing-box | xray-core-rust | zeronet | ours) ;;
         *)
           printf '%s\n' "$engine at this pin has no TUIC client"
           return 0
@@ -496,6 +500,85 @@ matrix_engine_skip_reason() {
         printf '%s\n' "xray-core at this pin refuses the edge, ios and random uTLS hellos, so REALITY cannot establish"
         return 0
         ;;
+    esac
+  fi
+  if [[ "$engine" == zeronet ]]; then
+    case "$id" in
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *)
+            printf '%s\n' "zeronet at this pin carries Shadowsocks only over the raw carrier"
+            return 0
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  if [[ "$engine" == aerion ]]; then
+    case "$id" in
+      masque-*|warp-*)
+        printf '%s\n' "aerion at this pin has no MASQUE or WARP outbound"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "aerion at this pin has no WireGuard outbound"; return 0 ;;
+      hysteria-*)
+        printf '%s\n' "aerion at this pin implements Hysteria2, not Hysteria v1"; return 0 ;;
+      trojan-raw-*|trojan-reality-*)
+        printf '%s\n' "aerion's Trojan client requires TLS without REALITY"; return 0 ;;
+      vmess-*-mux-*|trojan-*-mux-*|shadowsocks-raw-mux-*|shadowsocks2022-raw-mux-*)
+        printf '%s\n' "aerion expresses Mux.Cool on VLESS only"; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *)
+            printf '%s\n' "aerion carries Shadowsocks only over raw TCP without TLS"
+            return 0
+            ;;
+        esac
+        ;;
+      *-xhttp-*mux-*)
+        printf '%s\n' "aerion does not wire XHTTP xmux pooling"; return 0 ;;
+    esac
+  fi
+  if [[ "$engine" == ours ]]; then
+    case "$id" in
+      vmess-*)
+        printf '%s\n' "ours at this pin has no VMess outbound"; return 0 ;;
+      hysteria-*|*-hysteria-*)
+        printf '%s\n' "ours at this pin has no Hysteria v1 or VLESS-over-Hysteria transport"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "ours at this pin has no MASQUE or WARP outbound"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "ours at this pin has no WireGuard outbound"; return 0 ;;
+      http-raw-*|socks-raw-*)
+        printf '%s\n' "ours at this pin has no HTTP or SOCKS outbound" ; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*)
+            case "$id" in
+              *-mux-*)
+                printf '%s\n' "ours wires Xray Mux.Cool on VLESS only"; return 0 ;;
+            esac ;;
+          *)
+            printf '%s\n' "ours carries Shadowsocks only over raw TCP without TLS"
+            return 0
+            ;;
+        esac
+        ;;
+      trojan-raw-*|trojan-ws-*|trojan-grpc-*|trojan-httpupgrade-*|trojan-xhttp-*)
+        printf '%s\n' "ours's Trojan client requires TLS"; return 0 ;;
+      trojan-tls-xhttp-h3-*)
+        printf '%s\n' "ours's Trojan XHTTP dial speaks HTTP/1.1 or HTTP/2, not HTTP/3"; return 0 ;;
+    esac
+  fi
+  if [[ "$engine" == rxray && "$id" == warp-* ]]; then
+    printf '%s\n' "rxray at this pin dials MASQUE, not the WARP profile outbound"
+    return 0
+  fi
+  if [[ "$engine" == xray-rs ]]; then
+    case "$id" in
+      masque-*|warp-*)
+        printf '%s\n' "xray-rs at this pin has no MASQUE or WARP carrier"; return 0 ;;
     esac
   fi
   case "$engine:$id" in
