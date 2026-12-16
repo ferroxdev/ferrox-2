@@ -190,7 +190,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                 val chosen = sort == option
                 AssistChip(
                     onClick = { sort = option },
-                    modifier = Modifier.semantics { selected = chosen },
+                    modifier = Modifier.semantics { this.selected = chosen },
                     label = { Text(t(option.key)) },
                     leadingIcon = if (chosen) {
                         { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
@@ -374,7 +374,7 @@ private fun ProfileRow(
     Surface(
         onClick = onSelect,
         enabled = profile.enabled,
-        modifier = Modifier.semantics { selected = selected },
+        modifier = Modifier.semantics { this.selected = selected },
         shape = RoundedCornerShape(22.dp),
         color = if (selected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.38f)

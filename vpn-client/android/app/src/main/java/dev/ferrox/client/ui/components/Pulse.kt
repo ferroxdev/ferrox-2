@@ -147,7 +147,7 @@ fun <T> FerroxSegmented(
                 Surface(
                     onClick = { if (enabled) onSelect(option) },
                     enabled = enabled,
-                    modifier = Modifier.weight(1f).semantics { selected = isSelected },
+                    modifier = Modifier.weight(1f).semantics { this.selected = isSelected },
                     shape = RoundedCornerShape(50),
                     color = tint,
                 ) {
