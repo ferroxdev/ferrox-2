@@ -207,6 +207,7 @@ class FerroxVpnService : VpnService() {
                 retryAttempts = 0
                 closeTunnel()
             }
+            client.clearUserDisconnected()
             val settings = client.state.value.settings
             if (!settings.tun && settings.mode != ProxyMode.TUN) {
                 stopVpn()

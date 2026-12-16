@@ -295,6 +295,8 @@ class FerroxClient(context: Context) {
     fun userDisconnected(): Boolean =
         sessionPrefs().getBoolean("user-disconnected", false)
 
+    fun clearUserDisconnected() = setUserDisconnected(false)
+
     private fun setUserDisconnected(value: Boolean) {
         sessionPrefs().edit().putBoolean("user-disconnected", value).apply()
     }
@@ -938,10 +940,13 @@ class FerroxClient(context: Context) {
     private suspend fun persistSelection(id: Long): Boolean =
         mutateStore { store ->
             when {
-                store.profiles.none { it.id == id } -> false to null
-                store.settings.selectedProfile == id -> false to null
+                store.profiles.none { it.id == id && it.enabled } -> false to null
+                store.settings.selectedProfile == id && store.settings.lane.kind.isOff -> false to null
                 else -> true to store.copy(
-                    settings = store.settings.copy(selectedProfile = id),
+                    settings = store.settings.copy(
+                        selectedProfile = id,
+                        lane = store.settings.lane.copy(kind = LaneKind.OFF),
+                    ),
                 )
             }
         } ?: false
@@ -949,6 +954,35 @@ class FerroxClient(context: Context) {
     fun selectProfile(id: Long) {
         scope.launch {
             if (persistSelection(id)) restartIfConnected()
+        }
+    }
+
+    fun connectProfile(id: Long) {
+        scope.launch {
+            if (_state.value.connection.isBusy) return@launch
+            val wantsTun = wantsTun(_state.value.settings)
+            if (wantsTun && VpnService.prepare(appContext) != null) {
+                toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
+                return@launch
+            }
+            if (_state.value.store.profiles.none { it.id == id && it.enabled }) {
+                toast(ToastLevel.WARNING, "Enable the profile first")
+                return@launch
+            }
+            setUserDisconnected(false)
+            val changed = persistSelection(id)
+            val connected = _state.value.connection.isConnected
+            if (wantsTun) {
+                if (connected && !changed) {
+                    toast(ToastLevel.INFO, "Already connected to this profile")
+                    return@launch
+                }
+                rebuildTunnel()
+            } else if (connected) {
+                if (changed) restartIfConnected()
+            } else {
+                connect()
+            }
         }
     }
 
@@ -1234,6 +1268,7 @@ class FerroxClient(context: Context) {
                         toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
                         return@withLock
                     }
+                    setUserDisconnected(false)
                     bestEffort {
                         ContextCompat.startForegroundService(
                             appContext,
@@ -1720,7 +1755,8 @@ class FerroxClient(context: Context) {
                     profiles = current.profiles.map { profile ->
                         if (!results.containsKey(profile.id)) return@map profile
                         val latency = results[profile.id]
-                        val disable = settings.autoDisableFailed && latency == null
+                        val disable = settings.autoDisableFailed && latency == null &&
+                            profile.id != settings.selectedProfile
                         profile.copy(
                             latencyMs = latency,
                             enabled = profile.enabled && !disable,

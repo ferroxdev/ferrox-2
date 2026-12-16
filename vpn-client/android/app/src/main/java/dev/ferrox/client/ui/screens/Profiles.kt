@@ -5,9 +5,12 @@ import dev.ferrox.client.ui.copySensitive
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,12 +27,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -38,31 +41,35 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -85,10 +92,14 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Protocol
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.EmptyState
+import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.ToggleRow
 import dev.ferrox.client.ui.components.passwordVisualTransformation
 import dev.ferrox.client.ui.formatTime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class ProfileSort(val key: String) {
     MANUAL("sort_manual"),
@@ -114,80 +125,146 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
     val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { client.importFromText(it) }
     }
-    val filtered = state.profiles
-        .filter { profile ->
-            query.isBlank() ||
-                profile.name.contains(query, ignoreCase = true) ||
-                profile.address.contains(query, ignoreCase = true) ||
-                profile.protocol.label.contains(query, ignoreCase = true)
-        }
-        .let { list ->
-            when (sort) {
-                ProfileSort.MANUAL -> list
-                ProfileSort.NAME -> list.sortedBy { it.name.lowercase() }
-                ProfileSort.LATENCY -> list.sortedWith(
-                    compareBy({ it.latencyMs == null }, { it.latencyMs ?: Int.MAX_VALUE }, { it.name.lowercase() }),
-                )
-                ProfileSort.PROTOCOL -> list.sortedWith(
-                    compareBy({ it.protocol.label }, { it.name.lowercase() }),
-                )
-                ProfileSort.RECENT -> list.sortedWith(
-                    compareBy({ it.lastUsed == null }, { -(it.lastUsed ?: 0L) }, { it.name.lowercase() }),
-                )
-                ProfileSort.FAVORITE -> list.sortedWith(
-                    compareByDescending<Profile> { it.favorite }.thenBy { it.name.lowercase() },
-                )
+    val filtered = remember(state.profiles, query, sort) {
+        state.profiles
+            .filter { profile ->
+                query.isBlank() ||
+                    profile.name.contains(query, ignoreCase = true) ||
+                    profile.address.contains(query, ignoreCase = true) ||
+                    profile.protocol.label.contains(query, ignoreCase = true)
             }
-        }
+            .let { list ->
+                when (sort) {
+                    ProfileSort.MANUAL -> list
+                    ProfileSort.NAME -> list.sortedBy { it.name.lowercase() }
+                    ProfileSort.LATENCY -> list.sortedWith(
+                        compareBy({ it.latencyMs == null }, { it.latencyMs ?: Int.MAX_VALUE }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.PROTOCOL -> list.sortedWith(
+                        compareBy({ it.protocol.label }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.RECENT -> list.sortedWith(
+                        compareBy({ it.lastUsed == null }, { -(it.lastUsed ?: 0L) }, { it.name.lowercase() }),
+                    )
+                    ProfileSort.FAVORITE -> list.sortedWith(
+                        compareByDescending<Profile> { it.favorite }.thenBy { it.name.lowercase() },
+                    )
+                }
+            }
+    }
+    val selected = state.profiles.firstOrNull { it.id == state.settings.selectedProfile && it.enabled }
+        ?: state.profiles.firstOrNull { it.favorite && it.enabled }
+        ?: state.profiles.firstOrNull { it.enabled }
+    val enabledCount = state.profiles.count { it.enabled }
+    val manualOrder = sort == ProfileSort.MANUAL && query.isBlank()
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    t("profiles"),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "$enabledCount ${t("enabled")}" + if (selected != null) " · ${selected.name}" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            PulseStatusPill(
+                "${state.profiles.size}",
+                MaterialTheme.colorScheme.primary,
+                active = state.profiles.isNotEmpty(),
+            )
+        }
         SearchField(query, { query = it }, t("search"))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { adding = true }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.Add, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(t("add"))
-            }
-            OutlinedButton(onClick = { importing = true }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.FileUpload, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(t("import"))
-            }
-            OutlinedButton(onClick = {
-                val options = ScanOptions().apply {
-                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    setPrompt(t("scan_profile"))
-                    setBeepEnabled(false)
-                    setOrientationLocked(false)
-                }
-                scan.launch(options)
-            }) {
-                Icon(Icons.Filled.QrCode, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("QR")
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ProfileSort.entries.forEach { option ->
+                val chosen = sort == option
+                AssistChip(
+                    onClick = { sort = option },
+                    modifier = Modifier.semantics { this.selected = chosen },
+                    label = { Text(t(option.key)) },
+                    leadingIcon = if (chosen) {
+                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                    } else {
+                        null
+                    },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = if (chosen) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        labelColor = if (chosen) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    ),
+                )
             }
         }
-        DropdownField(
-            label = "Sort",
-            value = sort,
-            options = ProfileSort.entries.map { t(it.key) to it },
-            onSelect = { sort = it },
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { adding = true },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(t("add"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = { importing = true },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(t("import"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FilledTonalIconButton(
+                onClick = {
+                    val options = ScanOptions().apply {
+                        setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        setPrompt(t("scan_profile"))
+                        setBeepEnabled(false)
+                        setOrientationLocked(false)
+                    }
+                    scan.launch(options)
+                },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(Icons.Filled.QrCode, contentDescription = t("scan_profile"))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             OutlinedButton(
                 onClick = { client.testAllLatency() },
                 modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
             ) {
-                Icon(Icons.Filled.Speed, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(t("test_all"))
+                Text(t("test_all"), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
                 onClick = { client.selectFastestProfile() },
                 modifier = Modifier.weight(1f),
-            ) { Text(t("fastest")) }
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+            ) {
+                Text(t("fastest"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         if (filtered.isEmpty()) {
             EmptyState(Icons.AutoMirrored.Filled.List, t("no_profiles"), t("add_profile"))
@@ -200,12 +277,12 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                     val index = state.profiles.indexOfFirst { it.id == profile.id }
                     ProfileRow(
                         profile = profile,
-                        selected = state.settings.selectedProfile == profile.id,
+                        selected = selected?.id == profile.id,
                         language = language,
-                        canMoveUp = index > 0,
-                        canMoveDown = index >= 0 && index < state.profiles.lastIndex,
+                        canMoveUp = manualOrder && index > 0,
+                        canMoveDown = manualOrder && index >= 0 && index < state.profiles.lastIndex,
                         onSelect = { client.selectProfile(profile.id) },
-                        onConnect = { client.connect(select = profile.id) },
+                        onConnect = { client.connectProfile(profile.id) },
                         onFavorite = { client.toggleFavorite(profile.id) },
                         onToggleEnabled = {
                             client.saveProfile(profile.copy(enabled = !profile.enabled))
@@ -310,48 +387,88 @@ private fun ProfileRow(
     val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
-    Card(
+    val accent = if (profile.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
         onClick = onSelect,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = if (selected) {
-            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        enabled = profile.enabled,
+        modifier = Modifier.semantics { this.selected = selected },
+        shape = RoundedCornerShape(22.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.38f)
         } else {
-            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        border = if (selected) {
+            BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+        } else {
+            BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
         },
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            RadioButton(selected = selected, onClick = onSelect)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.7.dp, accent.copy(alpha = if (selected) 0f else 0.25f)),
+            ) {
+                Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                    if (selected) {
+                        Icon(
+                            Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(accent.copy(alpha = if (profile.enabled) 0.9f else 0.4f), RoundedCornerShape(50)),
+                        )
+                    }
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         profile.name,
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (profile.favorite) {
-                        Spacer(Modifier.width(4.dp))
                         Icon(
                             Icons.Filled.Star,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
                     }
+                    if (!profile.enabled) {
+                        PulseStatusPill(t("disabled"), MaterialTheme.colorScheme.error)
+                    }
                 }
+                Text(
+                    profile.endpoint(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        contentColor = MaterialTheme.colorScheme.primary,
+                        color = accent.copy(alpha = 0.12f),
+                        contentColor = accent,
                     ) {
                         Text(
                             profile.protocol.label,
@@ -360,50 +477,30 @@ private fun ProfileRow(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    Text(
-                        profile.endpoint(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val latency = profile.latencyMs
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = when {
-                            latency == null -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            latency <= 150 -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
-                            latency <= 400 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                            else -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
-                        },
-                    ) {
-                        Text(
-                            latency?.let { "$it ms" } ?: "—",
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when {
-                                latency == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    profile.latencyMs?.let { latency ->
+                        PulseStatusPill(
+                            "$latency ms",
+                            when {
                                 latency <= 150 -> MaterialTheme.colorScheme.tertiary
                                 latency <= 400 -> MaterialTheme.colorScheme.primary
                                 else -> MaterialTheme.colorScheme.error
                             },
                         )
                     }
-                    if (!profile.enabled) {
+                    if (profile.chosenOutbound >= 0) {
                         Text(
-                            "disabled",
+                            "${t("outbound_index")} ${profile.chosenOutbound}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
                         )
                     }
-                    if (profile.lastUsed != null) {
+                    profile.lastUsed?.let { used ->
                         Text(
-                            formatTime(profile.lastUsed),
+                            formatTime(used),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -415,13 +512,20 @@ private fun ProfileRow(
                     tint = if (profile.favorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            IconButton(onClick = onConnect, enabled = profile.enabled) {
+                Icon(
+                    Icons.Filled.PowerSettingsNew,
+                    contentDescription = t("connect"),
+                    tint = accent,
+                )
+            }
             Box {
                 IconButton(onClick = { menu = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = null)
+                    Icon(Icons.Filled.MoreVert, contentDescription = t("more"))
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
-                        text = { Text(if (profile.enabled) "Disable" else "Enable") },
+                        text = { Text(if (profile.enabled) t("disable") else t("enable")) },
                         onClick = {
                             menu = false
                             onToggleEnabled()
@@ -438,6 +542,7 @@ private fun ProfileRow(
                     DropdownMenuItem(
                         text = { Text(t("connect")) },
                         leadingIcon = { Icon(Icons.Filled.PowerSettingsNew, contentDescription = null) },
+                        enabled = profile.enabled,
                         onClick = {
                             menu = false
                             onConnect()
@@ -591,6 +696,9 @@ private fun ProfileEditorDialog(
     }
     var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
     var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
+    var outbound by remember(profile) {
+        mutableStateOf(profile?.chosenOutbound?.takeIf { it >= 0 }?.toString().orEmpty())
+    }
     var favorite by remember(profile) { mutableStateOf(profile?.favorite ?: false) }
     var enabled by remember(profile) { mutableStateOf(profile?.enabled ?: true) }
     val portValue = port.toIntOrNull()
@@ -616,6 +724,7 @@ private fun ProfileEditorDialog(
         portValue != null && portValue in 1..65535 &&
         (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
     val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
+    val rawOnly = !profile?.raw.isNullOrBlank() && profile?.link.isNullOrBlank()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -639,6 +748,7 @@ private fun ProfileEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!rawOnly) {
                 DropdownField(
                     label = I18n.t(language, "protocol"),
                     value = protocol,
@@ -752,12 +862,22 @@ private fun ProfileEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 4,
                 )
+                }
                 OutlinedTextField(
                     value = raw,
                     onValueChange = { raw = it },
                     label = { Text(I18n.t(language, "raw_config")) },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 8,
+                )
+                OutlinedTextField(
+                    value = outbound,
+                    onValueChange = { outbound = it.filter(Char::isDigit) },
+                    label = { Text(t("outbound_index")) },
+                    supportingText = { Text(t("outbound_hint")) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 ToggleRow(
                     title = I18n.t(language, "favorite"),
@@ -781,6 +901,19 @@ private fun ProfileEditorDialog(
         confirmButton = {
             TextButton(onClick = {
                 val base = profile ?: Profile()
+                if (rawOnly) {
+                    onSave(
+                        base.copy(
+                            name = name.trim().ifBlank { base.address.trim().ifBlank { "Profile" } },
+                            link = null,
+                            raw = raw.trim(),
+                            chosenOutbound = outbound.toIntOrNull() ?: -1,
+                            favorite = favorite,
+                            enabled = enabled,
+                        ),
+                    )
+                    return@TextButton
+                }
                 val params = (existing?.params ?: emptyMap()).toMutableMap()
                 fun put(key: String, value: String) {
                     if (value.isBlank()) params.remove(key) else params[key] = value.trim()
@@ -798,7 +931,6 @@ private fun ProfileEditorDialog(
                 }
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
-                val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()
                 // Endpoint-relevant dirty check against the initial field snapshot (name/favorite/enabled excluded: a rename alone must not discard a raw document the manual fields cannot reproduce).
                 val initialPort = when {
                     existing != null && existing.port in 1..65535 -> existing.port
@@ -812,7 +944,12 @@ private fun ProfileEditorDialog(
                     sni.trim() != existing?.params?.get("sni").orEmpty().trim() ||
                     transport.trim() != existing?.params?.get("type").orEmpty().trim() ||
                     path.trim() != existing?.params?.get("path").orEmpty().trim() ||
-                    security.trim() != existing?.params?.get("security").orEmpty().trim()
+                    security.trim() != existing?.params?.get("security").orEmpty().trim() ||
+                    privateKey.trim() != existing?.params?.get("private_key").orEmpty().trim() ||
+                    privateKeyPath.trim() != existing?.params?.get("private_key_path").orEmpty().trim() ||
+                    hostKey.trim() != existing?.params?.get("host_key").orEmpty().trim() ||
+                    hostKeyAlgorithms.trim() != existing?.params?.get("host_key_algorithms").orEmpty().trim() ||
+                    clientVersion.trim() != existing?.params?.get("client_version").orEmpty().trim()
                 val rawChanged = raw.trim() != profile?.raw.orEmpty().trim()
                 val composed = if (manual && !rawChanged && (manualChanged || profile?.raw.isNullOrBlank())) {
                     composeShare(
@@ -850,6 +987,7 @@ private fun ProfileEditorDialog(
                         } else {
                             raw.trim().takeIf { it.isNotEmpty() }
                         },
+                        chosenOutbound = outbound.toIntOrNull() ?: -1,
                         favorite = favorite,
                         enabled = enabled,
                     ),
@@ -875,25 +1013,31 @@ private fun ImportDialog(
     var text by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
     val t: (String) -> String = { I18n.t(language, it) }
+    val scope = rememberCoroutineScope()
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-                    val buffer = CharArray(8192)
-                    val out = StringBuilder()
-                    var total = 0
-                    while (true) {
-                        val read = reader.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > 10 * 1024 * 1024) return@use null
-                        out.append(buffer, 0, read)
-                    }
-                    out.toString()
+            scope.launch {
+                val content = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                            val buffer = CharArray(8192)
+                            val out = StringBuilder()
+                            var total = 0
+                            while (true) {
+                                val read = reader.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > 10 * 1024 * 1024) return@use null
+                                out.append(buffer, 0, read)
+                            }
+                            out.toString()
+                        }
+                    }.getOrNull()
                 }
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
-                text = it
-                onClearValidate()
+                if (!content.isNullOrBlank()) {
+                    text = content
+                    onClearValidate()
+                }
             }
         }
     }
@@ -1011,24 +1155,31 @@ private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit
     val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     val text = profile.link ?: profile.raw
+    val qr by produceState<Result<android.graphics.Bitmap>?>(initialValue = null, key1 = text) {
+        val payload = text
+        value = if (payload.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) { runCatching { qrBitmap(payload, 640) } }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(profile.name, textAlign = TextAlign.Start) },
         text = {
-            if (text.isNullOrBlank()) {
-                Text(t("no_shareable_link"))
-            } else {
-                val bitmap = remember(text) { runCatching { qrBitmap(text, 640) }.getOrNull() }
-                if (bitmap != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "QR code",
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-                        contentScale = ContentScale.Fit,
-                    )
-                } else {
-                    Text(t("qr_could_not_render"))
+            val current = qr
+            when {
+                text.isNullOrBlank() -> Text(t("no_shareable_link"))
+                current == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
                 }
+                current != null && current.isSuccess -> androidx.compose.foundation.Image(
+                    bitmap = current.getOrThrow().asImageBitmap(),
+                    contentDescription = "QR code",
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    contentScale = ContentScale.Fit,
+                )
+                else -> Text(t("qr_could_not_render"))
             }
         },
         confirmButton = {

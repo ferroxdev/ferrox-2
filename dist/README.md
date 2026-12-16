@@ -1,14 +1,33 @@
 # Ferrox — release build
 
-No installer: the binary, the one-command CLI, and the full manual (`USAGE.md`). Nothing here needs cargo, a repository, or a config by hand.
+No installer: the engine, the one-command CLI or desktop frontend, and the full manual (`USAGE.md`). Nothing here needs cargo, a repository, or a config by hand.
 
 ```
 ferrox-app            the lane engine: serves SOCKS5/HTTP/mixed fronts, dials every implemented lane
 ferrox-cli.exe        Windows launcher; no Bash, WSL or Python
 ferrox-cli.cmd        cmd.exe wrapper for ferrox-cli.exe
 ferrox-cli.sh         macOS/Linux launcher; Git Bash fallback on Windows
+ferrox-gui-slint      Slint desktop frontend (ferrox-gui-slint.exe on Windows)
+ferrox-gui-native     native GTK 4 (Linux) or AppKit (macOS) frontend
 USAGE.md              the manual: every lane, every port, what to do when it does not work
 ```
+
+Only the binaries for your package are present; the base platform package carries the CLI, `-slint` carries the Slint frontend, and `-gtk`/`-native` carries the native desktop frontend.
+
+## Desktop apps
+
+Run the frontend from the unpacked folder, beside `ferrox-app`: it starts and stops the engine itself, and the engine finds its data files next to the binary.
+
+```bash
+./ferrox-gui-slint          # Slint desktop frontend (Linux or macOS package)
+./ferrox-gui-native         # native GTK 4 frontend on Linux, AppKit frontend on macOS
+```
+
+```powershell
+.\ferrox-gui-slint.exe      # Slint desktop frontend, Windows
+```
+
+The native Linux build needs the GTK 4 runtime (`libgtk-4-1` on Debian/Ubuntu, `gtk4` on Fedora). The native macOS build is unsigned; if Gatekeeper blocks the first launch, right-click the binary and choose Open. The GUI and CLI are alternate controls for the same engine and version; use one at a time for the same instance.
 
 ## Pick the launcher for your platform
 

@@ -541,8 +541,8 @@ define_class!(
             {
                 settings.tun_mtu = normalize_tun_mtu(mtu);
             }
-            settings.tun_stack =
-                tun_stack_from_index(self.ivars().tun_stack.indexOfSelectedItem()).to_owned();
+            tun_stack_from_index(self.ivars().tun_stack.indexOfSelectedItem())
+                .clone_into(&mut settings.tun_stack);
             settings.autostart = self.ivars().autostart.state() == NSControlStateValueOn;
             settings.start_minimized =
                 self.ivars().start_minimized.state() == NSControlStateValueOn;

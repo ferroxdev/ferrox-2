@@ -6,6 +6,11 @@ import android.content.Context
 import android.os.PersistableBundle
 import java.util.Locale
 
+fun copyPlain(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
 fun copySensitive(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
     val clip = ClipData.newPlainText(label, text)
