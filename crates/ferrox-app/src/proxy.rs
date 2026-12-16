@@ -29443,7 +29443,6 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
         }
         let mut byte = [0u8; 1];
         let dead = match session.read(&mut byte) {
-            Ok(_) => true,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -29454,7 +29453,7 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
             {
                 false
             }
-            Err(_) => true,
+            Ok(_) | Err(_) => true,
         };
         let _ = session.get_ref().set_nonblocking(false);
         dead
@@ -29499,25 +29498,21 @@ fn warm_put(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pool = pool.get_or_insert_with(HashMap::new);
     pool.retain(|_, entry| entry.at.elapsed() <= WARM_MAX_AGE);
-    if pool.len() >= WARM_MAX_ENTRIES && !pool.contains_key(&key) {
-        if let Some(oldest) = pool
-            .iter()
-            .min_by_key(|(_, entry)| entry.at)
-            .map(|(key, _)| *key)
-        {
-            pool.remove(&oldest);
-        }
+    let oldest = (pool.len() >= WARM_MAX_ENTRIES && !pool.contains_key(&key))
+        .then(|| {
+            pool.iter()
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(key, _)| *key)
+        })
+        .flatten();
+    if let Some(oldest) = oldest {
+        pool.remove(&oldest);
     }
-    if !pool.contains_key(&key) {
-        pool.insert(
-            key,
-            WarmTls {
-                at: Instant::now(),
-                _config: config,
-                session,
-            },
-        );
-    }
+    pool.entry(key).or_insert_with(|| WarmTls {
+        at: Instant::now(),
+        _config: config,
+        session,
+    });
 }
 
 /// Dial one session ahead of the next flow. The captured dial context carries `sendThrough`,
