@@ -4,8 +4,9 @@ The OpenConnect client endpoint is carried for the `anyconnect` flavor; the
 other flavors and the server role are open work. `crates/ferrox-app/src/openconnect.rs`
 accepts a bare host, `host:port` or an `https://` URL, runs the AnyConnect XML
 authentication exchange over TLS (initial `config-auth`, `auth-reply` forms,
-`opaque`, group selection, `session-token` and `webvpn` cookies), and opens the
-CSTP tunnel with `CONNECT /CSCOSSLC/tunnel`. The negotiated address, DNS and MTU
+`opaque`, group selection, `session-token` and `webvpn` cookies), answers
+`totp`, `hotp` and `oidc` token challenges, and opens the CSTP tunnel with
+`CONNECT /CSCOSSLC/tunnel`. The negotiated address, DNS and MTU
 are installed on the userspace stack, and TCP and UDP flows ride the CSTP frame.
 
 Authentication is one fresh TLS session per HTTP request, with a bounded head
@@ -59,9 +60,8 @@ blob, one `CstpReader` owns the header and payload cursor, and the tunnel reuses
 the tree's `wg_stack` rather than adding a second IP stack.
 
 What was not removed, and is open: the GlobalProtect, Fortinet, F5, Pulse and
-Network Connect flavors, token and TOTP authentication, DTLS, compression,
-split routes beyond the pushed address, the server role, and post-handshake
-reauthentication. No operation, syscall, copy or duration has
+Network Connect flavors, RSA SecurID `stoken`, DTLS, compression, split routes
+beyond the pushed address, the server role, and post-handshake reauthentication. No operation, syscall, copy or duration has
 been blessed; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh`
 or `bench.yml` has a matrix cell to measure.
 

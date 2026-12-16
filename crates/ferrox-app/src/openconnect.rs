@@ -4,12 +4,15 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::tls::{ClientSession, TlsConfig, TlsError, TlsProvider};
+use hmac::{Hmac, KeyInit, Mac};
+use sha1::Sha1;
+use sha2::{Sha256, Sha512};
 
 use crate::conn::{Connection, dial_tcp};
 use crate::json::Json;
@@ -58,6 +61,7 @@ struct OpenConnectConfig {
     base_mtu: u32,
     tls: Arc<TlsConfig>,
     form_entries: Vec<(String, String)>,
+    token: Option<TokenConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +94,364 @@ struct AuthForm {
     fields: Vec<Field>,
     complete: bool,
     session_token: Option<String>,
+    authentication_id: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenMode {
+    Totp,
+    Hotp,
+    Oidc,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OathAlgorithm {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+#[derive(Clone, Debug)]
+struct OathConfig {
+    secret: Vec<u8>,
+    algorithm: OathAlgorithm,
+    digits: u32,
+    period: u64,
+    counter: Option<u64>,
+}
+
+impl OathConfig {
+    fn code(&self, counter: u64) -> String {
+        let message = counter.to_be_bytes();
+        let digest = match self.algorithm {
+            OathAlgorithm::Sha1 => hmac_sha1(&self.secret, &message),
+            OathAlgorithm::Sha256 => hmac_sha256(&self.secret, &message),
+            OathAlgorithm::Sha512 => hmac_sha512(&self.secret, &message),
+        };
+        let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+        let binary = u32::from_be_bytes([
+            digest[offset],
+            digest[offset + 1],
+            digest[offset + 2],
+            digest[offset + 3],
+        ]) & 0x7fff_ffff;
+        let modulus = 10u32.pow(self.digits);
+        format!("{:0width$}", binary % modulus, width = self.digits as usize)
+    }
+}
+
+#[derive(Clone)]
+struct TokenConfig {
+    mode: TokenMode,
+    secret: Arc<String>,
+    oath: Option<OathConfig>,
+    counter: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for TokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenConfig")
+            .field("mode", &self.mode)
+            .field("secret", &"<redacted>")
+            .field("counter", &self.counter.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenConfig {
+    fn parse(token: &Json) -> Result<Self, String> {
+        if !matches!(token, Json::Obj(_)) {
+            return Err("openconnect: `token` is not an object".to_owned());
+        }
+        let mode = token
+            .get("mode")
+            .and_then(Json::as_str)
+            .ok_or("openconnect: `token.mode` is missing")?
+            .to_ascii_lowercase();
+        let mode = match mode.as_str() {
+            "totp" => TokenMode::Totp,
+            "hotp" => TokenMode::Hotp,
+            "oidc" => TokenMode::Oidc,
+            "stoken" => return Err("openconnect: token mode `stoken` is not carried".to_owned()),
+            other => return Err(format!("openconnect: unknown token mode `{other}`")),
+        };
+        let secret = match (
+            token.get("secret").and_then(Json::as_str),
+            token.get("secret_path").and_then(Json::as_str),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "openconnect: set `token.secret` or `token.secret_path`, not both".to_owned(),
+                );
+            }
+            (Some(secret), None) => secret.to_owned(),
+            (None, Some(path)) => std::fs::read_to_string(path).map_err(|error| {
+                format!("openconnect: cannot read `token.secret_path`: {error}")
+            })?,
+            (None, None) => {
+                return Err(
+                    "openconnect: one of `token.secret` or `token.secret_path` is required"
+                        .to_owned(),
+                );
+            }
+        };
+        let secret = secret.trim().to_owned();
+        if secret.is_empty() {
+            return Err("openconnect: the token secret is empty".to_owned());
+        }
+        if secret.contains(['\r', '\n']) {
+            return Err("openconnect: the token secret contains a control character".to_owned());
+        }
+        let configured_counter =
+            token
+                .get("counter")
+                .and_then(Json::as_i64)
+                .map_or(Ok(0), |counter| {
+                    u64::try_from(counter)
+                        .map_err(|_| "openconnect: `token.counter` is negative".to_owned())
+                })?;
+        let oath = match mode {
+            TokenMode::Oidc => None,
+            TokenMode::Totp | TokenMode::Hotp => Some(parse_oath(&secret, mode)?),
+        };
+        let initial = if configured_counter != 0 {
+            configured_counter
+        } else {
+            oath.as_ref().and_then(|oath| oath.counter).unwrap_or(0)
+        };
+        Ok(Self {
+            mode,
+            secret: Arc::new(secret),
+            oath,
+            counter: Arc::new(AtomicU64::new(initial)),
+        })
+    }
+
+    fn is_field(&self, form: &AuthForm, field: &Field) -> bool {
+        if self.mode == TokenMode::Oidc {
+            return false;
+        }
+        let message = form.message.as_deref().unwrap_or("").to_ascii_lowercase();
+        let ocserv_otp = message.contains("otp password")
+            || message.contains("one time password")
+            || message.contains("one time passcode");
+        match field.name.as_str() {
+            "secondary_password" => true,
+            "password" => form.authentication_id.as_deref() == Some("challenge") || ocserv_otp,
+            _ => false,
+        }
+    }
+
+    fn generate(&self) -> Result<String, String> {
+        self.generate_at(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+    }
+
+    fn generate_at(&self, now: u64) -> Result<String, String> {
+        let oath = self
+            .oath
+            .as_ref()
+            .ok_or("openconnect: this token has no one-time code")?;
+        let counter = match self.mode {
+            TokenMode::Totp => now / oath.period.max(1),
+            TokenMode::Hotp => self.counter.fetch_add(1, Ordering::Relaxed),
+            TokenMode::Oidc => {
+                return Err("openconnect: this token has no one-time code".to_owned());
+            }
+        };
+        Ok(oath.code(counter))
+    }
+
+    fn bearer(&self) -> Option<&str> {
+        (self.mode == TokenMode::Oidc).then_some(self.secret.as_str())
+    }
+}
+
+fn parse_oath(secret: &str, mode: TokenMode) -> Result<OathConfig, String> {
+    if secret
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://"))
+    {
+        return parse_otpauth(secret, mode);
+    }
+    Ok(OathConfig {
+        secret: decode_base32(secret)?,
+        algorithm: OathAlgorithm::Sha1,
+        digits: 6,
+        period: 30,
+        counter: None,
+    })
+}
+
+fn parse_otpauth(secret: &str, mode: TokenMode) -> Result<OathConfig, String> {
+    let rest = secret
+        .get(10..)
+        .filter(|_| {
+            secret
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://"))
+        })
+        .ok_or("openconnect: invalid `otpauth://` token URI")?;
+    let (kind, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let kind = kind.split('/').next().unwrap_or("");
+    let expected = match mode {
+        TokenMode::Totp => "totp",
+        TokenMode::Hotp => "hotp",
+        TokenMode::Oidc => return Err("openconnect: `oidc` is not an OATH token".to_owned()),
+    };
+    if !kind.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "openconnect: `otpauth://{kind}` does not match token mode `{expected}`"
+        ));
+    }
+    let mut encoded = None;
+    let mut algorithm = OathAlgorithm::Sha1;
+    let mut digits = 6;
+    let mut period = 30;
+    let mut counter = None;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = percent_decode(name).to_ascii_lowercase();
+        let value = percent_decode(value);
+        match name.as_str() {
+            "secret" => encoded = Some(value),
+            "algorithm" => {
+                algorithm = match value.to_ascii_uppercase().as_str() {
+                    "SHA1" => OathAlgorithm::Sha1,
+                    "SHA256" => OathAlgorithm::Sha256,
+                    "SHA512" => OathAlgorithm::Sha512,
+                    other => {
+                        return Err(format!(
+                            "openconnect: unsupported otpauth algorithm `{other}`"
+                        ));
+                    }
+                };
+            }
+            "digits" => {
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| "openconnect: invalid otpauth digit count".to_owned())?;
+                if parsed != 6 && parsed != 8 {
+                    return Err(format!(
+                        "openconnect: unsupported otpauth digit count `{parsed}`"
+                    ));
+                }
+                digits = parsed;
+            }
+            "period" => {
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| "openconnect: invalid otpauth period".to_owned())?;
+                if parsed == 0 {
+                    return Err("openconnect: otpauth period is zero".to_owned());
+                }
+                period = parsed;
+            }
+            "counter" => {
+                counter = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "openconnect: invalid otpauth counter".to_owned())?,
+                );
+            }
+            _ => {}
+        }
+    }
+    let encoded = encoded.ok_or("openconnect: the otpauth URI has no secret")?;
+    Ok(OathConfig {
+        secret: decode_base32(&encoded)?,
+        algorithm,
+        digits,
+        period,
+        counter,
+    })
+}
+
+fn decode_base32(secret: &str) -> Result<Vec<u8>, String> {
+    let secret = if secret
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("base32:"))
+    {
+        &secret[7..]
+    } else {
+        secret
+    }
+    .trim()
+    .trim_end_matches('=');
+    if secret.is_empty() {
+        return Err("openconnect: the OATH base32 secret is empty".to_owned());
+    }
+    let mut out = Vec::with_capacity(secret.len() * 5 / 8);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in secret.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => {
+                return Err("openconnect: the OATH secret is not base32".to_owned());
+            }
+        };
+        accumulator = (accumulator << 5) | u32::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+            accumulator &= (1 << bits) - 1;
+        }
+    }
+    if out.is_empty() {
+        return Err("openconnect: the OATH base32 secret is empty".to_owned());
+    }
+    Ok(out)
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high * 16 + low) as u8);
+                    index += 3;
+                    continue;
+                }
+                out.push(bytes[index]);
+            }
+            b'+' => out.push(b' '),
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hmac_sha1(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hmac_sha512(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
 }
 
 type Ready = Arc<(Mutex<Option<Result<Arc<Tunnel>, String>>>, Condvar)>;
@@ -429,9 +791,6 @@ impl OpenConnectConfig {
                 "openconnect: `mtu` or `base_mtu` is past the packet path's ceiling".to_owned(),
             );
         }
-        if settings.get("token").is_some() {
-            return Err("openconnect: token authentication is not carried".to_owned());
-        }
         let form_entries = settings
             .get("form_entries")
             .and_then(Json::as_arr)
@@ -443,6 +802,7 @@ impl OpenConnectConfig {
                 Some((name.to_owned(), value.to_owned()))
             })
             .collect();
+        let token = settings.get("token").map(TokenConfig::parse).transpose()?;
         let tls = openconnect_tls(settings, &server)?;
         Ok(Self {
             server,
@@ -460,6 +820,7 @@ impl OpenConnectConfig {
             base_mtu,
             tls,
             form_entries,
+            token,
         })
     }
 }
@@ -694,7 +1055,7 @@ fn authenticate(config: &OpenConnectConfig) -> Result<String, String> {
         let Some(action) = form.action.as_deref() else {
             return Err("openconnect: the authentication form has no action".to_owned());
         };
-        let body = reply_xml(config, &form);
+        let body = reply_xml(config, &form)?;
         let headers = [("Content-Type", "application/xml; charset=utf-8")];
         form = request_form(config, action, "POST", &headers, Some(&body), &mut cookie)?;
     }
@@ -745,6 +1106,9 @@ fn request(
         "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
         config.server.authority, config.user_agent
     );
+    if let Some(token) = config.token.as_ref().and_then(TokenConfig::bearer) {
+        let _ = write!(request, "Authorization: Bearer {token}\r\n");
+    }
     for (name, value) in headers {
         let _ = write!(request, "{name}: {value}\r\n");
     }
@@ -950,7 +1314,7 @@ fn initial_xml(config: &OpenConnectConfig) -> Vec<u8> {
     xml.into_bytes()
 }
 
-fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Vec<u8> {
+fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Result<Vec<u8>, String> {
     let mut xml = String::new();
     let _ = write!(
         xml,
@@ -963,6 +1327,7 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Vec<u8> {
     }
     xml.push_str("<auth>");
     let mut group = config.auth_group.clone();
+    let mut token_value = None;
     for field in &form.fields {
         if field.name == "group_list" {
             group = group.or_else(|| {
@@ -980,7 +1345,17 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Vec<u8> {
             "verify_pin" | "verify_password" => continue,
             other => other,
         };
-        let value = field_value(config, field);
+        let value = match config.token.as_ref() {
+            Some(token) if token.is_field(form, field) => match &token_value {
+                Some(value) => value.clone(),
+                None => {
+                    let value = token.generate()?;
+                    token_value = Some(value.clone());
+                    value
+                }
+            },
+            _ => field_value(config, field),
+        };
         let _ = write!(xml, "<{name}>{}</{name}>", escape(&value));
     }
     xml.push_str("</auth>");
@@ -988,7 +1363,7 @@ fn reply_xml(config: &OpenConnectConfig, form: &AuthForm) -> Vec<u8> {
         let _ = write!(xml, "<group-select>{}</group-select>", escape(&group));
     }
     xml.push_str("</config-auth>");
-    xml.into_bytes()
+    Ok(xml.into_bytes())
 }
 
 fn field_value(config: &OpenConnectConfig, field: &Field) -> String {
@@ -1005,12 +1380,15 @@ fn field_value(config: &OpenConnectConfig, field: &Field) -> String {
 }
 
 fn parse_auth_form(xml: &str) -> AuthForm {
+    let authentication_id = tag_attribute(xml, "auth", "id");
     let mut form = AuthForm {
         action: tag_attribute(xml, "form", "action"),
         opaque: element(xml, "opaque"),
-        complete: tag_attribute(xml, "auth", "id").as_deref() == Some("success")
+        complete: authentication_id.as_deref() == Some("success")
             || xml.contains("<authentication-complete"),
         session_token: element_text(xml, "session-token"),
+        authentication_id,
+        message: element_text(xml, "message"),
         fields: Vec::new(),
     };
     let mut rest = xml;
@@ -1527,6 +1905,64 @@ mod tests {
         );
         assert!(negotiated.addresses.iter().any(IpAddr::is_ipv6));
         assert_eq!(negotiated.dns, [IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1))]);
+    }
+
+    #[test]
+    fn oath_codes_match_the_reference_vectors() {
+        let hotp = OathConfig {
+            secret: b"12345678901234567890".to_vec(),
+            algorithm: OathAlgorithm::Sha1,
+            digits: 6,
+            period: 30,
+            counter: None,
+        };
+        assert_eq!(hotp.code(0), "755224");
+        assert_eq!(hotp.code(1), "287082");
+        let totp = OathConfig { digits: 8, ..hotp };
+        assert_eq!(totp.code(59 / 30), "94287082");
+        assert_eq!(totp.code(1_111_111_109 / 30), "07081804");
+    }
+
+    #[test]
+    fn a_totp_token_fills_the_secondary_password_field() {
+        let token = TokenConfig::parse(
+            &crate::json::parse(r#"{"mode":"totp","secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}"#)
+                .expect("parses"),
+        )
+        .expect("token");
+        let field = Field {
+            name: "secondary_password".to_owned(),
+            value: String::new(),
+            options: Vec::new(),
+        };
+        let challenge = AuthForm {
+            authentication_id: Some("challenge".to_owned()),
+            ..AuthForm::default()
+        };
+        assert!(token.is_field(&challenge, &field));
+        assert_eq!(token.generate_at(59).expect("code"), "287082");
+        let stable = AuthForm {
+            authentication_id: Some("main".to_owned()),
+            ..AuthForm::default()
+        };
+        assert!(!token.is_field(&stable, &field));
+    }
+
+    #[test]
+    fn an_otpauth_uri_and_an_oidc_bearer_are_read() {
+        let token = TokenConfig::parse(
+            &crate::json::parse(
+                r#"{"mode":"hotp","secret":"otpauth://hotp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=1&digits=8"}"#,
+            )
+            .expect("parses"),
+        )
+        .expect("token");
+        assert_eq!(token.generate_at(0).expect("code"), "94287082");
+        let bearer = TokenConfig::parse(
+            &crate::json::parse(r#"{"mode":"oidc","secret":"access-token"}"#).expect("parses"),
+        )
+        .expect("token");
+        assert_eq!(bearer.bearer(), Some("access-token"));
     }
 
     #[test]
