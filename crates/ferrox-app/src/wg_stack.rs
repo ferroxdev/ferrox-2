@@ -50,6 +50,16 @@ const DIAL_RECV_BUFFER: usize = 512 * 1024;
 /// The send side of one flow: a stream moves this queue per round trip, and a
 /// tunnel's round trip is milliseconds, so the queue bounds a fast link.
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
+/// The MSS smoltcp's congestion controller assumes until a peer advertises one.
+const ACK_MSS_DEFAULT: usize = 1024;
+/// The smallest acknowledgement chunk split out of one coalesced ACK.
+const ACK_CHUNK_MIN: usize = 512;
+/// The largest acknowledgement chunk split out of one coalesced ACK.
+const ACK_CHUNK_MAX: usize = 1024;
+/// The most per-flow ACK clocks one server stack remembers.
+const ACK_CLOCKS: usize = 4096;
+/// The largest cumulative ACK span a server can have in flight.
+const ACK_SPAN: usize = 2 * TCP_SEND_BUFFER;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -1343,6 +1353,27 @@ fn tcp_mss_option(segment: &[u8]) -> Option<usize> {
     None
 }
 
+/// The source and destination addresses of an IP packet and their significant length.
+fn tcp_addresses(packet: &[u8]) -> Option<([u8; 16], [u8; 16], usize)> {
+    match packet.first()? >> 4 {
+        4 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source[..4].copy_from_slice(packet.get(12..16)?);
+            destination[..4].copy_from_slice(packet.get(16..20)?);
+            Some((source, destination, 4))
+        }
+        6 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source.copy_from_slice(packet.get(8..24)?);
+            destination.copy_from_slice(packet.get(24..40)?);
+            Some((source, destination, 16))
+        }
+        _ => None,
+    }
+}
+
 /// Set a TCP segment's advertised MSS and its checksum, when it carries one.
 fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let Some((ip_header, _, total)) = tcp_view(&packet[at..]) else {
@@ -1352,22 +1383,8 @@ fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let Some(option) = tcp_mss_option(&packet[tcp_at..at + total]) else {
         return false;
     };
-    let (source, destination, length) = match packet[at] >> 4 {
-        4 => {
-            let mut source = [0u8; 16];
-            let mut destination = [0u8; 16];
-            source[..4].copy_from_slice(&packet[at + 12..at + 16]);
-            destination[..4].copy_from_slice(&packet[at + 16..at + 20]);
-            (source, destination, 4)
-        }
-        6 => {
-            let mut source = [0u8; 16];
-            let mut destination = [0u8; 16];
-            source.copy_from_slice(&packet[at + 8..at + 24]);
-            destination.copy_from_slice(&packet[at + 24..at + 40]);
-            (source, destination, 16)
-        }
-        _ => return false,
+    let Some((source, destination, length)) = tcp_addresses(&packet[at..]) else {
+        return false;
     };
     let segment = &mut packet[tcp_at..at + total];
     segment[option..option + 2].copy_from_slice(&mss.to_be_bytes());
@@ -1375,6 +1392,119 @@ fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let checksum = tcp_checksum(&source[..length], &destination[..length], segment);
     segment[16..18].copy_from_slice(&checksum.to_be_bytes());
     true
+}
+
+/// The four-tuple and peer of one inner TCP flow.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TcpFlowKey {
+    peer: [u8; 32],
+    version: u8,
+    source: [u8; 16],
+    destination: [u8; 16],
+    source_port: u16,
+    destination_port: u16,
+}
+
+/// The last cumulative ACK and advertised MSS seen for one inner TCP flow.
+#[derive(Clone, Copy)]
+struct AckClock {
+    last: Option<u32>,
+    mss: usize,
+}
+
+/// Expands one coalesced pure ACK into per-chunk ACKs so smoltcp grows cwnd by acknowledged bytes.
+#[derive(Default)]
+struct AckClocks(HashMap<TcpFlowKey, AckClock>);
+
+impl AckClocks {
+    fn remember(&mut self, key: TcpFlowKey, clock: AckClock) {
+        if self.0.len() >= ACK_CLOCKS && !self.0.contains_key(&key) {
+            self.0.clear();
+        }
+        self.0.insert(key, clock);
+    }
+
+    /// Split a pure ACK advance into at most `room` synthetic packets.
+    fn split(&mut self, peer: [u8; 32], packet: &[u8], room: usize) -> Vec<Vec<u8>> {
+        let Some((ip_header, tcp_header, total)) = tcp_view(packet) else {
+            return Vec::new();
+        };
+        let tcp = &packet[ip_header..total];
+        let Some((source, destination, address_length)) = tcp_addresses(packet) else {
+            return Vec::new();
+        };
+        let key = TcpFlowKey {
+            peer,
+            version: packet[0] >> 4,
+            source,
+            destination,
+            source_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+            destination_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        };
+        let flags = tcp[13];
+        if flags & 0x02 != 0 {
+            let mss = tcp_mss_option(tcp)
+                .map(|offset| u16::from_be_bytes([tcp[offset], tcp[offset + 1]]))
+                .filter(|&mss| mss != 0)
+                .map_or(ACK_MSS_DEFAULT, |mss| (mss as usize).max(48));
+            self.remember(key, AckClock { last: None, mss });
+            return Vec::new();
+        }
+        if flags & 0x04 != 0 {
+            self.0.remove(&key);
+            return Vec::new();
+        }
+        if flags & 0x10 == 0 {
+            return Vec::new();
+        }
+        let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+        if !self.0.contains_key(&key) {
+            self.remember(
+                key,
+                AckClock {
+                    last: Some(ack),
+                    mss: ACK_MSS_DEFAULT,
+                },
+            );
+            return Vec::new();
+        }
+        let Some(clock) = self.0.get_mut(&key) else {
+            return Vec::new();
+        };
+        let Some(previous) = clock.last else {
+            clock.last = Some(ack);
+            return Vec::new();
+        };
+        let delta = ack.wrapping_sub(previous) as i32;
+        if delta <= 0 || delta as usize > ACK_SPAN {
+            return Vec::new();
+        }
+        clock.last = Some(ack);
+        if flags & 0x01 != 0 || total - ip_header > tcp_header {
+            return Vec::new();
+        }
+        let chunk = clock.mss.clamp(ACK_CHUNK_MIN, ACK_CHUNK_MAX);
+        let count = ((delta as usize - 1) / chunk).min(room);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut splits = Vec::with_capacity(count);
+        for index in 1..=count {
+            let acked = previous.wrapping_add((index * chunk) as u32);
+            let mut copy = packet[..total].to_vec();
+            let segment = &mut copy[ip_header..total];
+            segment[8..12].copy_from_slice(&acked.to_be_bytes());
+            segment[16..18].copy_from_slice(&0u16.to_be_bytes());
+            let checksum = tcp_checksum(
+                &source[..address_length],
+                &destination[..address_length],
+                segment,
+            );
+            segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+            splits.push(copy);
+        }
+        splits
+    }
 }
 
 /// Cap a client's advertised MSS to what the tunnel's own MTU can carry, so the
@@ -2354,6 +2484,7 @@ struct ServerStack {
     listeners: HashMap<u16, Vec<Listener>>,
     syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
+    ack_clocks: AckClocks,
     to_tunnel: ToTunnel,
     /// Fragment tails a full tunnel queue refused mid-run, drained before any newer packet so a run is never interleaved or torn by later traffic.
     pending_tx: std::collections::VecDeque<Vec<u8>>,
@@ -2432,6 +2563,7 @@ impl ServerStack {
             listeners: HashMap::new(),
             syn_ports: Vec::new(),
             udp: HashMap::new(),
+            ack_clocks: AckClocks::default(),
             to_tunnel: to_tunnel.into(),
             pending_tx: std::collections::VecDeque::new(),
             out,
@@ -2509,6 +2641,10 @@ impl ServerStack {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
                     bytes = Buf::from(owned);
+                }
+                let room = RX_PACKETS.saturating_sub(self.device.rx.len() + 1);
+                for ack in self.ack_clocks.split(packet.peer, &bytes[at..], room) {
+                    self.device.push(Buf::from(ack), 0);
                 }
                 self.device.push(bytes, at);
             }
@@ -6029,6 +6165,133 @@ mod tests {
             _ => return false,
         };
         tcp_checksum(&source, &destination, &segment) == expected
+    }
+
+    fn tcp_ack(packet: &[u8]) -> u32 {
+        let (ip_header, _, _) = tcp_view(packet).expect("a TCP packet");
+        u32::from_be_bytes(
+            packet[ip_header + 8..ip_header + 12]
+                .try_into()
+                .expect("the acknowledgement"),
+        )
+    }
+
+    #[test]
+    fn a_coalesced_ack_splits_into_chunks_with_valid_checksums() {
+        let peer = [7u8; 32];
+        let mut clocks = AckClocks::default();
+        assert!(clocks.split(peer, &syn_with_mss(1460, 0x02), 64).is_empty());
+        let baseline = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 5001, 0x10);
+        assert!(clocks.split(peer, &baseline, 64).is_empty());
+        let ack = tcp_segment(
+            [10, 0, 0, 2],
+            1234,
+            [192, 0, 2, 1],
+            80,
+            1001,
+            5001 + 3000,
+            0x10,
+        );
+        let splits = clocks.split(peer, &ack, 64);
+        assert_eq!(splits.len(), 2);
+        for (split, wanted) in splits.iter().zip([5001 + 1024, 5001 + 2048]) {
+            assert_eq!(tcp_ack(split), wanted);
+            assert!(tcp_checksum_verifies(split));
+        }
+        assert!(
+            clocks.split(peer, &ack, 64).is_empty(),
+            "a duplicate ACK does not split"
+        );
+    }
+
+    #[test]
+    fn the_ack_clock_tracks_the_syn_mss_and_ignores_non_acks() {
+        let peer = [7u8; 32];
+        let mut clocks = AckClocks::default();
+        assert!(clocks.split(peer, &syn_with_mss(536, 0x02), 64).is_empty());
+        let baseline = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 1, 0x10);
+        assert!(clocks.split(peer, &baseline, 64).is_empty());
+        let data = tcp_segment_data([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 2001, b"x");
+        assert!(clocks.split(peer, &data, 64).is_empty());
+        let stale = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 1001, 0x10);
+        assert!(clocks.split(peer, &stale, 64).is_empty());
+        let duplicate = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 2001, 0x10);
+        assert!(clocks.split(peer, &duplicate, 64).is_empty());
+        let ack = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 4001, 0x10);
+        let splits = clocks.split(peer, &ack, 64);
+        assert_eq!(splits.len(), 3);
+        let wanted = [2001 + 536, 2001 + 1072, 2001 + 1608];
+        for (split, wanted) in splits.iter().zip(wanted) {
+            assert_eq!(tcp_ack(split), wanted);
+            assert!(tcp_checksum_verifies(split));
+        }
+    }
+
+    #[test]
+    fn an_ipv6_coalesced_ack_splits_with_a_valid_checksum() {
+        let peer = [7u8; 32];
+        let source = [0x20; 16];
+        let destination = [0x30; 16];
+        let mut clocks = AckClocks::default();
+        let baseline = tcp6_data(source, destination, &[]);
+        assert!(clocks.split(peer, &baseline, 64).is_empty());
+        let mut ack = baseline;
+        ack[48..52].copy_from_slice(&3001u32.to_be_bytes());
+        ack[56..58].copy_from_slice(&0u16.to_be_bytes());
+        let sum = tcp_checksum(&source, &destination, &ack[40..]);
+        ack[56..58].copy_from_slice(&sum.to_be_bytes());
+        let splits = clocks.split(peer, &ack, 64);
+        assert_eq!(splits.len(), 2);
+        assert_eq!(tcp_ack(&splits[0]), 1025);
+        assert_eq!(tcp_ack(&splits[1]), 2049);
+        assert!(splits.iter().all(|split| tcp_checksum_verifies(split)));
+    }
+
+    #[test]
+    fn the_server_queues_split_acks_before_the_original() {
+        let (to_tunnel, _) = std::sync::mpsc::channel();
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let mut stack = ServerStack::new(&device(&["10.13.0.1"], false), to_tunnel, out, 0);
+        let peer = [7u8; 32];
+        stack.receive(Packet {
+            peer,
+            bytes: Buf::from(syn_with_mss(1460, 0x02)),
+            at: 0,
+        });
+        stack.receive(Packet {
+            peer,
+            bytes: Buf::from(tcp_segment(
+                [10, 0, 0, 2],
+                1234,
+                [192, 0, 2, 1],
+                80,
+                1001,
+                5001,
+                0x10,
+            )),
+            at: 0,
+        });
+        stack.receive(Packet {
+            peer,
+            bytes: Buf::from(tcp_segment(
+                [10, 0, 0, 2],
+                1234,
+                [192, 0, 2, 1],
+                80,
+                1001,
+                8001,
+                0x10,
+            )),
+            at: 0,
+        });
+        let acks: Vec<u32> = stack
+            .device
+            .rx
+            .iter()
+            .skip(2)
+            .map(|(packet, at)| tcp_ack(&packet[*at..]))
+            .collect();
+        assert_eq!(acks, [6025, 7049, 8001]);
     }
 
     /// An IPv6 SYN behind a Hop-by-Hop header still raises its listener: the transport walk reaches TCP instead of requiring it in the base header.
