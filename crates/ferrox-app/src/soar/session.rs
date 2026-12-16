@@ -471,7 +471,7 @@ impl Session {
         if stream.rbuf.len() < 1 + n {
             return None;
         }
-        let dest = String::from_utf8(stream.rbuf[1..1 + n].to_vec()).ok()?;
+        let dest = String::from_utf8(stream.rbuf[1..1 + n].to_vec()).unwrap_or_default();
         stream.rbuf.drain(..1 + n);
         stream.rread += 1 + n as u64;
         stream.dest_parsed = true;
