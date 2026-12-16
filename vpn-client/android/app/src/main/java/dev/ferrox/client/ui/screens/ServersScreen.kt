@@ -9,10 +9,6 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
@@ -21,18 +17,23 @@ import dev.ferrox.client.model.AppState
 private val serverTabs = listOf("profiles", "subscriptions", "lanes")
 
 @Composable
-fun ServersScreen(client: FerroxClient, state: AppState) {
-    var selected by rememberSaveable { mutableIntStateOf(0) }
+fun ServersScreen(
+    client: FerroxClient,
+    state: AppState,
+    selectedTab: Int,
+    onTabSelected: (Int) -> Unit,
+) {
+    val selected = selectedTab.coerceIn(0, serverTabs.lastIndex)
     Column(Modifier.fillMaxSize()) {
         PrimaryTabRow(
-            selectedTabIndex = selected.coerceIn(0, serverTabs.lastIndex),
+            selectedTabIndex = selected,
             modifier = Modifier.fillMaxWidth(),
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             serverTabs.forEachIndexed { index, key ->
                 Tab(
                     selected = selected == index,
-                    onClick = { selected = index },
+                    onClick = { onTabSelected(index) },
                     text = { Text(I18n.t(state.settings.language, key)) },
                 )
             }

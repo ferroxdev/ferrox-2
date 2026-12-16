@@ -47,7 +47,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
@@ -110,6 +109,7 @@ import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.LaneKind
+import dev.ferrox.client.model.LaneSettings
 import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.Profile
@@ -149,10 +149,10 @@ internal fun lanAddress(): String? = runCatching {
 fun HomeScreen(
     client: FerroxClient,
     onNavigate: (String) -> Unit,
+    onAddProfile: () -> Unit,
 ) {
     val state by client.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val settings = state.settings
     val lane = settings.lane
@@ -205,17 +205,32 @@ fun HomeScreen(
         }
     }
     var permissionDenied by remember { mutableStateOf(false) }
+    var pendingProfile by remember { mutableStateOf<Long?>(null) }
+    var pendingLane by remember { mutableStateOf<LaneSettings?>(null) }
     val permission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val profileId = pendingProfile
+        val laneChoice = pendingLane
+        pendingProfile = null
+        pendingLane = null
         permissionDenied = result.resultCode != Activity.RESULT_OK
         if (!permissionDenied) {
             requestNotifications()
-            ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
+            when {
+                profileId != null -> client.connectProfile(profileId)
+                laneChoice != null -> client.quickConnectLane(laneChoice)
+                else -> ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, FerroxVpnService::class.java),
+                )
+            }
         }
     }
     val startTunnel: () -> Unit = {
         permissionDenied = false
+        pendingProfile = null
+        pendingLane = null
         val prepare = VpnService.prepare(context)
         if (prepare != null) {
             permission.launch(prepare)
@@ -232,9 +247,13 @@ fun HomeScreen(
         }
     }
     val connectProfile: (Long) -> Unit = { id ->
-        client.selectProfile(id)
-        if (!connected && !busy) {
-            if (wantsTun) startTunnel() else client.connect()
+        val prepare = if (wantsTun) VpnService.prepare(context) else null
+        if (prepare != null) {
+            permissionDenied = false
+            pendingProfile = id
+            permission.launch(prepare)
+        } else {
+            client.connectProfile(id)
         }
     }
 
@@ -280,17 +299,11 @@ fun HomeScreen(
                     ?: if (permissionDenied && !connected && !busy) t("vpn_permission_required") else null,
                 needsProfile = !usingLane && state.profiles.none { it.enabled } && !connected && !busy,
                 addProfileLabel = t("add_profile"),
-                onAddProfile = { onNavigate("servers") },
-                onPower = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    power()
-                },
-                onLongPress = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    showRoute = true
-                },
+                onAddProfile = onAddProfile,
+                onPower = power,
+                onLongPress = { showRoute = true },
                 onOpenRoute = { showRoute = true },
-                latency = selected?.latencyMs,
+                latency = if (usingLane) null else selected?.latencyMs,
                 latencyLabel = t("latency"),
                 uptimeLabel = t("uptime"),
                 uptimeStart = state.stats.startedMs,
@@ -389,7 +402,7 @@ fun HomeScreen(
                 server = serverName,
                 endpoint = subtitle,
                 mode = modeLabel,
-                latency = selected?.latencyMs,
+                latency = if (usingLane) null else selected?.latencyMs,
                 uptimeStart = state.stats.startedMs,
                 exitIp = state.exitInfo?.ip,
                 exitCountry = state.exitInfo?.countryCode,
@@ -419,7 +432,7 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                         )
-                        Button(onClick = { onNavigate("servers") }) { Text(t("add_profile")) }
+                        Button(onClick = onAddProfile) { Text(t("add_profile")) }
                     }
                 }
             }
@@ -437,7 +450,7 @@ fun HomeScreen(
         RouteSheet(
             language = settings.language,
             profiles = state.profiles.filter { it.enabled },
-            selectedId = selected?.id,
+            selectedId = if (usingLane) null else selected?.id,
             laneKind = lane.kind,
             usingLane = usingLane,
             busy = busy,
@@ -453,7 +466,7 @@ fun HomeScreen(
             onTestAll = { client.testAllLatency() },
             onManage = {
                 showRoute = false
-                onNavigate("servers")
+                onAddProfile()
             },
             onSelectLane = { kind ->
                 val next = lane.copy(kind = kind)
@@ -461,8 +474,14 @@ fun HomeScreen(
                     kind.isOff || connected || busy -> client.updateLane(next)
                     kind == LaneKind.FOXY && state.foxyEmail.isBlank() -> client.updateLane(next)
                     wantsTun -> {
-                        client.quickConnectLane(next)
-                        if (VpnService.prepare(context) != null) startTunnel()
+                        val prepare = VpnService.prepare(context)
+                        if (prepare != null) {
+                            permissionDenied = false
+                            pendingLane = next
+                            permission.launch(prepare)
+                        } else {
+                            client.quickConnectLane(next)
+                        }
                     }
                     else -> client.quickConnectLane(next)
                 }
@@ -672,6 +691,7 @@ private fun ConnectionOrb(
                     true
                 }
                 onLongClick {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onLongPress()
                     true
                 }
@@ -685,7 +705,10 @@ private fun ConnectionOrb(
                         pressed = false
                     },
                     onTap = { onPower() },
-                    onLongPress = { onLongPress() },
+                    onLongPress = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongPress()
+                    },
                 )
             },
         contentAlignment = Alignment.Center,
@@ -755,7 +778,7 @@ private fun ConnectionOrb(
                 Icon(
                     Icons.Filled.PowerSettingsNew,
                     contentDescription = null,
-                    tint = if (connected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    tint = if (connected) LocalFerroxColors.current.onConnected else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(44.dp),
                 )
             }
@@ -839,8 +862,10 @@ private fun RouteStrip(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                selected?.latencyMs?.takeIf { it > 0 }?.let { latency ->
-                    PulseStatusPill("$latency ms", MaterialTheme.colorScheme.primary)
+                if (!usingLane) {
+                    selected?.latencyMs?.takeIf { it > 0 }?.let { latency ->
+                        PulseStatusPill("$latency ms", MaterialTheme.colorScheme.primary)
+                    }
                 }
                 Icon(
                     Icons.AutoMirrored.Filled.ArrowForward,
@@ -896,6 +921,12 @@ private fun LocalProxyCard(
         key2 = connected,
     ) {
         value = if (allowLan) withContext(Dispatchers.IO) { lanAddress() } ?: "0.0.0.0" else "127.0.0.1"
+        if (allowLan) {
+            while (true) {
+                delay(5_000)
+                value = withContext(Dispatchers.IO) { lanAddress() } ?: "0.0.0.0"
+            }
+        }
     }
     val endpoints = listOfNotNull(
         socksPort.takeIf { it > 0 }?.let { "SOCKS $host:$it" },
@@ -978,7 +1009,7 @@ private fun TrafficOverview(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     CompactMetric(t("server"), server)
-                    CompactMetric(t("uptime"), if (uptimeStart > 0) formatDuration(nowMs() - uptimeStart) else "—")
+                    CompactMetric(t("uptime"), UptimeText(uptimeStart))
                     CompactMetric(t("connections"), connections.toString())
                 }
             }
@@ -1114,7 +1145,7 @@ private fun SessionCard(
                     InfoLine(t("server"), server)
                     InfoLine(t("mode"), mode)
                     InfoLine(t("latency"), latency?.let { "$it ms" } ?: "—")
-                    InfoLine(t("uptime"), if (uptimeStart > 0) formatDuration(nowMs() - uptimeStart) else "—")
+                    InfoLine(t("uptime"), UptimeText(uptimeStart))
                     InfoLine(t("exit"), listOfNotNull(exitIp, exitCountry).joinToString(" · ").ifBlank { "—" })
                     InfoLine(t("connections"), "$connections / $totalConnections")
                     val ports = listOfNotNull(

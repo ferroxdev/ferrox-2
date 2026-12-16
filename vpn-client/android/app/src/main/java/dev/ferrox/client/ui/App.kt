@@ -4,7 +4,6 @@ import android.app.Activity
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -51,7 +50,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -132,6 +134,7 @@ fun FerroxApp(client: FerroxClient) {
             }
             val nav = rememberNavController()
             val snackbar = remember { SnackbarHostState() }
+            var serversTab by rememberSaveable { mutableIntStateOf(0) }
             LaunchedEffect(Unit) {
                 client.toasts.collect { snackbar.showSnackbar(it.message) }
             }
@@ -146,8 +149,13 @@ fun FerroxApp(client: FerroxClient) {
                     restoreState = target != "home"
                 }
             }
+            val openProfiles: () -> Unit = {
+                serversTab = 0
+                go("servers")
+            }
+            val rtl = state.settings.language.rightToLeft
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val wide = maxWidth >= 840.dp
+                val wide = maxWidth >= 840.dp && maxHeight >= 560.dp
                 Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     if (wide) {
                         FerroxRail(
@@ -188,21 +196,30 @@ fun FerroxApp(client: FerroxClient) {
                         NavHost(
                             navController = nav,
                             startDestination = "home",
-                            modifier = Modifier.padding(padding),
+                            modifier = Modifier
+                                .padding(padding)
+                                .then(if (wide) Modifier.navigationBarsPadding() else Modifier),
                             enterTransition = {
-                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 18 }
+                                val direction = if (rtl) -1 else 1
+                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { direction * it / 18 }
                             },
                             exitTransition = { fadeOut(tween(120)) },
                             popEnterTransition = {
-                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 18 }
+                                val direction = if (rtl) -1 else 1
+                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -direction * it / 18 }
                             },
                             popExitTransition = { fadeOut(tween(120)) },
                         ) {
                             composable("home") {
-                                HomeScreen(client, onNavigate = go)
+                                HomeScreen(client, onNavigate = go, onAddProfile = openProfiles)
                             }
                             composable("servers") {
-                                ServersScreen(client, state)
+                                ServersScreen(
+                                    client = client,
+                                    state = state,
+                                    selectedTab = serversTab,
+                                    onTabSelected = { serversTab = it },
+                                )
                             }
                             composable("traffic") {
                                 TrafficScreen(client)

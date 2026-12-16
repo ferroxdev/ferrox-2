@@ -1,8 +1,6 @@
 package dev.ferrox.client.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -12,12 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -28,7 +22,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -37,6 +30,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -104,7 +99,7 @@ fun PulseStatusPill(
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium,
-                color = color,
+                color = if (active) MaterialTheme.colorScheme.onSurface else color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -152,7 +147,7 @@ fun <T> FerroxSegmented(
                 Surface(
                     onClick = { if (enabled) onSelect(option) },
                     enabled = enabled,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { selected = isSelected },
                     shape = RoundedCornerShape(50),
                     color = tint,
                 ) {
@@ -164,9 +159,9 @@ fun <T> FerroxSegmented(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-            }
         }
+    }
+}
     }
 }
 
@@ -215,61 +210,5 @@ fun MetricBlock(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-    }
-}
-
-@Composable
-fun PulseBar(
-    progress: Float,
-    modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.primary,
-) {
-    val animated by animateFloatAsState(
-        targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = spring(stiffness = 500f),
-        label = "pulseBar",
-    )
-    val colors = LocalFerroxColors.current
-    Box(
-        modifier
-            .fillMaxWidth()
-            .clip(CircleShape)
-            .background(colors.cardBorder),
-    ) {
-        Box(
-            Modifier
-                .fillMaxWidth(animated)
-                .size(height = 4.dp, width = 1.dp)
-                .clip(CircleShape)
-                .background(Brush.horizontalGradient(colors.aurora)),
-        )
-    }
-}
-
-@Composable
-fun GlowDot(
-    color: Color,
-    modifier: Modifier = Modifier,
-    pulsing: Boolean = false,
-) {
-    val alpha by animateFloatAsState(
-        targetValue = if (pulsing) 1f else 0.55f,
-        animationSpec = tween(900),
-        label = "dotAlpha",
-    )
-    Box(modifier.size(8.dp), contentAlignment = Alignment.Center) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .alpha(alpha * 0.35f)
-                .clip(CircleShape)
-                .background(color),
-        )
-        Box(
-            Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(color),
-        )
     }
 }

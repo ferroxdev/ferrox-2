@@ -67,6 +67,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -149,8 +151,11 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                 }
             }
     }
-    val selected = state.profiles.firstOrNull { it.id == state.settings.selectedProfile }
+    val selected = state.profiles.firstOrNull { it.id == state.settings.selectedProfile && it.enabled }
+        ?: state.profiles.firstOrNull { it.favorite && it.enabled }
+        ?: state.profiles.firstOrNull { it.enabled }
     val enabledCount = state.profiles.count { it.enabled }
+    val manualOrder = sort == ProfileSort.MANUAL && query.isBlank()
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -185,6 +190,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                 val chosen = sort == option
                 AssistChip(
                     onClick = { sort = option },
+                    modifier = Modifier.semantics { selected = chosen },
                     label = { Text(t(option.key)) },
                     leadingIcon = if (chosen) {
                         { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
@@ -226,7 +232,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                 }
                 scan.launch(options)
             }) {
-                Icon(Icons.Filled.QrCode, contentDescription = null)
+                Icon(Icons.Filled.QrCode, contentDescription = t("scan_profile"))
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -254,12 +260,12 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
                     val index = state.profiles.indexOfFirst { it.id == profile.id }
                     ProfileRow(
                         profile = profile,
-                        selected = state.settings.selectedProfile == profile.id,
+                        selected = selected?.id == profile.id,
                         language = language,
-                        canMoveUp = index > 0,
-                        canMoveDown = index >= 0 && index < state.profiles.lastIndex,
+                        canMoveUp = manualOrder && index > 0,
+                        canMoveDown = manualOrder && index >= 0 && index < state.profiles.lastIndex,
                         onSelect = { client.selectProfile(profile.id) },
-                        onConnect = { client.connect(select = profile.id) },
+                        onConnect = { client.connectProfile(profile.id) },
                         onFavorite = { client.toggleFavorite(profile.id) },
                         onToggleEnabled = {
                             client.saveProfile(profile.copy(enabled = !profile.enabled))
@@ -367,6 +373,8 @@ private fun ProfileRow(
     val accent = if (profile.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     Surface(
         onClick = onSelect,
+        enabled = profile.enabled,
+        modifier = Modifier.semantics { selected = selected },
         shape = RoundedCornerShape(22.dp),
         color = if (selected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.38f)
@@ -496,7 +504,7 @@ private fun ProfileRow(
             }
             Box {
                 IconButton(onClick = { menu = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = null)
+                    Icon(Icons.Filled.MoreVert, contentDescription = t("more"))
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
@@ -517,6 +525,7 @@ private fun ProfileRow(
                     DropdownMenuItem(
                         text = { Text(t("connect")) },
                         leadingIcon = { Icon(Icons.Filled.PowerSettingsNew, contentDescription = null) },
+                        enabled = profile.enabled,
                         onClick = {
                             menu = false
                             onConnect()
@@ -698,6 +707,7 @@ private fun ProfileEditorDialog(
         portValue != null && portValue in 1..65535 &&
         (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
     val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
+    val rawOnly = !profile?.raw.isNullOrBlank() && profile?.link.isNullOrBlank()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -721,6 +731,7 @@ private fun ProfileEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!rawOnly) {
                 DropdownField(
                     label = I18n.t(language, "protocol"),
                     value = protocol,
@@ -834,6 +845,7 @@ private fun ProfileEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 4,
                 )
+                }
                 OutlinedTextField(
                     value = raw,
                     onValueChange = { raw = it },
@@ -872,6 +884,19 @@ private fun ProfileEditorDialog(
         confirmButton = {
             TextButton(onClick = {
                 val base = profile ?: Profile()
+                if (rawOnly) {
+                    onSave(
+                        base.copy(
+                            name = name.trim().ifBlank { base.address.trim().ifBlank { "Profile" } },
+                            link = null,
+                            raw = raw.trim(),
+                            chosenOutbound = outbound.toIntOrNull() ?: -1,
+                            favorite = favorite,
+                            enabled = enabled,
+                        ),
+                    )
+                    return@TextButton
+                }
                 val params = (existing?.params ?: emptyMap()).toMutableMap()
                 fun put(key: String, value: String) {
                     if (value.isBlank()) params.remove(key) else params[key] = value.trim()
@@ -889,7 +914,6 @@ private fun ProfileEditorDialog(
                 }
                 val originalLink = profile?.link.orEmpty()
                 val linkChanged = link.trim() != originalLink.trim()
-                val rawOnly = !profile?.raw.isNullOrBlank() && profile.link.isNullOrBlank()
                 // Endpoint-relevant dirty check against the initial field snapshot (name/favorite/enabled excluded: a rename alone must not discard a raw document the manual fields cannot reproduce).
                 val initialPort = when {
                     existing != null && existing.port in 1..65535 -> existing.port
@@ -903,7 +927,12 @@ private fun ProfileEditorDialog(
                     sni.trim() != existing?.params?.get("sni").orEmpty().trim() ||
                     transport.trim() != existing?.params?.get("type").orEmpty().trim() ||
                     path.trim() != existing?.params?.get("path").orEmpty().trim() ||
-                    security.trim() != existing?.params?.get("security").orEmpty().trim()
+                    security.trim() != existing?.params?.get("security").orEmpty().trim() ||
+                    privateKey.trim() != existing?.params?.get("private_key").orEmpty().trim() ||
+                    privateKeyPath.trim() != existing?.params?.get("private_key_path").orEmpty().trim() ||
+                    hostKey.trim() != existing?.params?.get("host_key").orEmpty().trim() ||
+                    hostKeyAlgorithms.trim() != existing?.params?.get("host_key_algorithms").orEmpty().trim() ||
+                    clientVersion.trim() != existing?.params?.get("client_version").orEmpty().trim()
                 val rawChanged = raw.trim() != profile?.raw.orEmpty().trim()
                 val composed = if (manual && !rawChanged && (manualChanged || profile?.raw.isNullOrBlank())) {
                     composeShare(
