@@ -37,6 +37,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   plan:
@@ -260,8 +261,14 @@ jobs:
           if [ ! -x "$sdkmanager" ]; then
             sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
           fi
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+          missing=0
+          for path in platforms/android-37.2 build-tools/36.0.0 platform-tools ndk/28.2.13676358; do
+            [ -d "$ANDROID_HOME/$path" ] || missing=1
+          done
+          if [ "$missing" = 1 ]; then
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+          fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -272,7 +279,6 @@ jobs:
         with:
           shared-key: client-android
           cache-on-failure: true
-          cache-targets: false
       - name: build the engine for both ABIs
         run: ./vpn-client/android/scripts/build-engine.sh release
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
@@ -349,7 +355,7 @@ jobs:
 
   gui:
     name: gui ${{ matrix.pkg }}
-    needs: [plan, start]
+    needs: [plan, start, build]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -422,95 +428,51 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: choco install nasm -y --no-progress || { choco list --local-only 2>/dev/null | grep -iq nasm; }
-      - name: build the engine and Slint frontend
+      - name: build the Slint frontend
         shell: bash
         env:
           RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8 ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
-        run: |
-          cargo build --locked --release -p ferrox-app --target "${{ matrix.target }}"
-          cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-slint --target "${{ matrix.target }}"
+        run: cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-slint --target "${{ matrix.target }}"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: kit
       - name: package
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           NAME: ${{ matrix.pkg }}
         run: |
-          app="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-app"
           gui="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-gui-slint"
           windows=0
-          if [ -f "$app.exe" ]; then
-            app="$app.exe"
+          if [ -f "$gui.exe" ]; then
             gui="$gui.exe"
             windows=1
           fi
+          mkdir -p extracted
+          if [ "$windows" = 1 ]; then
+            7z x kit/ferrox-*.zip -oextracted >/dev/null
+          else
+            tar xzf kit/ferrox-*.tar.gz -C extracted
+          fi
+          kitdir="$(find extracted -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          [ -n "$kitdir" ] || { echo "::error::engine kit has no payload"; exit 1; }
+          app="$kitdir/ferrox-app"
+          [ "$windows" = 0 ] || app="$app.exe"
+          [ -x "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
           pkg="ferrox-${VERSION#v}-${NAME}-slint"
           rm -rf "$pkg" && mkdir -p "$pkg"
           cp "$app" "$gui" "$pkg/"
-          # The engine resolves geosite/geoip from its own directory first, so a
-          # packaged GUI needs the data beside the binaries or any non-private
-          # geosite/geoip rule fails at start.
-          # Pinned to one immutable release tag per source; re-pin when the tag's assets rotate.
-          geo_tag() {
-            case "$1" in
-              FDeghy/Iran-v2ray-rules) echo 202612081550 ;;
-              Loyalsoldier/v2ray-rules-dat) echo 202612072204 ;;
-              runetfreedom/russia-v2ray-rules-dat) echo 202612080432 ;;
-            esac
-          }
-          geo_sha256() {
-            case "$1/$2" in
-              FDeghy/Iran-v2ray-rules/geosite.dat.gz) echo 44bb35f0e035508bd59442b3498b048d75636a812dc5b2713290ab3c00c3e6ff ;;
-              FDeghy/Iran-v2ray-rules/geoip.dat.gz) echo f6997d10a21750ee210ca009c5af8892e346db01f9d487cfdbe9355caae7cb02 ;;
-              FDeghy/Iran-v2ray-rules/geosite.dat) echo c40dd6e5a65bd14e1f5a3d881e68c7cf8da583d275b5df1151c7de765b089cde ;;
-              FDeghy/Iran-v2ray-rules/geoip.dat) echo bb6ce24c031f9d22130e83c40b13e9483bad662dcf3c63dc3879b7763a6e086a ;;
-              Loyalsoldier/v2ray-rules-dat/geosite.dat) echo a663d9d784d01d49cf4fdd1bde073fa84f4fb831696fe098c04eda88ef886784 ;;
-              Loyalsoldier/v2ray-rules-dat/geoip.dat) echo 00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0 ;;
-              runetfreedom/russia-v2ray-rules-dat/geosite.dat) echo f3990c612876f94f79b58a0d08d73643a150909950f923046285fc68429f9ffc ;;
-              runetfreedom/russia-v2ray-rules-dat/geoip.dat) echo c85eff994bec05525cbced5268fa35c5fc56d10e5a6afb72b5304742c4fa080e ;;
-            esac
-          }
-          sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
-          geo_ok=0
-          for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
-            if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geosite.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat.gz" \
-               && [ "$(sha256_of geosite.dat.gz)" = "$(geo_sha256 "$src" geosite.dat.gz)" ] \
-               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geoip.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat.gz" \
-               && [ "$(sha256_of geoip.dat.gz)" = "$(geo_sha256 "$src" geoip.dat.gz)" ] \
-               && gzip -dc geosite.dat.gz > "$pkg/geosite.dat" \
-               && gzip -dc geoip.dat.gz > "$pkg/geoip.dat" \
-               && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
-              geo_ok=1
-            elif curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$pkg/geosite.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat" \
-               && [ "$(sha256_of "$pkg/geosite.dat")" = "$(geo_sha256 "$src" geosite.dat)" ] \
-               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$pkg/geoip.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat" \
-               && [ "$(sha256_of "$pkg/geoip.dat")" = "$(geo_sha256 "$src" geoip.dat)" ] \
-               && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
-              geo_ok=1
-            fi
-            if [ "$geo_ok" = 1 ]; then
-              echo "geo assets from $src"
-              break
+          for f in geosite.dat geoip.dat; do
+            if [ -s "$kitdir/$f" ]; then
+              cp "$kitdir/$f" "$pkg/"
+            else
+              echo "::warning::$pkg ships without $f; add it beside the binary if geosite/geoip rules need it"
             fi
           done
-          rm -f geosite.dat.gz geoip.dat.gz
-          if [ "$geo_ok" != 1 ]; then
-            echo "::error::geo assets unavailable; the GUI package cannot resolve non-private geosite/geoip rules"
-            exit 1
-          fi
           if [ "$windows" = 1 ]; then
-            curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
-              -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
-            if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum wintun.zip | cut -d' ' -f1)"; else got="$(shasum -a 256 wintun.zip | cut -d' ' -f1)"; fi
-            [ "$got" = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51" ] || { echo "::error::wintun.zip hash mismatch"; exit 1; }
-            rm -rf wintun && 7z x wintun.zip -y >/dev/null
-            dll="$(find wintun -path '*/bin/amd64/wintun.dll' -print -quit)"
-            [ -n "$dll" ] || { echo "::error::wintun.zip has no amd64 DLL"; exit 1; }
-            cp "$dll" "$pkg/"
-            rm -rf wintun wintun.zip
+            [ -f "$kitdir/wintun.dll" ] || { echo "::error::engine kit has no wintun.dll"; exit 1; }
+            cp "$kitdir/wintun.dll" "$pkg/"
             7z a -tzip "$pkg.zip" "$pkg" >/dev/null
           else
             COPYFILE_DISABLE=1 tar --no-xattrs -czf "$pkg.tar.gz" "$pkg"
@@ -523,9 +485,99 @@ jobs:
           path: ferrox-*-slint.*
           if-no-files-found: error
 
+  native:
+    name: native ${{ matrix.pkg }}
+    needs: [plan, start, build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: target
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            pkg: x86_64-linux-gnu
+            suffix: gtk
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            pkg: aarch64-linux-gnu
+            suffix: gtk
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            pkg: aarch64-apple-darwin
+            suffix: native
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            pkg: x86_64-apple-darwin
+            suffix: native
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-native-${{ matrix.target }}-${{ matrix.os }}
+      - name: install the GTK build libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev libx11-dev
+      - name: build the native frontend
+        shell: bash
+        env:
+          RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8
+        run: cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-native --target "${{ matrix.target }}"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: kit
+      - name: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          NAME: ${{ matrix.pkg }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          native="target/${{ matrix.target }}/release/ferrox-gui-native"
+          [ -x "$native" ] || { echo "::error::native frontend binary missing"; exit 1; }
+          mkdir -p extracted
+          tar xzf kit/ferrox-*.tar.gz -C extracted
+          kitdir="$(find extracted -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          [ -n "$kitdir" ] || { echo "::error::engine kit has no payload"; exit 1; }
+          app="$kitdir/ferrox-app"
+          [ -x "$app" ] || { echo "::error::engine kit has no ferrox-app"; exit 1; }
+          pkg="ferrox-${VERSION#v}-${NAME}-${SUFFIX}"
+          rm -rf "$pkg" && mkdir -p "$pkg"
+          cp "$app" "$native" "$pkg/"
+          for f in geosite.dat geoip.dat; do
+            if [ -s "$kitdir/$f" ]; then
+              cp "$kitdir/$f" "$pkg/"
+            else
+              echo "::warning::$pkg ships without $f; add it beside the binary if geosite/geoip rules need it"
+            fi
+          done
+          COPYFILE_DISABLE=1 tar --no-xattrs -czf "$pkg.tar.gz" "$pkg"
+          rm -rf "$pkg"
+          ls -l ferrox-*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pkg-native-${{ matrix.target }}
+          path: ferrox-*.tar.gz
+          if-no-files-found: error
+
   publish:
     name: attach ${{ needs.plan.outputs.version }}
-    needs: [plan, start, build, android, gui]
+    needs: [plan, start, build, android, gui, native]
     if: always() && needs.start.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -600,12 +652,18 @@ jobs:
 
             Swap `--psiphon` for `--veepn` (anonymous), `--foxy` (Firefox account), `--warp`, a `--link 'SCHEME://...'` share link, or `--config mine.json`. Without `--vpn`, the lane serves loopback fronts only; `ferrox-cli ports` prints them.
 
+            ### Versions and the CLI
+
+            Every package in this release is built from the same commit and reports **VERSION_PLACEHOLDER**: the root `Cargo.toml`, the `vpn-client` workspace, and Android's `versionName` (`versionCode` 1). `ferrox-app version` prints `ferrox-app VERSION_PLACEHOLDER`, while `ferrox-cli version` prints the launcher path and forwards to the same command.
+
+            The CLI is one interface with platform wrappers: macOS and Linux packages ship `ferrox-cli.sh` beside the engine, and Windows ships the compiled `ferrox-cli.exe` with a `ferrox-cli.cmd` wrapper. Both wrappers run the same engine and report the same version. The Slint, native desktop, and Android frontends all call that same engine and carry version VERSION_PLACEHOLDER as well.
+
             ### This build
 
             - **Every lane, both launchers.** Foxy, VeePN, Psiphon, Psiphon CDN, WARP, and every engine protocol — VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP — through one `--link`, on `ferrox-cli.sh` and `ferrox-cli.exe`.
             - **TUN on every platform.** `--vpn` captures TCP, UDP and ICMP; `--vpn-proxy` keeps the system-proxy mode. `--vpn-engine`, `--vpn-mtu`, `--vpn-ipv6` and `--vpn-dns` tune the device.
             - **Split the lanes.** `--warp` chains a free Cloudflare exit through any carrier; `--udp-via` sends datagrams to a second egress (`warp`, `psiphon`, `psiphon-cdn`, `direct`, `block`).
-            - **Apps.** The Slint desktop package ships beside the engine, and the Android APKs (arm64-v8a and x86_64) dial the same engine. The desktop and Android editors import a share link, a raw outbound, or a subscription.
+            - **Apps on every desktop and Android.** The Slint desktop package, the native Linux GTK 4 and macOS AppKit packages, and the Android APKs (arm64-v8a and x86_64) ship the same engine version. The desktop and Android editors import a share link, a raw outbound, or a subscription.
 
             ### Packages
 
@@ -619,6 +677,10 @@ jobs:
             | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu-slint.tar.gz` | Slint desktop, Linux aarch64 |
             | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu-slint.tar.gz` | Slint desktop, Linux x86_64 |
             | `ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc-slint.zip` | Slint desktop, Windows x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu-gtk.tar.gz` | Native desktop (GTK 4), Linux aarch64 |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu-gtk.tar.gz` | Native desktop (GTK 4), Linux x86_64 |
+            | `ferrox-VERSION_PLACEHOLDER-aarch64-apple-darwin-native.tar.gz` | Native desktop (AppKit), macOS Apple Silicon |
+            | `ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin-native.tar.gz` | Native desktop (AppKit), macOS Intel |
             | `ferrox-VERSION_PLACEHOLDER-android-arm64-v8a.apk` | Android, arm64-v8a |
             | `ferrox-VERSION_PLACEHOLDER-android-x86_64.apk` | Android, x86_64 |
             | `GeoLite2-Country.mmdb` | optional country database |
@@ -773,7 +835,7 @@ jobs:
 
   result:
     name: result
-    needs: [plan, start, database, build, publish, checksums]
+    needs: [plan, start, database, build, android, gui, native, publish, checksums]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
