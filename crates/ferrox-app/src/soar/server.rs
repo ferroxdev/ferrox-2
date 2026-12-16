@@ -65,6 +65,7 @@ enum Reply {
 }
 
 const MAX_SESSIONS: usize = 8192;
+const MAX_STREAMS: usize = 4096;
 const MAX_HELD: usize = 128;
 const MAX_HOLD: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(20);
@@ -188,6 +189,7 @@ pub(crate) struct SoarServer {
     dial: SoarDial,
     limit: Limiter,
     ticks: u64,
+    streams: usize,
     pub(crate) tls_port: u16,
     pub(crate) record_wait: Duration,
 }
@@ -205,6 +207,7 @@ impl SoarServer {
             dial,
             limit: Limiter::new(),
             ticks: 0,
+            streams: 0,
             tls_port: TLS_PORT,
             record_wait: RECORD_WAIT,
         })
@@ -298,6 +301,7 @@ impl SoarServer {
             &self.dial,
             self.tls_port,
             self.record_wait,
+            &mut self.streams,
             q,
             addr,
             &payload,
@@ -407,6 +411,7 @@ impl SoarServer {
         dial: &SoarDial,
         tls_port: u16,
         record_wait: Duration,
+        active: &mut usize,
         q: Query,
         addr: SocketAddr,
         payload: &[u8],
@@ -429,7 +434,15 @@ impl SoarServer {
             reply(socket, limit, &q, addr, 0, Some(&wire));
             return Reply::Sent;
         }
-        let (ids, pumped) = advance(socket, dial, tls_port, record_wait, entry, &mut session);
+        let (ids, pumped) = advance(
+            socket,
+            dial,
+            tls_port,
+            record_wait,
+            active,
+            entry,
+            &mut session,
+        );
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
         if !data && !pumped && !hold.is_zero() && !session.closed() && !ids.is_empty() {
@@ -453,7 +466,7 @@ impl SoarServer {
         };
         let (_, wire) = session.build(&[0, backlog], frames, Instant::now(), up);
         drop(session);
-        retire_finished(entry, &shared, &ids);
+        retire_finished(entry, &shared, &ids, active);
         reply(socket, limit, &q, addr, 0, Some(&wire));
         Reply::Sent
     }
@@ -471,17 +484,18 @@ impl SoarServer {
             &self.dial,
             self.tls_port,
             self.record_wait,
+            &mut self.streams,
             entry,
             &mut session,
         );
         drop(session);
-        retire_finished(entry, &shared, &ids);
+        retire_finished(entry, &shared, &ids, &mut self.streams);
     }
 
     fn drop_session(&mut self, sid: u16) {
         if let Some(entry) = self.sessions.remove(&sid) {
             self.hellos.remove(&entry.hello_key);
-            retire(entry);
+            retire(entry, &mut self.streams);
         }
     }
 
@@ -583,7 +597,8 @@ impl SoarServer {
     }
 }
 
-fn retire(entry: Entry) {
+fn retire(entry: Entry, active: &mut usize) {
+    *active = active.saturating_sub(entry.lanes.len());
     for lane in entry.lanes.values() {
         if let Dest::Ready(out) = &lane.dest {
             if let Some(control) = &out.control {
@@ -599,6 +614,7 @@ fn advance(
     dial: &SoarDial,
     tls_port: u16,
     record_wait: Duration,
+    active: &mut usize,
     entry: &mut Entry,
     session: &mut Session,
 ) -> (Vec<u64>, bool) {
@@ -608,6 +624,11 @@ fn advance(
         if !session.has_dest(id)
             && let Some(dest) = session.take_dest(id)
         {
+            if *active >= MAX_STREAMS {
+                session.reset_stream(id, 3);
+                continue;
+            }
+            *active += 1;
             let (tx, rx) = mpsc::channel();
             let dial = Arc::clone(dial);
             let wake = wake_handle(socket);
@@ -725,7 +746,12 @@ fn advance(
     (ids, pumped)
 }
 
-fn retire_finished(entry: &mut Entry, shared: &Arc<Mutex<Session>>, ids: &[u64]) {
+fn retire_finished(
+    entry: &mut Entry,
+    shared: &Arc<Mutex<Session>>,
+    ids: &[u64],
+    active: &mut usize,
+) {
     let mut retired = Vec::new();
     if let Ok(mut session) = shared.lock() {
         for &id in ids {
@@ -736,7 +762,9 @@ fn retire_finished(entry: &mut Entry, shared: &Arc<Mutex<Session>>, ids: &[u64])
         }
     }
     for id in retired {
-        entry.lanes.remove(&id);
+        if entry.lanes.remove(&id).is_some() {
+            *active = active.saturating_sub(1);
+        }
     }
 }
 
