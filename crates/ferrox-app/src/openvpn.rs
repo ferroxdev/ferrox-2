@@ -174,7 +174,7 @@ impl Wire {
                         buffer.truncate(size);
                         Ok(Some(buffer))
                     }
-                    Err(error) if is_timeout(&error) => Ok(None),
+                    Err(error) if TlsError::is_timeout(&error) => Ok(None),
                     Err(error) => Err(error),
                 }
             }
@@ -188,7 +188,7 @@ impl Wire {
                     match stream.read(&mut chunk) {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(size) => incoming.extend_from_slice(&chunk[..size]),
-                        Err(error) if is_timeout(&error) => return Ok(None),
+                        Err(error) if TlsError::is_timeout(&error) => return Ok(None),
                         Err(error) => return Err(error),
                     }
                 }
@@ -209,10 +209,6 @@ fn extract_tcp_frame(incoming: &mut Vec<u8>) -> Option<Vec<u8>> {
     let packet = incoming[TCP_FRAME_OVERHEAD..end].to_vec();
     incoming.drain(..end);
     Some(packet)
-}
-
-fn is_timeout(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
 }
 
 fn now_seconds() -> u32 {
@@ -913,7 +909,7 @@ fn run_tunnel(
                 last_received = Instant::now();
             }
             Ok(_) => {}
-            Err(error) if is_timeout(&error) => {}
+            Err(error) if TlsError::is_timeout(&error) => {}
             Err(error) => return Err(error),
         }
         let inbound: Vec<Vec<u8>> = {
@@ -1606,6 +1602,11 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_shaped_idle_read_is_a_poll_timeout() {
+        assert!(TlsError::is_timeout(&io::Error::other(TlsError::Timeout)));
     }
 
     #[test]

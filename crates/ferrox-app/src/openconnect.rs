@@ -1805,7 +1805,7 @@ fn write_cstp(
 }
 
 fn is_timeout(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
+    TlsError::is_timeout(error)
 }
 
 #[cfg(test)]
