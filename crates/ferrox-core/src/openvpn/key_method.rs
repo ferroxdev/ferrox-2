@@ -205,7 +205,7 @@ pub fn client_peer_info(
 ) -> String {
     use std::fmt::Write as _;
 
-    let mut peer_info = String::with_capacity(192);
+    let mut peer_info = String::with_capacity(256);
     peer_info.push_str("IV_VER=");
     peer_info.push_str(TLS_ADVERTISED_VERSION);
     peer_info.push('\n');

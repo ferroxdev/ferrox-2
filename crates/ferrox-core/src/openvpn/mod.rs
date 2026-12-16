@@ -604,9 +604,8 @@ fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     hmac_md5_prefixed(key, None, parts)
 }
 
-fn hmac_sha1_prefixed(key: &[u8], prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 20] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    let mut context = ring::hmac::Context::with_key(&key);
+fn hmac_sha1_with_key(key: &ring::hmac::Key, prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 20] {
+    let mut context = ring::hmac::Context::with_key(key);
     if let Some(prefix) = prefix {
         context.update(prefix);
     }
@@ -616,6 +615,11 @@ fn hmac_sha1_prefixed(key: &[u8], prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u
     let mut out = [0u8; 20];
     out.copy_from_slice(context.sign().as_ref());
     out
+}
+
+fn hmac_sha1_prefixed(key: &[u8], prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 20] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    hmac_sha1_with_key(&key, prefix, suffix)
 }
 
 fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
@@ -1480,30 +1484,35 @@ fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
     Some(&data[..start])
 }
 
-fn split_verified<'a>(auth: Option<AuthDigest>, key: &[u8], payload: &'a [u8]) -> Option<&'a [u8]> {
+fn split_verified<'a>(
+    auth: Option<AuthDigest>,
+    key: Option<&AuthKey>,
+    payload: &'a [u8],
+) -> Option<&'a [u8]> {
     let Some(auth) = auth else {
         return Some(payload);
     };
+    let key = key?;
     let size = auth.size();
     if payload.len() < size {
         return None;
     }
     let (tag, rest) = payload.split_at(size);
-    let (expected, expected_len) = auth.mac(key, &[rest]);
+    let (expected, expected_len) = key.mac(auth, &[rest]);
     constant_time_equal(tag, &expected[..expected_len]).then_some(rest)
 }
 
 #[derive(Clone, Debug)]
 struct CbcDirection {
     cipher: AesBlock,
-    hmac_key: Vec<u8>,
+    hmac_key: Option<AuthKey>,
 }
 
 impl CbcDirection {
-    fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, hmac_size: usize) -> Self {
+    fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, auth: Option<AuthDigest>) -> Self {
         Self {
             cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
-            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+            hmac_key: auth.map(|digest| AuthKey::new(digest, &slot.hmac_key[..digest.size()])),
         }
     }
 }
@@ -1536,7 +1545,6 @@ impl CbcDataCodec {
         material.copy_from_slice(&key_material[..256]);
         let key = StaticKey::from_material(&material);
         let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
-        let hmac_size = auth.map_or(0, AuthDigest::size);
         let window_size = if replay_window_size == 0 {
             DEFAULT_REPLAY_WINDOW
         } else {
@@ -1544,8 +1552,8 @@ impl CbcDataCodec {
         };
         Ok(Self {
             auth,
-            send: CbcDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
-            receive: CbcDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            send: CbcDirection::from_slot(&key.slots[send_slot], cipher, auth),
+            receive: CbcDirection::from_slot(&key.slots[receive_slot], cipher, auth),
             replay: ReplayWindow::new(window_size),
         })
     }
@@ -1565,8 +1573,8 @@ impl CbcDataCodec {
         let padding = CBC_BLOCK_SIZE - (PACKET_ID_LENGTH + payload.len()) % CBC_BLOCK_SIZE;
         out.resize(out.len() + padding, padding as u8);
         cbc_encrypt_blocks(&self.send.cipher, iv, &mut out[ciphertext_start..]);
-        if let Some(auth) = self.auth {
-            let (tag, tag_len) = auth.mac(&self.send.hmac_key, &[&out[tag_size..]]);
+        if let (Some(auth), Some(key)) = (self.auth, self.send.hmac_key.as_ref()) {
+            let (tag, tag_len) = key.mac(auth, &[&out[tag_size..]]);
             out[..tag_size].copy_from_slice(&tag[..tag_len]);
         }
         out
@@ -1574,7 +1582,7 @@ impl CbcDataCodec {
 
     /// Open one payload; a replayed packet id is refused after the tag verifies.
     pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
+        let protected = split_verified(self.auth, self.receive.hmac_key.as_ref(), payload)?;
         if protected.len() < CBC_BLOCK_SIZE * 2 || !protected.len().is_multiple_of(CBC_BLOCK_SIZE) {
             return None;
         }
@@ -1699,15 +1707,15 @@ fn ofb_xor(cipher: &AesBlock, iv: &mut [u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
 struct StreamDirection {
     cipher: AesBlock,
     mode: StreamMode,
-    hmac_key: Vec<u8>,
+    hmac_key: Option<AuthKey>,
 }
 
 impl StreamDirection {
-    fn from_slot(slot: &StaticKeySlot, cipher: StreamCipher, hmac_size: usize) -> Self {
+    fn from_slot(slot: &StaticKeySlot, cipher: StreamCipher, auth: Option<AuthDigest>) -> Self {
         Self {
             cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
             mode: cipher.mode(),
-            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+            hmac_key: auth.map(|digest| AuthKey::new(digest, &slot.hmac_key[..digest.size()])),
         }
     }
 
@@ -1747,7 +1755,6 @@ impl StreamDataCodec {
         material.copy_from_slice(&key_material[..256]);
         let key = StaticKey::from_material(&material);
         let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
-        let hmac_size = auth.map_or(0, AuthDigest::size);
         let window_size = if replay_window_size == 0 {
             DEFAULT_REPLAY_WINDOW
         } else {
@@ -1755,8 +1762,8 @@ impl StreamDataCodec {
         };
         Ok(Self {
             auth,
-            send: StreamDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
-            receive: StreamDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            send: StreamDirection::from_slot(&key.slots[send_slot], cipher, auth),
+            receive: StreamDirection::from_slot(&key.slots[receive_slot], cipher, auth),
             replay: ReplayWindow::new(window_size),
         })
     }
@@ -1776,8 +1783,8 @@ impl StreamDataCodec {
         let mut state = header;
         self.send
             .apply(true, &mut state, &mut out[ciphertext_start..]);
-        if let Some(auth) = self.auth {
-            let (tag, tag_len) = auth.mac(&self.send.hmac_key, &[&out[tag_size..]]);
+        if let (Some(auth), Some(key)) = (self.auth, self.send.hmac_key.as_ref()) {
+            let (tag, tag_len) = key.mac(auth, &[&out[tag_size..]]);
             out[..tag_size].copy_from_slice(&tag[..tag_len]);
         }
         out
@@ -1786,7 +1793,7 @@ impl StreamDataCodec {
     /// Open one payload; a replayed long-form id is refused after the tag
     /// verifies.
     pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
+        let protected = split_verified(self.auth, self.receive.hmac_key.as_ref(), payload)?;
         if protected.len() <= CBC_BLOCK_SIZE {
             return None;
         }
@@ -1973,10 +1980,11 @@ fn tls1_phash_md5(secret: &[u8], seed: &[&[u8]], output_length: usize) -> Vec<u8
 }
 
 fn tls1_phash_sha1_xor(secret: &[u8], seed: &[&[u8]], out: &mut [u8]) {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
     let mut offset = 0usize;
-    let mut iteration = hmac_sha1_prefixed(secret, None, seed);
+    let mut iteration = hmac_sha1_with_key(&key, None, seed);
     while offset < out.len() {
-        let block = hmac_sha1_prefixed(secret, Some(&iteration[..]), seed);
+        let block = hmac_sha1_with_key(&key, Some(&iteration[..]), seed);
         let take = (out.len() - offset).min(block.len());
         for (target, byte) in out[offset..offset + take].iter_mut().zip(&block[..take]) {
             *target ^= byte;
@@ -1985,7 +1993,7 @@ fn tls1_phash_sha1_xor(secret: &[u8], seed: &[&[u8]], out: &mut [u8]) {
         if offset >= out.len() {
             break;
         }
-        iteration = hmac_sha1_prefixed(secret, Some(&iteration[..]), &[]);
+        iteration = hmac_sha1_with_key(&key, Some(&iteration[..]), &[]);
     }
 }
 
@@ -2113,9 +2121,8 @@ fn push_command_options<'a>(payload: &'a str, command: &str) -> Option<Vec<&'a s
     if !parts.next()?.trim().eq_ignore_ascii_case(command) {
         return None;
     }
-    let options = parts.map(str::trim).filter(|option| !option.is_empty());
-    let mut selected = Vec::with_capacity(options.clone().count());
-    selected.extend(options);
+    let mut selected = Vec::with_capacity(payload.len() / 16 + 1);
+    selected.extend(parts.map(str::trim).filter(|option| !option.is_empty()));
     Some(selected)
 }
 
