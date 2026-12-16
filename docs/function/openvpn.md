@@ -174,6 +174,7 @@ so other runners report it skipped rather than green.
 - paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/control_channel.rs
 - paths: crates/ferrox-core/src/openvpn/data_channel.rs
+- paths: crates/ferrox-core/src/openvpn/fragments.rs
 - paths: crates/ferrox-core/src/openvpn/pushed.rs
 - paths: crates/ferrox-core/src/openvpn/reliable.rs
 - paths: crates/ferrox-core/src/openvpn/session.rs

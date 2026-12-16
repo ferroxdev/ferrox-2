@@ -134,13 +134,14 @@ pub fn fragment_payload(
         frame.extend_from_slice(payload);
         return Ok(vec![frame]);
     }
-    let mut frames = Vec::new();
+    let frame_count = payload.len().div_ceil(size);
+    if frame_count > FRAGMENT_MAX_PARTS {
+        return Err(FragmentError::TooManyFragments);
+    }
+    let mut frames = Vec::with_capacity(frame_count);
     let mut offset = 0;
     let mut fragment_id = 0u8;
     while offset < payload.len() {
-        if usize::from(fragment_id) >= FRAGMENT_MAX_PARTS {
-            return Err(FragmentError::TooManyFragments);
-        }
         let count = size.min(payload.len() - offset);
         let last = offset + count >= payload.len();
         let header = FragmentHeader {
@@ -325,10 +326,8 @@ impl FragmentReassembler {
         }
         let difference = fragment_sequence_difference(sequence, self.incoming_sequence);
         if difference >= FRAGMENT_RECEIVE_WINDOW || difference <= -FRAGMENT_RECEIVE_WINDOW {
-            let stale: Vec<u8> = self.buffers.keys().copied().collect();
-            for buffered in stale {
-                self.delete(buffered);
-            }
+            self.buffers.clear();
+            self.incoming_bytes = 0;
             self.incoming_sequence = sequence;
             return;
         }
@@ -336,35 +335,32 @@ impl FragmentReassembler {
             return;
         }
         self.incoming_sequence = sequence;
-        let stale: Vec<u8> = self
-            .buffers
-            .keys()
-            .copied()
-            .filter(|buffered| {
-                let buffered_difference =
-                    fragment_sequence_difference(*buffered, self.incoming_sequence);
-                buffered_difference <= -FRAGMENT_RECEIVE_WINDOW || buffered_difference > 0
-            })
-            .collect();
-        for buffered in stale {
-            self.delete(buffered);
-        }
+        let incoming_sequence = self.incoming_sequence;
+        let mut removed = 0usize;
+        self.buffers.retain(|buffered, buffer| {
+            let buffered_difference = fragment_sequence_difference(*buffered, incoming_sequence);
+            let keep = buffered_difference > -FRAGMENT_RECEIVE_WINDOW && buffered_difference <= 0;
+            if !keep {
+                removed += buffer.bytes;
+            }
+            keep
+        });
+        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
     }
 
     fn expire(&mut self, now: u64) {
-        let stale: Vec<u8> = self
-            .buffers
-            .iter()
-            .filter(|(_, buffer)| {
-                buffer
-                    .updated
-                    .is_none_or(|updated| now.saturating_sub(updated) >= self.timeout_seconds)
-            })
-            .map(|(sequence, _)| *sequence)
-            .collect();
-        for buffered in stale {
-            self.delete(buffered);
-        }
+        let timeout_seconds = self.timeout_seconds;
+        let mut removed = 0usize;
+        self.buffers.retain(|_, buffer| {
+            let keep = buffer
+                .updated
+                .is_some_and(|updated| now.saturating_sub(updated) < timeout_seconds);
+            if !keep {
+                removed += buffer.bytes;
+            }
+            keep
+        });
+        self.incoming_bytes = self.incoming_bytes.saturating_sub(removed);
     }
 
     fn oldest(&self, exclude: u8) -> Option<u8> {

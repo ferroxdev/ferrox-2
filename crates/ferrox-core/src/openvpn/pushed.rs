@@ -1,5 +1,6 @@
 //! The typed options a `PUSH_REPLY` or `PUSH_UPDATE` carries.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
@@ -179,6 +180,26 @@ const TIMEOUT_ACTION_EXIT: u8 = 2;
 const PEER_ID_MAX: u32 = (1 << 24) - 1;
 const OPTION_LINE_MAX_PARAMETERS: usize = 16;
 
+fn option_value<'a>(parameters: &'a [Cow<'a, str>]) -> Cow<'a, str> {
+    if parameters.len() > 2 {
+        let capacity = parameters[1..]
+            .iter()
+            .map(|value| value.len())
+            .sum::<usize>()
+            + parameters.len().saturating_sub(2);
+        let mut joined = String::with_capacity(capacity);
+        for (index, value) in parameters[1..].iter().enumerate() {
+            if index > 0 {
+                joined.push(' ');
+            }
+            joined.push_str(value);
+        }
+        Cow::Owned(joined)
+    } else {
+        Cow::Borrowed(parameters.get(1).map_or("", |value| value.as_ref()))
+    }
+}
+
 impl PushedOptions {
     /// Read a `PUSH_REPLY` or `PUSH_UPDATE`; `remote_host` resolves `remote_host`
     /// route gateways.
@@ -197,12 +218,18 @@ impl PushedOptions {
             let Some(parameters) = parse_option_line(line) else {
                 continue;
             };
-            let name = parameters[0].to_ascii_lowercase();
-            let value = parameters[1..].join(" ");
-            match name.as_str() {
+            let lowercase;
+            let name: &str = if parameters[0].bytes().any(|byte| byte.is_ascii_uppercase()) {
+                lowercase = parameters[0].to_ascii_lowercase();
+                &lowercase
+            } else {
+                parameters[0].as_ref()
+            };
+            let value = option_value(&parameters);
+            match name {
                 "topology" => {
                     if !value.is_empty() {
-                        wire.topology = value;
+                        wire.topology = value.into_owned();
                     }
                 }
                 "tun-mtu" => {
@@ -213,37 +240,37 @@ impl PushedOptions {
                 }
                 "ifconfig" => {
                     if !value.is_empty() {
-                        wire.ifconfig = Some(value);
+                        wire.ifconfig = Some(value.into_owned());
                     }
                 }
                 "ifconfig-ipv6" => {
                     if !value.is_empty() {
-                        wire.ifconfig_ipv6 = Some(value);
+                        wire.ifconfig_ipv6 = Some(value.into_owned());
                     }
                 }
                 "route" => {
                     if !value.is_empty() {
-                        wire.route.push(value);
+                        wire.route.push(value.into_owned());
                     }
                 }
                 "route-gateway" => {
                     if !value.is_empty() {
-                        wire.route_gateway = Some(value);
+                        wire.route_gateway = Some(value.into_owned());
                     }
                 }
                 "route-ipv6" => {
                     if !value.is_empty() {
-                        wire.route_ipv6.push(value);
+                        wire.route_ipv6.push(value.into_owned());
                     }
                 }
                 "dns" => {
                     if !value.is_empty() {
-                        wire.dns.push(value);
+                        wire.dns.push(value.into_owned());
                     }
                 }
                 "dhcp-option" => {
                     if !value.is_empty() {
-                        wire.dhcp_options.push(value);
+                        wire.dhcp_options.push(value.into_owned());
                     }
                 }
                 "block-ipv6" => wire.block_ipv6 = true,
@@ -286,10 +313,18 @@ impl PushedOptions {
                 }
                 "ping-timer-rem" => wire.ping_timer_remote = true,
                 "auth-token" => {
-                    wire.auth_token = (!value.is_empty()).then_some(value);
+                    wire.auth_token = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.into_owned())
+                    };
                 }
                 "auth-token-user" => {
-                    wire.auth_token_user = (!value.is_empty()).then_some(value);
+                    wire.auth_token_user = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.into_owned())
+                    };
                 }
                 "peer-id" => {
                     if let Ok(peer_id) = value.trim().parse::<u32>()
@@ -300,12 +335,12 @@ impl PushedOptions {
                 }
                 "cipher" => {
                     if !value.is_empty() {
-                        wire.selected_cipher = Some(value);
+                        wire.selected_cipher = Some(value.into_owned());
                     }
                 }
                 "auth" => {
                     if !value.is_empty() {
-                        wire.selected_auth = Some(value);
+                        wire.selected_auth = Some(value.into_owned());
                     }
                 }
                 "protocol-flags" => {
@@ -326,7 +361,8 @@ impl PushedOptions {
                     });
                 }
                 "compress" | "lzo" => {
-                    wire.compression.push((name, value.trim().to_owned()));
+                    wire.compression
+                        .push((name.to_owned(), value.trim().to_owned()));
                 }
                 "inactive" => {
                     let fields: Vec<&str> = value.split_whitespace().collect();
@@ -781,8 +817,30 @@ fn parse_dotted_ipv4_mask(token: &str) -> Option<u8> {
     (bits == prefix_mask32(ones as u8)).then_some(ones as u8)
 }
 
-fn parse_option_line(line: &str) -> Option<Vec<String>> {
+fn parse_option_line(line: &str) -> Option<Vec<Cow<'_, str>>> {
     let bytes = line.as_bytes();
+    if line.is_ascii()
+        && !bytes
+            .iter()
+            .any(|byte| matches!(*byte, b'"' | b'\'' | b'\\'))
+    {
+        let mut parameters = Vec::with_capacity(4);
+        let mut index = 0usize;
+        while index < bytes.len() && parameters.len() < OPTION_LINE_MAX_PARAMETERS {
+            while index < bytes.len() && is_option_space(bytes[index]) {
+                index += 1;
+            }
+            if index >= bytes.len() || bytes[index] == b';' || bytes[index] == b'#' {
+                break;
+            }
+            let start = index;
+            while index < bytes.len() && !is_option_space(bytes[index]) {
+                index += 1;
+            }
+            parameters.push(Cow::Borrowed(&line[start..index]));
+        }
+        return (!parameters.is_empty()).then_some(parameters);
+    }
     let mut parameters = Vec::with_capacity(4);
     let mut parameter = String::new();
     let mut state = 0u8;
@@ -836,7 +894,7 @@ fn parse_option_line(line: &str) -> Option<Vec<String>> {
             _ => {}
         }
         if state == 3 {
-            parameters.push(std::mem::take(&mut parameter));
+            parameters.push(Cow::Owned(std::mem::take(&mut parameter)));
             state = 0;
             if parameters.len() >= OPTION_LINE_MAX_PARAMETERS {
                 break;
