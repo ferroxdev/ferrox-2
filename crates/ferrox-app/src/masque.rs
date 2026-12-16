@@ -1076,6 +1076,7 @@ fn open(spec: &ClientSpec, probe: bool) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         alive,
+        None,
         move |from_tunnel, to_stack, routes, _stop| {
             io(
                 lane,
@@ -1137,12 +1138,14 @@ fn open_h2(spec: &ClientSpec) -> Result<Inner, String> {
     let addresses = client.addresses.clone();
     let mtu = client.mtu.min(spec.mtu);
     let initial = std::mem::take(&mut client.packets);
+    let wake = client.wake();
     Ok(assemble(
         addresses,
         mtu,
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        wake,
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1176,6 +1179,7 @@ fn open_h1(spec: &ClientSpec) -> Result<Inner, String> {
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        None,
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, &stop);
         },
@@ -1199,12 +1203,14 @@ fn open_h2c(spec: &ClientSpec) -> Result<Inner, String> {
     let addresses = client.addresses.clone();
     let mtu = client.mtu.min(spec.mtu);
     let initial = std::mem::take(&mut client.packets);
+    let wake = client.wake();
     Ok(assemble(
         addresses,
         mtu,
         spec.large_segments,
         initial,
         Arc::new(AtomicBool::new(true)),
+        wake,
         move |from_tunnel, to_stack, routes, stop| {
             client.run(&from_tunnel, &to_stack, &routes, keepalive, &stop);
         },
@@ -1229,6 +1235,7 @@ fn assemble(
     large_segments: bool,
     initial: Vec<bytes::Bytes>,
     alive: Arc<AtomicBool>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
     run: impl FnOnce(Receiver<Vec<u8>>, SyncSender<Packet>, UdpRoutes, Arc<AtomicBool>) + Send + 'static,
 ) -> Inner {
     let config = Arc::new(DeviceConfig {
@@ -1247,7 +1254,14 @@ fn assemble(
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
     let stack_config = Arc::clone(&config);
-    let stack_tunnel = to_tunnel.clone();
+    let stack_tunnel = match &wake {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+        None => wg_stack::ToTunnel::from(to_tunnel.clone()),
+    };
+    let inner_tunnel = match &wake {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+        None => wg_stack::ToTunnel::from(to_tunnel.clone()),
+    };
     let stack_routes = Arc::clone(&routes);
     std::thread::spawn(move || {
         wg_stack::client(
@@ -1279,7 +1293,7 @@ fn assemble(
     Inner {
         config,
         flows,
-        to_tunnel: to_tunnel.into(),
+        to_tunnel: inner_tunnel,
         routes,
         alive,
         retire: Arc::new(AtomicBool::new(false)),
@@ -3700,6 +3714,7 @@ pub(crate) struct TunnelQueue {
     sender: SyncSender<Vec<u8>>,
     wake: Option<SyncSender<Arrival>>,
     pending: Arc<AtomicBool>,
+    pipe: Option<Arc<crate::masque_h2::Wake>>,
 }
 
 impl TunnelQueue {
@@ -3708,6 +3723,25 @@ impl TunnelQueue {
             sender,
             wake,
             pending: Arc::new(AtomicBool::new(false)),
+            pipe: None,
+        }
+    }
+
+    pub(crate) fn new_woken(
+        sender: SyncSender<Vec<u8>>,
+        pipe: Arc<crate::masque_h2::Wake>,
+    ) -> Self {
+        Self {
+            sender,
+            wake: None,
+            pending: Arc::new(AtomicBool::new(false)),
+            pipe: Some(pipe),
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(pipe) = &self.pipe {
+            pipe.post();
         }
     }
 }
@@ -4090,6 +4124,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                 {
                     let _ = wake.try_send(Arrival::Ready);
                 }
+                tunnel.notify();
             }
         }
     }
@@ -5112,7 +5147,7 @@ fn read_datagrams(
 }
 
 enum Forward {
-    Tunnel(SyncSender<Vec<u8>>),
+    Tunnel(TunnelQueue),
     Stack,
 }
 
@@ -5134,7 +5169,7 @@ fn forward_to(
         && let Some(other) = tunnels.get(&destination)
     {
         if !addrs.contains(&destination) {
-            return Some(Forward::Tunnel(other.sender.clone()));
+            return Some(Forward::Tunnel(other.clone()));
         }
         return None;
     }
@@ -5147,7 +5182,9 @@ fn forward_to(
 pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr], packet: &[u8]) {
     match forward_to(shared, spec, addrs, packet) {
         Some(Forward::Tunnel(other)) => {
-            let _ = other.try_send(stack_packet(packet));
+            if other.sender.try_send(stack_packet(packet)).is_ok() {
+                other.notify();
+            }
         }
         Some(Forward::Stack) => {
             let _ = shared.packets.try_send(Packet {
@@ -5180,7 +5217,13 @@ fn forward_owned(
     };
     match to {
         Forward::Tunnel(other) => {
-            let _ = other.try_send(stack_packet(&datagram[offset..]));
+            if other
+                .sender
+                .try_send(stack_packet(&datagram[offset..]))
+                .is_ok()
+            {
+                other.notify();
+            }
         }
         Forward::Stack => {
             let _ = shared.packets.try_send(Packet {
@@ -5431,6 +5474,7 @@ mod tests {
             false,
             Vec::new(),
             Arc::new(AtomicBool::new(true)),
+            None,
             move |from_tunnel, _to_stack, _routes, _stop| {
                 let _ = held.recv();
                 for _ in from_tunnel.iter().take(QUEUE + 1) {}

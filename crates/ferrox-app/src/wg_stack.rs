@@ -671,13 +671,19 @@ impl Flow {
 pub(crate) enum ToTunnel {
     Unbounded(Sender<Vec<u8>>),
     Bounded(SyncSender<Vec<u8>>),
+    Woken(SyncSender<Vec<u8>>, Arc<crate::masque_h2::Wake>),
 }
 
 impl ToTunnel {
+    pub(crate) fn woken(sender: SyncSender<Vec<u8>>, wake: Arc<crate::masque_h2::Wake>) -> Self {
+        Self::Woken(sender, wake)
+    }
+
     pub(crate) fn send(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
             Self::Bounded(sender) => sender.send(packet),
+            Self::Woken(sender, wake) => sender.send(packet).inspect(|_| wake.post()),
         }
     }
 
@@ -688,6 +694,7 @@ impl ToTunnel {
                 .send(packet)
                 .map_err(|error| mpsc::TrySendError::Disconnected(error.0)),
             Self::Bounded(sender) => sender.try_send(packet),
+            Self::Woken(sender, wake) => sender.try_send(packet).inspect(|_| wake.post()),
         }
     }
 
@@ -699,11 +706,16 @@ impl ToTunnel {
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) => {
+            Self::Bounded(sender) | Self::Woken(sender, _) => {
                 let mut packet = packet;
                 loop {
                     match sender.try_send(packet) {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            if let Self::Woken(_, wake) = self {
+                                wake.post();
+                            }
+                            return Ok(());
+                        }
                         Err(mpsc::TrySendError::Full(returned)) => {
                             packet = returned;
                             if StdInstant::now() >= deadline {
@@ -728,9 +740,14 @@ impl ToTunnel {
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) => loop {
+            Self::Bounded(sender) | Self::Woken(sender, _) => loop {
                 match sender.try_send(packet) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if let Self::Woken(_, wake) = self {
+                            wake.post();
+                        }
+                        return Ok(());
+                    }
                     Err(mpsc::TrySendError::Full(again)) => {
                         if stop.load(Ordering::Relaxed) {
                             return Err(mpsc::SendError(again));
