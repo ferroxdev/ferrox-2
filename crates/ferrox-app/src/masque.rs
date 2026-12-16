@@ -4390,13 +4390,23 @@ fn worker(
         flow: Vec::new(),
         flow_at: 0,
     };
+    let mut send_at: Option<Instant> = None;
     loop {
         if conn.is_closed() {
             return;
         }
         let sent_bytes_before = conn.stats().sent_bytes;
+        if send_at.is_some_and(|at| at <= Instant::now()) {
+            send_at = None;
+        }
         // A held datagram waits for the acknowledgement that frees the send queue; it wakes this worker as a datagram of its own, so polling a shorter grain only burns CPU.
-        let wait = conn.timeout().unwrap_or(TICK).min(TICK);
+        let mut wait = conn.timeout().unwrap_or(TICK).min(TICK);
+        if let Some(at) = send_at {
+            wait = wait.min(
+                at.saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            );
+        }
         match rx.recv_timeout(wait) {
             Ok(Arrival::Datagram(mut bytes, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
@@ -4454,7 +4464,9 @@ fn worker(
                     }
                     OwnedSend::Full(again) => {
                         let queued = conn.dgram_send_queue_len();
-                        quic::flush_egress(&mut conn, &sock);
+                        if send_at.is_none_or(|at| at <= Instant::now()) {
+                            send_at = quic::flush_paced(&mut conn, &sock);
+                        }
                         if conn.dgram_send_queue_len() >= queued {
                             tunnel.unsent = Some(again);
                             break 'packets;
@@ -4465,7 +4477,9 @@ fn worker(
             }
         }
         register_sources(&mut conn, &routes, worker_id, &tx, &mut tunnel.registered);
-        quic::flush_egress(&mut conn, &sock);
+        if send_at.is_none_or(|at| at <= Instant::now()) {
+            send_at = quic::flush_paced(&mut conn, &sock);
+        }
         if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
         }
