@@ -617,15 +617,6 @@ fn hmac_sha1_with_key(key: &ring::hmac::Key, prefix: Option<&[u8]>, suffix: &[&[
     out
 }
 
-fn hmac_sha1_prefixed(key: &[u8], prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 20] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    hmac_sha1_with_key(&key, prefix, suffix)
-}
-
-fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
-    hmac_sha1_prefixed(key, None, parts)
-}
-
 fn hmac_sha256_with_key(key: &ring::hmac::Key, parts: &[&[u8]]) -> [u8; 32] {
     let mut context = ring::hmac::Context::with_key(key);
     for part in parts {
@@ -639,17 +630,6 @@ fn hmac_sha256_with_key(key: &ring::hmac::Key, parts: &[&[u8]]) -> [u8; 32] {
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
     hmac_sha256_with_key(&key, parts)
-}
-
-fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA512, key);
-    let mut context = ring::hmac::Context::with_key(&key);
-    for part in parts {
-        context.update(part);
-    }
-    let mut out = [0u8; 64];
-    out.copy_from_slice(context.sign().as_ref());
-    out
 }
 
 /// The HMAC a `tls-auth` key uses.
@@ -682,18 +662,6 @@ impl AuthDigest {
             Self::Sha256 => 32,
             Self::Sha512 => 64,
         }
-    }
-
-    fn mac(self, key: &[u8], parts: &[&[u8]]) -> ([u8; 64], usize) {
-        let mut out = [0u8; 64];
-        let len = self.size();
-        match self {
-            Self::Md5 => out[..16].copy_from_slice(&hmac_md5(key, parts)),
-            Self::Sha1 => out[..20].copy_from_slice(&hmac_sha1(key, parts)),
-            Self::Sha256 => out[..32].copy_from_slice(&hmac_sha256(key, parts)),
-            Self::Sha512 => out[..64].copy_from_slice(&hmac_sha512(key, parts)),
-        }
-        (out, len)
     }
 }
 
