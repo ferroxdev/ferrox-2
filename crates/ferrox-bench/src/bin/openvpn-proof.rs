@@ -33,12 +33,12 @@ struct Bench {
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for &byte in bytes {
         *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+        *hash = (*hash).wrapping_mul(0x0100_0000_01b3);
     }
 }
 
 fn bytes_checksum(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     hash_bytes(&mut hash, bytes);
     hash
 }
@@ -48,12 +48,12 @@ fn debug_checksum<T: std::fmt::Debug>(value: &T) -> u64 {
 }
 
 fn option_bytes_checksum(value: Option<Vec<u8>>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     match value {
         Some(bytes) => {
             hash ^= 1;
             hash = hash.wrapping_mul(0x0100_0000_01b3);
-            hash_bytes(&mut hash, bytes);
+            hash_bytes(&mut hash, &bytes);
         }
         None => {
             hash ^= 2;
@@ -64,7 +64,7 @@ fn option_bytes_checksum(value: Option<Vec<u8>>) -> u64 {
 }
 
 fn frames_checksum(frames: &[Vec<u8>]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     hash_bytes(&mut hash, &(frames.len() as u64).to_le_bytes());
     for frame in frames {
         hash_bytes(&mut hash, &(frame.len() as u64).to_le_bytes());
@@ -292,8 +292,8 @@ fn pushed_options_parse() -> Bench {
     let payload = concat!(
         "PUSH_REPLY,topology net30,tun-mtu 1500,ifconfig 10.8.0.6 10.8.0.5,",
         "dhcp-option DNS 10.8.0.1,dhcp-option DOMAIN example.test,",
-        "route 10.0.0.0 255.0.0.0,route 10.8.0.0 255.255.255.0,",
-        "Route 10.9.0.0 255.255.0.0,route-gateway 10.8.0.1,dns 10.8.0.1,dns 1.1.1.1,",
+        "route 10.0.0.0 0.0.0.0,route 10.8.0.0 0.0.0.0,",
+        "Route 10.9.0.0 0.0.0.0,route-gateway 10.8.0.1,dns 10.8.0.1,dns 192.0.2.53,",
         "redirect-gateway def1,block-ipv6,ping 10,ping-restart 60,",
         "auth-token token123,auth-token-user user123,cipher AES-256-GCM,auth SHA256,",
         "peer-id 3,protocol-flags cc-exit,compress stub-v2,inactive 3600"
@@ -659,7 +659,7 @@ fn outgoing_reliable_bench() -> Bench {
         50_000,
         || outgoing_reliable_batch(&ack),
         |batch| {
-            let mut hash = 0xcbf2_9ce4_8422_2325;
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
             hash_bytes(&mut hash, &(batch.initial_len as u64).to_le_bytes());
             for id in batch.initial_ids {
                 hash_bytes(&mut hash, &id.to_le_bytes());
@@ -679,7 +679,7 @@ fn outgoing_reliable_bench() -> Bench {
 
 fn incoming_reliable_bench() -> Bench {
     stateless(50_000, incoming_reliable_batch, |(accepted, ids, len)| {
-        let mut hash = 0xcbf2_9ce4_8422_2325;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         hash_bytes(&mut hash, &accepted.to_le_bytes());
         hash_bytes(&mut hash, &(len as u64).to_le_bytes());
         for id in ids {
