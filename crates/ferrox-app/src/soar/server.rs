@@ -469,7 +469,6 @@ impl SoarServer {
             return Reply::Sent;
         }
         let (ids, pumped) = advance(
-            socket,
             dial,
             tls_port,
             record_wait,
@@ -515,7 +514,6 @@ impl SoarServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (ids, _) = advance(
-            &self.socket,
             &self.dial,
             self.tls_port,
             self.record_wait,
@@ -646,7 +644,6 @@ fn retire(entry: Entry, active: &mut usize) {
 }
 
 fn advance(
-    socket: &UdpSocket,
     dial: &SoarDial,
     tls_port: u16,
     record_wait: Duration,

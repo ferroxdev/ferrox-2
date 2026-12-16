@@ -624,7 +624,7 @@ impl SoarClient {
 
     /// Pipelines queries while data moves and paces an idle poll otherwise.
     fn pump(&mut self, deadline: Instant) -> Res<bool> {
-        let mut progress = self.fill(deadline)?;
+        let progress = self.fill(deadline)?;
         if self.session.closed() {
             return Ok(progress);
         }
@@ -772,7 +772,7 @@ mod tests {
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
             #[cfg(unix)]
-            wake: Arc::new(super::wake::Wake::new().unwrap()),
+            wake: Arc::new(crate::soar::wake::Wake::new().unwrap()),
             #[cfg(not(unix))]
             wake: Arc::new(AtomicBool::new(false)),
         }
