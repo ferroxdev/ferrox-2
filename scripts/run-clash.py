@@ -91,9 +91,11 @@ def main():
     if engine.endswith(".exe"):
         engine = engine[: -len(".exe")]
     mihomo = engine.startswith("mihomo")
+    concord = engine.startswith("concord")
+    meta = mihomo or concord
     args = sys.argv[1:]
-    if len(args) != 3 or args[0] != "run" or args[1] not in ("-config", "--config"):
-        fail("expected `run -config <path>`")
+    if len(args) != 3 or args[0] != "run" or args[1] not in ("-config", "--config", "-c"):
+        fail("expected `run -config <path>` or `run -c <path>`")
     cfg_path = pathlib.Path(args[2])
     try:
         doc = json.loads(cfg_path.read_text())
@@ -135,7 +137,7 @@ def main():
             "cipher": "auto",
             "udp": True,
         })
-        proxy["alterId" if mihomo else "alter-id"] = user.get("alterId") or 0
+        proxy["alterId" if meta else "alter-id"] = user.get("alterId") or 0
         proxy.update(carrier(stream))
         proxy.pop("alpn", None)
     elif protocol == "trojan":
@@ -184,6 +186,17 @@ def main():
                 fail(f"the pinned Mihomo binary is missing at {real}")
             real = exe
         os.execve(str(real), [str(real), "-d", str(out.parent), "-f", str(out)], env)
+    if concord:
+        real = pathlib.Path(
+            env.get("CONCORD_BIN")
+            or pathlib.Path(__file__).resolve().with_name("concord-bin")
+        )
+        if not real.exists():
+            exe = real.with_name(real.name + ".exe")
+            if not exe.exists():
+                fail(f"the pinned Concord binary is missing at {real}")
+            real = exe
+        os.execve(str(real), [str(real), "run", "-c", str(out)], env)
     real = pathlib.Path(
         env.get("CLASH_RS_BIN")
         or pathlib.Path(__file__).resolve().with_name("clash-rs-bin")

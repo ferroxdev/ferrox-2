@@ -77,7 +77,7 @@ engine_platform_supported() {
   case "$1" in
     ours) [[ "$(uname -s)" == Linux ]] ;;
     aerion | shar-core) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
-    mihomo) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
+    mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
 }
@@ -113,6 +113,7 @@ build() {
     { [[ "$name" != clash-rs ]] || built "$engine_dir/clash-rs-bin" >/dev/null; } &&
     { [[ "$name" != corduit ]] || built "$engine_dir/corduit-bin" >/dev/null; } &&
     { [[ "$name" != mihomo ]] || built "$engine_dir/mihomo-bin" >/dev/null; } &&
+    { [[ "$name" != concord ]] || built "$engine_dir/concord-bin" >/dev/null; } &&
     { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
@@ -121,6 +122,7 @@ build() {
       [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
       [[ "$name" != mihomo ]] || cp scripts/run-clash.py "$binary" || return 1
+      [[ "$name" != concord ]] || cp scripts/run-clash.py "$binary" || return 1
       [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
       [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
@@ -270,6 +272,21 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       cp scripts/run-clash.py "$binary" || return 1
       chmod +x "$binary"
       ;;
+    concord)
+      engine_platform_supported concord || {
+        note "the shared Clash adapter is POSIX-only"
+        return 1
+      }
+      note "building the pinned Concord at $rev (long: aws-lc-rs, quiche)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/concord-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked -p concord-desktop --bin concord) || return 1
+      local concord_bin
+      concord_bin="$(built "$engine_dir/concord-target/release/concord")" || return 1
+      cp "$concord_bin" "$engine_dir/concord-bin" || return 1
+      cp scripts/run-clash.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
     ours)
       engine_platform_supported ours || {
         note "ours is a Linux proxy platform"
@@ -333,6 +350,7 @@ config_arg_for() {
     zeronet) echo positional ;;
     xray-rs | rxray) echo short ;;
     ours) echo short ;;
+    concord) echo short ;;
     *) echo long ;;
   esac
 }

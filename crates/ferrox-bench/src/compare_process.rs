@@ -495,11 +495,11 @@ fn row_json(row: &stats::Row) -> Json {
     item
 }
 
-/// The matrix runs these only when a cell names them, so their verdict is published without deciding the gated engine's job.
+/// Publish-only peers: the matrix runs these when a cell names them, or concord in every standard and full run, and their verdict never decides the gated engine's job.
 fn opt_in_comparator(engine: &str) -> bool {
     matches!(
         engine,
-        "clash-rs" | "corduit" | "xray-rs" | "rxray" | "ours" | "aerion" | "shar-core"
+        "clash-rs" | "corduit" | "concord" | "xray-rs" | "rxray" | "ours" | "aerion" | "shar-core"
     )
 }
 
