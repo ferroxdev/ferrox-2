@@ -401,7 +401,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
         crate::shutdown::watch();
     }
     // A served lane keeps one TLS session ahead of the next flow; `-test` and unit dials stay literal.
-    TLS_WARM.store(!test, Ordering::Relaxed);
+    TLS_WARM_ON.store(!test, Ordering::Relaxed);
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
@@ -29430,7 +29430,7 @@ fn warm_key(server: &SocketAddr, cfg: &Arc<ferrox_core::tls::TlsConfig>) -> Warm
 /// A session the peer has already ended, or one that sent application bytes before a request, is
 /// not a carrier. Post-handshake tickets are consumed here and leave the session usable.
 fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) -> bool {
-    if session.closed() {
+    if ferrox_core::tls::TlsProvider::closed(session) {
         return true;
     }
     #[cfg(any(unix, windows))]
