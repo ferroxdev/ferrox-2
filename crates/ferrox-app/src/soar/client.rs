@@ -29,7 +29,7 @@ const MAX_INFLIGHT: usize = 32;
 const LATE_GRACE: Duration = Duration::from_secs(3);
 const MAX_LATE: usize = 512;
 const DEAD_SESSION: Duration = Duration::from_secs(15);
-const LIVE_POLLS: usize = 4;
+const LIVE_POLLS: usize = 2;
 const FLOW_QUOTA: usize = 64;
 const HEAD: u8 = (5 << 4) | 15;
 

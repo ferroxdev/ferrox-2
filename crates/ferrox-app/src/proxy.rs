@@ -1307,7 +1307,22 @@ fn serve_inbounds_counted(
                         };
                         let dial: crate::soar::SoarDial = std::sync::Arc::new(move |dest: &str| {
                             let target = soar_destination(dest)?;
-                            bridge_tunnel(out.clone(), target, None)
+                            let (lane, tag) = out.resolved_lane_with_protocol(
+                                &target,
+                                crate::router::Network::Tcp,
+                                None,
+                                FlowFacts::default(),
+                            );
+                            if let Some(stream) =
+                                direct_freedom_stream(&lane, tag.as_ref(), &target)
+                            {
+                                return Some(stream);
+                            }
+                            bridge_tunnel(
+                                lane.into_owned(),
+                                target,
+                                tag.map(std::borrow::Cow::into_owned),
+                            )
                         });
                         match crate::soar::SoarServer::bind(zone, seed, address.as_str(), dial) {
                             Ok(mut server) => {
