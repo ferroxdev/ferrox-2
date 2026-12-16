@@ -15,6 +15,11 @@ use super::session::Session;
 use super::{Res, SoarDial};
 use crate::conn::Connection;
 
+#[cfg(unix)]
+type WakeHandle = Arc<super::wake::Wake>;
+#[cfg(not(unix))]
+type WakeHandle = (UdpSocket, SocketAddr);
+
 enum WriteCmd {
     Data(Vec<u8>),
     Fin,
@@ -190,6 +195,7 @@ pub(crate) struct SoarServer {
     limit: Limiter,
     ticks: u64,
     streams: usize,
+    wake: Option<WakeHandle>,
     pub(crate) tls_port: u16,
     pub(crate) record_wait: Duration,
 }
@@ -198,6 +204,7 @@ impl SoarServer {
     pub(crate) fn bind(zone: &str, seed: [u8; 32], addr: &str, dial: SoarDial) -> Res<Self> {
         let zone = Zone::parse(zone)?;
         let socket = UdpSocket::bind(addr).map_err(io_string)?;
+        let wake = make_wake(&socket)?;
         Ok(SoarServer {
             zone,
             seed,
@@ -208,6 +215,7 @@ impl SoarServer {
             limit: Limiter::new(),
             ticks: 0,
             streams: 0,
+            wake,
             tls_port: TLS_PORT,
             record_wait: RECORD_WAIT,
         })
@@ -218,6 +226,9 @@ impl SoarServer {
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
+        #[cfg(unix)]
+        self.socket.set_nonblocking(true).map_err(io_string)?;
+        #[cfg(not(unix))]
         self.socket
             .set_read_timeout(Some(TICK))
             .map_err(io_string)?;
@@ -225,6 +236,22 @@ impl SoarServer {
         let mut ticks = 0usize;
         let mut last_tick = Instant::now();
         loop {
+            #[cfg(unix)]
+            {
+                let wake = self
+                    .wake
+                    .as_ref()
+                    .ok_or_else(|| "soar: server wake unavailable".to_owned())?;
+                match wake.wait(&self.socket, TICK) {
+                    Ok(super::wake::Ready::Wake | super::wake::Ready::Timeout) => {
+                        self.tick();
+                        last_tick = Instant::now();
+                        continue;
+                    }
+                    Ok(super::wake::Ready::Tunnel) => {}
+                    Err(error) => return Err(io_string(error)),
+                }
+            }
             let (n, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
                 Err(error)
@@ -311,6 +338,7 @@ impl SoarServer {
             addr,
             &payload,
             entry,
+            self.wake.as_ref(),
         );
         match answer {
             Reply::Hold(held) => {
@@ -421,6 +449,7 @@ impl SoarServer {
         addr: SocketAddr,
         payload: &[u8],
         entry: &mut Entry,
+        wake: Option<&WakeHandle>,
     ) -> Reply {
         let shared = Arc::clone(&entry.session);
         let mut session = shared
@@ -447,6 +476,7 @@ impl SoarServer {
             active,
             entry,
             &mut session,
+            wake,
         );
         let limit_opt = (512 + 48 * usize::from(head & 0x0F)).min(q.edns);
         let hold = Duration::from_millis(u64::from(head >> 4) * 100).min(MAX_HOLD);
@@ -492,6 +522,7 @@ impl SoarServer {
             &mut self.streams,
             entry,
             &mut session,
+            self.wake.as_ref(),
         );
         drop(session);
         retire_finished(entry, &shared, &ids, &mut self.streams);
@@ -622,6 +653,7 @@ fn advance(
     active: &mut usize,
     entry: &mut Entry,
     session: &mut Session,
+    wake: Option<&WakeHandle>,
 ) -> (Vec<u64>, bool) {
     let shared = Arc::clone(&entry.session);
     let ids = session.ids();
@@ -636,13 +668,11 @@ fn advance(
             *active += 1;
             let (tx, rx) = mpsc::channel();
             let dial = Arc::clone(dial);
-            let wake = wake_handle(socket);
+            let wake = clone_wake(wake);
             let name = dest.clone();
             thread::spawn(move || {
                 let _ = tx.send(dial(&dest));
-                if let Some((socket, local)) = wake {
-                    let _ = socket.send_to(&[0u8; 12], local);
-                }
+                nudge(&wake);
             });
             entry.lanes.insert(
                 id,
@@ -690,7 +720,7 @@ fn advance(
                     dial: Arc::clone(dial),
                     target,
                 });
-                let wake = wake_handle(socket);
+                let wake = clone_wake(wake);
                 thread::spawn(move || relay(writer, stream, rx, count, first, id, wake));
                 if let Some(lane) = entry.lanes.get_mut(&id) {
                     lane.dest = Dest::Ready(Out {
@@ -773,7 +803,18 @@ fn retire_finished(
     }
 }
 
-fn wake_handle(socket: &UdpSocket) -> Option<(UdpSocket, SocketAddr)> {
+#[cfg(unix)]
+fn make_wake(_socket: &UdpSocket) -> Res<Option<WakeHandle>> {
+    Ok(Some(Arc::new(super::wake::Wake::new().map_err(io_string)?)))
+}
+
+#[cfg(not(unix))]
+fn make_wake(socket: &UdpSocket) -> Res<Option<WakeHandle>> {
+    Ok(wake_handle(socket))
+}
+
+#[cfg(not(unix))]
+fn wake_handle(socket: &UdpSocket) -> Option<WakeHandle> {
     let local = socket.local_addr().ok()?;
     let target = match local {
         SocketAddr::V4(addr) if addr.ip().is_unspecified() => {
@@ -787,17 +828,36 @@ fn wake_handle(socket: &UdpSocket) -> Option<(UdpSocket, SocketAddr)> {
     Some((socket.try_clone().ok()?, target))
 }
 
+#[cfg(unix)]
+fn clone_wake(wake: Option<&WakeHandle>) -> Option<WakeHandle> {
+    wake.cloned()
+}
+
+#[cfg(not(unix))]
+fn clone_wake(wake: Option<&WakeHandle>) -> Option<WakeHandle> {
+    wake.and_then(|(socket, target)| socket.try_clone().ok().map(|copy| (copy, *target)))
+}
+
+#[cfg(unix)]
+fn nudge(wake: &Option<WakeHandle>) {
+    if let Some(wake) = wake {
+        wake.notify();
+    }
+}
+
+#[cfg(not(unix))]
+fn nudge(wake: &Option<WakeHandle>) {
+    if let Some((socket, target)) = wake {
+        let _ = socket.send_to(&[0u8; 12], *target);
+    }
+}
+
 fn pump_read(
     shared: Arc<Mutex<Session>>,
     mut reader: Connection,
     id: u64,
-    wake: Option<(UdpSocket, SocketAddr)>,
+    wake: Option<WakeHandle>,
 ) {
-    let nudge = |handle: &Option<(UdpSocket, SocketAddr)>| {
-        if let Some((socket, local)) = handle {
-            let _ = socket.send_to(&[0u8; 12], *local);
-        }
-    };
     let mut buf = [0u8; 16384];
     loop {
         let full = match shared.lock() {
@@ -888,7 +948,7 @@ fn relay(
     queued: Arc<AtomicUsize>,
     mut first: Option<First>,
     id: u64,
-    wake: Option<(UdpSocket, SocketAddr)>,
+    wake: Option<WakeHandle>,
 ) {
     let mut fin = false;
     if let Some(first) = first.as_mut() {
@@ -939,8 +999,7 @@ fn relay(
     }
     if let Ok(reader) = dest.try_clone() {
         let shared = Arc::clone(&shared);
-        let wake =
-            wake.and_then(|(socket, local)| socket.try_clone().ok().map(|copy| (copy, local)));
+        let wake = clone_wake(wake.as_ref());
         thread::spawn(move || pump_read(shared, reader, id, wake));
     }
     if fin {

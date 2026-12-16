@@ -35699,9 +35699,8 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
         let wake = || {
-            if let Some((socket, target, flag)) = &waker {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = socket.send_to(&[0u8; 1], target);
+            if let Some(waker) = &waker {
+                waker.wake();
             }
         };
         loop {

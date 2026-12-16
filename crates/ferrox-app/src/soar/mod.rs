@@ -23,6 +23,8 @@ mod session;
 mod varint;
 #[cfg(test)]
 mod vectors;
+#[cfg(unix)]
+mod wake;
 
 pub(crate) use client::SoarClient;
 pub(crate) use link::SoarLink;

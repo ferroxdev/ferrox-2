@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+#[cfg(not(unix))]
+use std::net::{IpAddr, Ipv4Addr};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -53,7 +56,35 @@ pub(crate) struct SoarClient {
     last_auth: Instant,
     last_poll: Instant,
     backlog: usize,
+    #[cfg(unix)]
+    wake: Arc<super::wake::Wake>,
+    #[cfg(not(unix))]
     wake: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+pub(crate) struct Waker(Arc<super::wake::Wake>);
+
+#[cfg(unix)]
+impl Waker {
+    pub(crate) fn wake(&self) {
+        self.0.notify();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct Waker {
+    socket: UdpSocket,
+    target: SocketAddr,
+    flag: Arc<AtomicBool>,
+}
+
+#[cfg(not(unix))]
+impl Waker {
+    pub(crate) fn wake(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let _ = self.socket.send_to(&[0u8; 1], self.target);
+    }
 }
 
 impl SoarClient {
@@ -75,6 +106,9 @@ impl SoarClient {
             &mut qtype,
         )?;
         let session = Session::client(sid, keys);
+        #[cfg(unix)]
+        socket.set_nonblocking(true).map_err(io_string)?;
+        #[cfg(not(unix))]
         socket.set_read_timeout(Some(POLL)).map_err(io_string)?;
         Ok(SoarClient {
             zone,
@@ -96,6 +130,9 @@ impl SoarClient {
             last_auth: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
+            #[cfg(unix)]
+            wake: Arc::new(super::wake::Wake::new().map_err(io_string)?),
+            #[cfg(not(unix))]
             wake: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -219,6 +256,11 @@ impl SoarClient {
             if Instant::now() >= deadline {
                 return Ok(0);
             }
+            #[cfg(unix)]
+            if self.wake.take() {
+                return Ok(0);
+            }
+            #[cfg(not(unix))]
             if self.wake.swap(false, Ordering::SeqCst) {
                 return Ok(0);
             }
@@ -230,7 +272,13 @@ impl SoarClient {
         self.session.eof(id)
     }
 
-    pub(crate) fn waker(&self) -> Option<(UdpSocket, SocketAddr, Arc<AtomicBool>)> {
+    #[cfg(unix)]
+    pub(crate) fn waker(&self) -> Option<Waker> {
+        Some(Waker(Arc::clone(&self.wake)))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn waker(&self) -> Option<Waker> {
         let socket = self.socket.try_clone().ok()?;
         let local = self.socket.local_addr().ok()?;
         let target = if local.ip().is_unspecified() {
@@ -238,7 +286,11 @@ impl SoarClient {
         } else {
             local
         };
-        Some((socket, target, Arc::clone(&self.wake)))
+        Some(Waker {
+            socket,
+            target,
+            flag: Arc::clone(&self.wake),
+        })
     }
 
     pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
@@ -583,12 +635,26 @@ impl SoarClient {
         if left.is_zero() {
             return Ok(progress);
         }
-        let _ = self
-            .socket
-            .set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        #[cfg(unix)]
+        match self.wake.wait(&self.socket, left) {
+            Ok(super::wake::Ready::Tunnel) => return self.receive(progress),
+            Ok(super::wake::Ready::Wake | super::wake::Ready::Timeout) => return Ok(progress),
+            Err(error) => return Err(io_string(error)),
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self
+                .socket
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            self.receive(progress)
+        }
+    }
+
+    fn receive(&mut self, progress: bool) -> Res<bool> {
         let mut buf = [0u8; 4096];
         match self.socket.recv_from(&mut buf) {
             Ok((n, from)) => {
+                let mut progress = progress;
                 if from == self.resolver {
                     progress |= self.answer(&buf[..n]);
                 }
@@ -705,6 +771,9 @@ mod tests {
             last_auth: Instant::now(),
             last_poll: Instant::now() - IDLE_POLL,
             backlog: 0,
+            #[cfg(unix)]
+            wake: Arc::new(super::wake::Wake::new().unwrap()),
+            #[cfg(not(unix))]
             wake: Arc::new(AtomicBool::new(false)),
         }
     }
