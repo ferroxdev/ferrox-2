@@ -39,6 +39,8 @@ vless-raw-down-8|best|0.89||raw|amd
 vless-raw-down-8|best-splice|0.88||raw|amd
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.36|
+# The reactor handoff cleared the throughput leg; the server thread shape is its VLESS sibling's at the same ratio.
+vmess-raw-udp-8|server-threads|1.36|
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
 # server's eight-worker splice pool, where xray-core keeps the same sixteen flows inside 10-11 OS
 # threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
@@ -148,7 +150,6 @@ shadowsocks-tls-ws-down-8|server|0.77|1208
 shadowsocks-ws-down-8|server|0.72|1208
 shadowsocks2022-hysteria-down-8|server|0.81|1208
 trojan-httpupgrade-down-8|server|0.54|1208
-trojan-raw-udp-8|server|0.40|1208
 trojan-tls-httpupgrade-ed-down-8|server|0.74|1208
 trojan-ws-down-8|server|0.61|1208
 vless-encryption-raw-down-8|server|0.38|1213
@@ -156,7 +157,6 @@ vless-encryption-reality-raw-down-8|server|0.37|1213
 vless-encryption-tls-raw-down-8|server|0.37|1213
 vless-reality-raw-up-1|client|0.61|1645
 vmess-httpupgrade-down-8|server|0.64|1208
-vmess-raw-udp-8|server|0.67|1208
 vmess-tls-httpupgrade-down-8|server|0.72|1208
 vmess-tls-httpupgrade-ed-down-8|server|0.73|1208
 vmess-tls-ws-down-8|server|0.77|1208

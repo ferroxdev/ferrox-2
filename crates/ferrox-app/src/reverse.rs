@@ -155,10 +155,44 @@ fn source_addr(target: ferrox_core::mux::Target<'_>) -> Option<std::net::SocketA
     Some(std::net::SocketAddr::new(address, target.port))
 }
 
+/// A tunnel reader that can hand a lane its wait back: the plain box never polls, and a
+/// protocol carrier exposes the descriptor its own step parks on.
+pub(crate) trait TunnelRead: Read + Send {
+    #[cfg(target_os = "linux")]
+    fn arm_relay_poll(&mut self) {}
+
+    #[cfg(target_os = "linux")]
+    fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
+        None
+    }
+
+    fn read_plain(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_buffered(&self) -> bool {
+        false
+    }
+
+    /// Decoded bytes a step can hand over without touching the carrier again.
+    #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        false
+    }
+}
+
+impl TunnelRead for Box<dyn Read + Send> {}
+
 /// The two ends of a tunnel: a reader one thread owns, a writer every flow shares, and the
 /// close that wakes both.
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-type SharedReader = Arc<Mutex<Box<dyn Read + Send>>>;
+type SharedReader = Arc<Mutex<Box<dyn TunnelRead>>>;
 type Closer = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
@@ -177,13 +211,63 @@ impl Read for TunnelReader {
             .0
             .lock()
             .map_err(|_| std::io::Error::other("tunnel reader poisoned"))?;
-        reader.read(buf)
+        reader.read_plain(buf)
+    }
+}
+
+impl TunnelRead for TunnelReader {
+    #[cfg(target_os = "linux")]
+    fn arm_relay_poll(&mut self) {
+        if let Ok(mut reader) = self.0.lock() {
+            reader.arm_relay_poll();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
+        self.0.lock().ok().and_then(|reader| reader.wait_fd())
+    }
+
+    fn read_plain(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut reader = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("tunnel reader poisoned"))?;
+        reader.read_plain(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut reader = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("tunnel reader poisoned"))?;
+        reader.read_step(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_buffered(&self) -> bool {
+        self.0.lock().is_ok_and(|reader| reader.has_buffered())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        self.0.lock().is_ok_and(|reader| reader.has_pending())
     }
 }
 
 impl Tunnel {
     pub(crate) fn new(
         reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        closer: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let reader: Box<dyn TunnelRead> = Box::new(reader);
+        Self::new_poll(reader, writer, closer)
+    }
+
+    pub(crate) fn new_poll(
+        reader: Box<dyn TunnelRead>,
         writer: Box<dyn Write + Send>,
         closer: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {

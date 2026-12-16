@@ -1490,6 +1490,75 @@ impl<R: Read> Read for CarriedReader<R> {
     }
 }
 
+impl<R: Read + Send + crate::proxy::RelayPoll> crate::reverse::TunnelRead for CarriedReader<R> {
+    #[cfg(target_os = "linux")]
+    fn arm_relay_poll(&mut self) {
+        crate::proxy::RelayPoll::arm_relay_poll(&mut self.wire.carrier);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_fd(&self) -> Option<crate::proxy::WaitFd> {
+        crate::proxy::RelayPoll::wait_fd(&self.wire.carrier)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_buffered(&self) -> bool {
+        self.at < self.pending.len() || self.wire.buffered() > 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_pending(&self) -> bool {
+        self.at < self.pending.len()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_step(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.at < self.pending.len() {
+            let take = (self.pending.len() - self.at).min(dst.len());
+            dst[..take].copy_from_slice(&self.pending[self.at..self.at + take]);
+            self.at += take;
+            if self.at == self.pending.len() {
+                self.pending.clear();
+                self.at = 0;
+            }
+            return Ok(take);
+        }
+        self.pending.clear();
+        self.at = 0;
+        match self.wire.step(&mut self.recv) {
+            Opened::Batch { at, len } => {
+                self.wire.pack(at, len);
+                let take = len.min(dst.len());
+                dst[..take].copy_from_slice(&self.wire.held[at..at + take]);
+                if take < len {
+                    self.pending.clear();
+                    self.pending
+                        .extend_from_slice(&self.wire.held[at + take..at + len]);
+                    self.at = 0;
+                }
+                Ok(take)
+            }
+            Opened::Idle => {
+                if self.wire.corrupt() {
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                }
+            }
+            Opened::End => {
+                if self.wire.corrupt() {
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+}
+
 /// A `VMess` body written as a plain byte stream; each part of a vectored write is one sealed
 /// frame staged beside the rest, and the staging buffer is the writer's own so a batch costs no
 /// allocation.
@@ -2457,7 +2526,7 @@ where
             abandon(close, &mut abort);
             return false;
         };
-        crate::proxy::serve_mux_tunnel(
+        crate::proxy::serve_mux_lane_tunnel(
             Box::new(CarriedReader::new(reader, recv)),
             Box::new(sealed),
             std::sync::Arc::clone(close),
@@ -2938,6 +3007,8 @@ pub(crate) fn serve(mut stream: Connection, users: &Users, freedom: bool) {
         return;
     }
     if cmd == 3 {
+        #[cfg(target_os = "linux")]
+        let _ = stream.set_write_timeout(Some(crate::budgets::RELAY_RESPONSE_IDLE));
         if stream.write_all(&prefix).is_err() {
             return;
         }
@@ -2953,7 +3024,7 @@ pub(crate) fn serve(mut stream: Connection, users: &Users, freedom: bool) {
         let Some(writer) = CarriedWriter::new(stream, send) else {
             return;
         };
-        crate::proxy::serve_mux_tunnel(
+        crate::proxy::serve_mux_lane_tunnel(
             Box::new(CarriedReader::new(reader, recv)),
             Box::new(writer),
             close,
@@ -6145,6 +6216,46 @@ mod tests {
         assert!(
             after - before < 8,
             "eight live sessions added {} threads",
+            after - before
+        );
+        drop(held);
+    }
+
+    /// Eight command-3 sessions park on the one shared mux reactor: a fallback to the blocking
+    /// session would add a thread each, and the old per-session loop is what this test fails on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eight_vmess_mux_sessions_share_the_reactor() {
+        if !crate::conn::in_a_quiet_process(
+            "vmess::tests::eight_vmess_mux_sessions_share_the_reactor",
+        ) {
+            return;
+        }
+        let id = [0x93u8; 16];
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let before = crate::conn::live_threads();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let mut client = Connection::connect(("127.0.0.1", port)).expect("connects");
+            let (request, ..) = client_request(
+                &id,
+                Cipher::Auto,
+                false,
+                false,
+                &crate::proxy::Destination::Name("v1.mux.cool".to_owned(), 666),
+                3,
+            )
+            .expect("builds the mux request");
+            client.write_all(&request).expect("writes the request");
+            let (stream, _) = listener.accept().expect("accepts");
+            super::serve(stream, &Users::single(id), true);
+            held.push(client);
+        }
+        let after = crate::conn::live_threads();
+        assert!(
+            after - before < 2,
+            "eight mux sessions added {} threads",
             after - before
         );
         drop(held);
