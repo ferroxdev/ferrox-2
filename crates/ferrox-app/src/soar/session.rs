@@ -102,10 +102,6 @@ impl Stream {
                 || (self.sfin && !self.sfin_sent && !self.sfin_acked && self.spending.is_empty()))
     }
 
-    fn pending_send(&self) -> bool {
-        !self.spending.is_empty() || (self.sfin && !self.sfin_sent)
-    }
-
     fn pending_data(&self) -> bool {
         !self.sbuf.is_empty() || (self.sfin && !self.sfin_acked)
     }
