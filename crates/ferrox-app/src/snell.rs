@@ -5362,7 +5362,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
             let _ = std::thread::Builder::new()
                 .name("ferrox-snell-packet-read".to_owned())
                 .spawn(move || {
-                    let mut buf = vec![0u8; 65535];
+                    let mut buf = crate::proxy::udp_buffer();
                     while !reply_done.load(Ordering::SeqCst) {
                         match reply_socket.recv_from(&mut buf) {
                             Ok((n, _)) => {

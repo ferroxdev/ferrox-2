@@ -714,7 +714,7 @@ impl TuicOut {
                 .ok()
         });
         let watch_started = watcher.is_some();
-        let mut buf = vec![0u8; UDP_BUFFER];
+        let mut buf = crate::proxy::udp_buffer();
         let mut packet = 0u16;
         let mut frame = Vec::new();
         let _ = relay.set_read_timeout(Some(POLL));
@@ -1148,7 +1148,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
     }
     drop(lane);
     let replies = reply_worker(weak);
-    let mut buf = vec![0u8; 65535];
+    let mut buf = crate::proxy::udp_buffer();
     let mut ids = Vec::new();
     let mut uni: HashMap<u64, Vec<u8>> = HashMap::new();
     let mut out: Vec<Reply> = Vec::new();
@@ -1869,7 +1869,7 @@ fn run(
         dead: HashSet::new(),
         seen: HashSet::new(),
     };
-    let mut buf = vec![0u8; UDP_BUFFER];
+    let mut buf = crate::proxy::udp_buffer();
     let mut last_tick = Instant::now();
     let mut batch = quic::Batch::new();
     while !stop.load(Ordering::Relaxed) {

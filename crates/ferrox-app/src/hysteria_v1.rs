@@ -486,7 +486,7 @@ pub(crate) fn serve_udp(
         let last_reply = Arc::clone(&last_reply);
         move || client_reader(&session, &lane, &stop, &reply, &last_reply)
     });
-    let mut buf = vec![0u8; UDP_TARGET_BUF];
+    let mut buf = crate::proxy::udp_buffer();
     let mut wire = Vec::with_capacity(UDP_TARGET_BUF + 64);
     let mut packet = 0u16;
     let mut host_room = [0u8; HOST_ROOM];
@@ -1316,7 +1316,7 @@ fn udp_reader(
     pacer: Option<Arc<Mutex<crate::hysteria::Pacer>>>,
     session: u32,
 ) {
-    let mut buf = vec![0u8; UDP_TARGET_BUF];
+    let mut buf = crate::proxy::udp_buffer();
     let mut wire = Vec::new();
     let mut packet = 0u16;
     let mut host_room = [0u8; HOST_ROOM];

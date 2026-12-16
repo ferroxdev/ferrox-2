@@ -4184,7 +4184,7 @@ fn demux(
 ) {
     let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
     let live = Arc::new(AtomicUsize::new(0));
-    let mut buf = vec![0u8; 65535];
+    let mut buf = crate::proxy::udp_buffer();
     let mut batch = quic::Batch::new();
     let deliver = |bytes: &mut [u8], from: SocketAddr| {
         let (kind, queued, dcid) = {
@@ -4745,7 +4745,7 @@ impl UdpLane {
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
             .spawn(move || {
-                let mut room = vec![0u8; 65_535];
+                let mut room = crate::proxy::udp_buffer();
                 while !worker_stop.load(Ordering::Relaxed) {
                     match reader.recv(&mut room) {
                         Ok(read) => {

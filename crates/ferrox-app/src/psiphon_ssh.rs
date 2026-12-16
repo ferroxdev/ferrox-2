@@ -4450,8 +4450,8 @@ where
     peer.set_read_timeout(Some(TLS_POLL))?;
     peer.set_write_timeout(Some(IO_TIMEOUT))?;
     peer.set_nodelay(true)?;
-    let mut up = vec![0u8; TLS_BUFFER];
-    let mut down = vec![0u8; TLS_BUFFER];
+    let mut up = crate::proxy::RelayBuf::with_len(crate::proxy::RELAY_BUFFER);
+    let mut down = crate::proxy::RelayBuf::with_len(crate::proxy::RELAY_BUFFER);
     loop {
         // One peer poll per record capped a download at the poll interval; a bounded burst keeps upload responsive.
         let mut moved = 0usize;

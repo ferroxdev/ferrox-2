@@ -2922,7 +2922,7 @@ fn udp_reader(
     session: u32,
 ) {
     // One buffer for a whole target reply and one for the wire, both kept at capacity across the association's life so a steady relay never reallocates; the fragments view `buf`, so they are rebuilt each read rather than carried.
-    let mut buf = vec![0u8; UDP_TARGET_BUF];
+    let mut buf = crate::proxy::udp_buffer();
     let mut wire = Vec::new();
     let mut packet = 0u16;
     let mut address_room = [0u8; ADDR_ROOM];
@@ -3093,7 +3093,7 @@ pub(crate) fn serve_udp(
         let last_reply = Arc::clone(&last_reply);
         move || client_reader(&session, &lane, &stop, &reply, &last_reply)
     });
-    let mut buf = vec![0u8; UDP_TARGET_BUF];
+    let mut buf = crate::proxy::udp_buffer();
     // One wire buffer and one packet buffer, kept at capacity across the association's life so a steady relay never reallocates. The fragment list is born in the loop because its messages borrow the message's own bytes.
     let mut wire = Vec::with_capacity(UDP_TARGET_BUF + 64);
     let mut packet = 0u16;

@@ -3290,7 +3290,7 @@ fn pump_copy(
     rate: Option<&Arc<Mutex<crate::psiphon_rate::Rate>>>,
     is_read: bool,
 ) -> bool {
-    let mut bytes = vec![0u8; buffer];
+    let mut bytes = crate::proxy::RelayBuf::with_len(buffer);
     loop {
         match source.read(&mut bytes) {
             Ok(0) => return true,
@@ -3442,7 +3442,7 @@ fn pump_out(
     buffer: usize,
     rate: Option<&Arc<Mutex<crate::psiphon_rate::Rate>>>,
 ) -> bool {
-    let mut buffer = vec![0u8; buffer];
+    let mut buffer = crate::proxy::RelayBuf::with_len(buffer);
     loop {
         let read = match source.read(&mut buffer) {
             Ok(0) => return true,
@@ -13189,7 +13189,7 @@ fn udp_requests(
     client_ip: IpAddr,
 ) {
     let _ = relay.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut buffer = vec![0u8; 65_535];
+    let mut buffer = crate::proxy::udp_buffer();
     while !stop.load(Ordering::Acquire) {
         let (read, peer) = match relay.recv_from(&mut buffer) {
             Ok(received) => received,

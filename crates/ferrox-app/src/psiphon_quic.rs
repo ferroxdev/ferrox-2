@@ -853,7 +853,7 @@ impl QuicStream {
             return Self::start(udp, engine, timeout);
         }
         let deadline = Instant::now() + timeout;
-        let mut datagram = vec![0u8; 65535];
+        let mut datagram = crate::proxy::udp_buffer();
         loop {
             engine.flush(&mut udp, Instant::now())?;
             if engine.ready() {
@@ -2842,7 +2842,7 @@ fn return_discarded_capacity(shared: &Shared, engine: &Engine, discarded: &mut u
 }
 
 fn drive(shared: &Arc<Shared>, mut udp: Udp, mut engine: Engine) {
-    let mut datagram = vec![0u8; 65535];
+    let mut datagram = crate::proxy::udp_buffer();
     let mut discarded = engine.discardable_offset();
     loop {
         let now = Instant::now();
