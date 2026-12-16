@@ -37,6 +37,8 @@ data class EngineConfig(
 
 class ConfigException(message: String) : Exception(message)
 
+internal const val DEFAULT_TUN_DNS = "https://cloudflare-dns.com/dns-query"
+
 private val json = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -134,7 +136,7 @@ fun buildLane(
         put("settings", buildJsonObject {})
     }
     rules.addAll(routingRules(settings.routing))
-    val dns = dnsBlock(settings.dns, lane.kind != LaneKind.VEEPN)
+    val dns = dnsOrDefaultTun(settings.dns, lane.kind != LaneKind.VEEPN, tunFd != null)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
@@ -1409,7 +1411,7 @@ private fun xrayDocument(
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
-    val dns = dnsBlock(settings.dns, true)
+    val dns = dnsOrDefaultTun(settings.dns, true, tunFd != null)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
@@ -1537,6 +1539,7 @@ private fun prepareDocument(
             ((it as? JsonObject)?.get("outboundTag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG
         } && !touchesPort53(rules, tunTags)
         if (tunTags.isNotEmpty() && needsDnsRoute) {
+            if (document["dns"] == null) document["dns"] = defaultTunDns()
             val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
             routeDns(outbounds, rules, tunTags)
             document["outbounds"] = JsonArray(outbounds)
@@ -1652,25 +1655,44 @@ private fun tunInbound(settings: Settings, forceHijack: Boolean = false): JsonOb
     }
 }
 
+private fun validPortExpression(value: String): Boolean {
+    val pieces = value.split(',').map { it.trim() }
+    return pieces.isNotEmpty() && pieces.all { piece ->
+        if (piece.isEmpty()) {
+            false
+        } else {
+            val range = piece.split('-', limit = 2)
+            range.all { part -> part.toIntOrNull()?.let { port -> port in 1..65535 } == true }
+        }
+    }
+}
+
 private fun routingRules(rules: List<RoutingRule>): JsonArray = buildJsonArray {
     val valid = rules.filter {
-        it.enabled && it.value.isNotEmpty() &&
-            it.kind != RouteKind.PROCESS &&
-            (it.kind != RouteKind.PORT || it.value.toIntOrNull()?.let { port -> port in 1..65535 } == true)
+        it.enabled && it.value.isNotEmpty() && it.kind != RouteKind.PROCESS &&
+            (it.kind != RouteKind.PORT && it.kind != RouteKind.SOURCE_PORT || validPortExpression(it.value.trim()))
     }
     for (rule in valid) {
+        val value = rule.value.trim()
         val map = mutableMapOf<String, JsonElement>()
         when (rule.kind) {
-            RouteKind.DOMAIN -> map["domain"] = JsonArray(listOf(JsonPrimitive("full:${rule.value}")))
-            RouteKind.DOMAIN_SUFFIX -> map["domain"] = JsonArray(listOf(JsonPrimitive("domain:${rule.value}")))
-            RouteKind.DOMAIN_KEYWORD -> map["domain"] = JsonArray(listOf(JsonPrimitive("keyword:${rule.value}")))
-            RouteKind.IP -> map["ip"] = JsonArray(listOf(JsonPrimitive(rule.value)))
-            RouteKind.GEO_IP -> map["ip"] = JsonArray(listOf(JsonPrimitive("geoip:${rule.value}")))
-            RouteKind.GEOSITE -> map["domain"] = JsonArray(listOf(JsonPrimitive("geosite:${rule.value}")))
-            RouteKind.PORT -> map["port"] = JsonPrimitive(rule.value)
-            RouteKind.PROCESS -> map["process"] = JsonArray(listOf(JsonPrimitive(rule.value)))
-            RouteKind.NETWORK -> map["network"] = JsonPrimitive(rule.value)
+            RouteKind.DOMAIN -> map["domain"] = JsonArray(listOf(JsonPrimitive("full:$value")))
+            RouteKind.DOMAIN_SUFFIX -> map["domain"] = JsonArray(listOf(JsonPrimitive("domain:$value")))
+            RouteKind.DOMAIN_KEYWORD -> map["domain"] = JsonArray(listOf(JsonPrimitive("keyword:$value")))
+            RouteKind.DOMAIN_REGEX -> map["domain"] = JsonArray(listOf(JsonPrimitive("regexp:$value")))
+            RouteKind.IP -> map["ip"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.GEO_IP -> map["ip"] = JsonArray(listOf(JsonPrimitive("geoip:$value")))
+            RouteKind.GEOSITE -> map["domain"] = JsonArray(listOf(JsonPrimitive("geosite:$value")))
+            RouteKind.PORT -> map["port"] = JsonPrimitive(value)
+            RouteKind.PROCESS -> map["process"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.NETWORK -> map["network"] = JsonPrimitive(value)
+            RouteKind.SOURCE_IP -> map["source"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.SOURCE_PORT -> map["sourcePort"] = JsonPrimitive(value)
+            RouteKind.INBOUND_TAG -> map["inboundTag"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.PROTOCOL -> map["protocol"] = JsonArray(listOf(JsonPrimitive(value)))
+            RouteKind.USER -> map["user"] = JsonArray(listOf(JsonPrimitive(value)))
         }
+        if (map.isEmpty()) continue
         val tag = when (rule.action) {
             RouteAction.PROXY -> "proxy"
             RouteAction.DIRECT -> "direct"
@@ -1682,7 +1704,10 @@ private fun routingRules(rules: List<RoutingRule>): JsonArray = buildJsonArray {
 }
 
 private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
-    if (dns.servers.isEmpty() && dns.dohServers.isEmpty() && dns.dotServers.isEmpty() && !dns.fakeDns) {
+    val hosts = hostOverrides(dns.hosts)
+    if (dns.servers.isEmpty() && dns.dohServers.isEmpty() && dns.dotServers.isEmpty() &&
+        hosts.isEmpty() && !dns.useSystemHosts && !dns.fakeDns
+    ) {
         return null
     }
     val encrypted = dns.dohServers.isNotEmpty() || dns.dotServers.isNotEmpty()
@@ -1718,8 +1743,53 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
     }
     return buildJsonObject {
         put("servers", servers)
-        put("queryStrategy", "UseIP")
+        put("queryStrategy", dns.strategy.takeIf { it in setOf("UseIPv4", "UseIPv6", "UseSystem") } ?: "UseIP")
         put("disableCache", !dns.cache)
+        if (dns.parallelQuery) put("enableParallelQuery", true)
+        if (dns.disableFallback) put("disableFallback", true)
+        if (dns.serveStale) put("serveStale", true)
+        if (dns.useSystemHosts) put("useSystemHosts", true)
+        if (hosts.isNotEmpty()) put("hosts", hosts)
+    }
+}
+
+private fun dnsOrDefaultTun(dns: DnsSettings, udpLane: Boolean, tun: Boolean): JsonObject? {
+    val block = dnsBlock(dns, udpLane) ?: return if (tun) defaultTunDns() else null
+    if (!tun) return block
+    val servers = block["servers"] as? JsonArray
+    if (!servers.isNullOrEmpty()) return block
+    return buildJsonObject {
+        block.forEach { (key, value) -> put(key, value) }
+        put("servers", defaultTunDns()["servers"] as JsonArray)
+    }
+}
+
+private fun defaultTunDns(): JsonObject = buildJsonObject {
+    put("servers", buildJsonArray {
+        add(buildJsonObject { put("address", DEFAULT_TUN_DNS) })
+    })
+    put("queryStrategy", "UseIP")
+    put("disableCache", true)
+}
+
+private fun hostOverrides(lines: List<String>): JsonObject = buildJsonObject {
+    for (line in lines) {
+        val pieces = line.substringBefore('#').trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (pieces.size < 2 || !isIpLiteral(pieces[0])) continue
+        for (name in pieces.drop(1)) put(name, buildJsonArray { add(JsonPrimitive(pieces[0])) })
+    }
+}
+
+private fun isIpLiteral(text: String): Boolean {
+    if (text.contains(':')) {
+        if (text.contains('%')) return false
+        return runCatching { InetAddress.getByName(text) is java.net.Inet6Address }.getOrDefault(false)
+    }
+    val parts = text.split('.')
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+            (part.length == 1 || part[0] != '0') && part.toInt() in 0..255
     }
 }
 

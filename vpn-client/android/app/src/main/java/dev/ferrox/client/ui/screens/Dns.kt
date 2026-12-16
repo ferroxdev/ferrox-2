@@ -24,6 +24,7 @@ import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.DnsSettings
+import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
 import kotlinx.coroutines.delay
@@ -41,24 +42,36 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
     var split by remember(dns) { mutableStateOf(dns.split) }
     var tunHijack by remember(dns) { mutableStateOf(dns.tunDnsHijack) }
     var tunHijackAddress by remember(dns) { mutableStateOf(dns.tunDnsHijackAddress) }
+    var strategy by remember(dns) { mutableStateOf(dns.strategy) }
+    var parallelQuery by remember(dns) { mutableStateOf(dns.parallelQuery) }
+    var disableFallback by remember(dns) { mutableStateOf(dns.disableFallback) }
+    var serveStale by remember(dns) { mutableStateOf(dns.serveStale) }
+    var useSystemHosts by remember(dns) { mutableStateOf(dns.useSystemHosts) }
+    var hosts by remember(dns) { mutableStateOf(dns.hosts.joinToString("\n")) }
 
     fun current(): DnsSettings =
         DnsSettings(
-            lines(servers),
-            lines(doh),
-            lines(dot),
-            fakeDns,
-            cache,
-            split,
-            tunHijack,
-            tunHijackAddress,
+            servers = lines(servers),
+            dohServers = lines(doh),
+            dotServers = lines(dot),
+            fakeDns = fakeDns,
+            cache = cache,
+            split = split,
+            tunDnsHijack = tunHijack,
+            tunDnsHijackAddress = tunHijackAddress,
+            strategy = strategy,
+            parallelQuery = parallelQuery,
+            disableFallback = disableFallback,
+            serveStale = serveStale,
+            useSystemHosts = useSystemHosts,
+            hosts = lines(hosts),
         )
 
     fun apply() {
         client.updateDns(current())
     }
 
-    LaunchedEffect(servers, doh, dot, tunHijackAddress) {
+    LaunchedEffect(servers, doh, dot, tunHijackAddress, hosts) {
         delay(600)
         apply()
     }
@@ -123,6 +136,55 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 enabled = tunHijack,
+            )
+            Text(
+                t("dns_advanced"),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            DropdownField(
+                label = t("dns_strategy"),
+                value = strategy,
+                options = listOf(
+                    t("strategy_use_ip") to "UseIP",
+                    t("strategy_use_ipv4") to "UseIPv4",
+                    t("strategy_use_ipv6") to "UseIPv6",
+                    t("strategy_use_system") to "UseSystem",
+                ),
+                onSelect = { strategy = it; apply() },
+            )
+            ToggleRow(
+                title = t("parallel_query"),
+                checked = parallelQuery,
+                onCheckedChange = { parallelQuery = it; apply() },
+                subtitle = t("parallel_query_hint"),
+            )
+            ToggleRow(
+                title = t("disable_fallback"),
+                checked = disableFallback,
+                onCheckedChange = { disableFallback = it; apply() },
+                subtitle = t("disable_fallback_hint"),
+            )
+            ToggleRow(
+                title = t("serve_stale"),
+                checked = serveStale,
+                onCheckedChange = { serveStale = it; apply() },
+                subtitle = t("serve_stale_hint"),
+            )
+            ToggleRow(
+                title = t("use_system_hosts"),
+                checked = useSystemHosts,
+                onCheckedChange = { useSystemHosts = it; apply() },
+                subtitle = t("use_system_hosts_hint"),
+            )
+            OutlinedTextField(
+                value = hosts,
+                onValueChange = { hosts = it },
+                label = { Text(t("hosts")) },
+                supportingText = { Text(t("hosts_hint")) },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 1,
+                maxLines = 4,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = {

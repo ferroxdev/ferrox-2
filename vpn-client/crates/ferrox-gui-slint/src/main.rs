@@ -64,6 +64,9 @@ struct LogItem {
     search: String,
 }
 
+type StatsKey = (u64, u64, u64, u64, usize, u64, u64, u64);
+type ConnectionsKey = (usize, u64, u64, u64, u64);
+
 #[derive(Clone)]
 struct State {
     settings: Shared<Settings>,
@@ -76,8 +79,9 @@ struct State {
     sort: Shared<i32>,
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
+    last_stats: Shared<Option<StatsKey>>,
     history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
-    connections_sig: Shared<Option<(usize, u64, u64, u64)>>,
+    connections_sig: Shared<Option<ConnectionsKey>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
@@ -96,6 +100,7 @@ impl State {
             sort: Arc::new(Mutex::new(0)),
             down_history: Arc::new(Mutex::new(Vec::new())),
             up_history: Arc::new(Mutex::new(Vec::new())),
+            last_stats: Arc::new(Mutex::new(None)),
             history_models: Arc::new(Mutex::new(None)),
             connections_sig: Arc::new(Mutex::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -844,6 +849,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.tun = form.tun;
         settings.tun_exclude = split_list(form.tun_exclude.as_str());
         settings.tun_mtu = normalize_tun_mtu(u16::try_from(form.tun_mtu).unwrap_or(0));
+        settings.tun_stack = tun_stack_from_index(form.tun_stack);
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
         settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10810);
@@ -993,6 +999,12 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             split: form.split,
             tun_dns_hijack: form.tun_hijack,
             tun_dns_hijack_address: form.tun_hijack_address.to_string(),
+            strategy: dns_strategy_from_index(form.strategy),
+            parallel_query: form.parallel_query,
+            disable_fallback: form.disable_fallback,
+            serve_stale: form.serve_stale,
+            use_system_hosts: form.use_system_hosts,
+            hosts: split_list(form.hosts.as_str()),
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
@@ -1352,18 +1364,43 @@ fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
 }
 
 fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
-    ui.set_down_speed(format_speed(snapshot.down_speed).into());
-    ui.set_up_speed(format_speed(snapshot.up_speed).into());
-    ui.set_down_total(format_bytes(snapshot.down_bytes).into());
-    ui.set_up_total(format_bytes(snapshot.up_bytes).into());
-    ui.set_connections(snapshot.active_connections.to_string().into());
-    ui.set_total_connections(snapshot.total_connections.to_string().into());
-    let uptime = if snapshot.started_ms == 0 {
-        "0s".to_owned()
-    } else {
-        format_duration(now_ms().saturating_sub(snapshot.started_ms))
+    let key = (
+        snapshot.down_speed,
+        snapshot.up_speed,
+        snapshot.down_bytes,
+        snapshot.up_bytes,
+        snapshot.active_connections,
+        snapshot.total_connections,
+        snapshot.started_ms,
+        if snapshot.started_ms == 0 {
+            0
+        } else {
+            now_ms() / 1000
+        },
+    );
+    let changed = {
+        let mut last = state.last_stats.lock().expect("stats signature lock");
+        if last.as_ref() == Some(&key) {
+            false
+        } else {
+            *last = Some(key);
+            true
+        }
     };
-    ui.set_uptime(uptime.into());
+    if changed {
+        ui.set_down_speed(format_speed(snapshot.down_speed).into());
+        ui.set_up_speed(format_speed(snapshot.up_speed).into());
+        ui.set_down_total(format_bytes(snapshot.down_bytes).into());
+        ui.set_up_total(format_bytes(snapshot.up_bytes).into());
+        ui.set_connections(snapshot.active_connections.to_string().into());
+        ui.set_total_connections(snapshot.total_connections.to_string().into());
+        let uptime = if snapshot.started_ms == 0 {
+            "0s".to_owned()
+        } else {
+            format_duration(now_ms().saturating_sub(snapshot.started_ms))
+        };
+        ui.set_uptime(uptime.into());
+    }
     push_history(&state.down_history, snapshot.down_speed);
     push_history(&state.up_history, snapshot.up_speed);
     if ui.get_page() == 0 {
@@ -1380,11 +1417,12 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
         }
     }
     if ui.get_page() == 3 {
-        let signature = (
+        let signature: ConnectionsKey = (
             snapshot.connections.len(),
             snapshot.up_bytes,
             snapshot.down_bytes,
             snapshot.total_connections,
+            now_ms() / 1_000,
         );
         let mut cached = state
             .connections_sig
@@ -1497,6 +1535,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_tun(settings.tun);
     ui.set_tun_exclude(settings.tun_exclude.join(", ").into());
     ui.set_tun_mtu(i32::from(settings.tun_mtu));
+    ui.set_tun_stack_index(tun_stack_index(&settings.tun_stack));
     ui.set_socks_port(i32::from(settings.local_socks_port));
     ui.set_http_port(i32::from(settings.local_http_port));
     ui.set_mixed_port(i32::from(settings.local_mixed_port));
@@ -1534,6 +1573,12 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_dns_split(settings.dns.split);
     ui.set_dns_tun_hijack(settings.dns.tun_dns_hijack);
     ui.set_dns_tun_hijack_address(settings.dns.tun_dns_hijack_address.clone().into());
+    ui.set_dns_strategy_index(dns_strategy_index(&settings.dns.strategy));
+    ui.set_dns_parallel_query(settings.dns.parallel_query);
+    ui.set_dns_disable_fallback(settings.dns.disable_fallback);
+    ui.set_dns_serve_stale(settings.dns.serve_stale);
+    ui.set_dns_use_system_hosts(settings.dns.use_system_hosts);
+    ui.set_dns_hosts(settings.dns.hosts.join(", ").into());
     let rows: Vec<RouteRow> = settings
         .routing
         .iter()
@@ -1818,6 +1863,42 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn tun_stack_from_index(index: i32) -> String {
+    match index {
+        1 => "mixed",
+        2 => "system",
+        _ => "gvisor",
+    }
+    .to_owned()
+}
+
+fn tun_stack_index(value: &str) -> i32 {
+    match value {
+        "mixed" => 1,
+        "system" => 2,
+        _ => 0,
+    }
+}
+
+fn dns_strategy_from_index(index: i32) -> String {
+    match index {
+        1 => "UseIPv4",
+        2 => "UseIPv6",
+        3 => "UseSystem",
+        _ => "UseIP",
+    }
+    .to_owned()
+}
+
+fn dns_strategy_index(value: &str) -> i32 {
+    match value {
+        "UseIPv4" => 1,
+        "UseIPv6" => 2,
+        "UseSystem" => 3,
+        _ => 0,
+    }
+}
+
 fn language_index(language: Language) -> i32 {
     match language {
         Language::English => 0,
@@ -1937,6 +2018,12 @@ fn route_kind_from_index(index: i32) -> RouteKind {
         6 => RouteKind::Port,
         7 => RouteKind::Process,
         8 => RouteKind::Network,
+        9 => RouteKind::DomainRegex,
+        10 => RouteKind::SourceIp,
+        11 => RouteKind::SourcePort,
+        12 => RouteKind::InboundTag,
+        13 => RouteKind::Protocol,
+        14 => RouteKind::User,
         _ => RouteKind::Domain,
     }
 }
@@ -1946,12 +2033,18 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::Domain => "Domain",
         RouteKind::DomainSuffix => "Domain suffix",
         RouteKind::DomainKeyword => "Domain keyword",
+        RouteKind::DomainRegex => "Domain regex",
         RouteKind::Ip => "IP CIDR",
         RouteKind::GeoIp => "GeoIP",
         RouteKind::Geosite => "Geosite",
         RouteKind::Port => "Port",
         RouteKind::Process => "Process",
         RouteKind::Network => "Network",
+        RouteKind::SourceIp => "Source IP",
+        RouteKind::SourcePort => "Source port",
+        RouteKind::InboundTag => "Inbound tag",
+        RouteKind::Protocol => "Protocol",
+        RouteKind::User => "User",
     }
 }
 

@@ -13,9 +13,9 @@ use ferrox_client::share::{LinkFields, compose, decompose, default_port};
 use ferrox_client::{format_bytes, format_latency, format_speed};
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, DrawingArea, Entry,
-    HeaderBar, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow, SearchEntry,
-    SelectionMode, SpinButton, Stack, StackSidebar, Switch, TextView, Window,
+    Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, CssProvider, DrawingArea,
+    Entry, HeaderBar, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow,
+    SearchEntry, SelectionMode, SpinButton, Stack, StackSidebar, Switch, TextView, Window,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -25,6 +25,23 @@ use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 1000;
 const HISTORY_CAP: usize = 72;
+
+const APP_CSS: &str = r"
+window { background: @theme_bg_color; }
+headerbar { min-height: 50px; box-shadow: none; border-bottom: 1px solid alpha(@theme_fg_color, 0.08); }
+.sidebar { background: alpha(@theme_fg_color, 0.045); border-right: 1px solid alpha(@theme_fg_color, 0.08); }
+.sidebar row { border-radius: 9px; min-height: 36px; margin: 2px 8px; padding: 0 8px; }
+.sidebar row:selected { background: alpha(@theme_selected_bg_color, 0.18); color: @theme_selected_bg_color; font-weight: 700; }
+.brand-box { padding: 16px 18px 10px; }
+.brand { font-size: 19px; font-weight: 800; }
+.brand-sub { font-size: 11px; opacity: 0.6; }
+.hero { background: alpha(@theme_selected_bg_color, 0.09); border: 1px solid alpha(@theme_selected_bg_color, 0.20); border-radius: 18px; padding: 18px; }
+.hero-title { font-size: 26px; font-weight: 800; }
+.status-pill { border-radius: 999px; padding: 2px 10px; background: alpha(@theme_fg_color, 0.06); font-weight: 700; font-size: 12px; }
+.metric-card { background: alpha(@theme_fg_color, 0.045); border: 1px solid alpha(@theme_fg_color, 0.08); border-radius: 12px; padding: 10px 14px; }
+.pill { border-radius: 999px; }
+.recent { border-radius: 12px; }
+";
 
 #[allow(dead_code)]
 struct Widgets {
@@ -68,6 +85,12 @@ struct Widgets {
     dns_split: Switch,
     dns_tun_hijack: Switch,
     dns_tun_hijack_address: Entry,
+    dns_strategy: ComboBoxText,
+    dns_parallel: Switch,
+    dns_disable_fallback: Switch,
+    dns_serve_stale: Switch,
+    dns_sys_hosts: Switch,
+    dns_hosts: Entry,
     logs_view: TextView,
     log_search: SearchEntry,
     log_level: ComboBoxText,
@@ -98,6 +121,7 @@ struct Widgets {
     tun_sw: Switch,
     tun_exclude: Entry,
     tun_mtu: SpinButton,
+    tun_stack: ComboBoxText,
     engine_path: Entry,
     singbox_path: Entry,
     autostart_sw: Switch,
@@ -146,6 +170,7 @@ struct GuiState {
     traffic_dirty: bool,
     traffic_visible: bool,
     home_dirty: bool,
+    connections_sig: Option<(usize, u64, u64, u64, u64)>,
     last_rebuild: Instant,
     edit_window: Option<Window>,
     sub_window: Option<Window>,
@@ -234,6 +259,7 @@ impl GuiState {
             Event::Profiles(list) => {
                 self.profiles = list;
                 self.profiles_dirty = true;
+                self.home_dirty = true;
             }
             Event::Subscriptions(list) => {
                 self.subscriptions = list;
@@ -243,6 +269,7 @@ impl GuiState {
                 self.settings = *settings;
                 self.settings_dirty = true;
                 self.routing_dirty = true;
+                self.home_dirty = true;
             }
             Event::State(state) => {
                 match &state {
@@ -262,7 +289,6 @@ impl GuiState {
                 push_history(&mut self.down_history, snapshot.down_speed);
                 self.stats = *snapshot;
                 self.traffic_dirty = true;
-                self.home_dirty = true;
             }
             Event::Log(entry) => {
                 self.push_log(entry);
@@ -422,6 +448,7 @@ pub fn run() {
         traffic_dirty: false,
         traffic_visible: false,
         home_dirty: false,
+        connections_sig: None,
         last_rebuild: Instant::now(),
         edit_window: None,
         sub_window: None,
@@ -439,6 +466,7 @@ pub fn run() {
 }
 
 fn build_ui(app: &Application, state: &Shared) {
+    install_css();
     let geometry = state.borrow().settings.window;
     let width = if geometry.width >= 480.0 {
         geometry.width as i32
@@ -483,7 +511,8 @@ fn build_ui(app: &Application, state: &Shared) {
     window.set_titlebar(Some(&header));
 
     let stack = Stack::new();
-    stack.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
+    stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+    stack.set_transition_duration(180);
     {
         let state = Rc::clone(state);
         stack.connect_visible_child_name_notify(move |stack| {
@@ -494,10 +523,26 @@ fn build_ui(app: &Application, state: &Shared) {
     }
     let sidebar = StackSidebar::new();
     sidebar.set_stack(&stack);
+    sidebar.add_css_class("sidebar");
+
+    let brand_box = GtkBox::new(Orientation::Vertical, 0);
+    brand_box.add_css_class("brand-box");
+    let brand_name = Label::new(Some("Ferrox"));
+    brand_name.set_halign(gtk4::Align::Start);
+    brand_name.add_css_class("brand");
+    let brand_sub = Label::new(Some("VPN client"));
+    brand_sub.set_halign(gtk4::Align::Start);
+    brand_sub.add_css_class("brand-sub");
+    brand_box.append(&brand_name);
+    brand_box.append(&brand_sub);
+    sidebar.set_vexpand(true);
+    let sidebar_column = GtkBox::new(Orientation::Vertical, 0);
+    sidebar_column.append(&brand_box);
+    sidebar_column.append(&sidebar);
 
     let widgets = build_pages(state, &window, &stack, &header_connect);
     let main_box = GtkBox::new(Orientation::Horizontal, 0);
-    main_box.append(&sidebar);
+    main_box.append(&sidebar_column);
     main_box.append(&stack);
     window.set_child(Some(&main_box));
 
@@ -523,6 +568,14 @@ fn build_ui(app: &Application, state: &Shared) {
         });
     }
     window.present();
+}
+
+fn install_css() {
+    let provider = CssProvider::new();
+    provider.load_from_data(APP_CSS);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(&display, &provider, 600);
+    }
 }
 
 fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
@@ -619,6 +672,12 @@ fn build_pages(
         dns_split: dns_w.split,
         dns_tun_hijack: dns_w.tun_hijack,
         dns_tun_hijack_address: dns_w.tun_hijack_address,
+        dns_strategy: dns_w.strategy,
+        dns_parallel: dns_w.parallel,
+        dns_disable_fallback: dns_w.disable_fallback,
+        dns_serve_stale: dns_w.serve_stale,
+        dns_sys_hosts: dns_w.sys_hosts,
+        dns_hosts: dns_w.hosts,
         logs_view: logs_w.view,
         log_search: logs_w.search,
         log_level: logs_w.level,
@@ -649,6 +708,7 @@ fn build_pages(
         tun_sw: settings_w.tun_sw,
         tun_exclude: settings_w.tun_exclude,
         tun_mtu: settings_w.tun_mtu,
+        tun_stack: settings_w.tun_stack,
         engine_path: settings_w.engine_path,
         singbox_path: settings_w.singbox_path,
         autostart_sw: settings_w.autostart_sw,
@@ -763,8 +823,11 @@ fn protocol_at(index: u32) -> Protocol {
 #[allow(clippy::too_many_lines)]
 fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidgets) {
     let page = page_box();
+    let hero = GtkBox::new(Orientation::Vertical, 9);
+    hero.add_css_class("hero");
     let header_status = Label::new(Some("Disconnected"));
     header_status.set_halign(gtk4::Align::Start);
+    header_status.add_css_class("status-pill");
     let header_engine = Label::new(None::<&str>);
     header_engine.set_halign(gtk4::Align::Start);
     let connect_btn = Button::with_label("Connect");
@@ -780,33 +843,34 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     status_row.append(&header_status);
     status_row.append(&connect_btn);
     status_row.append(&header_engine);
-    page.append(&status_row);
+    hero.append(&status_row);
 
     let home_name = Label::new(Some("No profile selected"));
-    home_name.add_css_class("title-1");
+    home_name.add_css_class("hero-title");
     home_name.set_halign(gtk4::Align::Start);
-    page.append(&home_name);
+    hero.append(&home_name);
     let home_sub = Label::new(Some("Import a profile or pick a free lane to begin."));
     home_sub.set_halign(gtk4::Align::Start);
-    page.append(&home_sub);
+    home_sub.add_css_class("brand-sub");
+    hero.append(&home_sub);
     let home_failed = Label::new(None::<&str>);
     home_failed.set_halign(gtk4::Align::Start);
     home_failed.add_css_class("error");
-    page.append(&home_failed);
+    hero.append(&home_failed);
     let home_diag = Label::new(None::<&str>);
     home_diag.set_halign(gtk4::Align::Start);
     home_diag.set_wrap(true);
-    page.append(&home_diag);
+    hero.append(&home_diag);
     let home_exit = Label::new(None::<&str>);
     home_exit.set_halign(gtk4::Align::Start);
-    page.append(&home_exit);
+    hero.append(&home_exit);
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
     let check_exit = Button::with_label("Check exit IP");
     actions.append(&check_exit);
     let copy_diag = Button::with_label("Copy diagnostics");
     actions.append(&copy_diag);
-    page.append(&actions);
+    hero.append(&actions);
     {
         let state = Rc::clone(state);
         check_exit.connect_clicked(move |_| state.borrow().send(Command::CheckExit));
@@ -836,9 +900,14 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     }
 
     let home_rates = Label::new(Some("↑ 0 B/s   ↓ 0 B/s"));
-    page.append(&home_rates);
+    home_rates.add_css_class("metric-card");
     let home_uptime = Label::new(Some("Ready to connect"));
-    page.append(&home_uptime);
+    home_uptime.add_css_class("metric-card");
+    let metrics = GtkBox::new(Orientation::Horizontal, 10);
+    metrics.append(&home_rates);
+    metrics.append(&home_uptime);
+    hero.append(&metrics);
+    page.append(&hero);
 
     page.append(&section_title("Free lanes"));
     let lanes_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -850,6 +919,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
         LaneKind::Foxy,
     ] {
         let button = Button::with_label(kind.label());
+        button.add_css_class("pill");
         let state = Rc::clone(state);
         button.connect_clicked(move |_| {
             state.borrow_mut().quick_lane(kind);
@@ -861,6 +931,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     page.append(&section_title("Recent activity"));
     let recent_list = ListBox::new();
     recent_list.set_selection_mode(SelectionMode::None);
+    recent_list.add_css_class("recent");
     let scroll = ScrolledWindow::builder()
         .vexpand(true)
         .child(&recent_list)
@@ -1295,6 +1366,12 @@ struct DnsWidgets {
     split: Switch,
     tun_hijack: Switch,
     tun_hijack_address: Entry,
+    strategy: ComboBoxText,
+    parallel: Switch,
+    disable_fallback: Switch,
+    serve_stale: Switch,
+    sys_hosts: Switch,
+    hosts: Entry,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1377,6 +1454,35 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             address.set_sensitive(switch.is_active());
         });
     }
+    page.append(&section_title("Resolver behaviour"));
+    let strategy = combo(
+        &["IPv4 + IPv6", "IPv4 only", "IPv6 only", "System resolver"],
+        0,
+    );
+    page.append(&strategy);
+    let parallel = Switch::new();
+    let disable_fallback = Switch::new();
+    let serve_stale = Switch::new();
+    let sys_hosts = Switch::new();
+    let behaviour = GtkBox::new(Orientation::Horizontal, 16);
+    for (label_text, switch) in [
+        ("Parallel queries", &parallel),
+        ("Disable fallback", &disable_fallback),
+        ("Serve stale cache", &serve_stale),
+        ("Use system hosts", &sys_hosts),
+    ] {
+        let cell = GtkBox::new(Orientation::Horizontal, 6);
+        cell.append(&Label::new(Some(label_text)));
+        cell.append(switch);
+        behaviour.append(&cell);
+    }
+    page.append(&behaviour);
+    let hosts_label = Label::new(Some("HOST OVERRIDES (COMMA SEPARATED: ADDRESS NAME...)"));
+    hosts_label.set_halign(gtk4::Align::Start);
+    page.append(&hosts_label);
+    let hosts = Entry::new();
+    hosts.set_placeholder_text(Some("10.0.0.5 nas.local, 10.0.0.6 router.local"));
+    page.append(&hosts);
     let save = Button::with_label("Save DNS");
     save.add_css_class("suggested-action");
     save.set_halign(gtk4::Align::Start);
@@ -1391,6 +1497,12 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
         let split = split.clone();
         let tun_hijack = tun_hijack.clone();
         let tun_hijack_address = tun_hijack_address.clone();
+        let strategy = strategy.clone();
+        let parallel = parallel.clone();
+        let disable_fallback = disable_fallback.clone();
+        let serve_stale = serve_stale.clone();
+        let sys_hosts = sys_hosts.clone();
+        let hosts = hosts.clone();
         save.connect_clicked(move |_| {
             let mut state = state.borrow_mut();
             state.settings.dns.servers = split_list(&servers.text());
@@ -1401,6 +1513,13 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             state.settings.dns.split = split.is_active();
             state.settings.dns.tun_dns_hijack = tun_hijack.is_active();
             state.settings.dns.tun_dns_hijack_address = tun_hijack_address.text().to_string();
+            dns_strategy_from_index(strategy.active().unwrap_or(0))
+                .clone_into(&mut state.settings.dns.strategy);
+            state.settings.dns.parallel_query = parallel.is_active();
+            state.settings.dns.disable_fallback = disable_fallback.is_active();
+            state.settings.dns.serve_stale = serve_stale.is_active();
+            state.settings.dns.use_system_hosts = sys_hosts.is_active();
+            state.settings.dns.hosts = split_list(&hosts.text());
             state.send(Command::SetDns(state.settings.dns.clone()));
         });
     }
@@ -1415,6 +1534,12 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             split,
             tun_hijack,
             tun_hijack_address,
+            strategy,
+            parallel,
+            disable_fallback,
+            serve_stale,
+            sys_hosts,
+            hosts,
         },
     )
 }
@@ -1787,6 +1912,7 @@ struct SettingsWidgets {
     tun_sw: Switch,
     tun_exclude: Entry,
     tun_mtu: SpinButton,
+    tun_stack: ComboBoxText,
     engine_path: Entry,
     singbox_path: Entry,
     autostart_sw: Switch,
@@ -1890,6 +2016,12 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     let tun_mtu = spin(0, 65535, 0);
     tun_row.append(&Label::new(Some("MTU (0 = auto)")));
     tun_row.append(&tun_mtu);
+    let tun_stack = combo(
+        &["gvisor (userspace)", "mixed (hybrid)", "system (kernel)"],
+        0,
+    );
+    tun_row.append(&Label::new(Some("Stack")));
+    tun_row.append(&tun_stack);
     page.append(&tun_row);
     page.append(&section_title("Runtime"));
     let engine_path = Entry::new();
@@ -2051,6 +2183,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
             tun_sw: tun_sw.clone(),
             tun_exclude: tun_exclude.clone(),
             tun_mtu: tun_mtu.clone(),
+            tun_stack: tun_stack.clone(),
             engine_path: engine_path.clone(),
             singbox_path: singbox_path.clone(),
             autostart_sw: autostart_sw.clone(),
@@ -2090,6 +2223,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
             tun_sw,
             tun_exclude,
             tun_mtu,
+            tun_stack,
             engine_path,
             singbox_path,
             autostart_sw,
@@ -2133,6 +2267,7 @@ fn read_settings_widgets(w: &SettingsWidgets, settings: &mut Settings) {
     settings.proxy_password = w.proxy_pass.text().to_string();
     settings.tun_exclude = split_list(&w.tun_exclude.text());
     settings.tun_mtu = spin_value(&w.tun_mtu);
+    settings.tun_stack = tun_stack_from_index(w.tun_stack.active().unwrap_or(0));
     let engine = w.engine_path.text().to_string();
     settings.engine_path = if engine.trim().is_empty() {
         None
@@ -2172,6 +2307,8 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
     w.tun_sw.set_active(settings.tun);
     w.tun_exclude.set_text(&settings.tun_exclude.join(", "));
     w.tun_mtu.set_value(f64::from(settings.tun_mtu));
+    w.tun_stack
+        .set_active(Some(tun_stack_index(&settings.tun_stack)));
     w.engine_path
         .set_text(settings.engine_path.as_deref().unwrap_or(""));
     w.singbox_path
@@ -2200,6 +2337,14 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
         .set_text(&settings.dns.tun_dns_hijack_address);
     w.dns_tun_hijack_address
         .set_sensitive(settings.dns.tun_dns_hijack);
+    w.dns_strategy
+        .set_active(Some(dns_strategy_index(&settings.dns.strategy)));
+    w.dns_parallel.set_active(settings.dns.parallel_query);
+    w.dns_disable_fallback
+        .set_active(settings.dns.disable_fallback);
+    w.dns_serve_stale.set_active(settings.dns.serve_stale);
+    w.dns_sys_hosts.set_active(settings.dns.use_system_hosts);
+    w.dns_hosts.set_text(&settings.dns.hosts.join(", "));
     w.lanes_kind
         .set_active(Some(lane_kind_index(settings.lane.kind)));
     w.lanes_region.set_text(&settings.lane.region);
@@ -2328,13 +2473,24 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
         widgets.up_area.queue_draw();
         widgets.down_area.queue_draw();
         if state.traffic_visible {
-            rebuild_connections(&state, widgets);
+            let signature = (
+                state.stats.connections.len(),
+                state.stats.up_bytes,
+                state.stats.down_bytes,
+                state.stats.total_connections,
+                ferrox_client::model::now_ms() / 1_000,
+            );
+            if state.connections_sig != Some(signature) {
+                state.connections_sig = Some(signature);
+                rebuild_connections(&state, widgets);
+            }
         }
         state.traffic_dirty = false;
     }
     if state.logs_dirty && state.last_rebuild.elapsed() > Duration::from_millis(500) {
         state.last_rebuild = Instant::now();
         rebuild_logs(&state, widgets);
+        rebuild_recent(&state, widgets);
         state.logs_dirty = false;
     }
     drop(state);
@@ -2850,7 +3006,7 @@ fn lane_udp_index(via: &str) -> u32 {
     }
 }
 
-const ROUTE_KINDS: [&str; 9] = [
+const ROUTE_KINDS: [&str; 15] = [
     "Domain",
     "Domain suffix",
     "Domain keyword",
@@ -2860,6 +3016,12 @@ const ROUTE_KINDS: [&str; 9] = [
     "Port",
     "Process",
     "Network",
+    "Domain regex",
+    "Source IP",
+    "Source port",
+    "Inbound tag",
+    "Protocol",
+    "User",
 ];
 
 fn route_kind_from_index(index: u32) -> RouteKind {
@@ -2872,6 +3034,12 @@ fn route_kind_from_index(index: u32) -> RouteKind {
         6 => RouteKind::Port,
         7 => RouteKind::Process,
         8 => RouteKind::Network,
+        9 => RouteKind::DomainRegex,
+        10 => RouteKind::SourceIp,
+        11 => RouteKind::SourcePort,
+        12 => RouteKind::InboundTag,
+        13 => RouteKind::Protocol,
+        14 => RouteKind::User,
         _ => RouteKind::Domain,
     }
 }
@@ -2881,12 +3049,53 @@ fn route_kind_label(kind: RouteKind) -> &'static str {
         RouteKind::Domain => "Domain",
         RouteKind::DomainSuffix => "Domain suffix",
         RouteKind::DomainKeyword => "Domain keyword",
+        RouteKind::DomainRegex => "Domain regex",
         RouteKind::Ip => "IP CIDR",
         RouteKind::GeoIp => "GeoIP",
         RouteKind::Geosite => "Geosite",
         RouteKind::Port => "Port",
         RouteKind::Process => "Process",
         RouteKind::Network => "Network",
+        RouteKind::SourceIp => "Source IP",
+        RouteKind::SourcePort => "Source port",
+        RouteKind::InboundTag => "Inbound tag",
+        RouteKind::Protocol => "Protocol",
+        RouteKind::User => "User",
+    }
+}
+
+fn dns_strategy_from_index(index: u32) -> &'static str {
+    match index {
+        1 => "UseIPv4",
+        2 => "UseIPv6",
+        3 => "UseSystem",
+        _ => "UseIP",
+    }
+}
+
+fn dns_strategy_index(value: &str) -> u32 {
+    match value {
+        "UseIPv4" => 1,
+        "UseIPv6" => 2,
+        "UseSystem" => 3,
+        _ => 0,
+    }
+}
+
+fn tun_stack_from_index(index: u32) -> String {
+    match index {
+        1 => "mixed",
+        2 => "system",
+        _ => "gvisor",
+    }
+    .to_owned()
+}
+
+fn tun_stack_index(value: &str) -> u32 {
+    match value {
+        "mixed" => 1,
+        "system" => 2,
+        _ => 0,
     }
 }
 

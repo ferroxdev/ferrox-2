@@ -384,12 +384,18 @@ private fun kindLabel(t: (String) -> String, kind: RouteKind): String = when (ki
     RouteKind.DOMAIN -> t("kind_domain")
     RouteKind.DOMAIN_SUFFIX -> t("kind_domain_suffix")
     RouteKind.DOMAIN_KEYWORD -> t("kind_domain_keyword")
+    RouteKind.DOMAIN_REGEX -> t("kind_domain_regex")
     RouteKind.IP -> "IP"
     RouteKind.GEO_IP -> "GeoIP"
     RouteKind.GEOSITE -> t("kind_geosite")
     RouteKind.PORT -> t("kind_port")
     RouteKind.PROCESS -> t("kind_process")
     RouteKind.NETWORK -> t("kind_network")
+    RouteKind.SOURCE_IP -> t("kind_source_ip")
+    RouteKind.SOURCE_PORT -> t("kind_source_port")
+    RouteKind.INBOUND_TAG -> t("kind_inbound_tag")
+    RouteKind.PROTOCOL -> t("kind_protocol")
+    RouteKind.USER -> t("kind_user")
 }
 
 private fun actionLabel(action: RouteAction): String = when (action) {
@@ -402,10 +408,16 @@ private fun valueHint(kind: RouteKind): String = when (kind) {
     RouteKind.DOMAIN -> "example.com"
     RouteKind.DOMAIN_SUFFIX -> "example.com"
     RouteKind.DOMAIN_KEYWORD -> "ads"
+    RouteKind.DOMAIN_REGEX -> "^(ads|track)\\."
     RouteKind.IP -> "203.0.113.0/24"
     RouteKind.GEO_IP -> "ir"
     RouteKind.GEOSITE -> "category-ads-all"
-    RouteKind.PORT -> "443"
+    RouteKind.PORT -> "443,8000-8100"
     RouteKind.PROCESS -> "com.example.app"
     RouteKind.NETWORK -> "tcp"
+    RouteKind.SOURCE_IP -> "192.168.1.20"
+    RouteKind.SOURCE_PORT -> "1080,2000-2100"
+    RouteKind.INBOUND_TAG -> "tun-in"
+    RouteKind.PROTOCOL -> "bittorrent"
+    RouteKind.USER -> "alice"
 }

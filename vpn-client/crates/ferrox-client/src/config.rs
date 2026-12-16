@@ -127,6 +127,7 @@ pub fn build_lane(
         inbounds.push(tun_inbound(
             &settings.tun_exclude,
             tun_mtu(settings),
+            tun_stack(settings),
             &settings.dns,
             lane_forces_dns_hijack(lane.kind),
         ));
@@ -969,6 +970,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
         inbounds.push(tun_inbound(
             &settings.tun_exclude,
             tun_mtu(settings),
+            tun_stack(settings),
             &settings.dns,
             false,
         ));
@@ -1240,6 +1242,7 @@ fn prepare_document(
             inbounds.push(tun_inbound(
                 &settings.tun_exclude,
                 tun_mtu(settings),
+                tun_stack(settings),
                 &settings.dns,
                 false,
             ));
@@ -1367,6 +1370,12 @@ fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
                     json!([format!("keyword:{}", rule.value)]),
                 );
             }
+            RouteKind::DomainRegex => {
+                object.insert(
+                    "domain".to_owned(),
+                    json!([format!("regexp:{}", rule.value)]),
+                );
+            }
             RouteKind::Ip => {
                 object.insert("ip".to_owned(), json!([rule.value]));
             }
@@ -1380,8 +1389,8 @@ fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
                 );
             }
             RouteKind::Port => {
-                if let Ok(port) = rule.value.parse::<u16>() {
-                    object.insert("port".to_owned(), json!(port.to_string()));
+                if valid_port_expression(&rule.value) {
+                    object.insert("port".to_owned(), Value::String(rule.value.clone()));
                 }
             }
             RouteKind::Process => {
@@ -1390,6 +1399,26 @@ fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
             RouteKind::Network => {
                 object.insert("network".to_owned(), Value::String(rule.value.clone()));
             }
+            RouteKind::SourceIp => {
+                object.insert("source".to_owned(), json!([rule.value]));
+            }
+            RouteKind::SourcePort => {
+                if valid_port_expression(&rule.value) {
+                    object.insert("sourcePort".to_owned(), Value::String(rule.value.clone()));
+                }
+            }
+            RouteKind::InboundTag => {
+                object.insert("inboundTag".to_owned(), json!([rule.value]));
+            }
+            RouteKind::Protocol => {
+                object.insert("protocol".to_owned(), json!([rule.value]));
+            }
+            RouteKind::User => {
+                object.insert("user".to_owned(), json!([rule.value]));
+            }
+        }
+        if object.is_empty() {
+            continue;
         }
         let tag = match rule.action {
             RouteAction::Proxy => "proxy",
@@ -1400,6 +1429,22 @@ fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
         out.push(Value::Object(object));
     }
     out
+}
+
+/// A comma-separated port list where each piece is `port` or `from-to`, all in range.
+fn valid_port_expression(value: &str) -> bool {
+    let piece_ok = |piece: &str| match piece.split_once('-') {
+        Some((from, to)) => {
+            let parse = |text: &str| text.parse::<u16>().is_ok_and(|port| port > 0);
+            parse(from) && parse(to)
+        }
+        None => piece.parse::<u16>().is_ok_and(|port| port > 0),
+    };
+    let pieces: Vec<&str> = value.split(',').map(str::trim).collect();
+    !pieces.is_empty()
+        && pieces
+            .iter()
+            .all(|piece| !piece.is_empty() && piece_ok(piece))
 }
 
 /// The MTU an automatic TUN gets when the settings name zero.
@@ -1429,6 +1474,14 @@ fn tun_mtu(settings: &Settings) -> u16 {
     }
 }
 
+fn tun_stack(settings: &Settings) -> &str {
+    match settings.tun_stack.as_str() {
+        "system" => "system",
+        "mixed" => "mixed",
+        _ => "gvisor",
+    }
+}
+
 /// A lane with no UDP half cannot forward a tunnelled DNS query, so its TUN
 /// answers from the resolver instead of the toggle alone.
 fn lane_forces_dns_hijack(kind: LaneKind) -> bool {
@@ -1441,13 +1494,19 @@ fn lane_carries_udp(kind: LaneKind) -> bool {
     !lane_forces_dns_hijack(kind)
 }
 
-fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bool) -> Value {
+fn tun_inbound(
+    exclude: &[String],
+    mtu: u16,
+    stack: &str,
+    dns: &DnsSettings,
+    force_hijack: bool,
+) -> Value {
     let mut settings = json!({
         "name": "",
         "mtu": mtu,
         "address": ["10.0.0.1/24", "fc00::1/64"],
         "auto_route": true,
-        "stack": "gvisor"
+        "stack": stack
     });
     if !exclude.is_empty() {
         settings["route_exclude_address"] = json!(exclude);
@@ -1466,21 +1525,43 @@ fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings, force_hijack: bo
 
 /// The document DNS block, with a default resolver injected for TUN mode when the user's DNS settings are cleared or migrated empty: a TUN with no resolver at all sends port-53 traffic to the LAN stub through the exit.
 fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
-    let dns = dns_block(&settings.dns, udp_lane);
-    if settings.tun && dns.is_none() {
-        return Some(json!({
-            "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
-            "queryStrategy": "UseIP",
-            "disableCache": true
-        }));
+    let mut dns = dns_block(&settings.dns, udp_lane);
+    if !settings.tun {
+        return dns;
     }
-    dns
+    let default = json!({
+        "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
+        "queryStrategy": "UseIP",
+        "disableCache": true
+    });
+    match dns.as_mut() {
+        None => Some(default),
+        Some(block) => {
+            let empty = block
+                .get("servers")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if empty {
+                block["servers"] = default["servers"].clone();
+                if block.get("queryStrategy").is_none() {
+                    block["queryStrategy"] = default["queryStrategy"].clone();
+                }
+                if block.get("disableCache").is_none() {
+                    block["disableCache"] = default["disableCache"].clone();
+                }
+            }
+            dns
+        }
+    }
 }
 
 fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
+    let hosts = hosts_object(&dns.hosts);
     if dns.servers.is_empty()
         && dns.doh_servers.is_empty()
         && dns.dot_servers.is_empty()
+        && hosts.is_empty()
+        && !dns.use_system_hosts
         && !dns.fake_dns
     {
         return None;
@@ -1518,11 +1599,57 @@ fn dns_block(dns: &DnsSettings, udp_lane: bool) -> Option<Value> {
             servers.push(json!({"address": server}));
         }
     }
-    Some(json!({
-        "servers": servers,
-        "queryStrategy": "UseIP",
-        "disableCache": !dns.cache
-    }))
+    let mut block = Map::new();
+    block.insert("servers".to_owned(), json!(servers));
+    block.insert(
+        "queryStrategy".to_owned(),
+        json!(dns_strategy(&dns.strategy)),
+    );
+    block.insert("disableCache".to_owned(), json!(!dns.cache));
+    if dns.parallel_query {
+        block.insert("enableParallelQuery".to_owned(), Value::Bool(true));
+    }
+    if dns.disable_fallback {
+        block.insert("disableFallback".to_owned(), Value::Bool(true));
+    }
+    if dns.serve_stale {
+        block.insert("serveStale".to_owned(), Value::Bool(true));
+    }
+    if dns.use_system_hosts {
+        block.insert("useSystemHosts".to_owned(), Value::Bool(true));
+    }
+    if !hosts.is_empty() {
+        block.insert("hosts".to_owned(), Value::Object(hosts));
+    }
+    Some(Value::Object(block))
+}
+
+/// The strategies the engine resolver understands; an unknown name falls back to both families.
+fn dns_strategy(value: &str) -> &'static str {
+    match value {
+        "UseIPv4" => "UseIPv4",
+        "UseIPv6" => "UseIPv6",
+        "UseSystem" => "UseSystem",
+        _ => "UseIP",
+    }
+}
+
+/// `/etc/hosts` lines — `address name [name...]` — as the resolver's pattern map.
+fn hosts_object(hosts: &[String]) -> Map<String, Value> {
+    let mut map = Map::new();
+    for line in hosts {
+        let mut pieces = line.split('#').next().unwrap_or("").split_whitespace();
+        let Some(address) = pieces.next() else {
+            continue;
+        };
+        if address.parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        for name in pieces {
+            map.insert(name.to_owned(), json!([address]));
+        }
+    }
+    map
 }
 
 /// xray's `dns-out`: the engine resolver answers port-53 flows, so a TUN works on a lane that carries no UDP.
@@ -1571,6 +1698,7 @@ fn apply_fake_sniffing(inbounds: &mut [Value], dns: &DnsSettings) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> Value {
     let mut outbounds = vec![tagged(outbound.clone(), "proxy")];
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
@@ -1579,7 +1707,7 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
         .routing
         .iter()
         .filter(|rule| rule.enabled && !rule.value.is_empty())
-        .map(|rule| {
+        .filter_map(|rule| {
             let mut object = Map::new();
             match rule.kind {
                 RouteKind::Domain => {
@@ -1591,6 +1719,9 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
                 RouteKind::DomainKeyword => {
                     object.insert("domain_keyword".to_owned(), json!([rule.value]));
                 }
+                RouteKind::DomainRegex => {
+                    object.insert("domain_regex".to_owned(), json!([rule.value]));
+                }
                 RouteKind::Ip => {
                     object.insert("ip_cidr".to_owned(), json!([rule.value]));
                 }
@@ -1600,9 +1731,34 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
                 RouteKind::Geosite => {
                     object.insert("geosite".to_owned(), json!([rule.value]));
                 }
-                RouteKind::Port => {
-                    if let Ok(port) = rule.value.parse::<u16>() {
-                        object.insert("port".to_owned(), json!([port]));
+                RouteKind::Port | RouteKind::SourcePort => {
+                    let field = if rule.kind == RouteKind::Port {
+                        "port"
+                    } else {
+                        "source_port"
+                    };
+                    let pieces: Vec<&str> = rule.value.split(',').map(str::trim).collect();
+                    if pieces
+                        .iter()
+                        .all(|piece| piece.parse::<u16>().is_ok_and(|port| port > 0))
+                    {
+                        let ports: Vec<u16> = pieces
+                            .iter()
+                            .filter_map(|piece| piece.parse::<u16>().ok())
+                            .collect();
+                        object.insert(field.to_owned(), json!(ports));
+                    } else if valid_port_expression(&rule.value) {
+                        let ranges: Vec<String> = pieces
+                            .into_iter()
+                            .map(|piece| {
+                                if piece.contains('-') {
+                                    piece.replace('-', ":")
+                                } else {
+                                    format!("{piece}:{piece}")
+                                }
+                            })
+                            .collect();
+                        object.insert(format!("{field}_range"), json!(ranges));
                     }
                 }
                 RouteKind::Process => {
@@ -1611,6 +1767,21 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
                 RouteKind::Network => {
                     object.insert("network".to_owned(), json!([rule.value]));
                 }
+                RouteKind::SourceIp => {
+                    object.insert("source_ip_cidr".to_owned(), json!([rule.value]));
+                }
+                RouteKind::InboundTag => {
+                    object.insert("inbound".to_owned(), json!([rule.value]));
+                }
+                RouteKind::Protocol => {
+                    object.insert("protocol".to_owned(), json!([rule.value]));
+                }
+                RouteKind::User => {
+                    object.insert("user".to_owned(), json!([rule.value]));
+                }
+            }
+            if object.is_empty() {
+                return None;
             }
             let outbound = match rule.action {
                 RouteAction::Proxy => "proxy",
@@ -1618,7 +1789,7 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
                 RouteAction::Block => "block",
             };
             object.insert("outbound".to_owned(), Value::String(outbound.to_owned()));
-            Value::Object(object)
+            Some(Value::Object(object))
         })
         .collect();
     let mut inbounds = vec![json!({
@@ -1633,7 +1804,7 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
             "tag": "tun-in",
             "address": ["10.0.0.1/24", "fc00::1/64"],
             "auto_route": true,
-            "stack": "gvisor",
+            "stack": tun_stack(settings),
             "mtu": tun_mtu(settings),
             "route_exclude_address": settings.tun_exclude
         }));
@@ -3232,7 +3403,7 @@ mod tests {
         assert!(lane_forces_dns_hijack(LaneKind::Veepn));
         assert!(!lane_forces_dns_hijack(LaneKind::Foxy));
         let dns = settings().dns;
-        let inbound = tun_inbound(&[], 1500, &dns, true);
+        let inbound = tun_inbound(&[], 1500, "gvisor", &dns, true);
         assert_eq!(inbound["settings"]["dns_mode"], "hijack");
         assert_eq!(inbound["settings"]["dns_address"][0], "1.1.1.1");
     }
@@ -3384,6 +3555,61 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_singbox_port_rule_is_not_an_unconditional_match() {
+        let mut settings = settings();
+        settings.routing = vec![
+            RoutingRule::new(RouteKind::Port, "not-a-port", RouteAction::Block),
+            RoutingRule::new(RouteKind::SourcePort, "0", RouteAction::Block),
+        ];
+        let outbound =
+            serde_json::json!({"type": "socks", "server": "192.0.2.1", "server_port": 1080});
+        let document = singbox_document(&outbound, &settings, 1000);
+        assert_eq!(document["route"]["rules"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn a_singbox_port_expression_keeps_bare_ports_valid_ranges() {
+        let mut settings = settings();
+        settings.routing = vec![
+            RoutingRule::new(RouteKind::Port, "80,443", RouteAction::Block),
+            RoutingRule::new(RouteKind::Port, "8000-8100,9000", RouteAction::Direct),
+        ];
+        let outbound =
+            serde_json::json!({"type": "socks", "server": "192.0.2.1", "server_port": 1080});
+        let document = singbox_document(&outbound, &settings, 1000);
+        let rules = document["route"]["rules"].as_array().expect("rules");
+        assert_eq!(rules[0]["port"], serde_json::json!([80, 443]));
+        assert_eq!(
+            rules[1]["port_range"],
+            serde_json::json!(["8000:8100", "9000:9000"])
+        );
+    }
+
+    #[test]
+    fn hosts_survive_without_a_resolver_server() {
+        let mut settings = settings();
+        settings.dns.servers.clear();
+        settings.dns.doh_servers.clear();
+        settings.dns.dot_servers.clear();
+        settings.dns.hosts = vec!["10.0.0.5 nas.local # comment".to_owned()];
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["hosts"]["nas.local"][0], "10.0.0.5");
+        assert_eq!(value["dns"]["servers"].as_array().map(Vec::len), Some(0));
+        settings.tun = true;
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
+    #[test]
     fn an_old_settings_document_keeps_the_automatic_tun_mtu() {
         let settings: Settings = serde_json::from_str("{}").expect("an old settings document");
         assert_eq!(settings.tun_mtu, 0);
@@ -3443,6 +3669,95 @@ mod tests {
         assert_eq!(out[1]["ip"][0], "geoip:ir");
         assert_eq!(out[2]["port"], "443");
         assert_eq!(out[2]["outboundTag"], "block");
+    }
+
+    #[test]
+    fn extended_routing_kinds_translate_to_xray_fields() {
+        let rules = vec![
+            RoutingRule::new(RouteKind::DomainRegex, r"^ads\.", RouteAction::Block),
+            RoutingRule::new(RouteKind::Port, "80,8000-8100", RouteAction::Direct),
+            RoutingRule::new(RouteKind::SourceIp, "192.168.1.20", RouteAction::Proxy),
+            RoutingRule::new(RouteKind::SourcePort, "1000-2000", RouteAction::Direct),
+            RoutingRule::new(RouteKind::InboundTag, "tun-in", RouteAction::Block),
+            RoutingRule::new(RouteKind::Protocol, "bittorrent", RouteAction::Block),
+            RoutingRule::new(RouteKind::User, "alice", RouteAction::Direct),
+        ];
+        let out = routing_rules(&rules);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0]["domain"][0], r"regexp:^ads\.");
+        assert_eq!(out[1]["port"], "80,8000-8100");
+        assert_eq!(out[2]["source"][0], "192.168.1.20");
+        assert_eq!(out[3]["sourcePort"], "1000-2000");
+        assert_eq!(out[4]["inboundTag"][0], "tun-in");
+        assert_eq!(out[5]["protocol"][0], "bittorrent");
+        assert_eq!(out[6]["user"][0], "alice");
+    }
+
+    #[test]
+    fn an_unusable_route_value_is_dropped_instead_of_matching_everything() {
+        let rules = vec![RoutingRule::new(
+            RouteKind::Port,
+            "not-a-port",
+            RouteAction::Block,
+        )];
+        assert_eq!(routing_rules(&rules).len(), 0);
+        assert!(valid_port_expression("443"));
+        assert!(valid_port_expression("80,8000-8100"));
+        assert!(!valid_port_expression("0"));
+        assert!(!valid_port_expression("80,"));
+        assert!(!valid_port_expression("90-80-70"));
+    }
+
+    #[test]
+    fn extended_dns_settings_and_the_tun_stack_reach_a_lane_document() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.dns.servers = vec!["192.0.2.53".to_owned()];
+        settings.dns.strategy = "UseIPv4".to_owned();
+        settings.dns.parallel_query = true;
+        settings.dns.disable_fallback = true;
+        settings.dns.serve_stale = true;
+        settings.dns.use_system_hosts = true;
+        settings.dns.hosts = vec![
+            "10.0.0.5 example.test alias.test".to_owned(),
+            "nonsense ignored.test".to_owned(),
+        ];
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let dns = &value["dns"];
+        assert_eq!(dns["queryStrategy"], "UseIPv4");
+        assert_eq!(dns["enableParallelQuery"], true);
+        assert_eq!(dns["disableFallback"], true);
+        assert_eq!(dns["serveStale"], true);
+        assert_eq!(dns["useSystemHosts"], true);
+        assert_eq!(dns["hosts"]["example.test"][0], "10.0.0.5");
+        assert_eq!(dns["hosts"]["alias.test"][0], "10.0.0.5");
+        assert!(dns["hosts"].get("ignored.test").is_none());
+        assert_eq!(value["inbounds"][1]["settings"]["stack"], "gvisor");
+        settings.tun_stack = "mixed".to_owned();
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["inbounds"][1]["settings"]["stack"], "mixed");
+        settings.tun_stack = "nonsense".to_owned();
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["inbounds"][1]["settings"]["stack"], "gvisor");
+    }
+
+    #[test]
+    fn an_old_settings_document_keeps_the_default_dns_strategy_and_tun_stack() {
+        let settings: Settings = serde_json::from_str("{}").expect("old document");
+        assert_eq!(settings.tun_stack, "gvisor");
+        assert_eq!(settings.dns.strategy, "UseIP");
+        assert!(!settings.dns.parallel_query);
+        assert!(!settings.dns.disable_fallback);
+        assert!(!settings.dns.serve_stale);
+        assert!(!settings.dns.use_system_hosts);
+        assert_eq!(settings.dns.hosts.len(), 0);
     }
 
     #[test]

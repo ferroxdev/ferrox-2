@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,7 +57,8 @@ import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.formatClock
 
 @Composable
-fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
+fun LogsScreen(client: FerroxClient, onHome: () -> Unit) {
+    val state by client.state.collectAsStateWithLifecycle()
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val context = LocalContext.current
     var level by remember { mutableStateOf<LogLevel?>(null) }
