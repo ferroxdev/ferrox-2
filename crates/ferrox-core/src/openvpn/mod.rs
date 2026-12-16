@@ -495,13 +495,13 @@ impl StaticKey {
             return Err("static key must contain exactly 256 bytes");
         }
         let mut material = [0u8; 256];
-        for (slot, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
+        for (index, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
             let high = HEX_NIBBLES[usize::from(chunk[0])];
             let low = HEX_NIBBLES[usize::from(chunk[1])];
             if high == INVALID_HEX_NIBBLE || low == INVALID_HEX_NIBBLE {
                 return Err("static key has a non-hex digit");
             }
-            *slot = (high << 4) | low;
+            material[index] = (high << 4) | low;
         }
         Ok(Self::from_material(&material))
     }
