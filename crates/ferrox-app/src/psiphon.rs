@@ -13576,7 +13576,7 @@ mod tests {
             .expect("settings"),
         ))
         .expect("settings");
-        assert!(settings.inproxy_incompatible());
+        assert!(settings.inproxy_incompatible_with(None));
     }
 
     #[test]

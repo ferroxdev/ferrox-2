@@ -344,7 +344,9 @@ impl YamlBudget {
     }
 }
 
-use serde::de::{DeserializeSeed as _, MapAccess as _, SeqAccess as _};
+use ::serde::de::{
+    DeserializeSeed as _, EnumAccess as _, MapAccess as _, SeqAccess as _, VariantAccess as _,
+};
 
 struct BudgetSeed<'a> {
     budget: &'a YamlBudget,
@@ -356,42 +358,42 @@ struct BudgetVisitor<'a> {
     depth: usize,
 }
 
-impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
+impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("any YAML value")
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<(), E> {
+    fn visit_bool<E: ::serde::de::Error>(self, _value: bool) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<(), E> {
+    fn visit_i64<E: ::serde::de::Error>(self, _value: i64) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<(), E> {
+    fn visit_u64<E: ::serde::de::Error>(self, _value: u64) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<(), E> {
+    fn visit_f64<E: ::serde::de::Error>(self, _value: f64) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<(), E> {
+    fn visit_str<E: ::serde::de::Error>(self, _value: &str) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_string<E: serde::de::Error>(self, _value: String) -> Result<(), E> {
+    fn visit_string<E: ::serde::de::Error>(self, _value: String) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+    fn visit_unit<E: ::serde::de::Error>(self) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
-    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+    fn visit_none<E: ::serde::de::Error>(self) -> Result<(), E> {
         self.budget.step().map_err(E::custom)
     }
 
@@ -399,7 +401,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
     where
         D: serde::Deserializer<'de>,
     {
-        self.budget.step().map_err(serde::de::Error::custom)?;
+        self.budget.step().map_err(::serde::de::Error::custom)?;
         BudgetSeed {
             budget: self.budget,
             depth: self.depth,
@@ -407,10 +409,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
         .deserialize(deserializer)
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        self.budget.step().map_err(serde::de::Error::custom)?;
+    fn visit_seq<A: ::serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
         if self.depth > MAX_YAML_PARSE_DEPTH {
-            return Err(serde::de::Error::custom("yaml: nesting too deep"));
+            return Err(::serde::de::Error::custom("yaml: nesting too deep"));
         }
         while seq
             .next_seed(BudgetSeed {
@@ -422,10 +424,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
         Ok(())
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        self.budget.step().map_err(serde::de::Error::custom)?;
+    fn visit_map<A: ::serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
         if self.depth > MAX_YAML_PARSE_DEPTH {
-            return Err(serde::de::Error::custom("yaml: nesting too deep"));
+            return Err(::serde::de::Error::custom("yaml: nesting too deep"));
         }
         while let Some(()) = map.next_seed::<BudgetSeed<'_>>(BudgetSeed {
             budget: self.budget,
@@ -439,9 +441,9 @@ impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
         Ok(())
     }
 
-    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
-        self.budget.step().map_err(serde::de::Error::custom)?;
-        let (_variant, access) = data.variant_seed(serde::de::IgnoredAny)?;
+    fn visit_enum<A: ::serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
+        let (_variant, access) = data.variant::<String>()?;
         access.newtype_seed(BudgetSeed {
             budget: self.budget,
             depth: self.depth + 1,
@@ -449,7 +451,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for BudgetVisitor<'a> {
     }
 }
 
-impl<'de, 'a> serde::de::DeserializeSeed<'de> for BudgetSeed<'a> {
+impl<'de, 'a> ::serde::de::DeserializeSeed<'de> for BudgetSeed<'a> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
