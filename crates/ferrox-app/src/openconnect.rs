@@ -134,6 +134,7 @@ struct ServerUrl {
     path: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 struct OpenConnectConfig {
     server: ServerUrl,
