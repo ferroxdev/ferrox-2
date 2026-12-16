@@ -252,6 +252,10 @@ struct Inner {
     light: Option<Arc<crate::psiphon_light::Client>>,
     /// One in-proxy dial bucket for the client's life, as the reference holds it: a bucket built per attempt never throttles a client that reconnects.
     inproxy_limiter: Option<Arc<DialRateLimiter>>,
+    /// Latest tactics parameters snapshot from conduit builds: dial-loop keys (prefer/force/api-timeout/incompatible/rate-limit) overlay from here, since tactics are fetched inside `conduit()` and not retained by the dial loop.
+    tactics_parameters: Mutex<Option<Json>>,
+    /// Rate limiter rebuilt from tactics parameters when raw config names no rate-limit keys.
+    rate_limit_override: Mutex<Option<Arc<DialRateLimiter>>>,
 }
 
 /// The reference's protocol hold-off: a jittered delay before a new tunnel is activated.
@@ -1184,6 +1188,8 @@ impl PsiphonOut {
             replay,
             light,
             inproxy_limiter,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         });
         *lock(&inner.self_ref) = Arc::downgrade(&inner);
         let shutdown = Arc::new(LaneShutdown::new());
@@ -1497,6 +1503,7 @@ impl Inner {
         let inproxy_force_remaining = Arc::new(AtomicUsize::new(
             self.settings.inproxy_force_selection_count,
         ));
+        let mut force_seeded = false;
         let rate_limiter = self.inproxy_limiter.clone();
         while offset < limit {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1599,7 +1606,27 @@ impl Inner {
             if budget.is_zero() {
                 break;
             }
-            let inproxy_prefer = self.settings.inproxy_prefer_probability;
+            let tactics_snapshot = lock(&self.tactics_parameters).clone();
+            let inproxy_prefer = overlay_decimal(
+                &self.settings,
+                tactics_snapshot.as_ref(),
+                "InproxyTunnelProtocolPreferProbability",
+                self.settings.inproxy_prefer_probability,
+            );
+            if !force_seeded
+                && field(
+                    self.settings.raw.as_ref(),
+                    "InproxyTunnelProtocolForceSelectionCount",
+                )
+                .is_none()
+                && let Some(doc) = tactics_snapshot.as_ref()
+            {
+                let count = count_field(Some(doc), "InproxyTunnelProtocolForceSelectionCount", 0);
+                if count > 0 {
+                    inproxy_force_remaining.store(count, std::sync::atomic::Ordering::SeqCst);
+                }
+                force_seeded = true;
+            }
             let inproxy_only = !self.settings.protocols.is_empty()
                 && self
                     .settings
@@ -1607,12 +1634,22 @@ impl Inner {
                     .iter()
                     .all(|protocol| protocol.starts_with("INPROXY-"));
             let personal_pairing = self.settings.personal_pairing;
-            let incompatible = self.settings.inproxy_incompatible();
-            let inproxy_api_timeout = self
+            let incompatible = self
                 .settings
-                .inproxy_api_timeout
-                .mul_f64(self.settings.latency.multiplier());
-            let limiter = rate_limiter.clone();
+                .inproxy_incompatible_with(tactics_snapshot.as_ref());
+            let inproxy_api_timeout = overlay_millis(
+                &self.settings,
+                tactics_snapshot.as_ref(),
+                "InproxyPsiphonAPIRequestTimeoutMilliseconds",
+                10_000,
+                1_000,
+                self.settings.inproxy_api_timeout,
+            )
+            .max(Duration::from_secs(1))
+            .mul_f64(self.settings.latency.multiplier());
+            let limiter = lock(&self.rate_limit_override)
+                .clone()
+                .or_else(|| rate_limiter.clone());
             let rate_deadline = Instant::now() + budget;
             let force_remaining = Arc::clone(&inproxy_force_remaining);
             let requests =
@@ -2252,34 +2289,107 @@ impl Inner {
         if common.is_empty() && personal.is_empty() {
             return Err("psiphon conduit: no compartments".to_owned());
         }
+        // Snapshot tactics parameters for dial-loop overlays, and rebuild the rate limiter from them when raw config names no rate-limit keys.
+        if let Some(parameters) = &tactics.parameters {
+            *lock(&self.tactics_parameters) = Some(parameters.clone());
+            let raw = self.settings.raw.as_ref();
+            let raw_names_rate = field(raw, "InproxyClientDialRateLimitQuantity").is_some()
+                || field(raw, "InproxyClientDialRateLimitIntervalMilliseconds").is_some()
+                || field(raw, "InproxyClientDialRateLimitInterval").is_some();
+            if !raw_names_rate && let Some((quantity, interval)) = rate_limit(Some(parameters)) {
+                *lock(&self.rate_limit_override) =
+                    Some(Arc::new(DialRateLimiter::new(quantity, interval)));
+            }
+        }
+        let params = tactics.parameters.as_ref();
+        let raw = self.settings.raw.as_ref();
+        let effective_network_type = if field(raw, "NetworkType").is_some() {
+            self.settings.inproxy_network_type.clone()
+        } else {
+            text(params, "NetworkType").map_or_else(
+                || self.settings.inproxy_network_type.clone(),
+                |t| t.to_ascii_uppercase(),
+            )
+        };
         let conduit = Arc::new(crate::psiphon_webrtc::Conduit::new(
             routes,
             common,
             personal,
             inproxy_stun_servers(&self.settings, &tactics),
             inproxy_stun_servers_rfc5780(&self.settings, &tactics),
-            self.settings.inproxy_disable_stun,
-            self.settings.inproxy_discover_nat,
-            self.settings
-                .inproxy_discover_nat_timeout
-                .mul_f64(self.settings.latency.multiplier())
-                .min(Duration::from_secs(600)),
-            self.settings.inproxy_media_streams,
-            self.settings.inproxy_media_traffic_shaping,
-            self.settings
-                .inproxy_media_traffic_shaping_parameters
-                .clone(),
-            self.settings.inproxy_traffic_shaping,
-            self.settings.inproxy_traffic_shaping_parameters.clone(),
-            self.settings.inproxy_disable_ipv6_ice,
-            self.settings.inproxy_disable_inbound_mobile
-                && self.settings.inproxy_network_type == "MOBILE",
+            self.settings.inproxy_disable_stun
+                || bool_setting(params, "InproxyDisableSTUN")
+                || bool_setting(params, "InproxyClientDisableSTUN"),
+            overlay_decimal(
+                &self.settings,
+                params,
+                "InproxyClientDiscoverNATProbability",
+                self.settings.inproxy_discover_nat,
+            ),
+            overlay_millis(
+                &self.settings,
+                params,
+                "InproxyClientDiscoverNATTimeoutMilliseconds",
+                10_000,
+                0,
+                self.settings.inproxy_discover_nat_timeout,
+            )
+            .mul_f64(self.settings.latency.multiplier())
+            .min(Duration::from_secs(600)),
+            overlay_decimal(
+                &self.settings,
+                params,
+                "InproxyWebRTCMediaStreamsProbability",
+                self.settings.inproxy_media_streams,
+            ),
+            overlay_decimal(
+                &self.settings,
+                params,
+                "InproxyWebRTCMediaStreamsTrafficShapingProbability",
+                self.settings.inproxy_media_traffic_shaping,
+            ),
+            if field(raw, "InproxyWebRTCMediaStreamsTrafficShapingParameters").is_some() {
+                self.settings
+                    .inproxy_media_traffic_shaping_parameters
+                    .clone()
+            } else {
+                traffic_shaping_parameters_with_default(
+                    params,
+                    "InproxyWebRTCMediaStreamsTrafficShapingParameters",
+                    crate::psiphon_webrtc::TrafficShapingParameters::media_default(),
+                )
+            },
+            overlay_decimal(
+                &self.settings,
+                params,
+                "InproxyWebRTCDataChannelTrafficShapingProbability",
+                self.settings.inproxy_traffic_shaping,
+            ),
+            if field(raw, "InproxyWebRTCDataChannelTrafficShapingParameters").is_some() {
+                self.settings.inproxy_traffic_shaping_parameters.clone()
+            } else {
+                traffic_shaping_parameters(
+                    params,
+                    "InproxyWebRTCDataChannelTrafficShapingParameters",
+                )
+            },
+            self.settings.inproxy_disable_ipv6_ice
+                || bool_setting(params, "InproxyClientDisableIPv6ICECandidates")
+                || bool_setting(params, "InproxyDisableIPv6ICECandidates"),
+            (self.settings.inproxy_disable_inbound_mobile
+                || bool_setting(params, "InproxyClientDisableInboundForMobileNetworks")
+                || bool_setting(params, "InproxyDisableInboundForMobileNetworks"))
+                && effective_network_type == "MOBILE",
             self.settings.inproxy_debug,
             !bool_setting(
                 self.settings.raw.as_ref(),
                 "InproxyClientDisableWaitToShareSession",
             ),
-            self.settings.inproxy_front_timeouts.clone(),
+            if field(raw, "InproxyFrontingProviderClientMaxRequestTimeouts").is_some() {
+                self.settings.inproxy_front_timeouts.clone()
+            } else {
+                key_durations(params, "InproxyFrontingProviderClientMaxRequestTimeouts")
+            },
             self.settings.conduit_protocols.clone(),
             self.settings.dial_timeout(),
             overlay_millis(
@@ -4935,9 +5045,32 @@ impl Settings {
 
     /// The reference skips in-proxy dial parameters on a client-disallowed network.
     fn inproxy_incompatible(&self) -> bool {
-        self.inproxy_incompatible_networks
-            .iter()
-            .any(|network| network == &self.inproxy_network_type)
+        self.inproxy_incompatible_with(None)
+    }
+
+    /// Incompatibility with a tactics-parameters overlay for the network list and the measured network type (raw config wins for both, matching the other overlays).
+    fn inproxy_incompatible_with(&self, params: Option<&Json>) -> bool {
+        let raw = self.raw.as_ref();
+        let networks: Vec<String> = if field(raw, "InproxyClientIncompatibleNetworkTypes").is_some()
+        {
+            self.inproxy_incompatible_networks.clone()
+        } else if params.is_some() {
+            string_list(params, "InproxyClientIncompatibleNetworkTypes")
+                .into_iter()
+                .map(|n| n.to_ascii_uppercase())
+                .collect()
+        } else {
+            self.inproxy_incompatible_networks.clone()
+        };
+        let network_type = if field(raw, "NetworkType").is_some() {
+            self.inproxy_network_type.clone()
+        } else {
+            text(params, "NetworkType").map_or_else(
+                || self.inproxy_network_type.clone(),
+                |t| t.to_ascii_uppercase(),
+            )
+        };
+        networks.iter().any(|network| network == &network_type)
     }
 
     /// Whether a client restriction skips this candidate; the reference coins per candidate.
@@ -19410,6 +19543,8 @@ mod tests {
             )),
             light: None,
             inproxy_limiter: None,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         };
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().expect("addr");
@@ -19486,6 +19621,8 @@ mod tests {
             )),
             light: None,
             inproxy_limiter: None,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         };
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().expect("addr");
@@ -20288,6 +20425,8 @@ mod tests {
             )),
             light: None,
             inproxy_limiter: None,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         };
         let (at, _) = inner.start();
         assert_eq!(at, 0);
@@ -20352,6 +20491,8 @@ mod tests {
             )),
             light: None,
             inproxy_limiter: None,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         };
         let (at, _) = inner.start();
         assert_eq!(at, 42, "start uses the shared lookup");
@@ -20430,6 +20571,8 @@ mod tests {
             )),
             light: None,
             inproxy_limiter: None,
+            tactics_parameters: Mutex::new(None),
+            rate_limit_override: Mutex::new(None),
         };
         let (at, _) = inner.start();
         assert_eq!(

@@ -358,7 +358,7 @@ fn tactics_from_json(payload: &Json) -> Tactics {
 }
 
 /// Remote `Parameters` keys this build actually consumes: the broker/compartment/STUN lists read here, plus the DSL fetcher knobs applied in `psiphon.rs`. Anything else the server pushes is named once so a silently-ignored adaptation is at least visible (keys only, never values).
-const CONSUMED_PARAMETER_KEYS: [&str; 27] = [
+const CONSUMED_PARAMETER_KEYS: [&str; 49] = [
     "InproxyBrokerSpecs",
     "InproxyCommonCompartmentIDs",
     "InproxyClientSTUNServerAddresses",
@@ -367,6 +367,28 @@ const CONSUMED_PARAMETER_KEYS: [&str; 27] = [
     "InproxySTUNServerAddressesRFC5780",
     "EnableDSLFetcher",
     "DisableDSLFetcher",
+    "InproxyDisableSTUN",
+    "InproxyClientDisableSTUN",
+    "InproxyClientDiscoverNATProbability",
+    "InproxyClientDiscoverNATTimeoutMilliseconds",
+    "InproxyWebRTCMediaStreamsProbability",
+    "InproxyWebRTCMediaStreamsTrafficShapingProbability",
+    "InproxyWebRTCMediaStreamsTrafficShapingParameters",
+    "InproxyWebRTCDataChannelTrafficShapingProbability",
+    "InproxyWebRTCDataChannelTrafficShapingParameters",
+    "InproxyClientDisableIPv6ICECandidates",
+    "InproxyDisableIPv6ICECandidates",
+    "InproxyClientDisableInboundForMobileNetworks",
+    "InproxyDisableInboundForMobileNetworks",
+    "NetworkType",
+    "InproxyClientIncompatibleNetworkTypes",
+    "InproxyClientDialRateLimitQuantity",
+    "InproxyClientDialRateLimitIntervalMilliseconds",
+    "InproxyClientDialRateLimitInterval",
+    "InproxyFrontingProviderClientMaxRequestTimeouts",
+    "InproxyPsiphonAPIRequestTimeoutMilliseconds",
+    "InproxyTunnelProtocolPreferProbability",
+    "InproxyTunnelProtocolForceSelectionCount",
     "DSLFetcherTunneledRequestTimeout",
     "DSLFetcherTunneledRequestRetryCount",
     "DSLFetcherTunneledRequestRetryDelay",

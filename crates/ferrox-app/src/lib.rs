@@ -1954,7 +1954,13 @@ fn strict_json() -> bool {
         .is_some_and(|value| value == "true")
 }
 
-fn yaml_mapping(map: &serde_yaml_ng::Mapping) -> Result<Vec<(String, crate::json::Json)>, String> {
+fn yaml_mapping_depth(
+    map: &serde_yaml_ng::Mapping,
+    depth: usize,
+) -> Result<Vec<(String, crate::json::Json)>, String> {
+    if depth > MAX_CONFIG_CONVERT_DEPTH {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
     let mut explicit = Vec::new();
     let mut merge_values = Vec::new();
     for (key, value) in map {
@@ -1972,12 +1978,12 @@ fn yaml_mapping(map: &serde_yaml_ng::Mapping) -> Result<Vec<(String, crate::json
                     "failed to convert yaml to json: duplicate map key {key:?}"
                 ));
             }
-            explicit.push((key, yaml_json(value)?));
+            explicit.push((key, yaml_json_depth(value, depth + 1)?));
         }
     }
     let mut inherited: Vec<(String, crate::json::Json)> = Vec::new();
     for value in merge_values {
-        for source in yaml_merge_sources(value)? {
+        for source in yaml_merge_sources(value, depth + 1)? {
             for (key, value) in source {
                 if !explicit.iter().any(|(have, _)| have == &key)
                     && !inherited.iter().any(|(have, _)| have == &key)
@@ -2011,13 +2017,14 @@ fn yaml_key(key: &serde_yaml_ng::Value) -> Result<String, String> {
 
 fn yaml_merge_sources(
     value: &serde_yaml_ng::Value,
+    depth: usize,
 ) -> Result<Vec<Vec<(String, crate::json::Json)>>, String> {
     match value {
-        serde_yaml_ng::Value::Mapping(map) => Ok(vec![yaml_mapping(map)?]),
+        serde_yaml_ng::Value::Mapping(map) => Ok(vec![yaml_mapping_depth(map, depth)?]),
         serde_yaml_ng::Value::Sequence(items) => items
             .iter()
             .map(|item| match item {
-                serde_yaml_ng::Value::Mapping(map) => yaml_mapping(map),
+                serde_yaml_ng::Value::Mapping(map) => yaml_mapping_depth(map, depth + 1),
                 _ => Err("failed to convert yaml to json: merge value is not a mapping".to_owned()),
             })
             .collect(),
@@ -2025,8 +2032,22 @@ fn yaml_merge_sources(
     }
 }
 
+/// Conversion depth bound: serde_yaml_ng hands back an expanded tree, and walking it recursively past this depth overflows the stack before the JSON parser's own depth-32 refusal can fire.
+const MAX_CONFIG_CONVERT_DEPTH: usize = 64;
+
 #[allow(clippy::cast_precision_loss)]
 fn yaml_json(value: &serde_yaml_ng::Value) -> Result<crate::json::Json, String> {
+    yaml_json_depth(value, 0)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn yaml_json_depth(
+    value: &serde_yaml_ng::Value,
+    depth: usize,
+) -> Result<crate::json::Json, String> {
+    if depth > MAX_CONFIG_CONVERT_DEPTH {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
     use crate::json::Json;
     Ok(match value {
         serde_yaml_ng::Value::Null => Json::Null,
@@ -2044,16 +2065,27 @@ fn yaml_json(value: &serde_yaml_ng::Value) -> Result<crate::json::Json, String> 
             Json::Num(number)
         }
         serde_yaml_ng::Value::String(value) => Json::Str(value.clone()),
-        serde_yaml_ng::Value::Sequence(items) => {
-            Json::Arr(items.iter().map(yaml_json).collect::<Result<_, _>>()?)
-        }
-        serde_yaml_ng::Value::Mapping(map) => Json::Obj(yaml_mapping(map)?),
-        serde_yaml_ng::Value::Tagged(tagged) => yaml_json(&tagged.value)?,
+        serde_yaml_ng::Value::Sequence(items) => Json::Arr(
+            items
+                .iter()
+                .map(|item| yaml_json_depth(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        serde_yaml_ng::Value::Mapping(map) => Json::Obj(yaml_mapping_depth(map, depth)?),
+        serde_yaml_ng::Value::Tagged(tagged) => yaml_json_depth(&tagged.value, depth + 1)?,
     })
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn toml_json(value: &toml::Value) -> Result<crate::json::Json, String> {
+    toml_json_depth(value, 0)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn toml_json_depth(value: &toml::Value, depth: usize) -> Result<crate::json::Json, String> {
+    if depth > MAX_CONFIG_CONVERT_DEPTH {
+        return Err("failed to convert toml to map: nesting too deep".to_owned());
+    }
     use crate::json::Json;
     Ok(match value {
         toml::Value::String(value) => Json::Str(value.clone()),
@@ -2072,7 +2104,7 @@ fn toml_json(value: &toml::Value) -> Result<crate::json::Json, String> {
         toml::Value::Table(table) => Json::Obj(
             table
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), toml_json(value)?)))
+                .map(|(key, value)| Ok((key.clone(), toml_json_depth(value, depth + 1)?)))
                 .collect::<Result<_, String>>()?,
         ),
     })
