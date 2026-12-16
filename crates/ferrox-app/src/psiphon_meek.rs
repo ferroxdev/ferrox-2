@@ -2484,6 +2484,81 @@ mod tests {
     /// Front sockets disable Nagle, like the reference dialer: a POST must not wait on delayed ACKs.
     #[cfg(unix)]
     #[test]
+    fn poll_backoff_grows_caps_and_resets_on_traffic() {
+        let mut poll = super::Poll::new();
+        assert_eq!(poll.wait(), Duration::from_millis(100));
+        poll.note(true, true);
+        assert_eq!(poll.wait(), Duration::from_millis(150));
+        poll.note(true, true);
+        assert_eq!(poll.wait(), Duration::from_millis(225));
+        poll.note(false, false);
+        assert_eq!(
+            poll.wait(),
+            Duration::from_millis(1),
+            "traffic repolls at once"
+        );
+        assert_eq!(
+            poll.wait(),
+            Duration::from_millis(100),
+            "then back to the base interval"
+        );
+        for _ in 0..40 {
+            poll.note(true, true);
+            poll.wait();
+        }
+        assert_eq!(
+            poll.wait(),
+            Duration::from_secs(5),
+            "growth caps at MAX_POLL"
+        );
+    }
+
+    #[test]
+    fn header_template_excludes_host_and_cookie_and_dedupes() {
+        let profile = super::Profile {
+            cookie_name: String::new(),
+            content_type: "text/plain",
+            request_limit: 8192,
+            redial_tls: 0.0,
+            payload_padding: None,
+            user_agent: "UA".to_owned(),
+        };
+        let headers = vec![
+            ("Host".to_owned(), "front.example".to_owned()),
+            ("X-Test".to_owned(), "1".to_owned()),
+            ("x-test".to_owned(), "2".to_owned()),
+            ("Cookie".to_owned(), "a=b".to_owned()),
+            ("User-Agent".to_owned(), String::new()),
+        ];
+        let (template, lowered, host, own_cookie) =
+            super::build_header_template(&headers, &profile);
+        assert_eq!(host.as_deref(), Some("front.example"));
+        assert_eq!(own_cookie, "a=b");
+        assert!(template.iter().any(|(n, v)| n == "X-Test" && v == "1"));
+        assert!(!template.iter().any(|(n, _)| {
+            n.eq_ignore_ascii_case("x-test")
+                && template
+                    .iter()
+                    .filter(|(m, _)| m.eq_ignore_ascii_case("x-test"))
+                    .count()
+                    > 1
+        }));
+        assert_eq!(
+            template
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1,
+            "the empty configured agent is replaced by the profile default"
+        );
+        assert!(
+            lowered
+                .iter()
+                .all(|(n, _)| n.chars().all(|c| !c.is_ascii_uppercase()))
+        );
+    }
+
+    #[test]
     fn a_front_socket_has_nodelay() {
         use std::os::unix::io::AsRawFd as _;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
