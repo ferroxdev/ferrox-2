@@ -344,7 +344,7 @@ impl YamlBudget {
     }
 }
 
-use ::serde::de::{DeserializeSeed as _, MapAccess as _, SeqAccess as _, VariantAccess as _};
+use ::serde::de::{DeserializeSeed as _, MapAccess as _, VariantAccess as _};
 
 struct BudgetSeed<'a> {
     budget: &'a YamlBudget,
@@ -356,7 +356,7 @@ struct BudgetVisitor<'a> {
     depth: usize,
 }
 
-impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
+impl<'de> ::serde::de::Visitor<'de> for BudgetVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -449,7 +449,7 @@ impl<'de, 'a> ::serde::de::Visitor<'de> for BudgetVisitor<'a> {
     }
 }
 
-impl<'de, 'a> ::serde::de::DeserializeSeed<'de> for BudgetSeed<'a> {
+impl<'de> ::serde::de::DeserializeSeed<'de> for BudgetSeed<'_> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -947,10 +947,12 @@ mod tests {
         let mut prev = "a".to_owned();
         for level in 0..12 {
             let name = format!("l{level}");
-            doc.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                doc,
                 "{name}: &{name} [{}]\n",
                 vec![format!("*{prev}"); 9].join(",")
-            ));
+            );
             prev = name;
         }
         doc.push_str("proxies: [*l11]\n");
