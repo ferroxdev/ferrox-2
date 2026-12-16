@@ -233,10 +233,10 @@ impl Wire {
                     if let Some(packet) = extract_tcp_frame(incoming) {
                         return Ok(Some(packet));
                     }
-                    if let Some(wake) = wake {
-                        if !readable(stream, wake, timeout)? {
-                            return Ok(None);
-                        }
+                    if let Some(wake) = wake
+                        && !readable(stream, wake, timeout)?
+                    {
+                        return Ok(None);
                     }
                     let mut chunk = [0u8; 16_384];
                     match stream.read(&mut chunk) {
@@ -323,6 +323,7 @@ impl std::fmt::Debug for ControlStream {
 }
 
 impl ControlStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         wire: Wire,
         remote: SocketAddr,
