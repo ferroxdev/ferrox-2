@@ -727,6 +727,12 @@ impl Guard {
             }
         }
         for (destination, prefix) in plan.pins() {
+            if windows_link_local_v6(*destination) {
+                eprintln!(
+                    "tun inbound: link-local IPv6 server edge {destination}/{prefix} cannot carry its scope on Windows; skipping its pin (the dial will fail closed)"
+                );
+                continue;
+            }
             if local_destination(&mut manager, *destination) {
                 continue;
             }
@@ -1046,6 +1052,9 @@ impl Guard {
         if !self.plan.routes().iter().any(&covered) {
             return None;
         }
+        if windows_link_local_v6(address) {
+            return Some(false);
+        }
         if self.local_now(address) {
             return Some(true);
         }
@@ -1323,6 +1332,17 @@ impl Guard {
         }
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Windows link-local v6 destinations cannot carry their scope through route_manager (its FFI zeroes `sin6_scope_id` both ways): installing such a pin would silently misroute, so pin creation warns and skips/refuses instead (dial-time binding then fails that edge closed rather than leaking into the capture).
+#[cfg(target_os = "windows")]
+fn windows_link_local_v6(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_link_local_v6(_address: IpAddr) -> bool {
+    false
 }
 
 /// Whether a replaced pre-existing route should be put back on release: only when no live route for the key remains in the table and no other guard holds the pin. Pure so the decision is unit-testable without a route table.
