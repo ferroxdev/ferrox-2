@@ -21346,7 +21346,7 @@ fn serve_trojan_kcp(
         let (reader, writer, close) = kcp_parts_metered(conn, meter);
         return serve_trojan_mux(reader, writer, close, &[]);
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -22177,7 +22177,7 @@ fn serve_trojan_xdrive(
         let close = xdrive_close(&session);
         return serve_trojan_mux(session.clone(), session, close, &[]);
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -22878,7 +22878,7 @@ fn serve_trojan_quic(mut stream: crate::quic::QuicStream, key: &[[u8; 56]], free
                     &[],
                 );
             }
-            let Some(target) = target.socket_client() else {
+            let Some(target) = target.socket() else {
                 stream.close();
                 return;
             };
@@ -22974,7 +22974,7 @@ fn serve_trojan_hysteria(mut io: crate::hysteria::Flow, key: &[[u8; 56]], freedo
                 let close = io.clone();
                 return serve_trojan_mux(io.clone(), io, Arc::new(move || close.close()), &[]);
             }
-            let Some(target) = target.socket_client() else {
+            let Some(target) = target.socket() else {
                 io.close();
                 return;
             };
@@ -33274,7 +33274,7 @@ fn serve_trojan_raw(mut stream: Connection, key: &[[u8; 56]], freedom: bool) {
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33529,7 +33529,7 @@ fn serve_trojan_ws(stream: Connection, key: &[[u8; 56]], path: &str, freedom: bo
         spawn_trojan_mux(reader, writer, Arc::new(move || closer.close()), Vec::new());
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33604,7 +33604,7 @@ fn serve_trojan_httpupgrade(
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -33673,7 +33673,7 @@ pub(crate) fn serve_trojan_grpc_muxed(
         spawn_trojan_mux(reader, writer, Arc::new(move || closer.close()), Vec::new());
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         reader.abort();
         return;
     };
@@ -33765,7 +33765,7 @@ fn serve_trojan_httpheader_with(
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -34267,7 +34267,7 @@ fn relay_trojan_request<S>(
         }
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     if cmd == 3 {
@@ -34406,7 +34406,7 @@ fn serve_session_trojan_ws<R: Read + Send + 'static, W: FrameWrite + 'static>(
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {
@@ -34571,7 +34571,7 @@ fn serve_trojan_xhttp_accepted(
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         cwriter.finish();
         return;
     };
@@ -34657,7 +34657,7 @@ fn serve_session_trojan_httpupgrade<
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         crate::httpupgrade::quiet(&raw);
         return;
     };
@@ -34747,7 +34747,7 @@ fn serve_session_trojan_httpheader<
         );
         return;
     }
-    let Some(target) = target.socket_client() else {
+    let Some(target) = target.socket() else {
         return;
     };
     let Some(uplink) = dial_or_report(&target) else {

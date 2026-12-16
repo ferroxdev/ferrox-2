@@ -722,8 +722,11 @@ fn bind_socket(destination: IpAddr) -> Result<UdpSocket, String> {
     .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
     crate::sockopt::apply_underlay(None, &sock, probe_addr, false)
         .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
-    sock.bind(&SockAddr::from(SocketAddr::new(local.ip(), 0)))
-        .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
+    sock.bind(&SockAddr::from(SocketAddr::new(
+        local.as_socket().map_or(unspecified, |a| a.ip()),
+        0,
+    )))
+    .map_err(|error| format!("psiphon webrtc bind: {error}"))?;
     Ok(UdpSocket::from(sock))
 }
 
