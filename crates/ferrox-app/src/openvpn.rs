@@ -1548,6 +1548,7 @@ mod tests {
             .expect("mints")
             .cert
             .pem()
+            .replace("\r\n", "\n")
             .replace('\n', "\\n")
     }
 
