@@ -341,8 +341,8 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       [[ "$(uname -s)" == Linux ]] || { note "official OpenVPN matrix cells are Linux-only"; return 1; }
       note "building the pinned OpenVPN at $rev"
       (cd "upstream/$name" && cmake -S . -B build-matrix -DUNSUPPORTED_BUILDS=ON \
-        -DCMAKE_BUILD_TYPE=Release -DENABLE_LZO=OFF -DENABLE_LZ4=OFF \
-        -DENABLE_PKCS11=OFF -DUSE_WERROR=OFF &&
+        -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DENABLE_LZO=OFF \
+        -DENABLE_LZ4=OFF -DENABLE_PKCS11=OFF -DUSE_WERROR=OFF &&
         cmake --build build-matrix --target openvpn --parallel) >&2 || return 1
       local openvpn_bin
       openvpn_bin="$(built "upstream/$name/build-matrix/openvpn")" || return 1
