@@ -139,10 +139,12 @@ pub(crate) const EARLY_BYTES: usize = 1 << 20;
 /// The most capsule bytes one HTTP/3 request stream may hold while a capsule is incomplete, the
 /// same ceiling the HTTP/2 path uses.
 const CAPSULE_CAP: usize = 1 << 20;
-/// Frames the connection may hold before `dgram_send` refuses more: a whole
-/// stack batch, and a peer that drains slower drops what the wire delivers
-/// above its own receive queue, which the inner TCP then backs off from for
-/// seconds.
+/// Frames the connection may hold before `dgram_send` refuses more: the
+/// reference queues 32, and a peer that drains slower drops what the wire
+/// delivers above its own receive queue, which the inner TCP then backs off
+/// from for seconds.
+const DGRAM_INFLIGHT: usize = 32;
+/// The client queues a whole stack batch, not the acknowledgement's grain; the server keeps `DGRAM_INFLIGHT`.
 const DGRAM_SEND_QUEUE: usize = QUEUE;
 /// A burst the reader has not drained is a lost DATAGRAM and a second of inner TCP RTO; aether asks up to 7 MiB of its lanes.
 const MASQUE_BUFFER: i32 = 4 << 20;
@@ -3264,7 +3266,7 @@ pub(crate) fn serve_inbound(
     let Some(mut config) = quic::serve_config(&identity) else {
         return Err("unreadable masque tls identity".to_owned());
     };
-    config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
+    config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_INFLIGHT);
     if let Some(params) = spec.quic {
         quic::apply_hysteria_quic(&mut config, &params, true);
     }
@@ -8251,7 +8253,7 @@ mod tests {
             kernel_rx: false,
         };
         let mut server_config = quic::serve_config(&identity).expect("serves");
-        server_config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
+        server_config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_INFLIGHT);
         let spec = ClientSpec {
             address: "127.0.0.1".to_owned(),
             port: 0,
