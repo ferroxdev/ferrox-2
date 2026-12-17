@@ -740,7 +740,7 @@ unsafe fn xor_ladder_from<V: Lanes>(
     unsafe { xor_ladder_impl::<V, true>(key, nonce, start, head, src, Dst::from_mut(dst)) }
 }
 
-#[cfg(any(not(target_arch = "aarch64"), test))]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn xor_ladder_from_dst<V: Lanes>(
     key: &[u8; 32],
