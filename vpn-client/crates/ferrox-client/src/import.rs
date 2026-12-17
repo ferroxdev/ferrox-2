@@ -940,12 +940,12 @@ mod tests {
 
     #[test]
     fn yaml_budget_rejects_alias_expansion_and_accepts_plain_documents() {
+        use std::fmt::Write as _;
         let plain = "proxies:\n  - name: a\n    type: socks5\n";
         assert!(yaml_value_budgeted(plain).is_ok());
         // Billion-laughs shape: each level references the previous anchor nine times.
         let mut doc = String::from("a: &a [\"lol\"]\n");
         let mut prev = "a".to_owned();
-        use std::fmt::Write as _;
         for level in 0..12 {
             let name = format!("l{level}");
             let _ = writeln!(
