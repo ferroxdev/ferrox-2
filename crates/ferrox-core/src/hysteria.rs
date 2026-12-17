@@ -1525,10 +1525,7 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
         let header_count = rest[..end]
             .split(|&byte| byte == b'\n')
             .skip(1)
-            .filter(|line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                !line.is_empty() && line.contains(&b':')
-            })
+            .filter(|line| line.contains(&b':'))
             .count();
         let mut headers = Vec::with_capacity(header_count);
         let mut chunked = false;

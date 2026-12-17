@@ -132,8 +132,8 @@ fn qpack_block(count: usize) -> Vec<u8> {
 
 fn origin_raw(status: &str, generic: usize, extra: &str, body: &[u8]) -> Vec<u8> {
     let mut text = format!("HTTP/1.1 {status}\r\n");
-    for index in 0..generic {
-        writeln!(&mut text, "h{index:02}: v{index:02}\r").unwrap();
+    for _ in 0..generic {
+        text.push_str("a:\r\n");
     }
     text.push_str(extra);
     text.push_str("\r\n");
@@ -151,7 +151,7 @@ fn origin_interim_raw() -> Vec<u8> {
     let mut raw = text.into_bytes();
     raw.extend_from_slice(&origin_raw(
         "200 OK",
-        32,
+        64,
         "content-length: 64\r\n",
         &[0x63u8; 64],
     ));
@@ -281,7 +281,7 @@ fn v2_h3_response_body() -> Bench {
 fn v2_parse_h3_12_headers() -> Bench {
     let block = qpack_block(12);
     stateless(
-        50_000,
+        100_000,
         || v2::parse_h3_request(&block).unwrap(),
         |request| debug_checksum(&request),
     )
@@ -290,14 +290,14 @@ fn v2_parse_h3_12_headers() -> Bench {
 fn v2_parse_h3_32_headers() -> Bench {
     let block = qpack_block(32);
     stateless(
-        30_000,
+        60_000,
         || v2::parse_h3_request(&block).unwrap(),
         |request| debug_checksum(&request),
     )
 }
 
 fn v2_origin_length() -> Bench {
-    let raw = origin_raw("200 OK", 32, "content-length: 256\r\n", &[0x62u8; 256]);
+    let raw = origin_raw("200 OK", 64, "content-length: 256\r\n", &[0x62u8; 256]);
     stateless(
         30_000,
         || v2::parse_origin_response(&raw, "GET").unwrap(),
@@ -308,7 +308,7 @@ fn v2_origin_length() -> Bench {
 fn v2_origin_chunked() -> Bench {
     let raw = origin_raw(
         "200 OK",
-        32,
+        64,
         "transfer-encoding: chunked\r\n",
         b"5\r\nhello\r\n0\r\n\r\n",
     );
@@ -320,7 +320,7 @@ fn v2_origin_chunked() -> Bench {
 }
 
 fn v2_origin_eof() -> Bench {
-    let raw = origin_raw("200 OK", 32, "", &[0x62u8; 128]);
+    let raw = origin_raw("200 OK", 65, "", &[0x62u8; 128]);
     stateless(
         30_000,
         || v2::parse_origin_response(&raw, "GET").unwrap(),
@@ -329,7 +329,7 @@ fn v2_origin_eof() -> Bench {
 }
 
 fn v2_origin_head() -> Bench {
-    let raw = origin_raw("200 OK", 32, "content-length: 256\r\n", b"");
+    let raw = origin_raw("200 OK", 64, "content-length: 256\r\n", b"");
     stateless(
         30_000,
         || v2::parse_origin_response(&raw, "HEAD").unwrap(),
@@ -338,7 +338,7 @@ fn v2_origin_head() -> Bench {
 }
 
 fn v2_origin_204() -> Bench {
-    let raw = origin_raw("204 No Content", 32, "", b"");
+    let raw = origin_raw("204 No Content", 65, "", b"");
     stateless(
         30_000,
         || v2::parse_origin_response(&raw, "GET").unwrap(),
@@ -494,8 +494,8 @@ fn main() {
             v2_h3_response_bodyless(),
         ),
         "v2_h3_response_body" => ("v2_h3_response_body", 30_000, v2_h3_response_body()),
-        "v2_parse_h3_12_headers" => ("v2_parse_h3_12_headers", 50_000, v2_parse_h3_12_headers()),
-        "v2_parse_h3_32_headers" => ("v2_parse_h3_32_headers", 30_000, v2_parse_h3_32_headers()),
+        "v2_parse_h3_12_headers" => ("v2_parse_h3_12_headers", 100_000, v2_parse_h3_12_headers()),
+        "v2_parse_h3_32_headers" => ("v2_parse_h3_32_headers", 60_000, v2_parse_h3_32_headers()),
         "v2_origin_length" => ("v2_origin_length", 30_000, v2_origin_length()),
         "v2_origin_chunked" => ("v2_origin_chunked", 30_000, v2_origin_chunked()),
         "v2_origin_eof" => ("v2_origin_eof", 30_000, v2_origin_eof()),

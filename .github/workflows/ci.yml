@@ -51,6 +51,7 @@ jobs:
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       links: ${{ steps.scope.outputs.links }}
+      methods: ${{ steps.scope.outputs.methods }}
       reason: ${{ steps.scope.outputs.reason }}
       hosts: ${{ steps.hosts.outputs.matrix }}
     steps:
@@ -308,7 +309,7 @@ jobs:
   openvpn-proof:
     name: OpenVPN proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'openvpn')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -376,7 +377,7 @@ jobs:
   hysteria-proof:
     name: Hysteria proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'carrier-hysteria')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
