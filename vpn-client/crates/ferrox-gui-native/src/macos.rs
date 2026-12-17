@@ -34,6 +34,7 @@ use objc2_foundation::{
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -50,6 +51,7 @@ struct ControllerIvars {
     startup: Cell<bool>,
     handle: ClientHandle,
     inbox: Arc<Mutex<VecDeque<Event>>>,
+    wake: Arc<AtomicBool>,
     profiles: RefCell<Vec<Profile>>,
     subscriptions: RefCell<Vec<Subscription>>,
     settings: RefCell<Settings>,
@@ -214,6 +216,7 @@ define_class!(
     impl Controller {
         #[unsafe(method(tick:))]
         fn tick(&self, _sender: *mut AnyObject) {
+            self.ivars().wake.store(false, Ordering::Release);
             loop {
                 let next = self.ivars().inbox.lock().unwrap().pop_front();
                 match next {
@@ -1598,6 +1601,7 @@ impl Controller {
         mtm: MainThreadMarker,
         handle: ClientHandle,
         inbox: Arc<Mutex<VecDeque<Event>>>,
+        wake: Arc<AtomicBool>,
         content: &NSView,
         window: &NSWindow,
     ) -> Retained<Self> {
@@ -3050,6 +3054,7 @@ impl Controller {
             startup: Cell::new(true),
             handle,
             inbox,
+            wake,
             profiles: RefCell::new(Vec::new()),
             subscriptions: RefCell::new(Vec::new()),
             settings: RefCell::new(Settings::default()),
@@ -5224,10 +5229,12 @@ define_class!(
                 return;
             };
             let controller_started = Instant::now();
+            let wake = Arc::new(AtomicBool::new(false));
             let controller = Controller::new(
                 mtm,
                 handle,
                 Arc::clone(&self.ivars().inbox),
+                Arc::clone(&wake),
                 &self.ivars().content,
                 &self.ivars().window,
             );
@@ -5246,13 +5253,15 @@ define_class!(
                 .spawn(move || {
                     while let Ok(event) = events.recv() {
                         inbox.lock().unwrap().push_back(event);
-                        unsafe {
-                            let controller = &*(target.0 as *const NSObject);
-                            controller.performSelectorOnMainThread_withObject_waitUntilDone(
-                                sel!(tick:),
-                                None,
-                                false,
-                            );
+                        if !wake.swap(true, Ordering::AcqRel) {
+                            unsafe {
+                                let controller = &*(target.0 as *const NSObject);
+                                controller.performSelectorOnMainThread_withObject_waitUntilDone(
+                                    sel!(tick:),
+                                    None,
+                                    false,
+                                );
+                            }
                         }
                     }
                 }) {
