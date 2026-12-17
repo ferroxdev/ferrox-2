@@ -1510,7 +1510,7 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
                 .map_err(|error| format!("failed to dial to {shown}: {error}"))?,
             )
         } else {
-            let tcp = tcp_stream_addresses(resolved.as_deref().unwrap_or(&[]), left)
+            let tcp = tcp_stream_addresses(resolved.as_deref().unwrap_or(&[]), deadline)
                 .map_err(|error| format!("failed to dial to {shown}: {error}"))?;
             Box::new(
                 Timed::new(tcp, deadline)
