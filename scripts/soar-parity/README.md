@@ -25,10 +25,10 @@ pairing passes only when both engines speak the same wire.
   reference over the same relay. It gates the cold start, the warm median at
   each configured size, the client+server CPU time, the client+server resident
   anonymous memory and the queries per KiB. Peak RSS is reported beside the
-  gates: it is
-  dominated by the host binary's read-only pages (ferrox-app idles at 13-14 MiB
-  per role before any flow, the Go harness at 7.5 MiB), not by the tunnel. The
-  floors are flags, so a run can demand more than parity.
+  gates: on 4 KiB-page Linux, ferrox-app splits its read-only file mappings into
+  12 KiB VMAs so fault-around does not pull 64 KiB of code per fault; each idle
+  role now sits near the Go harness at 7.5 MiB. The floors are flags, so a run
+  can demand more than parity.
 
 Both roles of ferrox are exercised through `ferrox-app` itself: a generated
 config starts an authoritative `soar` inbound for the server role and a
