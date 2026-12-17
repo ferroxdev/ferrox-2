@@ -216,10 +216,10 @@ def _tls(stream):
     return tls
 
 
-def _early_data(path):
-    """Split Xray's `?ed=N` WebSocket marker from the path sing-box speaks."""
+def _early_data(path, field="wsSettings.path"):
+    """Split Xray's `?ed=N` marker from the path sing-box speaks."""
     if not isinstance(path, str):
-        raise ValueError("`wsSettings.path` must be a string")
+        raise ValueError(f"`{field}` must be a string")
     parsed = urlsplit(path)
     kept = []
     early = None
@@ -230,10 +230,10 @@ def _early_data(path):
                     early = int(value)
                 except ValueError as error:
                     raise ValueError(
-                        "`wsSettings.path` has a non-numeric `ed`"
+                        f"`{field}` has a non-numeric `ed`"
                     ) from error
                 if early < 0:
-                    raise ValueError("`wsSettings.path` has a negative `ed`")
+                    raise ValueError(f"`{field}` has a negative `ed`")
             continue
         kept.append((key, value))
     return urlunsplit(parsed._replace(query=urlencode(kept))), early
@@ -264,7 +264,12 @@ def _transport(stream, server=False):
         transport = {"type": "httpupgrade"}
         for source, target in (("path", "path"), ("host", "host")):
             if source in settings:
-                transport[target] = settings[source]
+                value = settings[source]
+                if source == "path":
+                    value, _ = _early_data(value, "httpupgradeSettings.path")
+                    if server:
+                        value = urlsplit(value).path or "/"
+                transport[target] = value
         return transport
     if network == "quic":
         return {"type": "quic"}

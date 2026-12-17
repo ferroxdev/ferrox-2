@@ -60,8 +60,16 @@ def carrier(stream):
         opts = {}
         if ws.get("path"):
             opts["path"] = ws["path"]
-        if ws.get("headers"):
-            opts["headers"] = ws["headers"]
+        headers = dict(ws.get("headers") or {})
+        if not any(key.lower() == "host" for key in headers):
+            host = ws.get("host")
+            if isinstance(host, list):
+                host = host[0] if host else None
+            host = host or proxy.get("servername")
+            if host:
+                headers["Host"] = host
+        if headers:
+            opts["headers"] = headers
         if opts:
             proxy["ws-opts"] = opts
     elif network == "grpc":
