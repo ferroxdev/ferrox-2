@@ -1414,7 +1414,20 @@ struct AckClock {
 
 /// Expands one coalesced pure ACK into per-chunk ACKs so smoltcp grows cwnd by acknowledged bytes.
 #[derive(Default)]
-struct AckClocks(HashMap<TcpFlowKey, AckClock>);
+struct AckClocks(HashMap<TcpFlowKey, AckClock>, AckStats);
+
+#[derive(Default)]
+struct AckStats {
+    seen: u64,
+    syn: u64,
+    ack: u64,
+    pure: u64,
+    advanced: u64,
+    split: u64,
+    synthetic: u64,
+    bytes: u64,
+    max_delta: u32,
+}
 
 impl AckClocks {
     fn remember(&mut self, key: TcpFlowKey, clock: AckClock) {
@@ -1424,8 +1437,26 @@ impl AckClocks {
         self.0.insert(key, clock);
     }
 
+    fn report(&self) {
+        if self.1.seen <= 1 || self.1.seen.is_multiple_of(1024) || self.1.split == 1 {
+            eprintln!(
+                "ack clocks seen={} syn={} ack={} pure={} advanced={} split={} synthetic={} bytes={} max_delta={}",
+                self.1.seen,
+                self.1.syn,
+                self.1.ack,
+                self.1.pure,
+                self.1.advanced,
+                self.1.split,
+                self.1.synthetic,
+                self.1.bytes,
+                self.1.max_delta
+            );
+        }
+    }
+
     /// Split a pure ACK advance into at most `room` synthetic packets.
     fn split(&mut self, peer: [u8; 32], packet: &[u8], room: usize) -> Vec<Vec<u8>> {
+        self.1.seen += 1;
         let Some((ip_header, tcp_header, total)) = tcp_view(packet) else {
             return Vec::new();
         };
@@ -1443,6 +1474,7 @@ impl AckClocks {
         };
         let flags = tcp[13];
         if flags & 0x02 != 0 {
+            self.1.syn += 1;
             let mss = tcp_mss_option(tcp)
                 .map(|offset| u16::from_be_bytes([tcp[offset], tcp[offset + 1]]))
                 .filter(|&mss| mss != 0)
@@ -1457,6 +1489,7 @@ impl AckClocks {
         if flags & 0x10 == 0 {
             return Vec::new();
         }
+        self.1.ack += 1;
         let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
         if !self.0.contains_key(&key) {
             self.remember(
@@ -1479,15 +1512,21 @@ impl AckClocks {
         if delta <= 0 || delta as usize > ACK_SPAN {
             return Vec::new();
         }
+        self.1.advanced += 1;
+        self.1.bytes += delta as u64;
+        self.1.max_delta = self.1.max_delta.max(delta as u32);
         clock.last = Some(ack);
         if flags & 0x01 != 0 || total - ip_header > tcp_header {
             return Vec::new();
         }
+        self.1.pure += 1;
         let chunk = clock.mss.clamp(ACK_CHUNK_MIN, ACK_CHUNK_MAX);
         let count = ((delta as usize - 1) / chunk).min(room);
         if count == 0 {
             return Vec::new();
         }
+        self.1.split += 1;
+        self.1.synthetic += count as u64;
         let mut splits = Vec::with_capacity(count);
         for index in 1..=count {
             let acked = previous.wrapping_add((index * chunk) as u32);
@@ -2646,6 +2685,7 @@ impl ServerStack {
                 for ack in self.ack_clocks.split(packet.peer, &bytes[at..], room) {
                     self.device.push(Buf::from(ack), 0);
                 }
+                self.ack_clocks.report();
                 self.device.push(bytes, at);
             }
             Some(PROTOCOL_UDP) => {
