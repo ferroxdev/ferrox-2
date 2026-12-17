@@ -97,7 +97,22 @@ fun buildLane(
 ): EngineConfig {
     if (lane.kind.isOff) throw ConfigException("no lane selected")
     val chained = lane.chainWarp && lane.kind != LaneKind.WARP
-    val hiddenPort = if (chained) ephemeralPort() else null
+    // The hidden hop must not collide with the engine socks port, the metrics port, or any enabled front port: all four are loopback listeners in one engine config.
+    val hiddenPort = if (chained) {
+        val avoid = buildSet {
+            add(socksPort)
+            metricsPort?.let { add(it) }
+            if (settings.localSocksEnabled) add(settings.localSocksPort)
+            if (settings.localHttpEnabled) add(settings.localHttpPort)
+            if (settings.localMixedEnabled) add(settings.localMixedPort)
+        }
+        var picked = ephemeralPort()
+        var guard = 0
+        while (picked in avoid && guard++ < 16) picked = ephemeralPort()
+        picked
+    } else {
+        null
+    }
     val upstream = hiddenPort?.let { "socks5://127.0.0.1:$it" }
     val outbounds = mutableListOf<JsonElement>(tagged(laneOutbound(lane, laneDir, foxy, upstream), "proxy"))
     val rules = mutableListOf<JsonElement>()

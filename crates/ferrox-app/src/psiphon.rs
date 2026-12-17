@@ -837,7 +837,30 @@ struct Settings {
     raw: Option<Json>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Map a tactics `conduitMode` value the same way raw config is mapped (unknown values map to `None`, never to a mode).
+fn conduit_mode_from_params(params: Option<&Json>) -> Option<ConduitMode> {
+    let text = text(params, "conduitMode").or_else(|| text(params, "conduit_mode"))?;
+    match text.to_ascii_lowercase().as_str() {
+        "public" => Some(ConduitMode::Public),
+        "private" | "shirokhorshid" => Some(ConduitMode::Shirokhorshid),
+        "auto" => Some(ConduitMode::Auto),
+        _ => None,
+    }
+}
+
+/// Effective conduit timeout: raw config wins, tactics fill silence, else the Settings field.
+fn conduit_timeout_with(settings: &Settings, params: Option<&Json>) -> Duration {
+    let raw = settings.raw.as_ref();
+    if field(raw, "conduitTimeout").is_some() || field(raw, "conduit_timeout").is_some() {
+        return settings.conduit_timeout;
+    }
+    match number(params, "conduitTimeout").or_else(|| number(params, "conduit_timeout")) {
+        Some(seconds) => Duration::from_secs(seconds.clamp(10, 600)),
+        None => settings.conduit_timeout,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConduitMode {
     Auto,
     Public,
@@ -1386,8 +1409,12 @@ impl Inner {
                 return (0, Duration::ZERO);
             }
             if window == 0 {
+                let reset_snapshot = lock(&self.tactics_parameters).clone();
                 if self.settings.fronted_overrides.is_empty()
-                    && coin(self.settings.server_entry_reset_probability)
+                    && coin(
+                        self.settings
+                            .server_entry_reset_with(reset_snapshot.as_ref()),
+                    )
                 {
                     let entries = Arc::make_mut(&mut *guard);
                     shuffle(entries.as_mut_slice());
@@ -1401,7 +1428,7 @@ impl Inner {
                         &self.dsl_placeholders,
                         entries,
                         &mut moved,
-                        self.settings.server_entry_max_move_to_front,
+                        self.settings.server_entry_max_with(reset_snapshot.as_ref()),
                     );
                 }
             }
@@ -1439,7 +1466,8 @@ impl Inner {
             save_dial_parameters(&self.settings, name, protocol);
         }
         let mut guard = lock(&self.entries);
-        let max = self.settings.server_entry_max_move_to_front;
+        let snapshot = lock(&self.tactics_parameters).clone();
+        let max = self.settings.server_entry_max_with(snapshot.as_ref());
         if max == 0 {
             return;
         }
@@ -1568,8 +1596,6 @@ impl Inner {
             let config_state = self.config_state;
             let replay = Arc::clone(&self.replay);
             let dsl_placeholders = Arc::clone(&self.dsl_placeholders);
-            let dsl_retain_failed = self.settings.dsl_retain_failed;
-            let dsl_placeholder_ttl = self.settings.dsl_placeholder_ttl;
             let conduit = if self.settings.conduit
                 && batch
                     .iter()
@@ -1584,6 +1610,28 @@ impl Inner {
                 }
             } else {
                 None
+            };
+            // DSL dial-priority knobs overlay from the freshest tactics snapshot (this batch's conduit fetch just stored it when a conduit was built).
+            let fresh_snapshot = lock(&self.tactics_parameters).clone();
+            let dsl_retain_failed = overlay_decimal(
+                &self.settings,
+                fresh_snapshot.as_ref(),
+                "DSLPrioritizeDialRetainFailedProbability",
+                self.settings.dsl_retain_failed,
+            );
+            let dsl_placeholder_ttl = if field(
+                self.settings.raw.as_ref(),
+                "DSLPrioritizeDialPlaceholderTTLSeconds",
+            )
+            .is_some()
+            {
+                self.settings.dsl_placeholder_ttl
+            } else {
+                number(
+                    fresh_snapshot.as_ref(),
+                    "DSLPrioritizeDialPlaceholderTTLSeconds",
+                )
+                .map_or(self.settings.dsl_placeholder_ttl, Duration::from_secs)
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             let lead = if std::mem::take(&mut first_batch) {
@@ -2094,7 +2142,8 @@ impl Inner {
         if tag.is_empty() {
             return;
         }
-        let max = self.settings.server_entry_max_move_to_front;
+        let snapshot = lock(&self.tactics_parameters).clone();
+        let max = self.settings.server_entry_max_with(snapshot.as_ref());
         if max == 0 {
             return;
         }
@@ -2161,6 +2210,11 @@ impl Inner {
         if self.settings.conduit_mode != ConduitMode::Auto {
             return self.settings.conduit_mode;
         }
+        // A tactics snapshot naming `public` turns Auto off private pairing (fail-safe direction only: the server can disable personal pairing, never enable it unsolicited; Shirokhorshid from tactics is ignored here).
+        let snapshot = lock(&self.tactics_parameters).clone();
+        if conduit_mode_from_params(snapshot.as_ref()) == Some(ConduitMode::Public) {
+            return ConduitMode::Public;
+        }
         if self.conduit_fallback.load(Ordering::Acquire) {
             return ConduitMode::Public;
         }
@@ -2168,7 +2222,8 @@ impl Inner {
             return ConduitMode::Auto;
         }
         let started = *self.conduit_started.get_or_init(Instant::now);
-        if started.elapsed() >= self.settings.conduit_timeout {
+        let timeout = conduit_timeout_with(&self.settings, snapshot.as_ref());
+        if started.elapsed() >= timeout {
             self.conduit_fallback.store(true, Ordering::Release);
             return ConduitMode::Public;
         }
@@ -5077,6 +5132,26 @@ impl Settings {
     }
 
     /// Whether a client restriction skips this candidate; the reference coins per candidate.
+    /// Server-entry iterator reset probability with tactics overlay (raw config wins).
+    fn server_entry_reset_with(&self, params: Option<&Json>) -> f64 {
+        overlay_decimal(
+            self,
+            params,
+            "ServerEntryIteratorResetProbability",
+            self.server_entry_reset_probability,
+        )
+    }
+
+    /// Server-entry move-to-front cap with tactics overlay (raw config wins; absent in both keeps the -1 default).
+    fn server_entry_max_with(&self, params: Option<&Json>) -> i64 {
+        if field(self.raw.as_ref(), "ServerEntryIteratorMaxMoveToFront").is_some() {
+            self.server_entry_max_move_to_front
+        } else {
+            decimal(params, "ServerEntryIteratorMaxMoveToFront")
+                .map_or(self.server_entry_max_move_to_front, |value| value as i64)
+        }
+    }
+
     /// Restriction check with a tactics-parameters overlay: probabilities overlay decimals, region/ID lists overlay only when raw config names none (non-empty-wins, the inproxy STUN precedent).
     fn restricted_with(&self, params: Option<&Json>, server: &Server, conduit: bool) -> bool {
         let raw = self.raw.as_ref();
@@ -13777,6 +13852,65 @@ mod tests {
         assert!(
             configured_inproxy_brokers(&settings, false, None).is_empty(),
             "without tactics no brokers are configured"
+        );
+    }
+
+    #[test]
+    fn conduit_mode_and_timeout_overlay_from_tactics_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let public_params =
+            json::parse(r#"{"conduitMode":"public","conduitTimeout":42}"#).expect("params");
+        assert_eq!(
+            conduit_mode_from_params(Some(&public_params)),
+            Some(ConduitMode::Public)
+        );
+        assert_eq!(
+            conduit_timeout_with(&settings, Some(&public_params)),
+            Duration::from_secs(42),
+            "tactics timeout fills raw silence"
+        );
+        let raw_named = Settings::from_json(Some(
+            &json::parse(r#"{"conduitTimeout":99}"#).expect("settings"),
+        ))
+        .expect("settings");
+        assert_eq!(
+            conduit_timeout_with(&raw_named, Some(&public_params)),
+            Duration::from_secs(99),
+            "raw timeout wins over tactics"
+        );
+        assert_eq!(
+            conduit_mode_from_params(Some(
+                &json::parse(r#"{"conduitMode":"bogus"}"#).expect("params")
+            )),
+            None,
+            "an unknown tactics mode maps to no mode, never a guess"
+        );
+    }
+
+    #[test]
+    fn server_entry_iterator_knobs_overlay_from_tactics_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let params = json::parse(
+            r#"{"ServerEntryIteratorMaxMoveToFront":7,"ServerEntryIteratorResetProbability":0.5}"#,
+        )
+        .expect("params");
+        assert_eq!(settings.server_entry_max_with(Some(&params)), 7);
+        assert_eq!(settings.server_entry_reset_with(Some(&params)), 0.5);
+        let raw_named = Settings::from_json(Some(
+            &json::parse(r#"{"ServerEntryIteratorMaxMoveToFront":2}"#).expect("settings"),
+        ))
+        .expect("settings");
+        assert_eq!(
+            raw_named.server_entry_max_with(Some(&params)),
+            2,
+            "raw cap wins over tactics"
+        );
+        assert_eq!(
+            settings.server_entry_max_with(None),
+            -1,
+            "absent in both: the -1 default stands"
         );
     }
 
