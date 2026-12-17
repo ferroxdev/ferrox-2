@@ -2596,6 +2596,7 @@ pub(crate) struct FlowDial {
     source: Option<SendThrough>,
     sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
     strategy: Option<FreedomDomain>,
+    tag: Option<String>,
 }
 
 impl FlowDial {
@@ -2604,10 +2605,12 @@ impl FlowDial {
             source: SEND_THROUGH.with(std::cell::Cell::get),
             sockopts: DIAL_SOCKOPTS.with(|cell| cell.borrow().clone()),
             strategy: TARGET_STRATEGY.with(std::cell::Cell::get),
+            tag: OUTBOUND_TAG.with(|cell| cell.borrow().clone()),
         }
     }
 
     pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _tag = OutboundTag::enter(self.tag.as_deref());
         let _source = SendThroughGuard::enter(self.source);
         let _sockopts = DialSockoptsGuard::enter(self.sockopts.clone());
         let _strategy = TargetStrategyGuard::enter(self.strategy);
@@ -29441,9 +29444,6 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
     }
     #[cfg(any(unix, windows))]
     {
-        if !session.get_ref().idle_pending() {
-            return false;
-        }
         if session.get_ref().set_nonblocking(true).is_err() {
             return true;
         }
@@ -29461,8 +29461,7 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
             }
             Ok(_) | Err(_) => true,
         };
-        let _ = session.get_ref().set_nonblocking(false);
-        dead
+        dead || session.get_ref().set_nonblocking(false).is_err()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -73785,6 +73784,34 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_session_with_unsolicited_bytes_is_dropped() {
+        let (server_config, client_config) = carried_tls_configs();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let (ready, accepted) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls = ferrox_core::tls::accept(&server_config, stream).expect("accepts tls");
+            tls.handshake().expect("handshakes");
+            tls.write_all(b"x").expect("writes");
+            tls.flush().expect("flushes");
+            let _ = ready.send(());
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+        let config = Arc::new(client_config);
+        let session = dial_tls_session(&server, &config, None).expect("dialled");
+        accepted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server handshook");
+        let key = warm_key(&server, &config);
+        warm_put(key.clone(), Arc::clone(&config), session);
+        assert!(warm_take(&key).is_none(), "unsolicited bytes make it dead");
+        let _ = release.send(());
+        serving.join().expect("joins");
+    }
+
+    #[test]
     fn warm_keys_compare_the_whole_dial_context() {
         let (_, client_config) = carried_tls_configs();
         let config = Arc::new(client_config);
@@ -73802,6 +73829,21 @@ mod tests {
             let resolved = warm_key(&server, &config);
             assert_ne!(plain, resolved);
         }
+        {
+            let _tag = OutboundTag::enter(Some("edge"));
+            let tagged = warm_key(&server, &config);
+            assert_ne!(plain, tagged);
+        }
+    }
+
+    #[test]
+    fn a_flow_dial_carries_the_outbound_tag() {
+        let tag = OutboundTag::enter(Some("edge"));
+        let dial = FlowDial::capture();
+        drop(tag);
+        let seen = dial.run(|| OUTBOUND_TAG.with(|cell| cell.borrow().clone()));
+        assert_eq!(seen.as_deref(), Some("edge"));
+        assert!(OUTBOUND_TAG.with(|cell| cell.borrow().is_none()));
     }
 
     #[test]
@@ -94699,6 +94741,7 @@ mod tests {
             source: None,
             sockopts: Some(Arc::new(options)),
             strategy: None,
+            tag: None,
         };
         let first = dial
             .run(|| flow_datagram(target))
