@@ -4967,17 +4967,6 @@ impl Settings {
             .min(Duration::from_secs(600))
     }
 
-    /// The longest provider-scoped hold-off that names this tunnel's class.
-    fn holdoff_for(
-        &self,
-        protocol: &str,
-        provider: Option<&str>,
-        region: Option<&str>,
-        fronting: Option<&str>,
-    ) -> Duration {
-        self.holdoff_for_with(None, protocol, provider, region, fronting)
-    }
-
     /// A hash of the fields that change a dial's selected parameters.
     fn config_state(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -20437,28 +20426,28 @@ mod tests {
             .expect("settings"),
         ))
         .expect("settings");
-        let direct = settings.holdoff_for("SSH", Some("P1"), Some("CA"), None);
+        let direct = settings.holdoff_for_with(None, "SSH", Some("P1"), Some("CA"), None);
         assert!((5..=10).contains(&u64::try_from(direct.as_millis()).expect("millis")));
         assert_eq!(
-            settings.holdoff_for("SSH", Some("P9"), Some("CA"), None),
+            settings.holdoff_for_with(None, "SSH", Some("P9"), Some("CA"), None),
             Duration::ZERO
         );
         assert_eq!(
-            settings.holdoff_for("FRONTED-MEEK-OSSH", Some("P1"), None, Some("F9")),
+            settings.holdoff_for_with(None, "FRONTED-MEEK-OSSH", Some("P1"), None, Some("F9")),
             Duration::ZERO
         );
         assert!(
             !settings
-                .holdoff_for("FRONTED-MEEK-OSSH", Some("P1"), None, Some("F1"))
+                .holdoff_for_with(None, "FRONTED-MEEK-OSSH", Some("P1"), None, Some("F1"))
                 .is_zero()
         );
         assert!(
             !settings
-                .holdoff_for("INPROXY-QUIC-OSSH", Some("P2"), Some("US"), None)
+                .holdoff_for_with(None, "INPROXY-QUIC-OSSH", Some("P2"), Some("US"), None)
                 .is_zero()
         );
         assert_eq!(
-            settings.holdoff_for("INPROXY-QUIC-OSSH", Some("P2"), Some("CA"), None),
+            settings.holdoff_for_with(None, "INPROXY-QUIC-OSSH", Some("P2"), Some("CA"), None),
             Duration::ZERO
         );
     }

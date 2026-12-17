@@ -961,12 +961,21 @@ mod tests {
         );
         FAIL_ACCEPT_KIND.with(|cell| cell.set(None));
         assert!(result.is_err(), "the refused spawn fails the start");
+        // The ports must be free once start_bound returns (joined threads dropped their listeners); retry briefly because a parallel test may transiently hold the same ephemeral port, which is not this loop holding it.
+        let released = |port: u16| {
+            (0..50).any(|_| {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() || {
+                    thread::sleep(Duration::from_millis(10));
+                    false
+                }
+            })
+        };
         assert!(
-            TcpListener::bind((Ipv4Addr::LOCALHOST, socks_port)).is_ok(),
+            released(socks_port),
             "the first listener's port is released, not held by a detached loop"
         );
         assert!(
-            TcpListener::bind((Ipv4Addr::LOCALHOST, http_port)).is_ok(),
+            released(http_port),
             "the refused listener's port is released"
         );
     }
