@@ -380,7 +380,8 @@ impl Lease {
 
     /// Record that the dial established a session.
     pub(crate) fn succeeded(&self, session_id: usize) {
-        let profile = self.cache.settings.profile(&self.server);
+        let settings = self.cache.settings();
+        let profile = settings.profile(&self.server);
         let now = Instant::now();
         let mut state = lock(&self.cache.state);
         if self.probe {
@@ -452,11 +453,10 @@ impl Lease {
         if !self.is_replay {
             return;
         }
-        let profile = self.cache.settings.profile(&self.server);
+        let profile = settings.profile(&self.server);
         let retain = coin(profile.retain_failed)
             || (self.server.inproxy.is_some() || self.server.tls_inproxy.is_some())
-                && (coin(self.cache.settings.retain_failed)
-                    || coin(self.cache.settings.inproxy_retain_failed));
+                && (coin(settings.retain_failed) || coin(settings.inproxy_retain_failed));
         if retain {
             return;
         }
