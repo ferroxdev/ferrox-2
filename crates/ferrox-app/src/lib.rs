@@ -1464,6 +1464,7 @@ impl<S: DeadlineIo> std::io::Write for Timed<S> {
 }
 
 /// `FetchHTTPContent`: a 30-second request, redirects like `net/http`, status 200 only.
+#[allow(clippy::too_many_lines)]
 fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u8>, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut url = url.to_owned();
@@ -1726,20 +1727,6 @@ fn resolve_addresses(
             Err(std::io::Error::other("resolver stopped"))
         }
     }
-}
-
-fn tcp_stream(
-    host: &str,
-    port: u16,
-    budget: std::time::Duration,
-) -> std::io::Result<std::net::TcpStream> {
-    let deadline = std::time::Instant::now() + budget;
-    let addresses = resolve_addresses(
-        host,
-        port,
-        deadline.saturating_duration_since(std::time::Instant::now()),
-    )?;
-    tcp_stream_addresses(&addresses, deadline)
 }
 
 /// Dial pre-resolved addresses under one deadline: the caller resolves once (redirect check and dial consume the same answer).
