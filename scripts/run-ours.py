@@ -68,6 +68,7 @@ def tls_block(stream, address):
     plain = stream.get("tlsSettings") or {}
     reality = stream.get("realitySettings") or {}
     tls = {"sni": plain.get("serverName") or reality.get("serverName") or address}
+    insecure = plain.get("allowInsecure") is True
     ca_file = plain.get("caCertFile")
     certificates = plain.get("certificates") or []
     inline = certificates[0].get("certificate") if certificates else None
@@ -81,12 +82,19 @@ def tls_block(stream, address):
     elif isinstance(inline, str) and inline:
         tls["certificate"] = inline
     else:
+        insecure = True
+    if insecure:
         tls["insecure"] = True
     pin_text = plain.get("pinnedPeerCertSha256")
     if isinstance(pin_text, str):
         pins = [pin.strip() for pin in pin_text.split(",") if pin.strip()]
         if pins:
             tls["certificate_sha256"] = pins
+    name_text = plain.get("verifyPeerCertByName")
+    if isinstance(name_text, str):
+        names = [name.strip() for name in name_text.split(",") if name.strip()]
+        if names:
+            tls["verify_names"] = names
     alpn = plain.get("alpn")
     if alpn:
         tls["alpn"] = alpn
@@ -404,6 +412,21 @@ def selftest():
         "certificate_path": "/tmp/cert.pem",
         "certificate_sha256": ["aa", "bb"],
     }, pinned
+    named = tls_block({
+        "security": "tls",
+        "tlsSettings": {
+            "serverName": "carrier.test",
+            "caCertFile": "/tmp/cert.pem",
+            "allowInsecure": True,
+            "verifyPeerCertByName": "one.test, two.test",
+        },
+    }, "127.0.0.1")
+    assert named == {
+        "sni": "carrier.test",
+        "certificate_path": "/tmp/cert.pem",
+        "insecure": True,
+        "verify_names": ["one.test", "two.test"],
+    }, named
     unpinned = tls_block({
         "security": "tls",
         "tlsSettings": {"serverName": "carrier.test", "caCertFile": "/tmp/cert.pem"},
