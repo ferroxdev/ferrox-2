@@ -13856,6 +13856,65 @@ mod tests {
     }
 
     #[test]
+    fn conduit_mode_and_timeout_overlay_from_tactics_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let public_params =
+            json::parse(r#"{"conduitMode":"public","conduitTimeout":42}"#).expect("params");
+        assert_eq!(
+            conduit_mode_from_params(Some(&public_params)),
+            Some(ConduitMode::Public)
+        );
+        assert_eq!(
+            conduit_timeout_with(&settings, Some(&public_params)),
+            Duration::from_secs(42),
+            "tactics timeout fills raw silence"
+        );
+        let raw_named = Settings::from_json(Some(
+            &json::parse(r#"{"conduitTimeout":99}"#).expect("settings"),
+        ))
+        .expect("settings");
+        assert_eq!(
+            conduit_timeout_with(&raw_named, Some(&public_params)),
+            Duration::from_secs(99),
+            "raw timeout wins over tactics"
+        );
+        assert_eq!(
+            conduit_mode_from_params(Some(
+                &json::parse(r#"{"conduitMode":"bogus"}"#).expect("params")
+            )),
+            None,
+            "an unknown tactics mode maps to no mode, never a guess"
+        );
+    }
+
+    #[test]
+    fn server_entry_iterator_knobs_overlay_from_tactics_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let params = json::parse(
+            r#"{"ServerEntryIteratorMaxMoveToFront":7,"ServerEntryIteratorResetProbability":0.5}"#,
+        )
+        .expect("params");
+        assert_eq!(settings.server_entry_max_with(Some(&params)), 7);
+        assert_eq!(settings.server_entry_reset_with(Some(&params)), 0.5);
+        let raw_named = Settings::from_json(Some(
+            &json::parse(r#"{"ServerEntryIteratorMaxMoveToFront":2}"#).expect("settings"),
+        ))
+        .expect("settings");
+        assert_eq!(
+            raw_named.server_entry_max_with(Some(&params)),
+            2,
+            "raw cap wins over tactics"
+        );
+        assert_eq!(
+            settings.server_entry_max_with(None),
+            -1,
+            "absent in both: the -1 default stands"
+        );
+    }
+
+    #[test]
     fn an_entry_is_five_fields_with_json_last() {
         let entry = r#"{"ipAddress":"192.0.2.1","sshPort":22,"sshUsername":"u","sshPassword":"p","sshHostKey":"AAAA","region":"US"}"#;
         let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
