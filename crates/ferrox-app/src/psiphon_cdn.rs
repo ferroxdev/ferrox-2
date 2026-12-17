@@ -1849,6 +1849,7 @@ mod tests {
 
     #[test]
     fn an_oversized_scan_sidecar_is_ignored() {
+        use std::fmt::Write as _;
         let dir = std::env::temp_dir().join(format!("ferrox-scan-cap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let now = super::ScanState::unix_now();
@@ -1856,7 +1857,7 @@ mod tests {
         while text.len() <= super::SCAN_FILE_CAP {
             text.push_str("not-a-candidate\n");
         }
-        text.push_str(&format!("192.0.2.1\texample.com\t{now}\t0\n"));
+        let _ = writeln!(text, "192.0.2.1\texample.com\t{now}\t0");
         std::fs::write(dir.join("cdn-scan.tsv"), text).expect("writes");
         let state = super::ScanState::persisted(&dir);
         assert!(
