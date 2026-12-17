@@ -233,7 +233,7 @@ class Engine(
             {
                 val socksPort = enginePort(settings)
                 ensureFree(socksPort, settings)
-                socksPort to metricsPort(socksPort)
+                socksPort to metricsPort(socksPort, settings)
             },
         ) { (socksPort, metricsPort) ->
             launch(
@@ -258,7 +258,7 @@ class Engine(
             {
                 val socksPort = enginePort(settings)
                 ensureFree(socksPort, settings)
-                socksPort to metricsPort(socksPort)
+                socksPort to metricsPort(socksPort, settings)
             },
         ) { (socksPort, metricsPort) ->
             launch(
@@ -826,10 +826,17 @@ class Engine(
     private fun ephemeralPort(): Int =
         ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
-    private fun metricsPort(socksPort: Int): Int {
-        repeat(8) {
+    private fun metricsPort(socksPort: Int, settings: Settings): Int {
+        // The metrics listener must never land on a front port (socks/http/mixed) or the engine port: pick outside the whole local set.
+        val avoid = buildSet {
+            add(socksPort)
+            if (settings.localSocksEnabled) add(settings.localSocksPort)
+            if (settings.localHttpEnabled) add(settings.localHttpPort)
+            if (settings.localMixedEnabled) add(settings.localMixedPort)
+        }
+        repeat(16) {
             val port = ephemeralPort()
-            if (port != socksPort) return port
+            if (port !in avoid) return port
         }
         return ephemeralPort()
     }
