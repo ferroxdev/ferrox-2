@@ -200,7 +200,7 @@ enum Owner<'a> {
     Name(&'a str),
 }
 
-fn push_record(out: &mut Vec<u8>, owner: Owner<'_>, kind: u16, ttl: u32, rdata: &[u8]) {
+fn push_record(out: &mut Vec<u8>, owner: &Owner<'_>, kind: u16, ttl: u32, rdata: &[u8]) {
     match owner {
         Owner::Pointer => out.extend_from_slice(&[0xc0, 0x0c]),
         Owner::Root => out.push(0),
@@ -220,7 +220,7 @@ fn cname(target: &str) -> Vec<u8> {
 fn a_batch(count: usize) -> Vec<u8> {
     let mut msg = response("example.com", 1, count as u16);
     for index in 0..count {
-        push_record(&mut msg, Owner::Pointer, 1, 60, &[192, 0, 2, index as u8]);
+        push_record(&mut msg, &Owner::Pointer, 1, 60, &[192, 0, 2, index as u8]);
     }
     msg
 }
@@ -230,7 +230,7 @@ fn aaaa_batch(count: usize) -> Vec<u8> {
     for index in 0..count {
         let mut address = [0x20u8; 16];
         address[15] = index as u8;
-        push_record(&mut msg, Owner::Pointer, 28, 60, &address);
+        push_record(&mut msg, &Owner::Pointer, 28, 60, &address);
     }
     msg
 }
@@ -242,7 +242,7 @@ fn mixed_batch() -> Vec<u8> {
         match index % 4 {
             0 => push_record(
                 &mut msg,
-                Owner::Name(&owner),
+                &Owner::Name(&owner),
                 1,
                 60,
                 &[192, 0, 2, index as u8],
@@ -250,13 +250,13 @@ fn mixed_batch() -> Vec<u8> {
             1 => {
                 let mut address = [0x20u8; 16];
                 address[15] = index as u8;
-                push_record(&mut msg, Owner::Name(&owner), 28, 60, &address);
+                push_record(&mut msg, &Owner::Name(&owner), 28, 60, &address);
             }
             2 => {
                 let target = format!("t{index}.example.test");
-                push_record(&mut msg, Owner::Name(&owner), 5, 60, &cname(&target));
+                push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
             }
-            _ => push_record(&mut msg, Owner::Name(&owner), 16, 60, &[0x41; 32]),
+            _ => push_record(&mut msg, &Owner::Name(&owner), 16, 60, &[0x41; 32]),
         }
     }
     msg
@@ -266,7 +266,7 @@ fn long_owner_batch() -> Vec<u8> {
     let name = "abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789";
     let mut msg = response(name, 1, 8);
     for index in 0..8usize {
-        push_record(&mut msg, Owner::Pointer, 1, 60, &[192, 0, 2, index as u8]);
+        push_record(&mut msg, &Owner::Pointer, 1, 60, &[192, 0, 2, index as u8]);
     }
     msg
 }
@@ -276,7 +276,7 @@ fn uppercase_batch() -> Vec<u8> {
     for index in 0..8usize {
         push_record(
             &mut msg,
-            Owner::Name("WWW.EXAMPLE.TEST"),
+            &Owner::Name("WWW.EXAMPLE.TEST"),
             1,
             60,
             &[192, 0, 2, index as u8],
@@ -287,14 +287,14 @@ fn uppercase_batch() -> Vec<u8> {
 
 fn root_answer() -> Vec<u8> {
     let mut msg = response(".", 1, 1);
-    push_record(&mut msg, Owner::Root, 1, 60, &[192, 0, 2, 1]);
+    push_record(&mut msg, &Owner::Root, 1, 60, &[192, 0, 2, 1]);
     msg
 }
 
 fn txt_batch() -> Vec<u8> {
     let mut msg = response("example.com", 16, 12);
     for _ in 0..12 {
-        push_record(&mut msg, Owner::Pointer, 16, 60, &[0x41; 32]);
+        push_record(&mut msg, &Owner::Pointer, 16, 60, &[0x41; 32]);
     }
     msg
 }
@@ -303,7 +303,7 @@ fn cname_batch() -> Vec<u8> {
     let mut msg = response("example.com", 5, 8);
     for index in 0..8usize {
         let target = format!("target{index}.example.test");
-        push_record(&mut msg, Owner::Pointer, 5, 60, &cname(&target));
+        push_record(&mut msg, &Owner::Pointer, 5, 60, &cname(&target));
     }
     msg
 }
@@ -313,10 +313,10 @@ fn reachable_chain(links: usize) -> Vec<u8> {
     for index in 0..links {
         let owner = format!("n{index}.test");
         let target = format!("n{}.test", index + 1);
-        push_record(&mut msg, Owner::Name(&owner), 5, 60, &cname(&target));
+        push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
     }
     let last = format!("n{links}.test");
-    push_record(&mut msg, Owner::Name(&last), 1, 60, &[192, 0, 2, 1]);
+    push_record(&mut msg, &Owner::Name(&last), 1, 60, &[192, 0, 2, 1]);
     msg
 }
 
@@ -324,7 +324,7 @@ fn reachable_fanout(count: usize) -> Vec<u8> {
     let mut msg = response("n0.test", 1, count as u16);
     for index in 0..count {
         let target = format!("t{index}.test");
-        push_record(&mut msg, Owner::Name("n0.test"), 5, 60, &cname(&target));
+        push_record(&mut msg, &Owner::Name("n0.test"), 5, 60, &cname(&target));
     }
     msg
 }
@@ -334,7 +334,7 @@ fn reachable_unrelated() -> Vec<u8> {
     for index in 0..8usize {
         let owner = format!("other{index}.test");
         let target = format!("target{index}.test");
-        push_record(&mut msg, Owner::Name(&owner), 5, 60, &cname(&target));
+        push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
     }
     msg
 }
@@ -344,9 +344,9 @@ fn reachable_uppercase() -> Vec<u8> {
     for index in 0..7usize {
         let owner = format!("N{index}.TEST");
         let target = format!("N{}.TEST", index + 1);
-        push_record(&mut msg, Owner::Name(&owner), 5, 60, &cname(&target));
+        push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
     }
-    push_record(&mut msg, Owner::Name("N7.TEST"), 1, 60, &[192, 0, 2, 1]);
+    push_record(&mut msg, &Owner::Name("N7.TEST"), 1, 60, &[192, 0, 2, 1]);
     msg
 }
 
