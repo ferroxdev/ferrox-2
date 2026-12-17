@@ -848,6 +848,18 @@ class FerroxClient(context: Context) {
             val snapshot = _state.value
             if (!snapshot.connection.isConnected) {
                 stallTotal = -1L
+                val connection = snapshot.connection
+                if (connection is ConnectionState.Failed &&
+                    !snapshot.restarting &&
+                    snapshot.settings.autoReconnect &&
+                    !wantsTun(snapshot.settings) &&
+                    restartAttempts < 10
+                ) {
+                    val (attempts, delayMs) =
+                        retryProxy(connection, restartAttempts, restartDelayMs)
+                    restartAttempts = attempts
+                    restartDelayMs = delayMs
+                }
                 continue
             }
             if (engine.isRunning()) {
@@ -914,18 +926,63 @@ class FerroxClient(context: Context) {
                     toast(ToastLevel.ERROR, "The engine stopped")
                 }
             }
-            if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings) && restartAttempts < 10) {
-                val generation = connectionGeneration.get()
-                val failure = _state.value.connection
-                delay(restartDelayMs)
-                restartAttempts++
-                restartDelayMs = (restartDelayMs * 2).coerceAtMost(60_000L)
-                val current = _state.value
-                if (connectionGeneration.get() != generation) continue
-                if (current.connection !== failure) continue
-                connect()
-            }
         }
+    }
+
+    private suspend fun retryProxy(
+        initial: ConnectionState.Failed,
+        attempts: Int,
+        delayMs: Long,
+    ): Pair<Int, Long> {
+        var attempt = attempts
+        var backoff = delayMs
+        var failure: ConnectionState = initial
+        var expected = connectionGeneration.get()
+        beginRestart()
+        try {
+            while (scope.isActive && attempt < 10) {
+                var remaining = backoff
+                while (remaining > 0L && connectionGeneration.get() == expected) {
+                    val step = minOf(remaining, 500L)
+                    delay(step)
+                    remaining -= step
+                }
+                if (connectionGeneration.get() != expected) break
+                val current = _state.value
+                if (current.connection !== failure ||
+                    !current.settings.autoReconnect ||
+                    wantsTun(current.settings) ||
+                    engine.isRunning()
+                ) {
+                    break
+                }
+                attempt++
+                backoff = (backoff * 2).coerceAtMost(60_000L)
+                var attempted = false
+                connectMutex.withLock {
+                    val live = _state.value
+                    if (connectionGeneration.get() == expected &&
+                        live.connection === failure &&
+                        live.settings.autoReconnect &&
+                        !wantsTun(live.settings) &&
+                        !engine.isRunning()
+                    ) {
+                        expected = connectionGeneration.incrementAndGet()
+                        attempted = true
+                        connectNow(null, expected)
+                    }
+                }
+                if (!attempted || connectionGeneration.get() != expected) break
+                when (val outcome = _state.value.connection) {
+                    is ConnectionState.Connected -> break
+                    is ConnectionState.Failed -> failure = outcome
+                    else -> break
+                }
+            }
+        } finally {
+            endRestart()
+        }
+        return attempt to backoff
     }
 
     private fun profileIdentity(profile: Profile): String {
@@ -1250,6 +1307,8 @@ class FerroxClient(context: Context) {
                 previous.localHttpPort != next.localHttpPort ||
                 previous.localMixedPort != next.localMixedPort ||
                 previous.localMixedEnabled != next.localMixedEnabled ||
+                previous.localSocksEnabled != next.localSocksEnabled ||
+                previous.localHttpEnabled != next.localHttpEnabled ||
                 previous.engineSocksPort != next.engineSocksPort ||
                 previous.allowLan != next.allowLan ||
                 previous.proxyUsername != next.proxyUsername ||

@@ -192,7 +192,7 @@ class FerroxVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startVpn(replace: Boolean = false) {
+    private fun startVpn(replace: Boolean = false, resetRetries: Boolean = true) {
         if (stopping || (starting && !replace) || (tunnel != null && !replace)) return
         starting = true
         try {
@@ -203,8 +203,8 @@ class FerroxVpnService : VpnService() {
                 startWatchdog = null
                 observing?.cancel()
                 observing = null
-                // A manual reconnect earns a fresh retry budget instead of inheriting the exhausted counter.
-                retryAttempts = 0
+                // A manual reconnect earns a fresh retry budget; an automatic retry keeps the budget that scheduled it.
+                if (resetRetries) retryAttempts = 0
                 closeTunnel()
             }
             client.clearUserDisconnected()
@@ -422,16 +422,18 @@ class FerroxVpnService : VpnService() {
                         retryAttempts < MAX_RESTARTS && tunnel != null
                     ) {
                         retryAttempts++
-                        client.disconnect()
-                        closeTunnel()
                         starting = false
                         retryJob?.cancel()
                         retryJob = scope.launch {
                             updateNotification("Reconnecting")
                             delay(2_000)
                             val latest = client.state.value
-                            if (latest.connection is ConnectionState.Failed && !latest.restarting) {
-                                startVpn(replace = true)
+                            if (!stopping &&
+                                latest.connection is ConnectionState.Failed &&
+                                !latest.restarting
+                            ) {
+                                retryJob = null
+                                startVpn(replace = true, resetRetries = false)
                             }
                         }
                     } else {
