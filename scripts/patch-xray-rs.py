@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Make the pinned xray-rs compile on Linux.
 
-The pin calls socket2 0.6 APIs while declaring socket2 0.5, and keeps a
-platform-gated import that its own deny(warnings) rejects on Linux.
+The pin declares socket2 0.5 while calling the 0.6 socket API, keeps
+socket2's old nodelay method name, and keeps a platform-gated import that
+its own deny(warnings) rejects on Linux.
 """
 
 import pathlib
@@ -25,6 +26,14 @@ def replace_once(path: pathlib.Path, text: str, old: str, new: str) -> str:
     if old not in text:
         raise SystemExit(f"{path}: expected text moved; update the patch")
     return text.replace(old, new, 1)
+
+
+def replace_all(path: pathlib.Path, text: str, old: str, new: str) -> str:
+    if old not in text:
+        if new in text:
+            return text
+        raise SystemExit(f"{path}: expected text moved; update the patch")
+    return text.replace(old, new)
 
 
 def patch(root: pathlib.Path) -> None:
@@ -53,6 +62,28 @@ def patch(root: pathlib.Path) -> None:
         text = replace_once(fakeudp, text, old, "use crate::common::errors::Result;")
         fakeudp.write_text(text)
 
+    sockopt = root / "transport/internet/sockopt_linux.rs"
+    text = sockopt.read_text()
+    patched = replace_all(
+        sockopt,
+        text,
+        "let _ = socket.set_nodelay(true);",
+        "let _ = socket.set_tcp_nodelay(true);",
+    )
+    if patched != text:
+        sockopt.write_text(patched)
+
+    helpers = root / "proxy/tun/socket_helpers.rs"
+    text = helpers.read_text()
+    patched = replace_all(
+        helpers,
+        text,
+        "socket.set_nodelay(true)?;",
+        "socket.set_tcp_nodelay(true)?;",
+    )
+    if patched != text:
+        helpers.write_text(patched)
+
 
 def selftest() -> None:
     import tempfile
@@ -60,6 +91,8 @@ def selftest() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         (root / "proxy/dokodemo").mkdir(parents=True)
+        (root / "transport/internet").mkdir(parents=True)
+        (root / "proxy/tun").mkdir(parents=True)
         (root / "Cargo.toml").write_text('[dependencies]\nsocket2 = "0.5"\n')
         (root / "Cargo.lock").write_text(
             '[[package]]\nname = "xray-rs"\ndependencies = [\n "socket2 0.5.10",\n]\n\n'
@@ -69,6 +102,12 @@ def selftest() -> None:
         (root / "proxy/dokodemo/fakeudp_linux.rs").write_text(
             "use crate::common::errors::{Error, Result};\n"
         )
+        (root / "transport/internet/sockopt_linux.rs").write_text(
+            "let _ = socket.set_nodelay(true);\nlet _ = socket.set_nodelay(true);\n"
+        )
+        (root / "proxy/tun/socket_helpers.rs").write_text(
+            "s.set_nodelay(true)\nsocket.set_nodelay(true)?;\n"
+        )
         patch(root)
         assert 'socket2 = "0.6"' in (root / "Cargo.toml").read_text()
         lock = (root / "Cargo.lock").read_text()
@@ -77,6 +116,12 @@ def selftest() -> None:
         assert 'use crate::common::errors::Result;' in (
             root / "proxy/dokodemo/fakeudp_linux.rs"
         ).read_text()
+        sockopt = (root / "transport/internet/sockopt_linux.rs").read_text()
+        assert "socket.set_nodelay" not in sockopt
+        assert sockopt.count("socket.set_tcp_nodelay(true);") == 2
+        helpers = (root / "proxy/tun/socket_helpers.rs").read_text()
+        assert "s.set_nodelay(true)" in helpers
+        assert "socket.set_tcp_nodelay(true)?;" in helpers
         patch(root)
     print("patch-xray-rs: selftest ok")
 

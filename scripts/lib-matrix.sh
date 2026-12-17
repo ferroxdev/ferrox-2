@@ -802,7 +802,7 @@ matrix_wireguard_server_public() {
 # key lets one engine's handshake lock every other engine out of the server for its
 # retry interval.
 matrix_wireguard_engines() {
-  printf '%s\n' ferrox aether xray-core sing-box
+  printf '%s\n' ferrox aether xray-core sing-box rxray xray-rs
 }
 
 matrix_wireguard_index() {

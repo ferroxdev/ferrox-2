@@ -220,6 +220,10 @@ selftest_gaps() {
     || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
+  for engine in rxray xray-rs; do
+    matrix_wireguard_index "$engine" >/dev/null \
+      || { echo "selftest: $engine has no WireGuard client identity" >&2; failed=1; }
+  done
   [[ "$(matrix_scenario_shards warp-gool-down-8)" == 1 ]] \
     || { echo "selftest: an unsharded row reports a shard count" >&2; failed=1; }
   [[ "$(matrix_scenario_shards warp-gool-down-8-shard2)" == 2 ]] \

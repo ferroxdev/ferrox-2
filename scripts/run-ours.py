@@ -82,6 +82,11 @@ def tls_block(stream, address):
         tls["certificate"] = inline
     else:
         tls["insecure"] = True
+    pin_text = plain.get("pinnedPeerCertSha256")
+    if isinstance(pin_text, str):
+        pins = [pin.strip() for pin in pin_text.split(",") if pin.strip()]
+        if pins:
+            tls["certificate_sha256"] = pins
     alpn = plain.get("alpn")
     if alpn:
         tls["alpn"] = alpn
@@ -99,6 +104,32 @@ def tls_block(stream, address):
     return tls
 
 
+def split_early_data(path):
+    """Split Xray's `?ed=N` path suffix into the bare path and the budget."""
+    head, fragment_sep, fragment = path.partition("#")
+    base, query_sep, query = head.partition("?")
+    if not query_sep:
+        return path, 0
+    pairs = query.split("&")
+    first = None
+    for pair in pairs:
+        if pair.startswith("ed="):
+            first = pair[3:]
+            break
+    if not first:
+        return path, 0
+    kept = [pair for pair in pairs if pair and not pair.startswith("ed=")]
+    bare = base + ("?" + "&".join(kept) if kept else "")
+    if fragment_sep:
+        bare += "#" + fragment
+    try:
+        value = int(first, 10)
+    except ValueError:
+        value = 0
+    value = max(-(1 << 63), min(value, (1 << 63) - 1))
+    return bare, value & 0xFFFFFFFF
+
+
 def transport_block(stream):
     """Translate the Xray network into the `ours` transport block, refusing one it has no carrier for."""
     network = stream.get("network") or "tcp"
@@ -106,22 +137,32 @@ def transport_block(stream):
         return None
     if network == "ws":
         ws = stream.get("wsSettings") or {}
+        path, early = split_early_data(ws.get("path") or "")
         block = {}
-        if ws.get("path"):
-            block["path"] = ws["path"]
-        if ws.get("headers"):
-            block["headers"] = ws["headers"]
+        if path:
+            block["path"] = path
+        headers = dict(ws.get("headers") or {})
+        if ws.get("host") and not any(key.lower() == "host" for key in headers):
+            headers["Host"] = ws["host"]
+        if headers:
+            block["headers"] = headers
+        if early:
+            block["max_early_data"] = early
+            block["early_data_header_name"] = "Sec-WebSocket-Protocol"
         return {"ws": block}
     if network == "grpc":
         grpc = stream.get("grpcSettings") or {}
         return {"grpc": {"service_name": grpc.get("serviceName") or ""}}
     if network == "httpupgrade":
         upgrade = stream.get("httpupgradeSettings") or {}
+        path, _ = split_early_data(upgrade.get("path") or "")
         block = {}
-        if upgrade.get("path"):
-            block["path"] = upgrade["path"]
+        if path:
+            block["path"] = path
         if upgrade.get("host"):
             block["host"] = upgrade["host"]
+        if upgrade.get("headers"):
+            block["headers"] = upgrade["headers"]
         return {"httpupgrade": block}
     if network == "xhttp":
         xhttp = stream.get("xhttpSettings") or {}
@@ -138,14 +179,14 @@ def transport_block(stream):
             names = {
                 "maxConnections": "max_connections",
                 "maxConcurrency": "max_concurrency",
-                "cMaxReuseTimes": "max_reuse_times",
-                "hMaxRequestTimes": "max_request_times",
+                "cMaxReuseTimes": "c_max_reuse_times",
+                "hKeepAlivePeriod": "h_keep_alive_period",
+                "hMaxRequestTimes": "h_max_request_times",
+                "hMaxReusableSecs": "h_max_reusable_secs",
             }
             for source, target in names.items():
                 if source in xmux:
                     mapped[target] = xmux[source]
-            if "hMaxReusableSecs" in xmux:
-                mapped["max_reusable"] = f"{xmux['hMaxReusableSecs']}s"
             if mapped:
                 block["xmux"] = mapped
         return {"xhttp": block}
@@ -274,5 +315,92 @@ def main():
     os.execve(str(real), [str(real), "run", "-c", str(out)], os.environ.copy())
 
 
+def selftest():
+    """Check transport translation and early-data splitting without touching the runner."""
+    ws = transport_block({
+        "network": "ws",
+        "wsSettings": {
+            "path": "/tunnel?a=1&ed=2048&b=2",
+            "host": "carrier.test",
+        },
+    })
+    assert ws == {
+        "ws": {
+            "path": "/tunnel?a=1&b=2",
+            "headers": {"Host": "carrier.test"},
+            "max_early_data": 2048,
+            "early_data_header_name": "Sec-WebSocket-Protocol",
+        }
+    }, ws
+    plain = transport_block({"network": "ws", "wsSettings": {"path": "/tunnel"}})
+    assert plain == {"ws": {"path": "/tunnel"}}, plain
+    empty = transport_block({
+        "network": "ws",
+        "wsSettings": {"path": "/tunnel?ed=&ed=4"},
+    })
+    assert empty == {"ws": {"path": "/tunnel?ed=&ed=4"}}, empty
+    upgrade = transport_block({
+        "network": "httpupgrade",
+        "httpupgradeSettings": {"path": "/tunnel?ed=2048", "host": "carrier.test"},
+    })
+    assert upgrade == {"httpupgrade": {"path": "/tunnel", "host": "carrier.test"}}, upgrade
+    xhttp = transport_block({
+        "network": "xhttp",
+        "xhttpSettings": {
+            "path": "/tunnel",
+            "mode": "stream-one",
+            "xmux": {
+                "maxConnections": 2,
+                "maxConcurrency": 4,
+                "cMaxReuseTimes": 5,
+                "hKeepAlivePeriod": 6,
+                "hMaxRequestTimes": 7,
+                "hMaxReusableSecs": 8,
+            },
+        },
+    })
+    assert xhttp == {
+        "xhttp": {
+            "path": "/tunnel",
+            "mode": "stream-one",
+            "xmux": {
+                "max_connections": 2,
+                "max_concurrency": 4,
+                "c_max_reuse_times": 5,
+                "h_keep_alive_period": 6,
+                "h_max_request_times": 7,
+                "h_max_reusable_secs": 8,
+            },
+        }
+    }, xhttp
+    assert split_early_data("/p?ed=-1") == ("/p", 4294967295)
+    assert split_early_data("/interop-ws?ed=") == ("/interop-ws?ed=", 0)
+    pinned = tls_block({
+        "security": "tls",
+        "tlsSettings": {
+            "serverName": "carrier.test",
+            "caCertFile": "/tmp/cert.pem",
+            "pinnedPeerCertSha256": "aa, bb",
+        },
+    }, "127.0.0.1")
+    assert pinned == {
+        "sni": "carrier.test",
+        "certificate_path": "/tmp/cert.pem",
+        "certificate_sha256": ["aa", "bb"],
+    }, pinned
+    unpinned = tls_block({
+        "security": "tls",
+        "tlsSettings": {"serverName": "carrier.test", "caCertFile": "/tmp/cert.pem"},
+    }, "127.0.0.1")
+    assert unpinned == {
+        "sni": "carrier.test",
+        "certificate_path": "/tmp/cert.pem",
+    }, unpinned
+    print("run-ours: selftest ok")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    else:
+        main()
