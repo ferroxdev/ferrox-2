@@ -453,6 +453,7 @@ impl Lease {
         if !self.is_replay {
             return;
         }
+        let settings = self.cache.settings();
         let profile = settings.profile(&self.server);
         let retain = coin(profile.retain_failed)
             || (self.server.inproxy.is_some() || self.server.tls_inproxy.is_some())
