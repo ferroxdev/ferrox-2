@@ -1982,7 +1982,7 @@ fn multi_path(path: &str) -> String {
 }
 
 /// The gRPC settings one carrier names, with every field the reference reads.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct GrpcSettings {
     pub(crate) path: String,
     pub(crate) multi_path: String,

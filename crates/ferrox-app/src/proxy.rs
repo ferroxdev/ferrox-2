@@ -1,7 +1,7 @@
 use crate::conn::{Connection, Listener, parse_target};
 #[cfg(test)]
 use crate::quic::QuicheConnection;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(windows)]
 use std::io::IoSliceMut;
 use std::io::{IoSlice, Read, Write};
@@ -29594,6 +29594,746 @@ fn dial_tls_session_warm(
     dial_tls_session(server, cfg, mask)
 }
 
+type TlsWarmSession = ferrox_core::tls::ClientSession<Connection>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WarmPlan {
+    host: String,
+    headers: Vec<(String, String)>,
+    heartbeat: u32,
+    carrier: WarmCarrierSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum WarmCarrierSpec {
+    Ws { path: String },
+    HttpUpgrade { path: String },
+    Grpc(crate::config::GrpcSettings),
+    Xhttp(Box<crate::xhttp::XhttpSettings>),
+    HttpHeader { path: String },
+}
+
+fn warm_plan(
+    carrier: &Carrier,
+    host: &str,
+    headers: &[(String, String)],
+    heartbeat: u32,
+    h3: bool,
+) -> Option<WarmPlan> {
+    let carrier = match carrier {
+        Carrier::Ws { path, ed } if *ed == 0 => WarmCarrierSpec::Ws { path: path.clone() },
+        Carrier::HttpUpgrade { path, .. } => WarmCarrierSpec::HttpUpgrade { path: path.clone() },
+        Carrier::Grpc(settings) => WarmCarrierSpec::Grpc(settings.clone()),
+        Carrier::Xhttp { settings } if !h3 => WarmCarrierSpec::Xhttp(settings.clone()),
+        Carrier::HttpHeader { path, .. } => WarmCarrierSpec::HttpHeader { path: path.clone() },
+        _ => return None,
+    };
+    Some(WarmPlan {
+        host: host.to_owned(),
+        headers: headers.to_vec(),
+        heartbeat,
+        carrier,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WarmCarrierKey {
+    server: SocketAddr,
+    config: usize,
+    plan: WarmPlan,
+}
+
+fn warm_carrier_key(
+    server: &SocketAddr,
+    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    plan: &WarmPlan,
+) -> WarmCarrierKey {
+    WarmCarrierKey {
+        server: *server,
+        config: Arc::as_ptr(cfg) as usize,
+        plan: plan.clone(),
+    }
+}
+
+enum WarmReadKind {
+    Ws(crate::ws::WsReader<TlsHalf<TlsWarmSession>>),
+    HttpUpgrade(crate::httpupgrade::UpReader<TlsHalf<TlsWarmSession>>),
+    HttpHeader(crate::httpheader::HeadReader<TlsHalf<TlsWarmSession>>),
+    Grpc(crate::grpc::GrpcReader<TlsHalf<TlsWarmSession>>),
+    Xhttp(Box<dyn WindowRead + Send>),
+}
+
+struct WarmReader {
+    kind: WarmReadKind,
+    buffer: Option<RelayBuf>,
+}
+
+impl Read for WarmReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.kind {
+            WarmReadKind::Ws(reader) => reader.read(buf),
+            WarmReadKind::HttpUpgrade(reader) => reader.read(buf),
+            WarmReadKind::HttpHeader(reader) => reader.read(buf),
+            WarmReadKind::Grpc(reader) => reader.read(buf),
+            WarmReadKind::Xhttp(reader) => reader.read(buf),
+        }
+    }
+}
+
+impl RelayPoll for WarmReader {
+    fn arm_relay_poll(&mut self) {
+        match &mut self.kind {
+            WarmReadKind::Ws(reader) => reader.arm_relay_poll(),
+            WarmReadKind::HttpUpgrade(reader) => reader.arm_relay_poll(),
+            WarmReadKind::HttpHeader(reader) => reader.arm_relay_poll(),
+            WarmReadKind::Grpc(reader) => reader.arm_relay_poll(),
+            WarmReadKind::Xhttp(reader) => RelayPoll::arm_relay_poll(reader),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_fd(&self) -> Option<WaitFd> {
+        match &self.kind {
+            WarmReadKind::Ws(reader) => reader.wait_fd(),
+            WarmReadKind::HttpUpgrade(reader) => reader.wait_fd(),
+            WarmReadKind::HttpHeader(reader) => reader.wait_fd(),
+            WarmReadKind::Grpc(reader) => reader.wait_fd(),
+            WarmReadKind::Xhttp(reader) => reader.wait_fd(),
+        }
+    }
+
+    fn arm_head_poll(&mut self) {
+        match &mut self.kind {
+            WarmReadKind::Ws(reader) => reader.arm_head_poll(),
+            WarmReadKind::HttpUpgrade(reader) => reader.arm_head_poll(),
+            WarmReadKind::HttpHeader(reader) => reader.arm_head_poll(),
+            WarmReadKind::Grpc(reader) => reader.arm_head_poll(),
+            WarmReadKind::Xhttp(reader) => RelayPoll::arm_head_poll(reader),
+        }
+    }
+
+    fn arm_head_poll_for(&mut self, left: Duration) {
+        match &mut self.kind {
+            WarmReadKind::Ws(reader) => reader.arm_head_poll_for(left),
+            WarmReadKind::HttpUpgrade(reader) => reader.arm_head_poll_for(left),
+            WarmReadKind::HttpHeader(reader) => reader.arm_head_poll_for(left),
+            WarmReadKind::Grpc(reader) => reader.arm_head_poll_for(left),
+            WarmReadKind::Xhttp(reader) => RelayPoll::arm_head_poll_for(reader, left),
+        }
+    }
+
+    fn pump_control(&mut self) -> Option<bool> {
+        match &mut self.kind {
+            WarmReadKind::Ws(reader) => reader.pump_control(),
+            WarmReadKind::HttpUpgrade(reader) => reader.pump_control(),
+            WarmReadKind::HttpHeader(reader) => reader.pump_control(),
+            WarmReadKind::Grpc(reader) => reader.pump_control(),
+            WarmReadKind::Xhttp(reader) => RelayPoll::pump_control(reader),
+        }
+    }
+}
+
+impl WindowRead for WarmReader {
+    fn read_window(&mut self) -> std::io::Result<Window<'_>> {
+        let Self { kind, buffer } = self;
+        match kind {
+            WarmReadKind::Ws(reader) => reader.read_window(),
+            WarmReadKind::Grpc(reader) => reader.read_window(),
+            WarmReadKind::Xhttp(reader) => reader.read_window(),
+            WarmReadKind::HttpUpgrade(reader) => {
+                let buffer = buffer.get_or_insert_with(RelayBuf::new);
+                let n = reader.read(buffer.as_mut())?;
+                Ok(Window::one(buffer.filled(n)))
+            }
+            WarmReadKind::HttpHeader(reader) => {
+                let buffer = buffer.get_or_insert_with(RelayBuf::new);
+                let n = reader.read(buffer.as_mut())?;
+                Ok(Window::one(buffer.filled(n)))
+            }
+        }
+    }
+
+    fn parks_on_timeout(&self) -> bool {
+        match &self.kind {
+            WarmReadKind::Ws(reader) => reader.parks_on_timeout(),
+            WarmReadKind::HttpUpgrade(_) | WarmReadKind::HttpHeader(_) => false,
+            WarmReadKind::Grpc(reader) => reader.parks_on_timeout(),
+            WarmReadKind::Xhttp(reader) => reader.parks_on_timeout(),
+        }
+    }
+
+    fn set_head_progress(&mut self, progress: Arc<AtomicU64>) {
+        if let WarmReadKind::Xhttp(reader) = &mut self.kind {
+            reader.set_head_progress(progress);
+        }
+    }
+
+    fn awaits_head(&self) -> bool {
+        match &self.kind {
+            WarmReadKind::Ws(reader) => reader.awaits_head(),
+            WarmReadKind::HttpUpgrade(_) | WarmReadKind::HttpHeader(_) => false,
+            WarmReadKind::Grpc(reader) => reader.awaits_head(),
+            WarmReadKind::Xhttp(reader) => reader.awaits_head(),
+        }
+    }
+}
+
+fn warm_grpc_mark_dead(reader: &mut WarmReader) {
+    if let WarmReadKind::Grpc(reader) = &mut reader.kind {
+        crate::grpc::mark_reader_dead(reader);
+    }
+}
+
+fn warm_grpc_request_ended(reader: &mut WarmReader) -> bool {
+    match &reader.kind {
+        WarmReadKind::Grpc(reader) => crate::grpc::request_ended(reader),
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+enum WarmWriter {
+    Ws(crate::ws::WsWriter),
+    HttpUpgrade(SessionSink<TlsHalf<TlsWarmSession>>),
+    HttpHeader(SessionSink<TlsHalf<TlsWarmSession>>),
+    Grpc(crate::grpc::GrpcWriter),
+    Xhttp(crate::xhttp::XhttpWriter),
+}
+
+impl Write for WarmWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Ws(writer) => writer.write(buf),
+            Self::HttpUpgrade(writer) => writer.write(buf),
+            Self::HttpHeader(writer) => writer.write(buf),
+            Self::Grpc(writer) => {
+                if CarrierSink::send(writer, buf) {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+            }
+            Self::Xhttp(writer) => {
+                if CarrierSink::send(writer, buf) {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+            }
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            Self::Ws(writer) => writer.write_vectored(bufs),
+            Self::HttpUpgrade(writer) => writer.write_vectored(bufs),
+            Self::HttpHeader(writer) => writer.write_vectored(bufs),
+            Self::Grpc(writer) => writer.write_vectored(bufs),
+            Self::Xhttp(writer) => writer.write_vectored(bufs),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Ws(writer) => writer.flush(),
+            Self::HttpUpgrade(writer) => writer.flush(),
+            Self::HttpHeader(writer) => writer.flush(),
+            Self::Grpc(_) | Self::Xhttp(_) => Ok(()),
+        }
+    }
+}
+
+impl CarrierSink for WarmWriter {
+    fn send(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Ws(writer) => CarrierSink::send(writer, bytes),
+            Self::HttpUpgrade(writer) => CarrierSink::send(writer, bytes),
+            Self::HttpHeader(writer) => CarrierSink::send(writer, bytes),
+            Self::Grpc(writer) => CarrierSink::send(writer, bytes),
+            Self::Xhttp(writer) => CarrierSink::send(writer, bytes),
+        }
+    }
+
+    fn push(&self, bytes: &[u8]) -> Push {
+        match self {
+            Self::Ws(writer) => CarrierSink::push(writer, bytes),
+            Self::HttpUpgrade(writer) => CarrierSink::push(writer, bytes),
+            Self::HttpHeader(writer) => CarrierSink::push(writer, bytes),
+            Self::Grpc(writer) => CarrierSink::push(writer, bytes),
+            Self::Xhttp(writer) => CarrierSink::push(writer, bytes),
+        }
+    }
+
+    fn push_ready(&self, bytes: &[u8]) -> Push {
+        match self {
+            Self::Ws(writer) => CarrierSink::push_ready(writer, bytes),
+            Self::HttpUpgrade(writer) => CarrierSink::push_ready(writer, bytes),
+            Self::HttpHeader(writer) => CarrierSink::push_ready(writer, bytes),
+            Self::Grpc(writer) => CarrierSink::push_ready(writer, bytes),
+            Self::Xhttp(writer) => CarrierSink::push_ready(writer, bytes),
+        }
+    }
+
+    fn settle(&self) -> Settle {
+        match self {
+            Self::Ws(writer) => CarrierSink::settle(writer),
+            Self::HttpUpgrade(writer) => CarrierSink::settle(writer),
+            Self::HttpHeader(writer) => CarrierSink::settle(writer),
+            Self::Grpc(writer) => CarrierSink::settle(writer),
+            Self::Xhttp(writer) => CarrierSink::settle(writer),
+        }
+    }
+
+    fn progress(&self) -> bool {
+        match self {
+            Self::Ws(writer) => CarrierSink::progress(writer),
+            Self::HttpUpgrade(writer) => CarrierSink::progress(writer),
+            Self::HttpHeader(writer) => CarrierSink::progress(writer),
+            Self::Grpc(writer) => CarrierSink::progress(writer),
+            Self::Xhttp(writer) => CarrierSink::progress(writer),
+        }
+    }
+
+    fn read_window(&self) -> Option<usize> {
+        match self {
+            Self::Ws(writer) => CarrierSink::read_window(writer),
+            Self::HttpUpgrade(writer) => CarrierSink::read_window(writer),
+            Self::HttpHeader(writer) => CarrierSink::read_window(writer),
+            Self::Grpc(writer) => CarrierSink::read_window(writer),
+            Self::Xhttp(writer) => CarrierSink::read_window(writer),
+        }
+    }
+
+    fn wait_for_room(&self, turn: Duration) {
+        match self {
+            Self::Ws(writer) => CarrierSink::wait_for_room(writer, turn),
+            Self::HttpUpgrade(writer) => CarrierSink::wait_for_room(writer, turn),
+            Self::HttpHeader(writer) => CarrierSink::wait_for_room(writer, turn),
+            Self::Grpc(writer) => CarrierSink::wait_for_room(writer, turn),
+            Self::Xhttp(writer) => CarrierSink::wait_for_room(writer, turn),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Ws(writer) => CarrierSink::close(writer),
+            Self::HttpUpgrade(writer) => CarrierSink::close(writer),
+            Self::HttpHeader(writer) => CarrierSink::close(writer),
+            Self::Grpc(writer) => CarrierSink::close(writer),
+            Self::Xhttp(writer) => CarrierSink::close(writer),
+        }
+    }
+
+    fn upload_done(&self) {
+        match self {
+            Self::Ws(writer) => CarrierSink::upload_done(writer),
+            Self::HttpUpgrade(writer) => CarrierSink::upload_done(writer),
+            Self::HttpHeader(writer) => CarrierSink::upload_done(writer),
+            Self::Grpc(writer) => CarrierSink::upload_done(writer),
+            Self::Xhttp(writer) => CarrierSink::upload_done(writer),
+        }
+    }
+
+    fn target_failed(&self, error: &std::io::Error) {
+        match self {
+            Self::Ws(writer) => CarrierSink::target_failed(writer, error),
+            Self::HttpUpgrade(writer) => CarrierSink::target_failed(writer, error),
+            Self::HttpHeader(writer) => CarrierSink::target_failed(writer, error),
+            Self::Grpc(writer) => CarrierSink::target_failed(writer, error),
+            Self::Xhttp(writer) => CarrierSink::target_failed(writer, error),
+        }
+    }
+}
+
+impl WarmWriter {
+    fn closer(&self) -> Arc<dyn Fn() + Send + Sync> {
+        match self {
+            Self::Ws(writer) => {
+                let writer = writer.clone();
+                Arc::new(move || writer.close())
+            }
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                let writer = writer.clone();
+                Arc::new(move || writer.close())
+            }
+            Self::Grpc(writer) => {
+                let writer = writer.clone();
+                Arc::new(move || writer.close())
+            }
+            Self::Xhttp(writer) => {
+                let writer = writer.clone();
+                Arc::new(move || writer.finish())
+            }
+        }
+    }
+
+    fn into_xhttp(self) -> Option<crate::xhttp::XhttpWriter> {
+        match self {
+            Self::Xhttp(writer) => Some(writer),
+            _ => None,
+        }
+    }
+
+    fn write_header(&self, header: &[u8]) -> bool {
+        match self {
+            Self::Ws(writer) => CarrierSink::send(writer, header),
+            Self::HttpUpgrade(writer) => {
+                let mut writer = writer.clone();
+                writer.write_all(header).is_ok() && writer.flush().is_ok()
+            }
+            Self::HttpHeader(writer) => {
+                let mut writer = writer.clone();
+                writer.write_all(header).is_ok()
+            }
+            Self::Grpc(writer) => CarrierSink::send(writer, header),
+            Self::Xhttp(writer) => CarrierSink::send(writer, header),
+        }
+    }
+}
+
+struct WarmCarrier {
+    reader: WarmReader,
+    writer: WarmWriter,
+}
+
+impl WarmCarrier {
+    fn into_carried(self) -> (WarmReader, WarmWriter) {
+        (self.reader, self.writer)
+    }
+
+    fn discard(&self) {
+        if let WarmWriter::Grpc(writer) = &self.writer {
+            writer.abort();
+        }
+    }
+}
+
+struct WarmCarrierEntry {
+    at: Instant,
+    _config: Arc<ferrox_core::tls::TlsConfig>,
+    raw: Connection,
+    carrier: WarmCarrier,
+}
+
+struct WarmCarrierState {
+    entries: HashMap<WarmCarrierKey, VecDeque<WarmCarrierEntry>>,
+    warming: HashSet<WarmCarrierKey>,
+    again: HashSet<WarmCarrierKey>,
+}
+
+static CARRIER_WARM: Mutex<Option<WarmCarrierState>> = Mutex::new(None);
+const CARRIER_WARM_K: usize = 2;
+const CARRIER_WARM_MAX_AGE: Duration = Duration::from_secs(10);
+const CARRIER_WARM_MAX_ENTRIES: usize = 64;
+
+fn warm_raw_dead(raw: &mut Connection) -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        if !raw.idle_pending() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        match raw.peek(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+fn warm_carrier_entry_live(entry: &mut WarmCarrierEntry) -> bool {
+    !warm_raw_dead(&mut entry.raw)
+}
+
+fn warm_carrier_take(key: &WarmCarrierKey) -> Option<WarmCarrier> {
+    loop {
+        let mut entry = {
+            let mut guard = CARRIER_WARM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = guard.as_mut()?;
+            let entry = state.entries.get_mut(key)?.pop_front()?;
+            if state.entries.get(key).is_some_and(VecDeque::is_empty) {
+                state.entries.remove(key);
+            }
+            entry
+        };
+        if entry.at.elapsed() > CARRIER_WARM_MAX_AGE {
+            entry.carrier.discard();
+            continue;
+        }
+        if !warm_carrier_entry_live(&mut entry) {
+            entry.carrier.discard();
+            continue;
+        }
+        return Some(entry.carrier);
+    }
+}
+
+fn warm_carrier_push(
+    key: &WarmCarrierKey,
+    config: Arc<ferrox_core::tls::TlsConfig>,
+    raw: Connection,
+    carrier: WarmCarrier,
+) -> bool {
+    let mut entry = WarmCarrierEntry {
+        at: Instant::now(),
+        _config: config,
+        raw,
+        carrier,
+    };
+    let live = warm_carrier_entry_live(&mut entry);
+    let mut guard = CARRIER_WARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = guard.get_or_insert_with(|| WarmCarrierState {
+        entries: HashMap::new(),
+        warming: HashSet::new(),
+        again: HashSet::new(),
+    });
+    if !live {
+        entry.carrier.discard();
+        return false;
+    }
+    for queue in state.entries.values_mut() {
+        queue.retain(|entry| {
+            if entry.at.elapsed() <= CARRIER_WARM_MAX_AGE {
+                true
+            } else {
+                entry.carrier.discard();
+                false
+            }
+        });
+    }
+    state.entries.retain(|_, queue| !queue.is_empty());
+    let total = state.entries.values().map(VecDeque::len).sum::<usize>();
+    if total >= CARRIER_WARM_MAX_ENTRIES {
+        let oldest = state
+            .entries
+            .iter()
+            .flat_map(|(key, queue)| queue.iter().map(move |entry| (*key, entry.at)))
+            .min_by_key(|(_, at)| *at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest
+            && let Some(queue) = state.entries.get_mut(&oldest)
+        {
+            if let Some(entry) = queue.pop_front() {
+                entry.carrier.discard();
+            }
+            if queue.is_empty() {
+                state.entries.remove(&oldest);
+            }
+        }
+    }
+    state
+        .entries
+        .entry(key.clone())
+        .or_default()
+        .push_back(entry);
+    true
+}
+
+fn warm_carrier_slots(key: &WarmCarrierKey) -> bool {
+    let guard = CARRIER_WARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|state| state.entries.get(key))
+        .map_or(0, VecDeque::len)
+        < CARRIER_WARM_K
+}
+
+fn warm_carrier_done(key: &WarmCarrierKey) {
+    let mut guard = CARRIER_WARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(state) = guard.as_mut() {
+        state.warming.remove(key);
+    }
+}
+
+fn open_warm_carrier(
+    server: &SocketAddr,
+    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    plan: &WarmPlan,
+    dial: &FlowDial,
+) -> Option<(Connection, WarmCarrier)> {
+    let session = dial.run(|| dial_tls_session(server, cfg.as_ref(), None))?;
+    let raw = session.get_ref().try_clone().ok()?;
+    let carrier = match &plan.carrier {
+        WarmCarrierSpec::Ws { path } => {
+            let (reader, writer) = tls_ws(
+                server,
+                session,
+                &plan.host,
+                path,
+                0,
+                &[],
+                &plan.headers,
+                plan.heartbeat,
+            )?;
+            WarmCarrier {
+                reader: WarmReader {
+                    kind: WarmReadKind::Ws(reader),
+                    buffer: None,
+                },
+                writer: WarmWriter::Ws(writer),
+            }
+        }
+        WarmCarrierSpec::HttpUpgrade { path } => {
+            let (reader, writer) =
+                tls_httpupgrade(server, session, &plan.host, path, &[], &plan.headers)?;
+            WarmCarrier {
+                reader: WarmReader {
+                    kind: WarmReadKind::HttpUpgrade(reader),
+                    buffer: None,
+                },
+                writer: WarmWriter::HttpUpgrade(writer),
+            }
+        }
+        WarmCarrierSpec::HttpHeader { path } => {
+            let (reader, writer) =
+                tls_httpheader(server, session, &plan.host, path, &plan.headers)?;
+            WarmCarrier {
+                reader: WarmReader {
+                    kind: WarmReadKind::HttpHeader(reader),
+                    buffer: None,
+                },
+                writer: WarmWriter::HttpHeader(writer),
+            }
+        }
+        WarmCarrierSpec::Grpc(settings) => {
+            let (reader, writer) = tls_grpc(server, session, &plan.host, settings)?;
+            WarmCarrier {
+                reader: WarmReader {
+                    kind: WarmReadKind::Grpc(reader),
+                    buffer: None,
+                },
+                writer: WarmWriter::Grpc(writer),
+            }
+        }
+        WarmCarrierSpec::Xhttp(settings) => {
+            let (reader, writer) = tls_xhttp(
+                server,
+                session,
+                || dial.run(|| dial_tls_session_warm(server, cfg, None)),
+                &plan.host,
+                settings,
+                false,
+            )?;
+            WarmCarrier {
+                reader: WarmReader {
+                    kind: WarmReadKind::Xhttp(reader),
+                    buffer: None,
+                },
+                writer: WarmWriter::Xhttp(writer),
+            }
+        }
+    };
+    Some((raw, carrier))
+}
+
+fn warm_carrier_refill(key: WarmCarrierKey, cfg: Arc<ferrox_core::tls::TlsConfig>, plan: WarmPlan) {
+    if !TLS_WARM_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut guard = CARRIER_WARM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_or_insert_with(|| WarmCarrierState {
+            entries: HashMap::new(),
+            warming: HashSet::new(),
+            again: HashSet::new(),
+        });
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|queue| queue.len() >= CARRIER_WARM_K)
+        {
+            return;
+        }
+        if !state.warming.insert(key.clone()) {
+            state.again.insert(key.clone());
+            return;
+        }
+    }
+    let dial = FlowDial::capture();
+    let thread_key = key.clone();
+    let spawned = thread::Builder::new()
+        .name("ferrox-warm-carrier".to_owned())
+        .spawn(move || {
+            loop {
+                while warm_carrier_slots(&thread_key) {
+                    let Some((raw, carrier)) =
+                        open_warm_carrier(&thread_key.server, &cfg, &plan, &dial)
+                    else {
+                        break;
+                    };
+                    if !warm_carrier_push(&thread_key, Arc::clone(&cfg), raw, carrier) {
+                        break;
+                    }
+                }
+                let again = {
+                    let mut guard = CARRIER_WARM
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(state) = guard.as_mut() else {
+                        break;
+                    };
+                    if state.again.remove(&thread_key) {
+                        true
+                    } else {
+                        state.warming.remove(&thread_key);
+                        false
+                    }
+                };
+                if !again {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        warm_carrier_done(&key);
+    }
+}
+
+fn dial_warm_carrier(
+    server: &SocketAddr,
+    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    plan: &WarmPlan,
+) -> Option<WarmCarrier> {
+    if warm_eligible(None) {
+        let key = warm_carrier_key(server, cfg, plan);
+        if let Some(carrier) = warm_carrier_take(&key) {
+            warm_carrier_refill(key, Arc::clone(cfg), plan.clone());
+            return Some(carrier);
+        }
+        let dial = FlowDial::capture();
+        let (_, carrier) = open_warm_carrier(server, cfg, plan, &dial)?;
+        warm_carrier_refill(key, Arc::clone(cfg), plan.clone());
+        return Some(carrier);
+    }
+    let dial = FlowDial::capture();
+    open_warm_carrier(server, cfg, plan, &dial).map(|(_, carrier)| carrier)
+}
+
 pub(crate) fn dial_tls_session_until(
     server: &SocketAddr,
     cfg: &ferrox_core::tls::TlsConfig,
@@ -30043,6 +30783,18 @@ fn dial_tls_carried_stream(
         } else {
             crate::xhttp_h3::connect_dual_split(*server, host, settings, tls)?
         };
+        return Some(CarrierStream {
+            reader: Box::new(reader) as Box<dyn Read + Send>,
+            writer: Box::new(writer) as Box<dyn Write + Send>,
+        });
+    }
+    if warm_eligible(carrier.tcp_mask())
+        && let Some(plan) = warm_plan(carrier, host, headers, heartbeat, false)
+    {
+        let Some(carrier) = dial_warm_carrier(server, tls, &plan) else {
+            return None;
+        };
+        let (reader, writer) = carrier.into_carried();
         return Some(CarrierStream {
             reader: Box::new(reader) as Box<dyn Read + Send>,
             writer: Box::new(writer) as Box<dyn Write + Send>,
@@ -31753,6 +32505,84 @@ fn ride_carrier<S: Dialed, D: Dialed>(
 }
 
 #[allow(clippy::too_many_lines)]
+fn ride_warm_carrier(
+    server: &SocketAddr,
+    reader: WarmReader,
+    writer: WarmWriter,
+    vless: &VlessOut,
+    header: &[u8],
+    client: &Connection,
+) {
+    match &vless.carrier {
+        Carrier::Ws { .. } => {
+            if vless.encryption.is_some() {
+                let close = writer.closer();
+                if dial_sealed_carried(client, vless, header, reader, writer, &close) {
+                    return;
+                }
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink_drained(ReplyReader::new(reader), &writer, client);
+        }
+        Carrier::HttpUpgrade { .. } => {
+            if vless.encryption.is_some() {
+                let close = writer.closer();
+                if dial_sealed_carried(client, vless, header, reader, writer, &close) {
+                    return;
+                }
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink(ReplyReader::new(reader), &writer, client, |_| {});
+        }
+        Carrier::Grpc(_) => {
+            if vless.encryption.is_some() {
+                let close = writer.closer();
+                if dial_sealed_carried(client, vless, header, reader, writer, &close) {
+                    return;
+                }
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink_drained_with(
+                ReplyReader::new(reader),
+                &writer,
+                client,
+                |reader| warm_grpc_mark_dead(reader.inner_mut()),
+                |reader| warm_grpc_request_ended(reader.inner_mut()),
+            );
+        }
+        Carrier::Xhttp { .. } => {
+            let Some(writer) = writer.into_xhttp() else {
+                return;
+            };
+            relay_vless_xhttp_session(server, client, vless, header, reader, writer);
+        }
+        Carrier::HttpHeader { .. } => {
+            if vless.encryption.is_some() {
+                let close = writer.closer();
+                if dial_sealed_carried(client, vless, header, reader, writer, &close) {
+                    return;
+                }
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink(ReplyReader::new(reader), &writer, client, |_| {});
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn dial_vless_tls(
     client: &Connection,
     server: &SocketAddr,
@@ -31792,6 +32622,28 @@ fn dial_vless_tls(
                 return;
             }
         }
+    }
+    let xhttp_xmux = matches!(
+        &vless.carrier,
+        Carrier::Xhttp { settings }
+            if settings.mode == crate::xhttp::XhttpMode::StreamOne && tls_offers_h2(&cfg.alpn)
+    );
+    if !xhttp_xmux
+        && warm_eligible(vless.carrier.tcp_mask())
+        && let Some(plan) = warm_plan(
+            &vless.carrier,
+            &vless.host,
+            &vless.headers,
+            vless.heartbeat,
+            false,
+        )
+    {
+        let Some(carrier) = dial_warm_carrier(server, tls, &plan) else {
+            return;
+        };
+        let (reader, writer) = carrier.into_carried();
+        ride_warm_carrier(server, reader, writer, vless, &header, client);
+        return;
     }
     let Some(mut session) = dial_tls_session_warm(server, tls, vless.carrier.tcp_mask()) else {
         return;
@@ -32251,6 +33103,56 @@ fn dial_vless_reality(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn dial_trojan_warm(
+    client: &Connection,
+    server: &SocketAddr,
+    trojan: &TrojanOut,
+    header: &[u8],
+    reader: WarmReader,
+    writer: WarmWriter,
+) {
+    match &trojan.carrier {
+        Carrier::Ws { .. } => {
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink_window_before_join(reader, &writer, client);
+        }
+        Carrier::HttpUpgrade { .. } => {
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink(reader, &writer, client, |_| {});
+        }
+        Carrier::Grpc(_) => {
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink_window_with(
+                reader,
+                &writer,
+                client,
+                warm_grpc_mark_dead,
+                warm_grpc_request_ended,
+            );
+        }
+        Carrier::Xhttp { .. } => {
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink_xhttp_drained(reader, &writer, client);
+        }
+        Carrier::HttpHeader { .. } => {
+            if !writer.write_header(header) {
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+            }
+            relay_sink(reader, &writer, client, |_| {});
+        }
+        _ => {}
+    }
+}
+
 fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut, header: &[u8]) {
     let Some(cfg) = trojan.tls.as_ref() else {
         return;
@@ -32272,6 +33174,22 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
             return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
         }
         relay_sink_xhttp_drained(reader, &writer, client);
+        return;
+    }
+    if warm_eligible(trojan.carrier.tcp_mask())
+        && let Some(plan) = warm_plan(
+            &trojan.carrier,
+            &trojan.host,
+            &trojan.headers,
+            trojan.heartbeat,
+            false,
+        )
+    {
+        let Some(carrier) = dial_warm_carrier(server, cfg, &plan) else {
+            return;
+        };
+        let (reader, writer) = carrier.into_carried();
+        dial_trojan_warm(client, server, trojan, header, reader, writer);
         return;
     }
     let Some(session) = dial_tls_session_warm(server, cfg, trojan.carrier.tcp_mask()) else {
@@ -32612,6 +33530,50 @@ fn vmess_tls_carried<S: Dialed, D: Dialed>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn vmess_warm_carried(
+    client: &Connection,
+    server: &SocketAddr,
+    vmess: &VmessOut,
+    target: &Destination,
+    reader: WarmReader,
+    writer: WarmWriter,
+) {
+    let Some((request, send, recv, response_key, response_iv, auth)) = crate::vmess::client_request(
+        &vmess.id,
+        vmess.cipher,
+        vmess.auth_len,
+        vmess.no_termination,
+        target,
+        1,
+    ) else {
+        return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
+    };
+    if !matches!(
+        &vmess.carrier,
+        Carrier::Ws { .. }
+            | Carrier::HttpUpgrade { .. }
+            | Carrier::Grpc(_)
+            | Carrier::Xhttp { .. }
+            | Carrier::HttpHeader { .. }
+    ) {
+        return;
+    }
+    if !writer.write_header(&request) {
+        return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
+    }
+    let close = writer.closer();
+    crate::vmess::pump_relay_carried(
+        client,
+        reader,
+        writer,
+        &close,
+        send,
+        recv,
+        Some((response_key, response_iv, auth)),
+    );
+}
+
 fn dial_vmess_tls(
     client: &Connection,
     server: &SocketAddr,
@@ -32660,6 +33622,22 @@ fn dial_vmess_tls(
             recv,
             Some((response_key, response_iv, auth)),
         );
+        return;
+    }
+    if warm_eligible(vmess.carrier.tcp_mask())
+        && let Some(plan) = warm_plan(
+            &vmess.carrier,
+            &vmess.host,
+            &vmess.headers,
+            vmess.heartbeat,
+            false,
+        )
+    {
+        let Some(carrier) = dial_warm_carrier(server, cfg, &plan) else {
+            return;
+        };
+        let (reader, writer) = carrier.into_carried();
+        vmess_warm_carried(client, server, vmess, target, reader, writer);
         return;
     }
     let Some(session) = dial_tls_session_warm(server, cfg, vmess.carrier.tcp_mask()) else {
@@ -32797,6 +33775,30 @@ fn dial_shadowsocks(
         } else {
             break;
         };
+        if ss.reality.is_none()
+            && let Some(cfg) = ss.tls.as_ref()
+            && warm_eligible(ss.carrier.tcp_mask())
+            && let Some(plan) = warm_plan(&ss.carrier, &ss.host, &ss.headers, ss.heartbeat, false)
+            && match (&plan.carrier, *rung) {
+                (WarmCarrierSpec::Ws { .. }, Rung::Ws)
+                | (WarmCarrierSpec::HttpUpgrade { .. }, Rung::HttpUpgrade)
+                | (WarmCarrierSpec::Grpc(_), Rung::Grpc)
+                | (WarmCarrierSpec::Xhttp(_), Rung::Xhttp) => true,
+                _ => false,
+            }
+        {
+            let Some(carrier) = dial_warm_carrier(server, cfg, &plan) else {
+                if climb_or_hold(ladder, *rung, Stage::SocketConnected, Kind::Unreachable) {
+                    return;
+                }
+                continue;
+            };
+            let (reader, writer) = carrier.into_carried();
+            if dial_ss_warm_rung(client, ss, target, &attempt, ladder, reader, writer) {
+                return;
+            }
+            continue;
+        }
         let warmed =
             if ss.reality.is_none() && ss.tls.is_some() && warm_eligible(ss.carrier.tcp_mask()) {
                 ss.tls
@@ -32870,6 +33872,22 @@ fn dial_ss_headed(
     true
 }
 
+fn dial_ss_warm_rung(
+    client: &Connection,
+    ss: &ShadowsocksOut,
+    target: &Destination,
+    attempt: &RungAttempt<'_>,
+    ladder: &Ladder,
+    reader: WarmReader,
+    writer: WarmWriter,
+) -> bool {
+    let close = writer.closer();
+    if !ss_client_relay(client, reader, writer, &close, ss, target) {
+        return climb_or_hold(ladder, attempt.rung, Stage::RequestSent, Kind::Dropped);
+    }
+    true
+}
+
 fn dial_ss_tls_headed(
     client: &Connection,
     server: &SocketAddr,
@@ -32880,6 +33898,17 @@ fn dial_ss_tls_headed(
     let Carrier::HttpHeader { path, .. } = &ss.carrier else {
         return false;
     };
+    if warm_eligible(ss.carrier.tcp_mask())
+        && let Some(plan) = warm_plan(&ss.carrier, &ss.host, &ss.headers, ss.heartbeat, false)
+    {
+        let Some(carrier) = dial_warm_carrier(server, cfg, &plan) else {
+            return true;
+        };
+        let (reader, writer) = carrier.into_carried();
+        let close = writer.closer();
+        ss_client_relay(client, reader, writer, &close, ss, target);
+        return true;
+    }
     let Some(session) = dial_tls_session_warm(server, cfg, ss.carrier.tcp_mask()) else {
         return true;
     };
@@ -47887,6 +48916,14 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             out.paced = true;
         }
     }
+
+    fn shutdown_both(&mut self) {
+        if let Ok(out) = self.out.lock()
+            && let Some(wire) = out.wire.as_ref()
+        {
+            let _ = wire.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 /// The spans one read hands the relay: offsets into `bytes`, never a copy of them.
@@ -48513,6 +49550,19 @@ where
     E: FnMut(&mut R) -> bool + Send + 'static,
 {
     relay_sink_poll(reader, writer, peer, on_reader_done, request_ended, false)
+}
+
+/// A window reader whose carrier closes before the relay joins: WS parks on the transport's own descriptor, so wrapping it in a copied buffer would lose that wake.
+pub(crate) fn relay_sink_window_before_join<R, W>(
+    reader: R,
+    writer: &W,
+    peer: &Connection,
+) -> Option<Arc<RelayFinish>>
+where
+    R: WindowRead + Send + 'static,
+    W: CarrierSink,
+{
+    relay_ordered::<R, W, _, _, CLOSE_BEFORE_JOIN, false>(reader, writer, peer, |_| {}, |_| false)
 }
 
 /// The same relay over a carrier that hands its payload out as a window: the download lane writes the
@@ -73748,6 +74798,146 @@ mod tests {
         assert!(warm_take(key).is_none(), "one reserved session, one flow");
         drop(session);
         let _ = release.send(());
+        serving.join().expect("joins");
+    }
+
+    #[test]
+    fn warm_plan_skips_websocket_early_data() {
+        let ws = Carrier::Ws {
+            path: "/w".to_owned(),
+            ed: 1,
+        };
+        assert!(warm_plan(&ws, "127.0.0.1", &[], 0, false).is_none());
+    }
+
+    #[test]
+    fn warm_carrier_keys_compare_the_whole_plan() {
+        let (_, client_config) = carried_tls_configs();
+        let config = Arc::new(client_config);
+        let server: SocketAddr = "127.0.0.1:443".parse().expect("server");
+        let ws = warm_plan(
+            &Carrier::Ws {
+                path: "/w".to_owned(),
+                ed: 0,
+            },
+            "example.test",
+            &[],
+            0,
+            false,
+        )
+        .expect("ws plan");
+        let upgrade = warm_plan(
+            &Carrier::HttpUpgrade {
+                path: "/w".to_owned(),
+                host: "example.test".to_owned(),
+            },
+            "example.test",
+            &[],
+            0,
+            false,
+        )
+        .expect("upgrade plan");
+        let key = warm_carrier_key(&server, &config, &ws);
+        assert_eq!(key, warm_carrier_key(&server, &config, &ws));
+        assert_ne!(key, warm_carrier_key(&server, &config, &upgrade));
+        let mut other_headers = ws.clone();
+        other_headers
+            .headers
+            .push(("X-Route".to_owned(), "a".to_owned()));
+        assert_ne!(key, warm_carrier_key(&server, &config, &other_headers));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_probe_leaves_the_sockets_nonblocking_mode_alone() {
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let writer = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accepts");
+            std::io::Write::write_all(&mut peer, b"x").expect("writes");
+            thread::sleep(Duration::from_millis(100));
+        });
+        let mut client = Connection::from(std::net::TcpStream::connect(server).expect("connects"));
+        client.set_nonblocking(true).expect("nonblocking");
+        while !client.idle_pending() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!warm_raw_dead(&mut client), "a pending byte is live");
+        let fd = <Connection as std::os::fd::AsRawFd>::as_raw_fd(&client);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "the liveness probe leaves the shared socket mode alone"
+        );
+        writer.join().expect("joins");
+    }
+
+    #[test]
+    fn a_warm_websocket_carrier_is_opened_and_handed_to_one_flow() {
+        use ferrox_core::tls::TlsProvider as _;
+
+        let (server_config, client_config) = carried_tls_configs();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let server: SocketAddr = listener.local_addr().expect("addr");
+        let (ticked, pending) = std::sync::mpsc::channel();
+        let serving = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls =
+                ferrox_core::tls::RustlsServerProvider::accept((*server_config).clone(), stream)
+                    .expect("accepts");
+            tls.handshake().expect("handshakes");
+            let out = tls.get_ref().try_clone().expect("dups the transport");
+            let shared = Arc::new(Mutex::new(tls));
+            let out = Arc::new(Mutex::new(Sealed::new(out)));
+            let (mut reader, mut writer) = crate::ws::accept_split(
+                ServerHalf {
+                    session: Arc::clone(&shared),
+                    out: Arc::clone(&out),
+                    driven: None,
+                    sleep_on_timeout: true,
+                },
+                ServerHalf {
+                    session: shared,
+                    out,
+                    driven: None,
+                    sleep_on_timeout: true,
+                },
+                "/w",
+            )
+            .expect("accepts ws");
+            writer.write_all(b"tick").expect("sends pending bytes");
+            let _ = ticked.send(());
+            let mut buf = [0u8; 4];
+            reader.read_exact(&mut buf).expect("reads");
+            writer.write_all(&buf).expect("echoes");
+        });
+        let config = Arc::new(client_config);
+        let carrier = Carrier::Ws {
+            path: "/w".to_owned(),
+            ed: 0,
+        };
+        let plan = warm_plan(&carrier, "127.0.0.1", &[], 0, false).expect("plan");
+        let dial = FlowDial::capture();
+        let (raw, warm) = open_warm_carrier(&server, &config, &plan, &dial).expect("opens");
+        pending
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server sent pending bytes");
+        thread::sleep(Duration::from_millis(50));
+        let key = warm_carrier_key(&server, &config, &plan);
+        assert!(warm_carrier_push(&key, Arc::clone(&config), raw, warm));
+        let warm = warm_carrier_take(&key).expect("handed out");
+        assert!(warm_carrier_take(&key).is_none(), "one carrier per handoff");
+        let (mut reader, writer) = warm.into_carried();
+        let mut first = [0u8; 4];
+        reader
+            .read_exact(&mut first)
+            .expect("pending bytes survive the probe");
+        assert_eq!(&first, b"tick");
+        assert!(writer.write_header(b"ping"));
+        let mut back = [0u8; 4];
+        reader.read_exact(&mut back).expect("echoes");
+        assert_eq!(&back, b"ping");
         serving.join().expect("joins");
     }
 

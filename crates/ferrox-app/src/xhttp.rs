@@ -1271,7 +1271,7 @@ fn has_chunked(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("chunked")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum XhttpMode {
     StreamOne,
     StreamUp,
@@ -1307,13 +1307,13 @@ impl XhttpMode {
 }
 
 /// Whether the config wrote a mode down. The reference hub gates a shape only on a stated mode (`hub.go:154`), so `Auto` names a dialer default rather than a limit on what may arrive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ModeSource {
     Stated,
     Auto,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Placement {
     Path,
     Query,
@@ -1339,7 +1339,7 @@ impl Placement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PadMethod {
     RepeatX,
     Tokenish,
@@ -1398,7 +1398,7 @@ impl Xmux {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct XhttpSettings {
     pub path: String,

@@ -1863,6 +1863,11 @@ impl GrpcWriter {
         );
     }
 
+    /// Discards a writer that never entered a flow: stop the keepalive thread and shut the transport so no pooled socket lingers behind it.
+    pub(crate) fn abort(&self) {
+        keepalive_stop(&self.shared);
+    }
+
     pub(crate) fn close(&self) {
         let _gate = self
             .shared
