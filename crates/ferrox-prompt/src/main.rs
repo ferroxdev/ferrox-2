@@ -62,6 +62,7 @@ EXAMPLES
     ferrox-prompt issue 661
     ferrox-prompt render 5 --addon isa-matrix
     ferrox-prompt render 1 --row A13
+    ferrox-prompt render 2 --row 101
     ferrox-prompt next --row quic
     ferrox-prompt rows --row quic
     ferrox-prompt set-status 5 doing
@@ -85,9 +86,11 @@ completed prompt. `--issue` fills the same blank wherever `{issue}` appears.
 
 `--row` names the matrix row a slice is about, so a template and a row can be
 picked by hand: `render 1 --row A13` renders P1 for that row, and
-`next --row A13` picks the template that draws it. A row is named by its key
-(`A13`), its number (`13`) or part of its method name (`quic`); `rows` lists the
-matrix so a key can be found.
+`next --row A13` picks the template that draws it. An explicit `--row` on a
+matrix template wins even when its target class differs: the tool warns and
+names the templates that normally draw that row; a fixed slice still refuses.
+A row is named by its key (`A13`), its number (`13`) or part of its method name
+(`quic`); `rows` lists the matrix so a key can be found.
 ";
 
 /// What to do.
@@ -1097,10 +1100,12 @@ fn choose_slice<'p>(
         let Some(prompt) = library.prompt(id) else {
             return Err((unknown_prompt(library, id), 2));
         };
-        if let Some(row) = named
-            && let Err(reason) = row_fits_template(prompt, row, library)
-        {
-            return Err((reason, 2));
+        if let Some(row) = named {
+            match row_fits_template(prompt, row, library) {
+                Ok(Some(warning)) => eprintln!("{warning}"),
+                Ok(None) => {}
+                Err(reason) => return Err((reason, 2)),
+            }
         }
         return Ok((
             (
@@ -1197,7 +1202,7 @@ fn target_for<'p>(
     )
 }
 
-/// The row the user named, when this template may draw it.
+/// The row the user named for a matrix template, warning when it falls outside the class.
 fn named_row<'p>(
     prompt: &Prompt,
     state: &'p ProjectState,
@@ -1205,12 +1210,18 @@ fn named_row<'p>(
     selector: &str,
 ) -> Result<Option<&'p MethodRow>, String> {
     let row = expand::select_row(state, selector)?;
-    row_fits_template(prompt, row, library)?;
+    if let Some(warning) = row_fits_template(prompt, row, library)? {
+        eprintln!("{warning}");
+    }
     Ok(Some(row))
 }
 
-/// Whether a template may draw a row, and the reason it may not.
-fn row_fits_template(prompt: &Prompt, row: &MethodRow, library: &Library) -> Result<(), String> {
+/// Whether a template may draw a row, the warning when the class differs, or the reason a fixed slice refuses one.
+fn row_fits_template(
+    prompt: &Prompt,
+    row: &MethodRow,
+    library: &Library,
+) -> Result<Option<String>, String> {
     if !prompt.targets.is_matrix() {
         return Err(format!(
             "P{} does not draw from the matrix — it is a fixed slice, so `--row` has nothing to fill",
@@ -1218,7 +1229,7 @@ fn row_fits_template(prompt: &Prompt, row: &MethodRow, library: &Library) -> Res
         ));
     }
     if expand::row_fits(row, prompt.targets) {
-        return Ok(());
+        return Ok(None);
     }
     let drawers: Vec<String> = library
         .prompts
@@ -1226,15 +1237,15 @@ fn row_fits_template(prompt: &Prompt, row: &MethodRow, library: &Library) -> Res
         .filter(|other| other.targets.is_matrix() && expand::row_fits(row, other.targets))
         .map(|other| format!("P{}", other.id))
         .collect();
-    Err(format!(
-        "row {} ({}) is {}, and P{} draws {} rows; these draw it: {}",
+    Ok(Some(format!(
+        "warning: row {} ({}) is {}, and P{} draws {} rows; rendering it anyway — these draw it: {}",
         row.key(),
         row.method,
         if row.implemented { "shipped" } else { "open" },
         prompt.id,
         prompt.targets.as_str(),
         join_capped(&drawers)
-    ))
+    )))
 }
 
 /// A list of ids, capped: the first few name the way out, the count says how many more there are.
@@ -3391,7 +3402,7 @@ fix issue #{issue} at {priority=P0 or P1} priority
     }
 
     #[test]
-    fn a_row_outside_the_template_class_is_refused_by_name() {
+    fn a_row_outside_the_template_class_warns_but_renders() {
         let library = library();
         let open = library.prompt(1).unwrap();
         let shipped = library.prompt(2).unwrap();
@@ -3399,14 +3410,31 @@ fix issue #{issue} at {priority=P0 or P1} priority
         let shipped_row = row('A', "3", "VLESS TCP none", true);
         let open_row = row('A', "13", "VLESS over QUIC", false);
 
-        // The template that wants the row takes it.
-        assert!(row_fits_template(shipped, &shipped_row, &library).is_ok());
-        assert!(row_fits_template(open, &open_row, &library).is_ok());
-        // The one that does not is refused, and the refusal names the templates that do.
-        let refusal = row_fits_template(open, &shipped_row, &library).unwrap_err();
-        assert!(refusal.contains("A3"), "{refusal}");
-        assert!(refusal.contains("is shipped"), "{refusal}");
-        assert!(refusal.contains("P2"), "{refusal}");
+        // The template that wants the row takes it without a warning.
+        assert!(
+            row_fits_template(shipped, &shipped_row, &library)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            row_fits_template(open, &open_row, &library)
+                .unwrap()
+                .is_none()
+        );
+        let soar_row = row('D', "101", "Soar DNS tunnel (Lantern)", true);
+        assert!(
+            row_fits_template(shipped, &soar_row, &library)
+                .unwrap()
+                .is_none()
+        );
+        // A named row outside the class renders anyway, with a warning naming the templates that normally draw it.
+        let warning = row_fits_template(open, &shipped_row, &library)
+            .unwrap()
+            .expect("warning");
+        assert!(warning.contains("warning:"), "{warning}");
+        assert!(warning.contains("A3"), "{warning}");
+        assert!(warning.contains("is shipped"), "{warning}");
+        assert!(warning.contains("P2"), "{warning}");
         // A fixed slice draws no row at all, so `--row` has nothing to fill.
         let fixed_refusal = row_fits_template(fixed, &open_row, &library).unwrap_err();
         assert!(
