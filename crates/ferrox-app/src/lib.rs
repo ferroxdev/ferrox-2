@@ -764,10 +764,55 @@ fn tune_allocator() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
     }
+    split_file_fault_around();
 }
 
 #[cfg(not(target_os = "linux"))]
 fn tune_allocator() {}
+
+#[cfg(target_os = "linux")]
+fn split_file_fault_around() {
+    // SAFETY: sysconf reads a process-wide constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    // A 12KiB split only clamps fault-around on a 4KiB-page kernel; elsewhere it is not a sub-page VMA.
+    if page != 4096 {
+        return;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some(path) = fields.nth(3) else { continue };
+        if !perms.starts_with('r') || perms.contains('w') || !path.starts_with('/') {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        let mut addr = start;
+        while addr < end {
+            let len = 12288.min(end - addr);
+            // SAFETY: addr is a page-aligned address from this process's own maps.
+            unsafe {
+                libc::madvise(addr as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE);
+            }
+            let Some(next) = addr.checked_add(24576) else {
+                break;
+            };
+            addr = next;
+        }
+    }
+}
 
 pub fn cli_main_with<I: Iterator<Item = String>>(args_in: I) {
     tune_allocator();
@@ -1419,6 +1464,7 @@ impl<S: DeadlineIo> std::io::Write for Timed<S> {
 }
 
 /// `FetchHTTPContent`: a 30-second request, redirects like `net/http`, status 200 only.
+#[allow(clippy::too_many_lines)]
 fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u8>, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut url = url.to_owned();
@@ -1433,13 +1479,23 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
             .checked_duration_since(std::time::Instant::now())
             .filter(|left| !left.is_zero())
             .ok_or_else(|| format!("failed to dial to {shown}: request timed out"))?;
+        // Resolve once per hop (installed resolver first, fail-closed on its miss): the redirect-to-local check and the dial must consume the SAME addresses, or a zero-TTL rebinding answer can pass the check public and dial private.
+        let resolved: Option<Vec<std::net::SocketAddr>> = if socket.is_none() {
+            Some(
+                fetch_resolve(&parsed.host, parsed.port, left)
+                    .map_err(|error| format!("failed to dial to {shown}: {error}"))?,
+            )
+        } else {
+            None
+        };
         if redirected
             && socket.is_none()
             && !parsed.authority.eq_ignore_ascii_case(initial)
-            && resolve_addresses(&parsed.host, parsed.port, left)
-                .map_err(|error| format!("failed to dial to {shown}: {error}"))?
-                .iter()
-                .any(|addr| crate::conn::host_is_local_literal(&addr.ip().to_string()))
+            && resolved.as_ref().is_some_and(|addresses| {
+                addresses
+                    .iter()
+                    .any(|addr| crate::conn::host_is_local_literal(&addr.ip().to_string()))
+            })
         {
             return Err(format!(
                 "failed to dial to {shown}: redirect to a local address"
@@ -1455,7 +1511,7 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
                 .map_err(|error| format!("failed to dial to {shown}: {error}"))?,
             )
         } else {
-            let tcp = tcp_stream(&parsed.host, parsed.port, left)
+            let tcp = tcp_stream_addresses(resolved.as_deref().unwrap_or(&[]), deadline)
                 .map_err(|error| format!("failed to dial to {shown}: {error}"))?;
             Box::new(
                 Timed::new(tcp, deadline)
@@ -1673,29 +1729,45 @@ fn resolve_addresses(
     }
 }
 
-fn tcp_stream(
-    host: &str,
-    port: u16,
-    budget: std::time::Duration,
+/// Dial pre-resolved addresses under one deadline: the caller resolves once (redirect check and dial consume the same answer).
+fn tcp_stream_addresses(
+    addresses: &[std::net::SocketAddr],
+    deadline: std::time::Instant,
 ) -> std::io::Result<std::net::TcpStream> {
-    let deadline = std::time::Instant::now() + budget;
     let mut last = None;
-    for address in resolve_addresses(
-        host,
-        port,
-        deadline.saturating_duration_since(std::time::Instant::now()),
-    )? {
+    for address in addresses {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
-        match std::net::TcpStream::connect_timeout(&address, left) {
+        match std::net::TcpStream::connect_timeout(address, left) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some(error),
         }
     }
     Err(last
         .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")))
+}
+
+/// Resolve a fetch host installed-first (fail-closed on an installed miss, so a config URL never reaches the LAN stub while a resolver is configured); the system stub only when nothing is installed.
+fn fetch_resolve(
+    host: &str,
+    port: u16,
+    budget: std::time::Duration,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    if let Some(resolver) = crate::dnsapp::installed() {
+        return Ok(resolver
+            .lookup_local(host)
+            .map_or_else(Vec::new, |(ips, _)| {
+                ips.into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+                    .collect()
+            }));
+    }
+    resolve_addresses(host, port, budget)
 }
 
 #[cfg(unix)]

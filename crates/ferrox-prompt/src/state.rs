@@ -106,6 +106,15 @@ fn negated_verdict(lower: &str, phrase: &str) -> bool {
     clause_says_with(lower, phrase, NEGATION_SEPARATORS)
 }
 
+/// "refused" refuses the row only as the verdict's opening word, not when a shipped detail mentions it.
+fn refused_verdict(lower: &str) -> bool {
+    let clause = lower.split(CLAUSE_SEPARATORS).next().unwrap_or(lower);
+    let clause = clause.trim_matches(|character: char| {
+        character.is_whitespace() || character.is_ascii_punctuation()
+    });
+    clause == "refused" || clause.starts_with("refused ")
+}
+
 /// A state cell's gap class, split from [`is_implemented`] so an open row still says why it is open.
 pub fn gap_of(state: &str) -> Gap {
     let lower = state.to_ascii_lowercase();
@@ -119,7 +128,7 @@ pub fn gap_of(state: &str) -> Gap {
         return Gap::Shipped;
     }
     if lower.contains("planned")
-        || lower.contains("refused")
+        || refused_verdict(&lower)
         || lower.contains("not implemented")
         || lower.contains("not parsed")
         || lower.contains("not yet")
@@ -171,7 +180,7 @@ pub fn is_implemented(state: &str) -> bool {
         || lower.contains("not scheduled")
         || negated_verdict(&lower, "not in tree")
         || half_role(&lower)
-        || lower.contains("refused");
+        || refused_verdict(&lower);
     if negated {
         return false;
     }
@@ -741,8 +750,33 @@ mod tests {
         assert!(is_implemented("**both roles, raw + ws**"));
         assert!(!is_implemented("planned"));
         assert!(!is_implemented("refused"));
+        assert!(!is_implemented("refused by name"));
+        assert!(is_implemented(
+            "implemented — low-order X25519 keys refused"
+        ));
+        assert!(is_implemented("implemented — refused keys are skipped"));
+        assert_eq!(
+            gap_of("implemented — low-order X25519 keys refused"),
+            Gap::Shipped
+        );
+        assert_eq!(
+            gap_of("implemented — refused keys are skipped"),
+            Gap::Shipped
+        );
+        assert_eq!(gap_of("refused by name"), Gap::Planned);
         assert!(!is_implemented("**server only**"));
         assert!(!is_implemented("parsed, **not carried**"));
+    }
+
+    #[test]
+    fn the_soar_row_reads_as_shipped_and_its_details_do_not_refuse_it() {
+        let rows = methods_from_text(include_str!("../../../README.md"));
+        let row = rows
+            .iter()
+            .find(|row| row.section == 'D' && row.index == "101")
+            .expect("row D101");
+        assert!(row.implemented, "{}", row.state);
+        assert_eq!(row.gap, Gap::Shipped);
     }
 
     #[test]
