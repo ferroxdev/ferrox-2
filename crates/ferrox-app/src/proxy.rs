@@ -29426,15 +29426,13 @@ struct WarmJob {
 struct WarmState {
     entries: HashMap<WarmKey, WarmTls>,
     warming: HashSet<WarmKey>,
-    senders: Vec<std::sync::mpsc::Sender<WarmJob>>,
-    next: usize,
+    worker: Option<std::sync::mpsc::Sender<WarmJob>>,
 }
 
 static TLS_WARM_ON: AtomicBool = AtomicBool::new(false);
 static TLS_WARM: Mutex<Option<WarmState>> = Mutex::new(None);
 const WARM_MAX_AGE: Duration = Duration::from_secs(10);
 const WARM_MAX_ENTRIES: usize = 64;
-const WARM_WORKERS: usize = 2;
 
 fn warm_key(server: &SocketAddr, cfg: &Arc<ferrox_core::tls::TlsConfig>) -> WarmKey {
     WarmKey {
@@ -29498,8 +29496,7 @@ fn warm_put(
     let state = guard.get_or_insert_with(|| WarmState {
         entries: HashMap::new(),
         warming: HashSet::new(),
-        senders: Vec::new(),
-        next: 0,
+        worker: None,
     });
     state.warming.remove(&key);
     if !live {
@@ -29567,30 +29564,21 @@ fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
         let state = guard.get_or_insert_with(|| WarmState {
             entries: HashMap::new(),
             warming: HashSet::new(),
-            senders: Vec::new(),
-            next: 0,
+            worker: None,
         });
         if state.entries.contains_key(key) || !state.warming.insert(key.clone()) {
             return;
         }
-        if state.senders.is_empty() {
-            for index in 0..WARM_WORKERS {
-                let (sender, jobs) = std::sync::mpsc::channel();
-                let spawned = thread::Builder::new()
-                    .name(format!("ferrox-warm-tls-{index}"))
-                    .spawn(move || warm_worker(&jobs));
-                if spawned.is_ok() {
-                    state.senders.push(sender);
-                }
+        if state.worker.is_none() {
+            let (sender, jobs) = std::sync::mpsc::channel();
+            let spawned = thread::Builder::new()
+                .name("ferrox-warm-tls".to_owned())
+                .spawn(move || warm_worker(&jobs));
+            if spawned.is_ok() {
+                state.worker = Some(sender);
             }
         }
-        if state.senders.is_empty() {
-            None
-        } else {
-            let index = state.next % state.senders.len();
-            state.next = index.wrapping_add(1);
-            Some(state.senders[index].clone())
-        }
+        state.worker.clone()
     };
     let Some(sender) = sender else {
         warm_done(key);
@@ -29606,8 +29594,7 @@ fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(state) = guard.as_mut() {
-                state.senders.clear();
-                state.next = 0;
+                state.worker = None;
             }
         }
         warm_done(key);
