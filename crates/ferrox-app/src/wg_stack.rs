@@ -50,16 +50,6 @@ const DIAL_RECV_BUFFER: usize = 512 * 1024;
 /// The send side of one flow: a stream moves this queue per round trip, and a
 /// tunnel's round trip is milliseconds, so the queue bounds a fast link.
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
-/// The MSS smoltcp's congestion controller assumes until a peer advertises one.
-const ACK_MSS_DEFAULT: usize = 1024;
-/// The smallest acknowledgement chunk split out of one coalesced ACK.
-const ACK_CHUNK_MIN: usize = 512;
-/// The largest acknowledgement chunk split out of one coalesced ACK.
-const ACK_CHUNK_MAX: usize = 1024;
-/// The most per-flow ACK clocks one server stack remembers.
-const ACK_CLOCKS: usize = 4096;
-/// The largest cumulative ACK span a server can have in flight.
-const ACK_SPAN: usize = 2 * TCP_SEND_BUFFER;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -1353,25 +1343,30 @@ fn tcp_mss_option(segment: &[u8]) -> Option<usize> {
     None
 }
 
-/// The source and destination addresses of an IP packet and their significant length.
-fn tcp_addresses(packet: &[u8]) -> Option<([u8; 16], [u8; 16], usize)> {
-    match packet.first()? >> 4 {
-        4 => {
-            let mut source = [0u8; 16];
-            let mut destination = [0u8; 16];
-            source[..4].copy_from_slice(packet.get(12..16)?);
-            destination[..4].copy_from_slice(packet.get(16..20)?);
-            Some((source, destination, 4))
-        }
-        6 => {
-            let mut source = [0u8; 16];
-            let mut destination = [0u8; 16];
-            source.copy_from_slice(packet.get(8..24)?);
-            destination.copy_from_slice(packet.get(24..40)?);
-            Some((source, destination, 16))
-        }
-        _ => None,
+/// The value of a TCP window-scale option, when the segment carries one.
+fn tcp_wscale_option(segment: &[u8]) -> Option<u8> {
+    let header = usize::from(*segment.get(12)? >> 4) * 4;
+    if header < 20 || header > segment.len() {
+        return None;
     }
+    let mut at = 20;
+    while at < header {
+        match segment[at] {
+            0 => break,
+            1 => at += 1,
+            kind => {
+                let length = usize::from(*segment.get(at + 1)?);
+                if length < 2 || at + length > header {
+                    break;
+                }
+                if kind == 3 && length == 3 {
+                    return Some(*segment.get(at + 2)?);
+                }
+                at += length;
+            }
+        }
+    }
+    None
 }
 
 /// Set a TCP segment's advertised MSS and its checksum, when it carries one.
@@ -1383,8 +1378,22 @@ fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let Some(option) = tcp_mss_option(&packet[tcp_at..at + total]) else {
         return false;
     };
-    let Some((source, destination, length)) = tcp_addresses(&packet[at..]) else {
-        return false;
+    let (source, destination, length) = match packet[at] >> 4 {
+        4 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source[..4].copy_from_slice(&packet[at + 12..at + 16]);
+            destination[..4].copy_from_slice(&packet[at + 16..at + 20]);
+            (source, destination, 4)
+        }
+        6 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source.copy_from_slice(&packet[at + 8..at + 24]);
+            destination.copy_from_slice(&packet[at + 24..at + 40]);
+            (source, destination, 16)
+        }
+        _ => return false,
     };
     let segment = &mut packet[tcp_at..at + total];
     segment[option..option + 2].copy_from_slice(&mss.to_be_bytes());
@@ -1392,158 +1401,6 @@ fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let checksum = tcp_checksum(&source[..length], &destination[..length], segment);
     segment[16..18].copy_from_slice(&checksum.to_be_bytes());
     true
-}
-
-/// The four-tuple and peer of one inner TCP flow.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct TcpFlowKey {
-    peer: [u8; 32],
-    version: u8,
-    source: [u8; 16],
-    destination: [u8; 16],
-    source_port: u16,
-    destination_port: u16,
-}
-
-/// The last cumulative ACK and advertised MSS seen for one inner TCP flow.
-#[derive(Clone, Copy)]
-struct AckClock {
-    last: Option<u32>,
-    mss: usize,
-}
-
-/// Expands one coalesced pure ACK into per-chunk ACKs so smoltcp grows cwnd by acknowledged bytes.
-#[derive(Default)]
-struct AckClocks(HashMap<TcpFlowKey, AckClock>, AckStats);
-
-#[derive(Default)]
-struct AckStats {
-    seen: u64,
-    syn: u64,
-    ack: u64,
-    pure: u64,
-    advanced: u64,
-    split: u64,
-    synthetic: u64,
-    bytes: u64,
-    max_delta: u32,
-}
-
-impl AckClocks {
-    fn remember(&mut self, key: TcpFlowKey, clock: AckClock) {
-        if self.0.len() >= ACK_CLOCKS && !self.0.contains_key(&key) {
-            self.0.clear();
-        }
-        self.0.insert(key, clock);
-    }
-
-    fn report(&self) {
-        if self.1.seen <= 1 || self.1.seen.is_multiple_of(1024) || self.1.split == 1 {
-            eprintln!(
-                "ack clocks seen={} syn={} ack={} pure={} advanced={} split={} synthetic={} bytes={} max_delta={}",
-                self.1.seen,
-                self.1.syn,
-                self.1.ack,
-                self.1.pure,
-                self.1.advanced,
-                self.1.split,
-                self.1.synthetic,
-                self.1.bytes,
-                self.1.max_delta
-            );
-        }
-    }
-
-    /// Split a pure ACK advance into at most `room` synthetic packets.
-    fn split(&mut self, peer: [u8; 32], packet: &[u8], room: usize) -> Vec<Vec<u8>> {
-        self.1.seen += 1;
-        let Some((ip_header, tcp_header, total)) = tcp_view(packet) else {
-            return Vec::new();
-        };
-        let tcp = &packet[ip_header..total];
-        let Some((source, destination, address_length)) = tcp_addresses(packet) else {
-            return Vec::new();
-        };
-        let key = TcpFlowKey {
-            peer,
-            version: packet[0] >> 4,
-            source,
-            destination,
-            source_port: u16::from_be_bytes([tcp[0], tcp[1]]),
-            destination_port: u16::from_be_bytes([tcp[2], tcp[3]]),
-        };
-        let flags = tcp[13];
-        if flags & 0x02 != 0 {
-            self.1.syn += 1;
-            let mss = tcp_mss_option(tcp)
-                .map(|offset| u16::from_be_bytes([tcp[offset], tcp[offset + 1]]))
-                .filter(|&mss| mss != 0)
-                .map_or(ACK_MSS_DEFAULT, |mss| (mss as usize).max(48));
-            self.remember(key, AckClock { last: None, mss });
-            return Vec::new();
-        }
-        if flags & 0x04 != 0 {
-            self.0.remove(&key);
-            return Vec::new();
-        }
-        if flags & 0x10 == 0 {
-            return Vec::new();
-        }
-        self.1.ack += 1;
-        let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-        if !self.0.contains_key(&key) {
-            self.remember(
-                key,
-                AckClock {
-                    last: Some(ack),
-                    mss: ACK_MSS_DEFAULT,
-                },
-            );
-            return Vec::new();
-        }
-        let Some(clock) = self.0.get_mut(&key) else {
-            return Vec::new();
-        };
-        let Some(previous) = clock.last else {
-            clock.last = Some(ack);
-            return Vec::new();
-        };
-        let delta = ack.wrapping_sub(previous) as i32;
-        if delta <= 0 || delta as usize > ACK_SPAN {
-            return Vec::new();
-        }
-        self.1.advanced += 1;
-        self.1.bytes += delta as u64;
-        self.1.max_delta = self.1.max_delta.max(delta as u32);
-        clock.last = Some(ack);
-        if flags & 0x01 != 0 || total - ip_header > tcp_header {
-            return Vec::new();
-        }
-        self.1.pure += 1;
-        let chunk = clock.mss.clamp(ACK_CHUNK_MIN, ACK_CHUNK_MAX);
-        let count = ((delta as usize - 1) / chunk).min(room);
-        if count == 0 {
-            return Vec::new();
-        }
-        self.1.split += 1;
-        self.1.synthetic += count as u64;
-        let mut splits = Vec::with_capacity(count);
-        for index in 1..=count {
-            let acked = previous.wrapping_add((index * chunk) as u32);
-            let mut copy = packet[..total].to_vec();
-            let segment = &mut copy[ip_header..total];
-            segment[8..12].copy_from_slice(&acked.to_be_bytes());
-            segment[16..18].copy_from_slice(&0u16.to_be_bytes());
-            let checksum = tcp_checksum(
-                &source[..address_length],
-                &destination[..address_length],
-                segment,
-            );
-            segment[16..18].copy_from_slice(&checksum.to_be_bytes());
-            splits.push(copy);
-        }
-        splits
-    }
 }
 
 /// Cap a client's advertised MSS to what the tunnel's own MTU can carry, so the
@@ -2513,6 +2370,253 @@ fn elapsed_ms(started: StdInstant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DiagFlowKey {
+    v6: bool,
+    a: ([u8; 16], u16),
+    b: ([u8; 16], u16),
+}
+
+#[derive(Default)]
+struct DiagFlow {
+    wscale: [u8; 2],
+    mss: [usize; 2],
+    last_ack: [Option<u32>; 2],
+    acked: [u32; 2],
+    max_seq: [u32; 2],
+    seen_data: [bool; 2],
+}
+
+#[derive(Clone, Copy)]
+struct TcpDiag {
+    v6: bool,
+    src: [u8; 16],
+    dst: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: usize,
+    mss: Option<usize>,
+    wscale: Option<u8>,
+}
+
+impl TcpDiag {
+    fn key_dir(&self) -> (DiagFlowKey, usize) {
+        let src = (self.src, self.src_port);
+        let dst = (self.dst, self.dst_port);
+        let (a, b, dir) = if src <= dst {
+            (src, dst, 0)
+        } else {
+            (dst, src, 1)
+        };
+        (DiagFlowKey { v6: self.v6, a, b }, dir)
+    }
+}
+
+fn tcp_diag(packet: &[u8]) -> Option<TcpDiag> {
+    let (ip_header, tcp_header, total) = tcp_view(packet)?;
+    let (v6, src, dst) = match packet.first()? >> 4 {
+        4 => {
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src[..4].copy_from_slice(packet.get(12..16)?);
+            dst[..4].copy_from_slice(packet.get(16..20)?);
+            (false, src, dst)
+        }
+        6 => {
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(packet.get(8..24)?);
+            dst.copy_from_slice(packet.get(24..40)?);
+            (true, src, dst)
+        }
+        _ => return None,
+    };
+    let segment = packet.get(ip_header..total)?;
+    let src_port = u16::from_be_bytes([*segment.first()?, *segment.get(1)?]);
+    let dst_port = u16::from_be_bytes([*segment.get(2)?, *segment.get(3)?]);
+    let seq = u32::from_be_bytes([
+        *segment.get(4)?,
+        *segment.get(5)?,
+        *segment.get(6)?,
+        *segment.get(7)?,
+    ]);
+    let ack = u32::from_be_bytes([
+        *segment.get(8)?,
+        *segment.get(9)?,
+        *segment.get(10)?,
+        *segment.get(11)?,
+    ]);
+    let flags = *segment.get(13)?;
+    let window = u16::from_be_bytes([*segment.get(14)?, *segment.get(15)?]);
+    let payload = total.saturating_sub(ip_header + tcp_header);
+    let mss = tcp_mss_option(segment)
+        .map(|offset| usize::from(u16::from_be_bytes([segment[offset], segment[offset + 1]])));
+    Some(TcpDiag {
+        v6,
+        src,
+        dst,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        payload,
+        mss,
+        wscale: tcp_wscale_option(segment),
+    })
+}
+
+#[derive(Default)]
+struct ServerDiag {
+    flows: HashMap<DiagFlowKey, DiagFlow>,
+    syn: u64,
+    ack_pkts: u64,
+    ack_pure: u64,
+    ack_adv: u64,
+    ack_bytes: u64,
+    ack_max: u32,
+    win_min: u32,
+    win_max: u32,
+    win_sum: u64,
+    win_n: u64,
+    tx_segs: u64,
+    tx_bytes: u64,
+    tx_max: usize,
+    tx_512: u64,
+    tx_1024: u64,
+    tx_1240: u64,
+    tx_1344: u64,
+    tx_2048: u64,
+    tx_big: u64,
+    retx_segs: u64,
+    retx_bytes: u64,
+    blocked: u64,
+    partial: u64,
+    burst_full: u64,
+    rx_full: u64,
+    polls: u64,
+}
+
+impl ServerDiag {
+    fn observe_in(&mut self, packet: &[u8]) {
+        let Some(seg) = tcp_diag(packet) else {
+            return;
+        };
+        let (key, dir) = seg.key_dir();
+        if self.flows.len() >= 4096 && !self.flows.contains_key(&key) {
+            self.flows.clear();
+        }
+        let flow = self.flows.entry(key).or_default();
+        let other = 1 - dir;
+        if seg.flags & 0x02 != 0 {
+            if let Some(wscale) = seg.wscale {
+                flow.wscale[dir] = wscale.min(14);
+            }
+            if let Some(mss) = seg.mss {
+                flow.mss[dir] = mss;
+            }
+            self.syn += 1;
+            eprintln!(
+                "wg-syn v6={} sp={} dp={} mss={:?} wscale={} win={}",
+                seg.v6, seg.src_port, seg.dst_port, seg.mss, flow.wscale[dir], seg.window
+            );
+        }
+        if seg.flags & 0x10 == 0 || seg.flags & 0x02 != 0 {
+            return;
+        }
+        self.ack_pkts += 1;
+        if seg.payload == 0 {
+            self.ack_pure += 1;
+        }
+        let win = u32::from(seg.window) << flow.wscale[dir];
+        if self.win_n == 0 {
+            self.win_min = win;
+        } else {
+            self.win_min = self.win_min.min(win);
+        }
+        self.win_max = self.win_max.max(win);
+        self.win_sum += u64::from(win);
+        self.win_n += 1;
+        if let Some(last) = flow.last_ack[dir] {
+            let delta = seg.ack.wrapping_sub(last);
+            if delta > 0 && delta < 1 << 30 {
+                self.ack_adv += 1;
+                self.ack_bytes += u64::from(delta);
+                self.ack_max = self.ack_max.max(delta);
+            }
+        }
+        flow.last_ack[dir] = Some(seg.ack);
+        if seg.ack.wrapping_sub(flow.acked[other]) as i32 > 0 {
+            flow.acked[other] = seg.ack;
+        }
+    }
+
+    fn observe_out(&mut self, packet: &[u8]) {
+        let Some(seg) = tcp_diag(packet) else {
+            return;
+        };
+        let (key, dir) = seg.key_dir();
+        let other = 1 - dir;
+        if self.flows.len() >= 4096 && !self.flows.contains_key(&key) {
+            self.flows.clear();
+        }
+        let flow = self.flows.entry(key).or_default();
+        if seg.flags & 0x12 == 0x12
+            && seg.flags & 0x10 != 0
+            && seg.ack.wrapping_sub(flow.acked[other]) as i32 > 0
+        {
+            flow.acked[other] = seg.ack;
+        }
+        if seg.payload == 0 {
+            return;
+        }
+        self.tx_segs += 1;
+        self.tx_bytes += seg.payload as u64;
+        self.tx_max = self.tx_max.max(seg.payload);
+        match seg.payload {
+            0..=512 => self.tx_512 += 1,
+            513..=1024 => self.tx_1024 += 1,
+            1025..=1240 => self.tx_1240 += 1,
+            1241..=1344 => self.tx_1344 += 1,
+            1345..=2048 => self.tx_2048 += 1,
+            _ => self.tx_big += 1,
+        }
+        let end = seg.seq.wrapping_add(seg.payload as u32);
+        if flow.seen_data[dir] && end.wrapping_sub(flow.max_seq[dir]) as i32 <= 0 {
+            self.retx_segs += 1;
+            self.retx_bytes += seg.payload as u64;
+        }
+        if !flow.seen_data[dir] || end.wrapping_sub(flow.max_seq[dir]) as i32 > 0 {
+            flow.max_seq[dir] = end;
+        }
+        flow.seen_data[dir] = true;
+    }
+
+    fn flight(&self) -> (u64, u64) {
+        let mut sum = 0u64;
+        let mut max = 0u64;
+        for flow in self.flows.values() {
+            for dir in 0..2 {
+                if flow.seen_data[dir] && flow.last_ack[1 - dir].is_some() {
+                    let flight = u64::from(flow.max_seq[dir].wrapping_sub(flow.acked[dir]));
+                    if flight < 1 << 30 {
+                        sum += flight;
+                        if flight > max {
+                            max = flight;
+                        }
+                    }
+                }
+            }
+        }
+        (sum, max)
+    }
+}
+
 struct ServerStack {
     device: QueueDevice,
     headroom: usize,
@@ -2523,7 +2627,6 @@ struct ServerStack {
     listeners: HashMap<u16, Vec<Listener>>,
     syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
-    ack_clocks: AckClocks,
     to_tunnel: ToTunnel,
     /// Fragment tails a full tunnel queue refused mid-run, drained before any newer packet so a run is never interleaved or torn by later traffic.
     pending_tx: std::collections::VecDeque<Vec<u8>>,
@@ -2540,6 +2643,8 @@ struct ServerStack {
     dial_tx: std::sync::mpsc::Sender<(SocketHandle, u64, Option<Connection>)>,
     dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
     next_dial_generation: u64,
+    diag: ServerDiag,
+    next_report: u64,
 }
 
 impl ServerStack {
@@ -2602,7 +2707,6 @@ impl ServerStack {
             listeners: HashMap::new(),
             syn_ports: Vec::new(),
             udp: HashMap::new(),
-            ack_clocks: AckClocks::default(),
             to_tunnel: to_tunnel.into(),
             pending_tx: std::collections::VecDeque::new(),
             out,
@@ -2618,6 +2722,8 @@ impl ServerStack {
             dial_tx,
             dial_rx,
             next_dial_generation: 1,
+            diag: ServerDiag::default(),
+            next_report: 1000,
         }
     }
 
@@ -2676,16 +2782,15 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                self.diag.observe_in(&bytes[at..]);
                 if is_syn(&bytes[at..]) {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
                     bytes = Buf::from(owned);
                 }
-                let room = RX_PACKETS.saturating_sub(self.device.rx.len() + 1);
-                for ack in self.ack_clocks.split(packet.peer, &bytes[at..], room) {
-                    self.device.push(Buf::from(ack), 0);
+                if self.device.rx.len() >= RX_PACKETS {
+                    self.diag.rx_full += 1;
                 }
-                self.ack_clocks.report();
                 self.device.push(bytes, at);
             }
             Some(PROTOCOL_UDP) => {
@@ -2774,6 +2879,12 @@ impl ServerStack {
     /// Drive the server interface and hand off every completed flow.
     #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
+        self.diag.polls += 1;
+        let diag_at = elapsed_ms(self.started);
+        if diag_at >= self.next_report {
+            self.next_report = diag_at.saturating_add(1000);
+            self.report_diag();
+        }
         self.reap_workers();
         self.syn_ports.clear();
         self.reassembly.expire_due();
@@ -2839,18 +2950,24 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
+            self.diag.observe_out(&packet[self.headroom..]);
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {}
                 Flush::Blocked(packet) => {
+                    self.diag.blocked += 1;
                     self.device.tx.push_front(packet);
                     break;
                 }
                 Flush::Partial(fragments) => {
+                    self.diag.partial += 1;
                     self.pending_tx.extend(fragments);
                     break;
                 }
                 Flush::Closed => return moved,
             }
+        }
+        if !self.device.tx.is_empty() {
+            self.diag.burst_full += 1;
         }
         self.flows.retain(|flow| {
             if flow.done {
@@ -2899,6 +3016,58 @@ impl ServerStack {
             }
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
+    }
+
+    fn report_diag(&self) {
+        let (flight_sum, flight_max) = self.diag.flight();
+        let d = &self.diag;
+        let win_avg = if d.win_n == 0 { 0 } else { d.win_sum / d.win_n };
+        eprintln!(
+            "wg-diag t={} syn={} ack={} pure={} adv={} ack_bytes={} ack_max={} win={}..{} avg={} tx_segs={} tx_bytes={} tx_max={} hist={}/{}/{}/{}/{}/{} retx={}/{} blk={} part={} burst_full={} rx_full={} pending={} device_tx={} device_rx={} flight_sum={} flight_max={}",
+            elapsed_ms(self.started),
+            d.syn,
+            d.ack_pkts,
+            d.ack_pure,
+            d.ack_adv,
+            d.ack_bytes,
+            d.ack_max,
+            d.win_min,
+            d.win_max,
+            win_avg,
+            d.tx_segs,
+            d.tx_bytes,
+            d.tx_max,
+            d.tx_512,
+            d.tx_1024,
+            d.tx_1240,
+            d.tx_1344,
+            d.tx_2048,
+            d.tx_big,
+            d.retx_segs,
+            d.retx_bytes,
+            d.blocked,
+            d.partial,
+            d.burst_full,
+            d.rx_full,
+            self.pending_tx.len(),
+            self.device.tx.len(),
+            self.device.rx.len(),
+            flight_sum,
+            flight_max
+        );
+        for flow in &self.flows {
+            let socket = self.sockets.get::<TcpSocket>(flow.handle);
+            let lp = socket.local_endpoint().map(|endpoint| endpoint.port);
+            let rp = socket.remote_endpoint().map(|endpoint| endpoint.port);
+            eprintln!(
+                "wg-flow lp={lp:?} rp={rp:?} state={:?} send_q={} cap={} recv_q={} can_send={}",
+                socket.state(),
+                socket.send_queue(),
+                socket.send_capacity(),
+                socket.recv_queue(),
+                socket.can_send()
+            );
+        }
     }
 
     fn listen(&mut self, port: u16) {
@@ -6205,133 +6374,6 @@ mod tests {
             _ => return false,
         };
         tcp_checksum(&source, &destination, &segment) == expected
-    }
-
-    fn tcp_ack(packet: &[u8]) -> u32 {
-        let (ip_header, _, _) = tcp_view(packet).expect("a TCP packet");
-        u32::from_be_bytes(
-            packet[ip_header + 8..ip_header + 12]
-                .try_into()
-                .expect("the acknowledgement"),
-        )
-    }
-
-    #[test]
-    fn a_coalesced_ack_splits_into_chunks_with_valid_checksums() {
-        let peer = [7u8; 32];
-        let mut clocks = AckClocks::default();
-        assert!(clocks.split(peer, &syn_with_mss(1460, 0x02), 64).is_empty());
-        let baseline = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 5001, 0x10);
-        assert!(clocks.split(peer, &baseline, 64).is_empty());
-        let ack = tcp_segment(
-            [10, 0, 0, 2],
-            1234,
-            [192, 0, 2, 1],
-            80,
-            1001,
-            5001 + 3000,
-            0x10,
-        );
-        let splits = clocks.split(peer, &ack, 64);
-        assert_eq!(splits.len(), 2);
-        for (split, wanted) in splits.iter().zip([5001 + 1024, 5001 + 2048]) {
-            assert_eq!(tcp_ack(split), wanted);
-            assert!(tcp_checksum_verifies(split));
-        }
-        assert!(
-            clocks.split(peer, &ack, 64).is_empty(),
-            "a duplicate ACK does not split"
-        );
-    }
-
-    #[test]
-    fn the_ack_clock_tracks_the_syn_mss_and_ignores_non_acks() {
-        let peer = [7u8; 32];
-        let mut clocks = AckClocks::default();
-        assert!(clocks.split(peer, &syn_with_mss(536, 0x02), 64).is_empty());
-        let baseline = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 1, 0x10);
-        assert!(clocks.split(peer, &baseline, 64).is_empty());
-        let data = tcp_segment_data([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 2001, b"x");
-        assert!(clocks.split(peer, &data, 64).is_empty());
-        let stale = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 1001, 0x10);
-        assert!(clocks.split(peer, &stale, 64).is_empty());
-        let duplicate = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 2001, 0x10);
-        assert!(clocks.split(peer, &duplicate, 64).is_empty());
-        let ack = tcp_segment([10, 0, 0, 2], 1234, [192, 0, 2, 1], 80, 1001, 4001, 0x10);
-        let splits = clocks.split(peer, &ack, 64);
-        assert_eq!(splits.len(), 3);
-        let wanted = [2001 + 536, 2001 + 1072, 2001 + 1608];
-        for (split, wanted) in splits.iter().zip(wanted) {
-            assert_eq!(tcp_ack(split), wanted);
-            assert!(tcp_checksum_verifies(split));
-        }
-    }
-
-    #[test]
-    fn an_ipv6_coalesced_ack_splits_with_a_valid_checksum() {
-        let peer = [7u8; 32];
-        let source = [0x20; 16];
-        let destination = [0x30; 16];
-        let mut clocks = AckClocks::default();
-        let baseline = tcp6_data(source, destination, &[]);
-        assert!(clocks.split(peer, &baseline, 64).is_empty());
-        let mut ack = baseline;
-        ack[48..52].copy_from_slice(&3001u32.to_be_bytes());
-        ack[56..58].copy_from_slice(&0u16.to_be_bytes());
-        let sum = tcp_checksum(&source, &destination, &ack[40..]);
-        ack[56..58].copy_from_slice(&sum.to_be_bytes());
-        let splits = clocks.split(peer, &ack, 64);
-        assert_eq!(splits.len(), 2);
-        assert_eq!(tcp_ack(&splits[0]), 1025);
-        assert_eq!(tcp_ack(&splits[1]), 2049);
-        assert!(splits.iter().all(|split| tcp_checksum_verifies(split)));
-    }
-
-    #[test]
-    fn the_server_queues_split_acks_before_the_original() {
-        let (to_tunnel, _) = std::sync::mpsc::channel();
-        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
-        let mut stack = ServerStack::new(&device(&["10.13.0.1"], false), to_tunnel, out, 0);
-        let peer = [7u8; 32];
-        stack.receive(Packet {
-            peer,
-            bytes: Buf::from(syn_with_mss(1460, 0x02)),
-            at: 0,
-        });
-        stack.receive(Packet {
-            peer,
-            bytes: Buf::from(tcp_segment(
-                [10, 0, 0, 2],
-                1234,
-                [192, 0, 2, 1],
-                80,
-                1001,
-                5001,
-                0x10,
-            )),
-            at: 0,
-        });
-        stack.receive(Packet {
-            peer,
-            bytes: Buf::from(tcp_segment(
-                [10, 0, 0, 2],
-                1234,
-                [192, 0, 2, 1],
-                80,
-                1001,
-                8001,
-                0x10,
-            )),
-            at: 0,
-        });
-        let acks: Vec<u32> = stack
-            .device
-            .rx
-            .iter()
-            .skip(2)
-            .map(|(packet, at)| tcp_ack(&packet[*at..]))
-            .collect();
-        assert_eq!(acks, [6025, 7049, 8001]);
     }
 
     /// An IPv6 SYN behind a Hop-by-Hop header still raises its listener: the transport walk reaches TCP instead of requiring it in the base header.

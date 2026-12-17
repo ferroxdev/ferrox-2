@@ -4392,6 +4392,10 @@ fn worker(
         flow_at: 0,
     };
     let mut send_at: Option<Instant> = None;
+    let mut diag_at = Instant::now();
+    let mut diag_pkts = 0u64;
+    let mut diag_full = 0u64;
+    let mut diag_unsent = 0u64;
     loop {
         if conn.is_closed() {
             return;
@@ -4454,7 +4458,10 @@ fn worker(
             loop {
                 match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
                 {
-                    OwnedSend::Queued => break,
+                    OwnedSend::Queued => {
+                        diag_pkts += 1;
+                        break;
+                    }
                     OwnedSend::TooLarge(icmp) => {
                         let _ = shared.packets.try_send(Packet {
                             peer: [0u8; 32],
@@ -4464,11 +4471,13 @@ fn worker(
                         break;
                     }
                     OwnedSend::Full(again) => {
+                        diag_full += 1;
                         let queued = conn.dgram_send_queue_len();
                         if send_at.is_none_or(|at| at <= Instant::now()) {
                             send_at = quic::flush_paced(&mut conn, &sock);
                         }
                         if conn.dgram_send_queue_len() >= queued {
+                            diag_unsent += 1;
                             tunnel.unsent = Some(again);
                             break 'packets;
                         }
@@ -4483,6 +4492,35 @@ fn worker(
         }
         if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
+        }
+        if diag_at.elapsed() >= Duration::from_secs(1) {
+            let stats = conn.stats();
+            let path = conn.path_stats().next();
+            if let Some(path) = path {
+                eprintln!(
+                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} dq={} cwnd={} rtt={:?} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
+                    diag_at.elapsed(),
+                    worker_id,
+                    diag_pkts,
+                    diag_full,
+                    diag_unsent,
+                    conn.dgram_send_queue_len(),
+                    path.cwnd,
+                    path.rtt,
+                    path.pmtu,
+                    path.dgram_sent,
+                    path.dgram_lost,
+                    path.lost,
+                    path.retrans,
+                    path.sent_bytes,
+                    path.recv_bytes,
+                    path.lost_bytes,
+                    path.stream_retrans_bytes
+                );
+            } else {
+                eprintln!("masque-diag worker={} stats={:?}", worker_id, stats);
+            }
+            diag_at = Instant::now();
         }
     }
 }
