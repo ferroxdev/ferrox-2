@@ -110,14 +110,13 @@ fn restore_replaced(
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-#[allow(clippy::type_complexity)]
 fn pending_scoped() -> &'static Mutex<Vec<ScopedPin>> {
     static PENDING_SCOPED: std::sync::OnceLock<Mutex<Vec<ScopedPin>>> = std::sync::OnceLock::new();
     PENDING_SCOPED.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(clippy::type_complexity)]
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -1615,7 +1614,7 @@ fn scoped_install_row(
         row.DestinationPrefix.Prefix.Ipv6.sin6_addr =
             std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets());
     }
-    unsafe { row.DestinationPrefix.Prefix.Ipv6.Anonymous.sin6_scope_id = scope };
+    row.DestinationPrefix.Prefix.Ipv6.Anonymous.sin6_scope_id = scope;
     // SAFETY: row is fully initialized above with a v6 destination, nexthop, and interface identity.
     let rc = unsafe { CreateIpForwardEntry2(&row) };
     // 0 = NO_ERROR, 183 = ERROR_ALREADY_EXISTS (a prior guard's identical scoped pin: record it too, deletes are idempotent).
@@ -2171,7 +2170,7 @@ fn cleanup_routes(
     scoped: Vec<ScopedPin>,
 ) {
     #[cfg(not(target_os = "windows"))]
-    let _ = &scoped;
+    drop(scoped);
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
