@@ -2579,28 +2579,21 @@ impl Retx {
         if seg.flags & 0x10 == 0 {
             return;
         }
-        if let Some(flow) = self.flows.get_mut(&rk) {
-            let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
-            if flow.advance(seg.ack, now) {
-                return;
+        let Some(flow) = self.flows.get_mut(&rk) else {
+            return;
+        };
+        let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
+        if flow.advance(seg.ack, now) {
+            return;
+        }
+        if dup {
+            flow.dups = flow.dups.saturating_add(1);
+            if seg.sack || flow.dups >= RETX_DUP_ACKS {
+                flow.need_retx = true;
             }
-            if dup {
-                flow.dups = flow.dups.saturating_add(1);
-                if seg.sack || flow.dups >= RETX_DUP_ACKS {
-                    flow.need_retx = true;
-                }
-            } else if (seg.ack.wrapping_sub(flow.una) as i32) < 0 {
-                flow.need_retx = false;
-            }
-            return;
+        } else if (seg.ack.wrapping_sub(flow.una) as i32) < 0 {
+            flow.need_retx = false;
         }
-        if seg.payload != 0 {
-            return;
-        }
-        if self.flows.len() >= RETX_FLOWS {
-            return;
-        }
-        self.flows.insert(rk, RetxFlow::new(now, seg.ack));
     }
 
     fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
@@ -8417,7 +8410,6 @@ mod retx_tests {
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        retx.observe(&ack(peer, local, 40000, 80, 1001), now);
         let first = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[1; 100]);
         let second = packet(local, peer, 80, 40000, 1101, 1, 0x18, &[2; 100]);
         retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
@@ -8463,7 +8455,6 @@ mod retx_tests {
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        retx.observe(&ack(peer, local, 40000, 80, 1001), now);
         let data = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[5; 100]);
         retx.record(parse_tcp(&data).unwrap(), data, now);
         let mut nr = packet(peer, local, 40000, 80, 1, 1001, 0x10, &[0; 12]);
