@@ -344,7 +344,7 @@ impl YamlBudget {
     }
 }
 
-use ::serde::de::{DeserializeSeed as _, MapAccess as _, VariantAccess as _};
+use ::serde::de::{DeserializeSeed as _, VariantAccess as _};
 
 struct BudgetSeed<'a> {
     budget: &'a YamlBudget,
@@ -945,12 +945,12 @@ mod tests {
         // Billion-laughs shape: each level references the previous anchor nine times.
         let mut doc = String::from("a: &a [\"lol\"]\n");
         let mut prev = "a".to_owned();
+        use std::fmt::Write as _;
         for level in 0..12 {
             let name = format!("l{level}");
-            use std::fmt::Write as _;
-            let _ = write!(
+            let _ = writeln!(
                 doc,
-                "{name}: &{name} [{}]\n",
+                "{name}: &{name} [{}]",
                 vec![format!("*{prev}"); 9].join(",")
             );
             prev = name;
