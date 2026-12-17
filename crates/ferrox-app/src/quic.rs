@@ -1107,9 +1107,9 @@ const GSO_SEGMENTS: usize = 48;
 #[cfg(not(target_os = "linux"))]
 const PACING_SLACK: Duration = Duration::from_millis(1);
 
-/// The most packets one non-Linux pacing sweep releases, below the peer's 128-frame datagram queue.
+/// The most packets one non-Linux pacing sweep releases, matching the reference pacer's burst cap.
 #[cfg(not(target_os = "linux"))]
-const PACED_BURST: usize = 64;
+const PACED_BURST: usize = 10;
 
 /// Sends queued packets in paced bursts and returns when the next packet is due.
 #[cfg(target_os = "linux")]
@@ -1143,7 +1143,11 @@ pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Optio
         }
     }
     if sent == PACED_BURST {
-        return Some(deadline);
+        return Some(
+            conn.get_next_release_time()
+                .and_then(|decision| decision.time(Instant::now()))
+                .unwrap_or_else(Instant::now),
+        );
     }
     None
 }
