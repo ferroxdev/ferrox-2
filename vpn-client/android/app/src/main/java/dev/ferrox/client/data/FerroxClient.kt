@@ -230,39 +230,7 @@ class FerroxClient(context: Context) {
                 migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
             }
         }
-        run {
-            var normalized = migrated
-            if (normalized.localSocksPort !in 0..65535) {
-                normalized = normalized.copy(localSocksPort = 10808)
-            }
-            if (normalized.localHttpPort !in 0..65535) {
-                normalized = normalized.copy(localHttpPort = 10809)
-            }
-            if (normalized.engineSocksPort !in 0..65535) {
-                normalized = normalized.copy(engineSocksPort = 0)
-            }
-            if (normalized.localHttpPort != 0 &&
-                normalized.localHttpPort == normalized.localSocksPort
-            ) {
-                normalized = normalized.copy(localHttpPort = 0)
-            }
-            if (normalized.localMixedPort !in 0..65535) {
-                normalized = normalized.copy(localMixedPort = 10810)
-            }
-            if (normalized.localMixedEnabled &&
-                ((normalized.localSocksEnabled && normalized.localMixedPort == normalized.localSocksPort) ||
-                    (normalized.localHttpEnabled && normalized.localMixedPort == normalized.localHttpPort))
-            ) {
-                normalized = normalized.copy(localMixedEnabled = false)
-            }
-            if (normalized.engineSocksPort != 0 &&
-                (normalized.engineSocksPort == normalized.localSocksPort ||
-                    normalized.engineSocksPort == normalized.localHttpPort)
-            ) {
-                normalized = normalized.copy(engineSocksPort = 0)
-            }
-            migrated = normalized
-        }
+        migrated = normalizeSettingsPorts(migrated)
         val store = if (migrated != loaded.settings) {
             loaded.copy(settings = migrated).also { repository.save(it) }
         } else {
@@ -848,6 +816,18 @@ class FerroxClient(context: Context) {
             val snapshot = _state.value
             if (!snapshot.connection.isConnected) {
                 stallTotal = -1L
+                val connection = snapshot.connection
+                if (connection is ConnectionState.Failed &&
+                    !snapshot.restarting &&
+                    snapshot.settings.autoReconnect &&
+                    !wantsTun(snapshot.settings) &&
+                    restartAttempts < 10
+                ) {
+                    val (attempts, delayMs) =
+                        retryProxy(connection, restartAttempts, restartDelayMs)
+                    restartAttempts = attempts
+                    restartDelayMs = delayMs
+                }
                 continue
             }
             if (engine.isRunning()) {
@@ -914,18 +894,72 @@ class FerroxClient(context: Context) {
                     toast(ToastLevel.ERROR, "The engine stopped")
                 }
             }
-            if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings) && restartAttempts < 10) {
-                val generation = connectionGeneration.get()
-                val failure = _state.value.connection
-                delay(restartDelayMs)
-                restartAttempts++
-                restartDelayMs = (restartDelayMs * 2).coerceAtMost(60_000L)
-                val current = _state.value
-                if (connectionGeneration.get() != generation) continue
-                if (current.connection !== failure) continue
-                connect()
-            }
         }
+    }
+
+    private suspend fun retryProxy(
+        initial: ConnectionState.Failed,
+        attempts: Int,
+        delayMs: Long,
+    ): Pair<Int, Long> {
+        var attempt = attempts
+        var backoff = delayMs
+        var failure: ConnectionState = initial
+        var expected = connectionGeneration.get()
+        beginRestart()
+        try {
+            while (scope.isActive && attempt < 10) {
+                var remaining = backoff
+                while (remaining > 0L) {
+                    val live = _state.value
+                    if (connectionGeneration.get() != expected ||
+                        live.connection !== failure ||
+                        !live.settings.autoReconnect ||
+                        wantsTun(live.settings) ||
+                        engine.isRunning()
+                    ) {
+                        break
+                    }
+                    val step = minOf(remaining, 500L)
+                    delay(step)
+                    remaining -= step
+                }
+                if (connectionGeneration.get() != expected) break
+                val current = _state.value
+                if (current.connection !== failure ||
+                    !current.settings.autoReconnect ||
+                    wantsTun(current.settings) ||
+                    engine.isRunning()
+                ) {
+                    break
+                }
+                attempt++
+                backoff = (backoff * 2).coerceAtMost(60_000L)
+                var attempted = false
+                connectMutex.withLock {
+                    val live = _state.value
+                    if (connectionGeneration.get() == expected &&
+                        live.connection === failure &&
+                        live.settings.autoReconnect &&
+                        !wantsTun(live.settings) &&
+                        !engine.isRunning()
+                    ) {
+                        expected = connectionGeneration.incrementAndGet()
+                        attempted = true
+                        connectNow(null, expected)
+                    }
+                }
+                if (!attempted || connectionGeneration.get() != expected) break
+                when (val outcome = _state.value.connection) {
+                    is ConnectionState.Connected -> break
+                    is ConnectionState.Failed -> failure = outcome
+                    else -> break
+                }
+            }
+        } finally {
+            endRestart()
+        }
+        return attempt to backoff
     }
 
     private fun profileIdentity(profile: Profile): String {
@@ -1233,10 +1267,8 @@ class FerroxClient(context: Context) {
             toast(ToastLevel.WARNING, "LAN mode requires both a proxy username and password")
             return
         }
-        val localPorts = listOf(next.localSocksPort, next.localHttpPort, next.engineSocksPort)
-            .filter { it != 0 }
-        if (localPorts.any { it !in 1..65535 } || localPorts.size != localPorts.toSet().size) {
-            toast(ToastLevel.WARNING, "Local proxy ports must be distinct and within 1..65535 (0 = automatic)")
+        if (!settingsPortsValid(next)) {
+            toast(ToastLevel.WARNING, "Local proxy ports must be enabled, distinct and within 0..65535")
             return
         }
         scope.launch {
@@ -1250,6 +1282,8 @@ class FerroxClient(context: Context) {
                 previous.localHttpPort != next.localHttpPort ||
                 previous.localMixedPort != next.localMixedPort ||
                 previous.localMixedEnabled != next.localMixedEnabled ||
+                previous.localSocksEnabled != next.localSocksEnabled ||
+                previous.localHttpEnabled != next.localHttpEnabled ||
                 previous.engineSocksPort != next.engineSocksPort ||
                 previous.allowLan != next.allowLan ||
                 previous.proxyUsername != next.proxyUsername ||
@@ -2220,7 +2254,6 @@ class FerroxClient(context: Context) {
 
     private fun sanitizeRestoredStore(store: Store, current: Store): Pair<Store, String?> {
         var warning: String? = null
-        fun port(value: Int, fallback: Int): Int = value.takeIf { it in 1..65535 } ?: fallback
         fun httpUrl(value: String, fallback: String, requireHttps: Boolean = false): String {
             val trimmed = value.trim()
             val schemeOk = if (requireHttps) {
@@ -2280,11 +2313,6 @@ class FerroxClient(context: Context) {
                 profile
             }
         }
-        val socks = port(store.settings.localSocksPort, 10808)
-        var http = port(store.settings.localHttpPort, 10809)
-        if (http == socks) http = if (socks == 10809) 10810 else 10809
-        var engine = store.settings.engineSocksPort
-        if (engine !in 0..65535 || engine == socks || engine == http) engine = 0
         val allowLan = store.settings.allowLan &&
             store.settings.proxyUsername.isNotBlank() &&
             store.settings.proxyPassword.isNotEmpty()
@@ -2294,11 +2322,8 @@ class FerroxClient(context: Context) {
         val selected = store.settings.selectedProfile?.takeIf { id ->
             cleanedProfiles.any { it.id == id && it.enabled }
         }
-        val settings = store.settings.copy(
+        val settings = normalizeSettingsPorts(store.settings.copy(
             mode = if (store.settings.mode == ProxyMode.MANUAL) ProxyMode.SYSTEM else store.settings.mode,
-            localSocksPort = socks,
-            localHttpPort = http,
-            engineSocksPort = engine,
             allowLan = allowLan,
             proxyUsername = if (allowLan) store.settings.proxyUsername else "",
             proxyPassword = if (allowLan) store.settings.proxyPassword else "",
@@ -2331,7 +2356,7 @@ class FerroxClient(context: Context) {
                 .distinct().take(512),
             biometricLock = current.settings.biometricLock || store.settings.biometricLock,
             selectedProfile = selected,
-        )
+        ))
         return Store(settings = settings, profiles = cleanedProfiles, subscriptions = subscriptions) to warning
     }
 

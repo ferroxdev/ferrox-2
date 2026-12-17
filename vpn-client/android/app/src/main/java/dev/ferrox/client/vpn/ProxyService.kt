@@ -39,6 +39,7 @@ class ProxyService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var sawActive = false
     private var observing: Job? = null
+    private var stopJob: Job? = null
     private var latestStartId = 0
     private var lastText: String? = null
 
@@ -66,6 +67,8 @@ class ProxyService : Service() {
         // A reused instance must re-derive both from the replayed state: a stale sawActive from the previous session could otherwise stop this start on the first disconnected emission.
         sawActive = false
         lastText = null
+        stopJob?.cancel()
+        stopJob = null
         // Foreground first, before any client/store IO on the main thread.
         if (!startForegroundCompat("Local proxy starting")) {
             stopSelfResult(startId)
@@ -96,14 +99,35 @@ class ProxyService : Service() {
                 val current = state.connection
                 val wantsTun = state.settings.tun || state.settings.mode == ProxyMode.TUN
                 if (wantsTun) {
+                    stopJob?.cancel()
+                    stopJob = null
                     stopSelfResult(latestStartId)
                 } else if (current.isConnected || current.isBusy) {
+                    stopJob?.cancel()
+                    stopJob = null
                     sawActive = true
                     updateNotification(proxyText(state.socksPort, state.httpPort, state.settings.allowLan))
-                } else if (sawActive && !state.restarting &&
-                    (current is ConnectionState.Disconnected || current is ConnectionState.Failed)
-                ) {
+                } else if (state.restarting) {
+                    stopJob?.cancel()
+                    stopJob = null
+                } else if (sawActive && current is ConnectionState.Disconnected) {
                     stopSelfResult(latestStartId)
+                } else if (sawActive && current is ConnectionState.Failed) {
+                    if (!state.settings.autoReconnect) {
+                        stopSelfResult(latestStartId)
+                    } else if (stopJob?.isActive != true) {
+                        val id = latestStartId
+                        stopJob = scope.launch {
+                            delay(2_500)
+                            val latest = client.state.value
+                            if (!latest.restarting &&
+                                (latest.connection is ConnectionState.Disconnected ||
+                                    latest.connection is ConnectionState.Failed)
+                            ) {
+                                stopSelfResult(id)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -123,6 +147,8 @@ class ProxyService : Service() {
     override fun onDestroy() {
         observing?.cancel()
         observing = null
+        stopJob?.cancel()
+        stopJob = null
         releaseWakeLock()
         scope.cancel()
         super.onDestroy()
