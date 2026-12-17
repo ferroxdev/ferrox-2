@@ -2513,7 +2513,7 @@ impl RetxFlow {
 
     fn advance(&mut self, ack: u32, now: StdInstant) -> bool {
         let delta = ack.wrapping_sub(self.una);
-        if delta == 0 || delta >= 1 << 30 || ack.wrapping_sub(self.max_seq) as i32 > 0 {
+        if delta == 0 || delta >= 1 << 30 || ack.wrapping_sub(self.max_seq).cast_signed() > 0 {
             return false;
         }
         self.una = ack;
@@ -2522,7 +2522,7 @@ impl RetxFlow {
             let Some(seg) = self.segments.get(&seq) else {
                 break;
             };
-            if seg.end.wrapping_sub(ack) as i32 > 0 {
+            if seg.end.wrapping_sub(ack).cast_signed() > 0 {
                 break;
             }
             if !seg.retransmitted {
@@ -2539,14 +2539,16 @@ impl RetxFlow {
                 Some(srtt) => {
                     let diff = srtt.abs_diff(sample);
                     if diff >= self.rttvar {
-                        self.rttvar += (diff - self.rttvar) / 4;
+                        self.rttvar += diff.saturating_sub(self.rttvar) / 4;
                     } else {
-                        self.rttvar -= (self.rttvar - diff) / 4;
+                        self.rttvar = self
+                            .rttvar
+                            .saturating_sub(self.rttvar.saturating_sub(diff) / 4);
                     }
                     self.srtt = Some(if sample >= srtt {
-                        srtt + (sample - srtt) / 8
+                        srtt + sample.saturating_sub(srtt) / 8
                     } else {
-                        srtt - (srtt - sample) / 8
+                        srtt.saturating_sub(srtt.saturating_sub(sample) / 8)
                     });
                 }
             }
@@ -2591,7 +2593,7 @@ impl Retx {
             if seg.sack || flow.dups >= RETX_DUP_ACKS {
                 flow.need_retx = true;
             }
-        } else if (seg.ack.wrapping_sub(flow.una) as i32) < 0 {
+        } else if seg.ack.wrapping_sub(flow.una).cast_signed() < 0 {
             flow.need_retx = false;
         }
     }
@@ -2618,10 +2620,10 @@ impl Retx {
         let Some(flow) = self.flows.get_mut(&rk) else {
             return;
         };
-        if last_seq.wrapping_sub(flow.max_seq) as i32 > 0 {
+        if last_seq.wrapping_sub(flow.max_seq).cast_signed() > 0 {
             flow.max_seq = last_seq;
         }
-        if seg.payload == 0 || data_end.wrapping_sub(flow.una) as i32 <= 0 {
+        if seg.payload == 0 || data_end.wrapping_sub(flow.una).cast_signed() <= 0 {
             return;
         }
         if flow.segments.len() >= RETX_SEGMENTS {
@@ -2648,10 +2650,10 @@ impl Retx {
             let Some((&seq, seg)) = flow.segments.iter().next() else {
                 continue;
             };
-            if seq.wrapping_sub(flow.una) as i32 > 0 {
+            if seq.wrapping_sub(flow.una).cast_signed() > 0 {
                 continue;
             }
-            if seg.end.wrapping_sub(flow.una) as i32 <= 0 {
+            if seg.end.wrapping_sub(flow.una).cast_signed() <= 0 {
                 continue;
             }
             let waited = now.saturating_duration_since(flow.last_progress);
@@ -8374,13 +8376,13 @@ mod retx_tests {
     fn packet(
         src: [u8; 4],
         dst: [u8; 4],
-        sport: u16,
-        dport: u16,
+        ports: (u16, u16),
         seq: u32,
         ack: u32,
         flags: u8,
         payload: &[u8],
     ) -> Vec<u8> {
+        let (sport, dport) = ports;
         let total = 20 + 20 + payload.len();
         let mut p = vec![0u8; total];
         p[0] = 0x45;
@@ -8400,8 +8402,8 @@ mod retx_tests {
         p
     }
 
-    fn ack(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, ack: u32) -> Vec<u8> {
-        packet(src, dst, sport, dport, 1, ack, 0x10, &[])
+    fn ack(src: [u8; 4], dst: [u8; 4], ports: (u16, u16), ack: u32) -> Vec<u8> {
+        packet(src, dst, ports, 1, ack, 0x10, &[])
     }
 
     #[test]
@@ -8410,17 +8412,20 @@ mod retx_tests {
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        let first = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[1; 100]);
-        let second = packet(local, peer, 80, 40000, 1101, 1, 0x18, &[2; 100]);
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
+        let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
         retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
         retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
-        assert!(retx.due(now + Duration::from_millis(1)).is_empty());
+        assert_eq!(
+            retx.due(now + Duration::from_millis(1)),
+            Vec::<Vec<u8>>::new()
+        );
         assert_eq!(
             retx.due(now + Duration::from_millis(20)),
             vec![first.clone()]
         );
         retx.observe(
-            &ack(peer, local, 40000, 80, 1101),
+            &ack(peer, local, (40000, 80), 1101),
             now + Duration::from_millis(21),
         );
         let flow = retx.flows.values().next().expect("flow");
@@ -8435,18 +8440,18 @@ mod retx_tests {
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        let fin = packet(local, peer, 80, 40000, 1001, 1, 0x19, &[3; 10]);
+        let fin = packet(local, peer, (80, 40000), 1001, 1, 0x19, &[3; 10]);
         retx.record(parse_tcp(&fin).unwrap(), fin, now);
         retx.observe(
-            &ack(peer, local, 40000, 80, 1012),
+            &ack(peer, local, (40000, 80), 1012),
             now + Duration::from_millis(1),
         );
         assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
-        let data = packet(local, peer, 80, 40000, 1012, 1, 0x18, &[4; 10]);
+        let data = packet(local, peer, (80, 40000), 1012, 1, 0x18, &[4; 10]);
         retx.record(parse_tcp(&data).unwrap(), data, now);
-        let rst = packet(peer, local, 40000, 80, 1012, 1, 0x14, &[]);
+        let rst = packet(peer, local, (40000, 80), 1012, 1, 0x14, &[]);
         retx.observe(&rst, now);
-        assert!(retx.flows.is_empty());
+        assert_eq!(retx.flows.len(), 0);
     }
 
     #[test]
@@ -8455,9 +8460,9 @@ mod retx_tests {
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        let data = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[5; 100]);
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[5; 100]);
         retx.record(parse_tcp(&data).unwrap(), data, now);
-        let mut nr = packet(peer, local, 40000, 80, 1, 1001, 0x10, &[0; 12]);
+        let mut nr = packet(peer, local, (40000, 80), 1, 1001, 0x10, &[0; 12]);
         nr[32] = 8 << 4;
         nr[40] = 5;
         nr[41] = 10;
