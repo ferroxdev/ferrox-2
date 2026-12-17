@@ -373,6 +373,74 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  hysteria-proof:
+    name: Hysteria proof
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          path: base
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-proof
+          cache-on-failure: true
+      - name: build the base proof binary
+        shell: bash
+        run: |
+          mkdir -p base/crates/ferrox-bench/src/bin
+          cp crates/ferrox-bench/src/bin/hysteria-proof.rs base/crates/ferrox-bench/src/bin/hysteria-proof.rs
+          cargo build --locked --release -p ferrox-bench --bin hysteria-proof \
+            --manifest-path base/Cargo.toml \
+            --target-dir "$GITHUB_WORKSPACE/target/hysteria-proof-base"
+          cp target/hysteria-proof-base/release/hysteria-proof /tmp/hysteria-proof-base
+      - name: build the head proof binary
+        shell: bash
+        run: |
+          cargo build --locked --release -p ferrox-bench --bin hysteria-proof \
+            --target-dir "$GITHUB_WORKSPACE/target/hysteria-proof-head"
+          cp target/hysteria-proof-head/release/hysteria-proof /tmp/hysteria-proof-head
+      - name: run and compare the Hysteria proof rows
+        shell: bash
+        run: |
+          mkdir -p target/hysteria-proof-results
+          : > target/hysteria-proof-results/base.jsonl
+          : > target/hysteria-proof-results/head.jsonl
+          mapfile -t scenarios < <(python3 scripts/hysteria-proof.py list)
+          for repeat in 1 2 3 4 5 6; do
+            for scenario in "${scenarios[@]}"; do
+              if (( repeat % 2 == 1 )); then
+                /tmp/hysteria-proof-base "$scenario" >> target/hysteria-proof-results/base.jsonl
+                /tmp/hysteria-proof-head "$scenario" >> target/hysteria-proof-results/head.jsonl
+              else
+                /tmp/hysteria-proof-head "$scenario" >> target/hysteria-proof-results/head.jsonl
+                /tmp/hysteria-proof-base "$scenario" >> target/hysteria-proof-results/base.jsonl
+              fi
+            done
+          done
+          python3 scripts/hysteria-proof.py compare \
+            target/hysteria-proof-results/base.jsonl \
+            target/hysteria-proof-results/head.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: publish the Hysteria proof rows
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hysteria-proof
+          path: target/hysteria-proof-results/*.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
   engine-macos:
     name: engine macos
     if: github.event_name == 'workflow_dispatch' && (inputs.macos || vars.FERROX_MACOS_RUNNERS == 'true')
@@ -399,7 +467,7 @@ jobs:
 
   result:
     name: result
-    needs: [plan, gates, lint, test, links, openvpn-proof]
+    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

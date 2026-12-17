@@ -110,6 +110,7 @@ fn take_u64(packet: &[u8], at: &mut usize) -> Result<u64, RequestError> {
 
 pub fn encode_client_hello(hello: &ClientHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let auth_len = u16::try_from(hello.auth.len()).map_err(|_| RequestError::Invalid)?;
+    out.reserve(19 + hello.auth.len());
     let mut head = [0u8; 19];
     head[0] = PROTOCOL_VERSION;
     head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
@@ -149,6 +150,7 @@ pub fn decode_client_hello(packet: &[u8]) -> Result<(ClientHello<'_>, usize), Re
 
 pub fn encode_server_hello(hello: &ServerHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let message_len = u16::try_from(hello.message.len()).map_err(|_| RequestError::Invalid)?;
+    out.reserve(19 + hello.message.len());
     let mut head = [0u8; 19];
     head[0] = u8::from(hello.ok);
     head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
@@ -186,6 +188,7 @@ pub fn encode_client_request(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let host_len = u16::try_from(request.host.len()).map_err(|_| RequestError::Invalid)?;
+    out.reserve(1 + 2 + request.host.len() + 2 + payload.len());
     out.push(u8::from(request.udp));
     out.extend_from_slice(&host_len.to_be_bytes());
     out.extend_from_slice(request.host.as_bytes());
@@ -216,6 +219,7 @@ pub fn encode_server_response(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let message_len = u16::try_from(response.message.len()).map_err(|_| RequestError::Invalid)?;
+    out.reserve(7 + response.message.len());
     let mut head = [0u8; 7];
     head[0] = u8::from(response.ok);
     head[1..5].copy_from_slice(&response.udp_session_id.to_be_bytes());
@@ -256,6 +260,7 @@ pub fn encode_udp(message: &UdpMessage<'_>, out: &mut Vec<u8>) -> Result<(), Req
 /// already validated its whole message once — the relay's [`fragments_udp`], whose every fragment
 /// shares the whole's host and slices its payload — must not pay the same check per fragment.
 pub fn encode_udp_unchecked(message: &UdpMessage<'_>, out: &mut Vec<u8>) {
+    out.reserve(message.header_len() + message.payload.len());
     let head = u64::from(message.session) << 16 | u64::from(message.host.len() as u16);
     out.extend_from_slice(&head.to_be_bytes()[2..]);
     out.extend_from_slice(message.host.as_bytes());

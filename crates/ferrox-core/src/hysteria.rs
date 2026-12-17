@@ -366,13 +366,22 @@ pub fn decode_tcp_request(packet: &[u8]) -> Result<(&str, usize), RequestError> 
     Ok((address, at + used))
 }
 
+fn tcp_request_body_len(address: &str, padding: &[u8]) -> usize {
+    frames::quic_varint_len(address.len() as u64)
+        + address.len()
+        + frames::quic_varint_len(padding.len() as u64)
+        + padding.len()
+}
+
 pub fn encode_tcp_request(address: &str, padding: &[u8], out: &mut Vec<u8>) {
+    out.reserve(frames::quic_varint_len(TCP_FRAME) + tcp_request_body_len(address, padding));
     frames::quic_varint(out, TCP_FRAME);
     encode_tcp_request_body(address, padding, out);
 }
 
 /// The request body behind a stream's own frame type, for a caller that already opened the stream.
 pub fn encode_tcp_request_body(address: &str, padding: &[u8], out: &mut Vec<u8>) {
+    out.reserve(tcp_request_body_len(address, padding));
     frames::quic_varint(out, address.len() as u64);
     out.extend_from_slice(address.as_bytes());
     frames::quic_varint(out, padding.len() as u64);
@@ -393,6 +402,12 @@ pub fn decode_tcp_response(packet: &[u8]) -> Result<(bool, &str, usize), Request
 
 /// Status byte, then varint-framed message and padding; `ok` is the only status a client continues on, matching `WriteTCPResponse(w, true, "")`.
 pub fn encode_tcp_response(ok: bool, message: &[u8], padding: &[u8], out: &mut Vec<u8>) {
+    out.reserve(
+        1 + frames::quic_varint_len(message.len() as u64)
+            + message.len()
+            + frames::quic_varint_len(padding.len() as u64)
+            + padding.len(),
+    );
     out.push(u8::from(!ok));
     frames::quic_varint(out, message.len() as u64);
     out.extend_from_slice(message);
@@ -458,6 +473,7 @@ pub fn encode_udp(message: &UdpMessage, out: &mut Vec<u8>) -> Result<(), Request
 /// again to say the same thing louder. An unchecked caller that hands an invalid message writes the
 /// same bytes the checked form would have refused, and the peer's parser refuses those bytes.
 pub fn encode_udp_unchecked(message: &UdpMessage, out: &mut Vec<u8>) {
+    out.reserve(message.header_len() + message.payload.len());
     let head = u64::from(message.session) << 32
         | u64::from(message.packet) << 16
         | u64::from(message.frag) << 8
@@ -1247,17 +1263,20 @@ pub fn is_hysteria_flow(bytes: &[u8]) -> bool {
 pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
     let fields = hpack::qpack_fields(block)?;
     // A browser request becomes a hand-written HTTP/1.1 exchange on the cover path, so every field must be free of the bytes that would end a line there; a pseudo-header's value additionally cannot carry the space that separates request-line parts.
-    if !fields
-        .iter()
-        .all(|(name, value)| field_name_ok(name) && field_value_ok(value))
-    {
+    let mut header_count = 0usize;
+    if !fields.iter().all(|(name, value)| {
+        if !name.starts_with(b":") {
+            header_count += 1;
+        }
+        field_name_ok(name) && field_value_ok(value)
+    }) {
         return None;
     }
     // One pass: first pseudo-header per name, the rest moved into `headers` with no re-scan or copy.
     let mut method: Option<String> = None;
     let mut path: Option<String> = None;
     let mut authority: Option<String> = None;
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(header_count);
     for (name, value) in fields {
         if name.as_slice() == b":method" {
             if method.is_none() {
@@ -1366,6 +1385,18 @@ pub fn encode_h3_response(status: u16, headers: &[(&str, &str)], body: &[u8], ou
             .iter()
             .map(|(name, value)| hpack::qpack_field_len(name.len(), value.len()))
             .sum::<usize>();
+    out.reserve(
+        frames::quic_varint_len(frames::H3_HEADERS)
+            + frames::quic_varint_len(block_len as u64)
+            + block_len
+            + if body.is_empty() {
+                0
+            } else {
+                frames::quic_varint_len(frames::H3_DATA)
+                    + frames::quic_varint_len(body.len() as u64)
+                    + body.len()
+            },
+    );
     frames::quic_varint(out, frames::H3_HEADERS);
     frames::quic_varint(out, block_len as u64);
     let opened = out.len();
@@ -1491,7 +1522,15 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             .nth(1)
             .and_then(|code| std::str::from_utf8(code).ok())
             .and_then(|code| code.parse::<u16>().ok())?;
-        let mut headers = Vec::new();
+        let header_count = rest[..end]
+            .split(|&byte| byte == b'\n')
+            .skip(1)
+            .filter(|line| {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                !line.is_empty() && line.contains(&b':')
+            })
+            .count();
+        let mut headers = Vec::with_capacity(header_count);
         let mut chunked = false;
         let mut chunked_only = true;
         let mut length = None;
