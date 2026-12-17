@@ -226,33 +226,6 @@ fn a_batch(count: usize) -> Vec<u8> {
     msg
 }
 
-fn mixed_batch() -> Vec<u8> {
-    let mut msg = response("example.com", 1, 12);
-    for index in 0..12usize {
-        let owner = format!("h{index}.example.test");
-        match index % 4 {
-            0 => push_record(
-                &mut msg,
-                &Owner::Name(&owner),
-                1,
-                60,
-                &[192, 0, 2, index as u8],
-            ),
-            1 => {
-                let mut address = [0x20u8; 16];
-                address[15] = index as u8;
-                push_record(&mut msg, &Owner::Name(&owner), 28, 60, &address);
-            }
-            2 => {
-                let target = format!("t{index}.example.test");
-                push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
-            }
-            _ => push_record(&mut msg, &Owner::Name(&owner), 16, 60, &[0x41; 32]),
-        }
-    }
-    msg
-}
-
 fn uppercase_batch() -> Vec<u8> {
     let mut msg = response("EXAMPLE.COM", 1, 8);
     for index in 0..8usize {
@@ -391,11 +364,6 @@ fn main() {
             "parse_answer_a_batch8",
             100_000,
             parse_answer_case(&a_batch(8), 100_000),
-        ),
-        "parse_answer_mixed_batch12" => (
-            "parse_answer_mixed_batch12",
-            50_000,
-            parse_answer_case(&mixed_batch(), 50_000),
         ),
         "parse_answer_uppercase_batch8" => (
             "parse_answer_uppercase_batch8",

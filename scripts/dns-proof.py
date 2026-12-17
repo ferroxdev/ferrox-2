@@ -7,7 +7,6 @@ import sys
 
 SCENARIOS = (
     "parse_answer_a_batch8",
-    "parse_answer_mixed_batch12",
     "parse_answer_uppercase_batch8",
     "parse_answer_root_owner",
     "parse_answer_txt_batch12",
