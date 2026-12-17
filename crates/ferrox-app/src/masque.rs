@@ -4502,7 +4502,7 @@ fn worker(
             let path = conn.path_stats().next();
             if let Some(path) = path {
                 eprintln!(
-                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} drops={} dq={} cwnd={} rtt={:?} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
+                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} drops={} dq={} cwnd={} rtt={:?} min_rtt={:?} rttvar={:?} delivery={} max_bw={:?} startup={:?} pto={} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
                     diag_at.elapsed(),
                     worker_id,
                     diag_pkts,
@@ -4512,6 +4512,12 @@ fn worker(
                     conn.dgram_send_queue_len(),
                     path.cwnd,
                     path.rtt,
+                    path.min_rtt,
+                    path.rttvar,
+                    path.delivery_rate,
+                    path.max_bandwidth,
+                    path.startup_exit,
+                    path.total_pto_count,
                     path.pmtu,
                     path.dgram_sent,
                     path.dgram_lost,
