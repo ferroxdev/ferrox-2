@@ -29449,16 +29449,7 @@ fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) 
         }
         let mut byte = [0u8; 1];
         let dead = match session.read(&mut byte) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                false
-            }
+            Err(error) if is_timeout(&error) => false,
             Ok(_) | Err(_) => true,
         };
         dead || session.get_ref().set_nonblocking(false).is_err()
@@ -73804,6 +73795,7 @@ mod tests {
         accepted
             .recv_timeout(Duration::from_secs(5))
             .expect("server handshook");
+        thread::sleep(Duration::from_millis(100));
         let key = warm_key(&server, &config);
         warm_put(key.clone(), Arc::clone(&config), session);
         assert!(warm_take(&key).is_none(), "unsolicited bytes make it dead");
