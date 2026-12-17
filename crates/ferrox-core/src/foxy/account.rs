@@ -326,7 +326,7 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
         if value.is_empty() {
             continue;
         }
-        capacity += key.len() + 5 + escaped_len(value);
+        capacity += key.len() + 5 + escaped_len(value).unwrap_or(value.len());
         included += 1;
     }
     if included > 1 {
