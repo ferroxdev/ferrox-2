@@ -179,6 +179,18 @@ fn read_u32(msg: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// The packed length of a name `pack_name` accepts: a root is one byte, a
+/// trailing-dot name one byte more than its text, and any other two more.
+fn wire_name_len(name: &[u8]) -> usize {
+    if name == b"." {
+        1
+    } else if name.ends_with(b".") {
+        name.len() + 1
+    } else {
+        name.len() + 2
+    }
+}
+
 /// The name packed the way the reference's builder packs it: a root one zero
 /// byte, otherwise every label prefixed and a zero byte after the last.
 fn pack_name(out: &mut Vec<u8>, name: &[u8]) -> Option<()> {
@@ -464,17 +476,32 @@ pub fn ip_answer(
         28 => 16,
         _ => 4,
     };
+    let pointer = packed_answer_name(question.name());
+    let prefix_len = pointer.len() + 10;
     let capacity = HEADER
-        .saturating_add(question.name().len())
-        .saturating_add(6)
-        .saturating_add(records.len().saturating_mul(16 + width))
+        .saturating_add(wire_name_len(question.name()))
+        .saturating_add(4)
+        .saturating_add(
+            records
+                .len()
+                .saturating_mul(prefix_len.saturating_add(width)),
+        )
         .min(MESSAGE_MAX + 1);
     let mut out = Vec::with_capacity(capacity);
     write_header(&mut out, question.id, rcode, 1, 0);
     pack_name(&mut out, question.name())?;
     out.extend_from_slice(&question.qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    let pointer = packed_answer_name(question.name());
+    let mut prefix = [0u8; 12];
+    prefix[..pointer.len()].copy_from_slice(pointer);
+    let mut at = pointer.len();
+    prefix[at..at + 2].copy_from_slice(&question.qtype.to_be_bytes());
+    at += 2;
+    prefix[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+    at += 2;
+    prefix[at..at + 4].copy_from_slice(&ttl.to_be_bytes());
+    at += 4;
+    prefix[at..at + 2].copy_from_slice(&(width as u16).to_be_bytes());
     let mut answers = 0usize;
     for ip in records {
         let mapped_v4;
@@ -499,11 +526,7 @@ pub fn ip_answer(
         } else {
             continue;
         };
-        out.extend_from_slice(pointer);
-        out.extend_from_slice(&question.qtype.to_be_bytes());
-        out.extend_from_slice(&1u16.to_be_bytes());
-        out.extend_from_slice(&ttl.to_be_bytes());
-        out.extend_from_slice(&(ip.len() as u16).to_be_bytes());
+        out.extend_from_slice(&prefix[..prefix_len]);
         out.extend_from_slice(ip);
         answers += 1;
         if out.len() > MESSAGE_MAX {
@@ -522,7 +545,8 @@ pub fn reject(id: u16, qtype: u16, name: &[u8], rcode: u16) -> Option<Vec<u8>> {
     if name == b"." {
         return None;
     }
-    let mut out = Vec::with_capacity(HEADER + name.len() + 6);
+    let capacity = HEADER.saturating_add(wire_name_len(name)).saturating_add(4);
+    let mut out = Vec::with_capacity(capacity);
     write_header(&mut out, id, rcode, 1, 0);
     pack_name(&mut out, name)?;
     out.extend_from_slice(&qtype.to_be_bytes());
@@ -1169,58 +1193,63 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
         return None;
     }
     let opt = edns.filter(Edns::is_some);
-    let opt_len = match opt {
-        Some(edns) => {
-            let body = edns.rdata_len()?;
-            if body > usize::from(u16::MAX) {
-                return None;
-            }
-            11usize.checked_add(body)?
+    let mut body_len = 0usize;
+    let mut opt_len = 0usize;
+    if let Some(edns) = opt {
+        body_len = edns.rdata_len()?;
+        if body_len > usize::from(u16::MAX) {
+            return None;
         }
-        None => 0,
-    };
+        opt_len = 11usize.checked_add(body_len)?;
+    }
     let capacity = HEADER
-        .checked_add(name.len())?
-        .checked_add(16)?
+        .checked_add(wire_name_len(name))?
+        .checked_add(4)?
         .checked_add(opt_len)?;
     let mut out = Vec::with_capacity(capacity);
     let mut head = [0u8; HEADER];
     head[..2].copy_from_slice(&id.to_be_bytes());
     head[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
     head[4..6].copy_from_slice(&1u16.to_be_bytes());
+    if opt.is_some() {
+        head[10..12].copy_from_slice(&1u16.to_be_bytes());
+    }
     out.extend_from_slice(&head);
     pack_name(&mut out, name)?;
-    out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
+    let mut tail = [0u8; 4];
+    tail[..2].copy_from_slice(&qtype.to_be_bytes());
+    tail[2..4].copy_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&tail);
     let Some(edns) = opt else {
         return Some(out);
     };
-    // The capacity above already covers the answer and its options, so the query is one allocation.
-    let body_len = edns.rdata_len()?;
-    out[10..12].copy_from_slice(&1u16.to_be_bytes());
-    out.push(0);
-    out.extend_from_slice(&41u16.to_be_bytes());
-    out.extend_from_slice(&1350u16.to_be_bytes());
-    out.extend_from_slice(&0xe000_8000u32.to_be_bytes());
-    out.extend_from_slice(&(body_len as u16).to_be_bytes());
+    let mut opt_head = [0u8; 11];
+    opt_head[1..3].copy_from_slice(&41u16.to_be_bytes());
+    opt_head[3..5].copy_from_slice(&1350u16.to_be_bytes());
+    opt_head[5..9].copy_from_slice(&0xe000_8000u32.to_be_bytes());
+    opt_head[9..11].copy_from_slice(&(body_len as u16).to_be_bytes());
+    out.extend_from_slice(&opt_head);
     if let Some(ip) = edns.client_ip {
         let (family, mask, need): (u16, u8, usize) = match ip {
             std::net::IpAddr::V4(_) => (1, 24, 3),
             std::net::IpAddr::V6(_) => (2, 96, 12),
         };
-        out.extend_from_slice(&8u16.to_be_bytes());
-        out.extend_from_slice(&((4 + need) as u16).to_be_bytes());
-        out.extend_from_slice(&family.to_be_bytes());
-        out.push(mask);
-        out.push(0);
+        let mut ecs = [0u8; 8];
+        ecs[..2].copy_from_slice(&8u16.to_be_bytes());
+        ecs[2..4].copy_from_slice(&((4 + need) as u16).to_be_bytes());
+        ecs[4..6].copy_from_slice(&family.to_be_bytes());
+        ecs[6] = mask;
+        out.extend_from_slice(&ecs);
         match ip {
             std::net::IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()[..need]),
             std::net::IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()[..need]),
         }
     }
     if edns.padding != 0 {
-        out.extend_from_slice(&12u16.to_be_bytes());
-        out.extend_from_slice(&(edns.padding as u16).to_be_bytes());
+        let mut pad = [0u8; 4];
+        pad[..2].copy_from_slice(&12u16.to_be_bytes());
+        pad[2..4].copy_from_slice(&(edns.padding as u16).to_be_bytes());
+        out.extend_from_slice(&pad);
         out.resize(out.len() + edns.padding, 0);
     }
     Some(out)
@@ -1269,7 +1298,8 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         skip_wire_name(msg, &mut at)?;
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
-    let mut records = Vec::new();
+    let max_records = msg.len().saturating_sub(at) / 11;
+    let mut records = Vec::with_capacity(answers.min(max_records));
     for _ in 0..answers {
         let mut owner = read_wire_name(msg, &mut at)?;
         owner.make_ascii_lowercase();
@@ -1342,7 +1372,8 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
 
 /// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
 fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
-    let mut name = String::with_capacity(msg.len().min(255));
+    let mut labels = [0u8; NAME_MAX];
+    let mut len = 0usize;
     let mut cursor = *at;
     let mut after = None;
     let mut pointers = 0u32;
@@ -1369,7 +1400,7 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
         let span = usize::from(start);
         if span == 0 {
             *at = after.unwrap_or(cursor + 1);
-            return Some(name);
+            return Some(String::from_utf8_lossy(&labels[..len]).into_owned());
         }
         let end = cursor.checked_add(span + 1)?;
         if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
@@ -1379,10 +1410,12 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
         if wire > 255 {
             return None;
         }
-        if !name.is_empty() {
-            name.push('.');
+        if len != 0 {
+            labels[len] = b'.';
+            len += 1;
         }
-        name.push_str(&String::from_utf8_lossy(&msg[cursor + 1..end]));
+        labels[len..len + span].copy_from_slice(&msg[cursor + 1..end]);
+        len += span;
         cursor = end;
     }
 }
@@ -1399,7 +1432,9 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         skip_wire_name(msg, &mut at)?;
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
-    let mut records: Vec<(String, u16, usize)> = Vec::new();
+    let max_records = msg.len().saturating_sub(at) / 11;
+    let mut records: Vec<(String, u16, usize)> = Vec::with_capacity(answers.min(max_records));
+    let mut cname_count = 0usize;
     for _ in 0..answers {
         let mut owner = read_wire_name(msg, &mut at)?;
         owner.make_ascii_lowercase();
@@ -1407,10 +1442,14 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
+        if kind == 5 {
+            cname_count += 1;
+        }
         records.push((owner, kind, start));
         at = end;
     }
-    let mut cnames: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut cnames: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::with_capacity(cname_count);
     for (index, (owner, kind, _)) in records.iter().enumerate() {
         if *kind == 5 {
             cnames.entry(owner.as_str()).or_default().push(index);
