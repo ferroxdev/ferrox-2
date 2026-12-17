@@ -59,6 +59,7 @@ import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.data.ImportHint
+import dev.ferrox.client.data.settingsPortsValid
 import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.LogEntry
@@ -81,23 +82,6 @@ private data class AppEntry(val packageName: String, val label: String)
 
 private enum class BackupExport { CLIPBOARD, SHARE, FILE }
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
-
-/// Pure port-validation for the local-proxy listeners (socks/http/mixed + engine): at least one listener, each enabled port in 1..65535, all distinct, engine port clear of them. Hoisted out of the composable so JVM tests can pin the mixed rules.
-internal fun settingsPortsValid(value: Settings): Boolean {
-    val socksOk = !value.localSocksEnabled || value.localSocksPort in 1..65535
-    val httpOk = !value.localHttpEnabled || value.localHttpPort in 1..65535
-    val mixedOk = !value.localMixedEnabled || value.localMixedPort in 1..65535
-    val listeners = value.localSocksEnabled || value.localHttpEnabled || value.localMixedEnabled
-    val enabledPorts = listOfNotNull(
-        value.localSocksPort.takeIf { value.localSocksEnabled },
-        value.localHttpPort.takeIf { value.localHttpEnabled },
-        value.localMixedPort.takeIf { value.localMixedEnabled },
-    )
-    val distinct = enabledPorts.size == enabledPorts.toSet().size
-    val engineClear = value.engineSocksPort in 0..65535 &&
-        (value.engineSocksPort == 0 || value.engineSocksPort !in enabledPorts)
-    return socksOk && httpOk && mixedOk && listeners && distinct && engineClear
-}
 
 @Composable
 fun SettingsScreen(client: FerroxClient) {
