@@ -1527,9 +1527,17 @@ impl Inner {
             if taken == 0 {
                 break;
             }
+            // Restriction overlays read the last conduit snapshot (this batch's own fetch happens below, as before).
+            let tactics_snapshot = lock(&self.tactics_parameters).clone();
             let batch: Vec<Server> = batch
                 .into_iter()
-                .filter(|server| !self.settings.restricted(server, self.settings.conduit))
+                .filter(|server| {
+                    !self.settings.restricted_with(
+                        tactics_snapshot.as_ref(),
+                        server,
+                        self.settings.conduit,
+                    )
+                })
                 .collect();
             if batch.is_empty() {
                 continue;
@@ -1620,6 +1628,7 @@ impl Inner {
                 )
                 .is_none()
                 && let Some(doc) = tactics_snapshot.as_ref()
+                && field(Some(doc), "InproxyTunnelProtocolForceSelectionCount").is_some()
             {
                 let count = count_field(Some(doc), "InproxyTunnelProtocolForceSelectionCount", 0);
                 if count > 0 {
@@ -1781,16 +1790,17 @@ impl Inner {
                         return Err("psiphon: the lane is stopping".to_owned());
                     }
                     let protocol = session.protocol();
-                    let hold_off =
-                        self.settings
-                            .holdoff
-                            .duration(protocol)
-                            .max(self.settings.holdoff_for(
-                                protocol,
-                                session.provider_id(),
-                                session.region(),
-                                session.fronting_provider_id(),
-                            ));
+                    let hold_off = self
+                        .settings
+                        .effective_holdoff(tactics_snapshot.as_ref())
+                        .duration(protocol)
+                        .max(self.settings.holdoff_for_with(
+                            tactics_snapshot.as_ref(),
+                            protocol,
+                            session.provider_id(),
+                            session.region(),
+                            session.fronting_provider_id(),
+                        ));
                     if !hold_off.is_zero() {
                         eprintln!(
                             "psiphon: holding off {protocol} for {} ms",
@@ -2257,18 +2267,28 @@ impl Inner {
             ConduitMode::Shirokhorshid | ConduitMode::Auto => (Vec::new(), vec![personal]),
         };
         // The compartment in the offer is what the proxy pairs on, so it is also what orders and reduces the brokers: a personal ordering under a common offer (or the reverse) picks a broker the other side never selects.
-        let configured = configured_inproxy_brokers(&self.settings, mode != ConduitMode::Public);
+        let configured =
+            configured_inproxy_brokers(&self.settings, mode != ConduitMode::Public, params);
         let mut brokers = if configured.is_empty() {
             tactics.brokers.clone()
         } else {
             configured
         };
         if let Some(compartment) = personal.first() {
-            let max = count_field(
+            let max = if field(
                 self.settings.raw.as_ref(),
                 "InproxyPersonalPairingMaxBrokerSpecCount",
-                3,
-            );
+            )
+            .is_some()
+            {
+                count_field(
+                    self.settings.raw.as_ref(),
+                    "InproxyPersonalPairingMaxBrokerSpecCount",
+                    3,
+                )
+            } else {
+                count_field(params, "InproxyPersonalPairingMaxBrokerSpecCount", 3)
+            };
             brokers = order_personal_brokers(brokers, compartment, max);
         } else {
             shuffle_brokers(&mut brokers);
@@ -2296,7 +2316,10 @@ impl Inner {
             let raw_names_rate = field(raw, "InproxyClientDialRateLimitQuantity").is_some()
                 || field(raw, "InproxyClientDialRateLimitIntervalMilliseconds").is_some()
                 || field(raw, "InproxyClientDialRateLimitInterval").is_some();
-            if !raw_names_rate && let Some((quantity, interval)) = rate_limit(Some(parameters)) {
+            if !raw_names_rate
+                && lock(&self.rate_limit_override).is_none()
+                && let Some((quantity, interval)) = rate_limit(Some(parameters))
+            {
                 *lock(&self.rate_limit_override) =
                     Some(Arc::new(DialRateLimiter::new(quantity, interval)));
             }
@@ -4951,13 +4974,7 @@ impl Settings {
         region: Option<&str>,
         fronting: Option<&str>,
     ) -> Duration {
-        if protocol.starts_with("FRONTED-MEEK") {
-            self.holdoff_fronting.delay(fronting, region)
-        } else if protocol.starts_with("INPROXY-") {
-            self.holdoff_inproxy.delay(provider, region)
-        } else {
-            self.holdoff_direct.delay(provider, region)
-        }
+        self.holdoff_for_with(None, protocol, provider, region, fronting)
     }
 
     /// A hash of the fields that change a dial's selected parameters.
@@ -5070,28 +5087,131 @@ impl Settings {
     }
 
     /// Whether a client restriction skips this candidate; the reference coins per candidate.
-    fn restricted(&self, server: &Server, conduit: bool) -> bool {
+    /// Restriction check with a tactics-parameters overlay: probabilities overlay decimals, region/ID lists overlay only when raw config names none (non-empty-wins, the inproxy STUN precedent).
+    fn restricted_with(&self, params: Option<&Json>, server: &Server, conduit: bool) -> bool {
+        let raw = self.raw.as_ref();
+        let regions = |key: &str, configured: &Vec<(String, Vec<String>)>| {
+            if field(raw, key).is_some() {
+                configured.clone()
+            } else {
+                let from_params = key_strings(params, key);
+                if from_params.is_empty() {
+                    configured.clone()
+                } else {
+                    from_params
+                }
+            }
+        };
         if conduit && server.inproxy.is_some() {
-            return coin(self.restrict_inproxy_probability)
+            let probability = overlay_decimal(
+                self,
+                params,
+                "RestrictInproxyProviderIDsClientProbability",
+                self.restrict_inproxy_probability,
+            );
+            return coin(probability)
                 && region_restricted(
-                    &self.restrict_inproxy_regions,
+                    &regions(
+                        "RestrictInproxyProviderRegions",
+                        &self.restrict_inproxy_regions,
+                    ),
                     server.provider_id.as_deref(),
                     server.region.as_deref(),
                 );
         }
         if server.meek.is_some() {
-            return coin(self.restrict_fronting_probability)
+            let probability = overlay_decimal(
+                self,
+                params,
+                "RestrictFrontingProviderIDsClientProbability",
+                self.restrict_fronting_probability,
+            );
+            let ids: Vec<String> = if field(raw, "RestrictFrontingProviderIDs").is_some() {
+                self.restrict_fronting_ids.clone()
+            } else {
+                let from_params = string_list(params, "RestrictFrontingProviderIDs");
+                if from_params.is_empty() {
+                    self.restrict_fronting_ids.clone()
+                } else {
+                    from_params
+                }
+            };
+            return coin(probability)
                 && server
                     .fronting_provider_id
                     .as_deref()
-                    .is_some_and(|id| self.restrict_fronting_ids.iter().any(|known| known == id));
+                    .is_some_and(|id| ids.iter().any(|known| known == id));
         }
-        coin(self.restrict_direct_probability)
+        let probability = overlay_decimal(
+            self,
+            params,
+            "RestrictDirectProviderIDsClientProbability",
+            self.restrict_direct_probability,
+        );
+        coin(probability)
             && region_restricted(
-                &self.restrict_direct_regions,
+                &regions(
+                    "RestrictDirectProviderRegions",
+                    &self.restrict_direct_regions,
+                ),
                 server.provider_id.as_deref(),
                 server.region.as_deref(),
             )
+    }
+
+    /// The protocol hold-off with tactics overlay (raw naming wins).
+    fn effective_holdoff(&self, params: Option<&Json>) -> HoldOff {
+        if field(self.raw.as_ref(), "HoldOffTunnelProtocolNames").is_none() && params.is_some() {
+            let from_params = holdoff(params);
+            if !from_params.names.is_empty() {
+                return from_params;
+            }
+        }
+        self.holdoff.clone()
+    }
+
+    /// One provider-scoped hold-off class with tactics overlay (raw naming any family key wins).
+    fn effective_holdoff_class(
+        &self,
+        kind: &str,
+        params: Option<&Json>,
+        configured: &HoldOffClass,
+    ) -> HoldOffClass {
+        let raw = self.raw.as_ref();
+        let family_keys = [
+            format!("HoldOff{kind}TunnelProbability"),
+            format!("HoldOff{kind}TunnelMinDurationMilliseconds"),
+            format!("HoldOff{kind}TunnelMaxDurationMilliseconds"),
+            format!("HoldOff{kind}TunnelProviderRegions"),
+            format!("HoldOff{kind}TunnelProviderIDs"),
+        ];
+        if family_keys.iter().any(|key| field(raw, key).is_some()) {
+            return configured.clone();
+        }
+        match params {
+            Some(_) => holdoff_class(params, kind),
+            None => configured.clone(),
+        }
+    }
+
+    fn holdoff_for_with(
+        &self,
+        params: Option<&Json>,
+        protocol: &str,
+        provider: Option<&str>,
+        region: Option<&str>,
+        fronting: Option<&str>,
+    ) -> Duration {
+        if protocol.starts_with("FRONTED-MEEK") {
+            self.effective_holdoff_class("Fronting", params, &self.holdoff_fronting)
+                .delay(fronting, region)
+        } else if protocol.starts_with("INPROXY-") {
+            self.effective_holdoff_class("Inproxy", params, &self.holdoff_inproxy)
+                .delay(provider, region)
+        } else {
+            self.effective_holdoff_class("Direct", params, &self.holdoff_direct)
+                .delay(provider, region)
+        }
     }
 }
 
@@ -7492,19 +7612,35 @@ pub(crate) fn broker_offer(
         ConduitMode::Shirokhorshid | ConduitMode::Auto => (Vec::new(), vec![personal]),
     };
     // The offer's own compartment picks the broker order, so the pair the proxy derives is the one this dial used.
-    let configured =
-        configured_inproxy_brokers(&settings, settings.conduit_mode != ConduitMode::Public);
+    let configured = configured_inproxy_brokers(
+        &settings,
+        settings.conduit_mode != ConduitMode::Public,
+        tactics.parameters.as_ref(),
+    );
     let mut brokers = if configured.is_empty() {
         tactics.brokers.clone()
     } else {
         configured
     };
     if let Some(compartment) = personal.first() {
-        let max = count_field(
+        let max = if field(
             settings.raw.as_ref(),
             "InproxyPersonalPairingMaxBrokerSpecCount",
-            3,
-        );
+        )
+        .is_some()
+        {
+            count_field(
+                settings.raw.as_ref(),
+                "InproxyPersonalPairingMaxBrokerSpecCount",
+                3,
+            )
+        } else {
+            count_field(
+                tactics.parameters.as_ref(),
+                "InproxyPersonalPairingMaxBrokerSpecCount",
+                3,
+            )
+        };
         brokers = order_personal_brokers(brokers, compartment, max);
     } else {
         shuffle_brokers(&mut brokers);
@@ -7703,6 +7839,7 @@ fn inproxy_stun_servers_rfc5780(
 fn configured_inproxy_brokers(
     settings: &Settings,
     personal_pairing: bool,
+    params: Option<&Json>,
 ) -> Vec<crate::psiphon_tactics::Broker> {
     let raw = settings.raw.as_ref();
     let keys: &[&str] = if personal_pairing {
@@ -7715,10 +7852,18 @@ fn configured_inproxy_brokers(
     } else {
         &["InproxyClientBrokerSpecs", "InproxyBrokerSpecs"]
     };
+    // Raw config wins per key; tactics parameters fill keys raw config never named (same trust level: signed tactics payload, broker root secrets validated downstream).
     keys.iter()
         .find_map(|key| {
             let brokers = crate::psiphon_tactics::brokers_from(raw.and_then(|raw| raw.get(key)));
             (!brokers.is_empty()).then_some(brokers)
+        })
+        .or_else(|| {
+            keys.iter().find_map(|key| {
+                let brokers =
+                    crate::psiphon_tactics::brokers_from(params.and_then(|doc| doc.get(key)));
+                (!brokers.is_empty()).then_some(brokers)
+            })
         })
         .unwrap_or_default()
 }
@@ -13605,6 +13750,44 @@ mod tests {
     }
 
     #[test]
+    fn tactics_restrict_probability_overlays_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let server = Server::default();
+        let params =
+            json::parse(r#"{"RestrictDirectProviderIDsClientProbability":1.0}"#).expect("params");
+        assert!(
+            settings.restricted_with(Some(&params), &server, false),
+            "tactics probability 1.0 restricts every direct candidate"
+        );
+        assert!(
+            !settings.restricted_with(None, &server, false),
+            "without tactics the default probability restricts nothing"
+        );
+    }
+
+    #[test]
+    fn tactics_broker_specs_fill_keys_raw_config_never_named() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let params = json::parse(&format!(
+            r#"{{"InproxyClientBrokerSpecs":[{{"BrokerPublicKey":"{secret}","BrokerRootObfuscationSecret":"{secret}","BrokerFrontingSpecs":[{{"Host":"front.example","Addresses":["192.0.2.1"]}}]}}]}}"#
+        ))
+        .expect("params");
+        let brokers = configured_inproxy_brokers(&settings, false, Some(&params));
+        assert_eq!(
+            brokers.len(),
+            1,
+            "the tactics broker spec must be picked up"
+        );
+        assert!(
+            configured_inproxy_brokers(&settings, false, None).is_empty(),
+            "without tactics no brokers are configured"
+        );
+    }
+
+    #[test]
     fn an_entry_is_five_fields_with_json_last() {
         let entry = r#"{"ipAddress":"192.0.2.1","sshPort":22,"sshUsername":"u","sshPassword":"p","sshHostKey":"AAAA","region":"US"}"#;
         let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
@@ -19333,9 +19516,9 @@ mod tests {
             .expect("settings"),
         ))
         .expect("settings");
-        let client = configured_inproxy_brokers(&settings, false);
+        let client = configured_inproxy_brokers(&settings, false, None);
         assert_eq!(client[0].public_key, "client");
-        let personal = configured_inproxy_brokers(&settings, true);
+        let personal = configured_inproxy_brokers(&settings, true, None);
         assert_eq!(personal[0].public_key, "personal-client");
         let ordered = order_personal_brokers(personal.clone(), &[9u8; 32], 1);
         assert_eq!(ordered.len(), 1);
@@ -19370,7 +19553,7 @@ mod tests {
         ))
         .expect("settings");
         assert_eq!(
-            configured_inproxy_brokers(&frontless, false),
+            configured_inproxy_brokers(&frontless, false, None),
             Vec::<crate::psiphon_tactics::Broker>::new()
         );
 
@@ -20290,15 +20473,15 @@ mod tests {
         .expect("settings");
         let mut server = test_server(false);
         server.provider_id = Some("P1".to_owned());
-        assert!(settings.restricted(&server, false));
+        assert!(settings.restricted_with(None, &server, false));
         server.provider_id = Some("P9".to_owned());
-        assert!(!settings.restricted(&server, false));
+        assert!(!settings.restricted_with(None, &server, false));
         let mut fronted = test_server(false);
         fronted.meek = Some(Box::new(test_meek()));
         fronted.fronting_provider_id = Some("F1".to_owned());
-        assert!(settings.restricted(&fronted, false));
+        assert!(settings.restricted_with(None, &fronted, false));
         fronted.fronting_provider_id = Some("F9".to_owned());
-        assert!(!settings.restricted(&fronted, false));
+        assert!(!settings.restricted_with(None, &fronted, false));
         let mut inproxy = test_server(false);
         inproxy.inproxy = Some(crate::psiphon_broker::Destination {
             address: "broker.example:443".to_owned(),
@@ -20308,9 +20491,9 @@ mod tests {
         });
         inproxy.provider_id = Some("P2".to_owned());
         inproxy.region = Some("US".to_owned());
-        assert!(settings.restricted(&inproxy, true));
+        assert!(settings.restricted_with(None, &inproxy, true));
         inproxy.region = Some("CA".to_owned());
-        assert!(!settings.restricted(&inproxy, true));
+        assert!(!settings.restricted_with(None, &inproxy, true));
     }
 
     #[test]
