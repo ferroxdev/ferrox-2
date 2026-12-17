@@ -202,7 +202,7 @@ impl OptionLine<'_> {
     }
 }
 
-fn option_value(parameters: &OptionLine<'_>) -> Cow<'_, str> {
+fn option_value<'a>(parameters: &'a OptionLine<'_>) -> Cow<'a, str> {
     if parameters.len() > 2 {
         let capacity = (1..parameters.len())
             .map(|index| parameters.get(index).map_or(0, str::len))
