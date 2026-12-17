@@ -193,7 +193,7 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 /// Encodes one Huffman-coded string: each symbol's canonical code from the same table the decoder derives, written MSB-first, the last byte padded with the EOS prefix.
 pub fn huffman_encode(bytes: &[u8], out: &mut Vec<u8>) {
-    out.reserve(huffman_len(bytes));
+    out.reserve(bytes.len());
     let table = huffman();
     let mut acc = 0u64;
     let mut bits = 0u32;

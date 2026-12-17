@@ -79,6 +79,10 @@ pub enum IpProto {
 /// The default URI template's path for one target (RFC 9484 §3.2): only a colon is encoded, since of a DNS name, an IPv4 literal and an IPv6 literal only the last uses one.
 pub fn ip_path(host: &str, proto: IpProto, out: &mut Vec<u8>) {
     out.reserve(ip_path_len(host, proto));
+    ip_path_into(host, proto, out);
+}
+
+fn ip_path_into(host: &str, proto: IpProto, out: &mut Vec<u8>) {
     out.extend_from_slice(PREFIX);
     for byte in host.bytes() {
         if byte == b':' {
@@ -136,7 +140,6 @@ fn decimal_len(mut value: u16) -> usize {
 
 /// One HTTP/2 literal field line: the new-name pattern, the name with a 7-bit prefix, then the value the same way.
 fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    out.reserve(hpack_field_len(name.len(), value.len()));
     out.push(0x00);
     integer(out, 7, 0x00, name.len());
     out.extend_from_slice(name);
@@ -146,7 +149,6 @@ fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 
 /// The same field line under QPACK's `001` pattern: the never-indexed bit set and a three-bit name prefix continuing into the following bytes.
 fn qpack_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    out.reserve(qpack_field_len(name.len(), value.len()));
     out.push(0x30);
     integer_into(out, 3, name.len());
     out.extend_from_slice(name);
@@ -156,7 +158,6 @@ fn qpack_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 
 /// The same line for a caller-supplied name, lowercased in place as RFC 9114 requires: a name above `a` is malformed on the wire, so the encoder never spells one.
 fn qpack_field_lower(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    out.reserve(qpack_field_len(name.len(), value.len()));
     out.push(0x30);
     integer_into(out, 3, name.len());
     out.extend(name.iter().map(u8::to_ascii_lowercase));
@@ -165,7 +166,7 @@ fn qpack_field_lower(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 }
 
 /// The `:path` field line for one target, in either codec's own spelling: its length is known before the path is written, so the path never sits in a buffer of its own.
-fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, qpack: bool) {
+fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, path_len: usize, qpack: bool) {
     if qpack {
         out.push(0x30);
         integer_into(out, 3, 5);
@@ -174,8 +175,8 @@ fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, qpack: bool) {
         integer(out, 7, 0x00, 5);
     }
     out.extend_from_slice(b":path");
-    integer(out, 7, 0x00, ip_path_len(host, proto));
-    ip_path(host, proto, out);
+    integer(out, 7, 0x00, path_len);
+    ip_path_into(host, proto, out);
 }
 
 /// The authorization field line, whose value is the pass behind the scheme: one length covers both halves and the bytes follow in place, because a `Bearer ` and a token are never more than a concatenation.
@@ -201,12 +202,13 @@ pub fn connect_ip(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = ip_path_len(host, proto);
     out.reserve(
         hpack_field_len(b":method".len(), b"CONNECT".len())
             + hpack_field_len(b":protocol".len(), b"connect-ip".len())
             + hpack_field_len(b":scheme".len(), b"https".len())
             + hpack_field_len(b":authority".len(), edge_authority.len())
-            + hpack_field_len(b":path".len(), ip_path_len(host, proto))
+            + hpack_field_len(b":path".len(), path_len)
             + hpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
             + hpack_field_len(b"capsule-protocol".len(), b"?1".len()),
     );
@@ -214,7 +216,7 @@ pub fn connect_ip(
     field(out, b":protocol", b"connect-ip");
     field(out, b":scheme", b"https");
     field(out, b":authority", edge_authority.as_bytes());
-    path_field(out, host, proto, false);
+    path_field(out, host, proto, path_len, false);
     bearer_field(out, bearer, false);
     field(out, b"capsule-protocol", b"?1");
 }
@@ -227,12 +229,13 @@ pub fn connect_ip_qpack(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = ip_path_len(host, proto);
     out.reserve(
         2 + qpack_field_len(b":method".len(), b"CONNECT".len())
             + qpack_field_len(b":protocol".len(), b"connect-ip".len())
             + qpack_field_len(b":scheme".len(), b"https".len())
             + qpack_field_len(b":authority".len(), edge_authority.len())
-            + qpack_field_len(b":path".len(), ip_path_len(host, proto))
+            + qpack_field_len(b":path".len(), path_len)
             + qpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
             + qpack_field_len(b"capsule-protocol".len(), b"?1".len()),
     );
@@ -241,7 +244,7 @@ pub fn connect_ip_qpack(
     qpack_field(out, b":protocol", b"connect-ip");
     qpack_field(out, b":scheme", b"https");
     qpack_field(out, b":authority", edge_authority.as_bytes());
-    path_field(out, host, proto, true);
+    path_field(out, host, proto, path_len, true);
     bearer_field(out, bearer, true);
     qpack_field(out, b"capsule-protocol", b"?1");
 }

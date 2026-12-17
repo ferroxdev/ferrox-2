@@ -11,6 +11,10 @@ const BEARER: &[u8] = b"Bearer ";
 /// The default URI template's path for one target (RFC 9298 §2): only a colon is encoded, because of a DNS name, an IPv4 literal and an IPv6 literal only the last uses one.
 pub fn udp_path(target_host: &str, target_port: u16, out: &mut Vec<u8>) {
     out.reserve(udp_path_len(target_host, target_port));
+    udp_path_into(target_host, target_port, out);
+}
+
+fn udp_path_into(target_host: &str, target_port: u16, out: &mut Vec<u8>) {
     out.extend_from_slice(PREFIX);
     for byte in target_host.bytes() {
         if byte == b':' {
@@ -62,7 +66,6 @@ fn decimal_len(mut value: u16) -> usize {
 
 /// One HTTP/2 literal field line: the new-name pattern, then the name with a 7-bit prefix and the value the same way.
 fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    out.reserve(hpack_field_len(name.len(), value.len()));
     out.push(0x00);
     integer(out, 7, 0x00, name.len());
     out.extend_from_slice(name);
@@ -72,7 +75,6 @@ fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 
 /// The same field line under QPACK's `001` pattern: the never-indexed bit set and a three-bit name prefix continuing into the following bytes.
 fn qpack_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    out.reserve(qpack_field_len(name.len(), value.len()));
     out.push(0x20);
     integer_into(out, 3, name.len());
     out.extend_from_slice(name);
@@ -81,12 +83,12 @@ fn qpack_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 }
 
 /// The `:path` field line for one target: its length is known before the path is written, so the path never sits in a buffer of its own.
-fn path_field(out: &mut Vec<u8>, host: &str, port: u16) {
+fn path_field(out: &mut Vec<u8>, host: &str, port: u16, path_len: usize) {
     out.push(0x00);
     integer(out, 7, 0x00, 5);
     out.extend_from_slice(b":path");
-    integer(out, 7, 0x00, udp_path_len(host, port));
-    udp_path(host, port, out);
+    integer(out, 7, 0x00, path_len);
+    udp_path_into(host, port, out);
 }
 
 /// The authorization field line, the pass behind the scheme: one length covers both halves and the bytes follow in place, because a `Bearer ` and a token are never more than a concatenation.
@@ -107,12 +109,13 @@ pub fn connect_udp(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = udp_path_len(target_host, target_port);
     out.reserve(
         hpack_field_len(b":method".len(), b"CONNECT".len())
             + hpack_field_len(b":protocol".len(), b"connect-udp".len())
             + hpack_field_len(b":scheme".len(), b"https".len())
             + hpack_field_len(b":authority".len(), edge_authority.len())
-            + hpack_field_len(b":path".len(), udp_path_len(target_host, target_port))
+            + hpack_field_len(b":path".len(), path_len)
             + hpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
             + hpack_field_len(b"capsule-protocol".len(), b"?1".len()),
     );
@@ -120,7 +123,7 @@ pub fn connect_udp(
     field(out, b":protocol", b"connect-udp");
     field(out, b":scheme", b"https");
     field(out, b":authority", edge_authority.as_bytes());
-    path_field(out, target_host, target_port);
+    path_field(out, target_host, target_port, path_len);
     bearer_field(out, bearer);
     field(out, b"capsule-protocol", b"?1");
 }
@@ -136,7 +139,9 @@ pub fn connect_udp_h1(
     out.reserve(
         b"GET https://".len()
             + edge_authority.len()
-            + udp_path_len(target_host, target_port)
+            + PREFIX.len()
+            + target_host.len().saturating_mul(3)
+            + 7
             + b" HTTP/1.1\r\nHost: ".len()
             + edge_authority.len()
             + b"\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nProxy-Authorization: ".len()
@@ -146,7 +151,7 @@ pub fn connect_udp_h1(
     );
     out.extend_from_slice(b"GET https://");
     out.extend_from_slice(edge_authority.as_bytes());
-    udp_path(target_host, target_port, out);
+    udp_path_into(target_host, target_port, out);
     out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     out.extend_from_slice(edge_authority.as_bytes());
     out.extend_from_slice(
@@ -165,12 +170,13 @@ pub fn connect_udp_qpack(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = udp_path_len(target_host, target_port);
     out.reserve(
         2 + qpack_field_len(b":method".len(), b"CONNECT".len())
             + qpack_field_len(b":protocol".len(), b"connect-udp".len())
             + qpack_field_len(b":scheme".len(), b"https".len())
             + qpack_field_len(b":authority".len(), edge_authority.len())
-            + qpack_field_len(b":path".len(), udp_path_len(target_host, target_port))
+            + qpack_field_len(b":path".len(), path_len)
             + qpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
             + qpack_field_len(b"capsule-protocol".len(), b"?1".len()),
     );
@@ -182,8 +188,8 @@ pub fn connect_udp_qpack(
     out.push(0x20);
     integer_into(out, 3, 5);
     out.extend_from_slice(b":path");
-    integer(out, 7, 0x00, udp_path_len(target_host, target_port));
-    udp_path(target_host, target_port, out);
+    integer(out, 7, 0x00, path_len);
+    udp_path_into(target_host, target_port, out);
     out.push(0x20);
     integer_into(out, 3, b"proxy-authorization".len());
     out.extend_from_slice(b"proxy-authorization");
