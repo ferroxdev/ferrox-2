@@ -13353,6 +13353,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tactics_incompatible_networks_overlay_when_raw_is_silent() {
+        let settings = Settings::from_json(Some(
+            &json::parse(r#"{"NetworkType":"MOBILE"}"#).expect("settings"),
+        ))
+        .expect("settings");
+        let params =
+            json::parse(r#"{"InproxyClientIncompatibleNetworkTypes":["mobile"]}"#).expect("params");
+        assert!(
+            settings.inproxy_incompatible_with(Some(&params)),
+            "tactics naming the measured network type must mark the client incompatible"
+        );
+        let raw_named = Settings::from_json(Some(
+            &json::parse(
+                r#"{"NetworkType":"MOBILE","InproxyClientIncompatibleNetworkTypes":["wifi"]}"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        assert!(
+            !raw_named.inproxy_incompatible_with(Some(&params)),
+            "an explicit raw list wins over tactics"
+        );
+    }
+
+    #[test]
     fn a_flow_thread_can_carry_the_handshake() {
         const { assert!(DIAL_STACK >= 32 * 1024 * 1024) };
     }
