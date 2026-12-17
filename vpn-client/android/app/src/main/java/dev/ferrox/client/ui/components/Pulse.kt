@@ -3,7 +3,6 @@ package dev.ferrox.client.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +13,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -23,12 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -41,28 +37,25 @@ import dev.ferrox.client.ui.theme.LocalFerroxColors
 @Composable
 fun FerroxMark(modifier: Modifier = Modifier, size: Dp = 30.dp) {
     val colors = LocalFerroxColors.current
-    Canvas(modifier.size(size)) {
-        val stroke = this.size.minDimension * 0.13f
-        drawArc(
-            brush = Brush.sweepGradient(colors.aurora),
-            startAngle = -35f,
-            sweepAngle = 250f,
-            useCenter = false,
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-        drawCircle(
-            color = colors.signal,
-            radius = this.size.minDimension * 0.13f,
-            center = Offset(this.size.width * 0.72f, this.size.height * 0.28f),
-        )
-        drawArc(
-            color = colors.aurora.first().copy(alpha = 0.55f),
-            startAngle = 120f,
-            sweepAngle = 96f,
-            useCenter = false,
-            topLeft = Offset(stroke, stroke),
-            size = Size(this.size.width - stroke * 2, this.size.height - stroke * 2),
-            style = Stroke(width = stroke * 0.55f, cap = StrokeCap.Round),
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(size * 0.30f))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        MaterialTheme.colorScheme.primary,
+                        colors.signal,
+                    ),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Filled.Bolt,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(size * 0.62f),
         )
     }
 }

@@ -4,7 +4,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.PersistableBundle
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private val timeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+    .withZone(ZoneId.systemDefault())
+private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+    .withZone(ZoneId.systemDefault())
 
 fun copyPlain(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
@@ -55,11 +63,10 @@ fun formatDuration(millis: Long): String {
 
 fun formatTime(millis: Long): String {
     if (millis <= 0) return "—"
-    val date = java.util.Date(millis)
-    return java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(date)
+    return timeFormatter.format(Instant.ofEpochMilli(millis))
 }
 
 fun formatClock(millis: Long): String {
     if (millis <= 0) return "--:--:--"
-    return java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date(millis))
+    return clockFormatter.format(Instant.ofEpochMilli(millis))
 }

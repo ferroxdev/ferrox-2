@@ -53,7 +53,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
-import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.LogEntry
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.ui.components.SearchField
@@ -61,8 +60,8 @@ import dev.ferrox.client.ui.formatClock
 
 @Composable
 fun LogsScreen(client: FerroxClient) {
-    val state by client.state.collectAsStateWithLifecycle()
-    val t: (String) -> String = { I18n.t(state.settings.language, it) }
+    val state by client.logsState.collectAsStateWithLifecycle()
+    val t: (String) -> String = { I18n.t(state.language, it) }
     val context = LocalContext.current
     var level by remember { mutableStateOf<LogLevel?>(null) }
     var query by remember { mutableStateOf("") }

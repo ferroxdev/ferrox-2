@@ -19,6 +19,7 @@ import dev.ferrox.client.model.ExitInfo
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.LaneRegion
 import dev.ferrox.client.model.LaneSettings
+import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.LogEntry
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.Profile
@@ -94,6 +95,14 @@ private val clientJson = Json {
     coerceInputValues = true
 }
 
+data class LogsViewState(val language: Language, val logs: List<LogEntry>)
+
+data class TrafficViewState(
+    val language: Language,
+    val stats: Stats,
+    val statsDetail: Boolean,
+)
+
 private fun JsonObject.text(key: String): String? =
     (this[key] as? JsonPrimitive)?.contentOrNull
 
@@ -116,6 +125,28 @@ class FerroxClient(context: Context) {
         .map { it.copy(stats = Stats(), logs = emptyList()) }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, _state.value)
+
+    val logsState: StateFlow<LogsViewState> = state
+        .map { LogsViewState(it.settings.language, it.logs) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope,
+            SharingStarted.Eagerly,
+            LogsViewState(_state.value.settings.language, _state.value.logs),
+        )
+
+    val trafficState: StateFlow<TrafficViewState> = state
+        .map { TrafficViewState(it.settings.language, it.stats, it.statsDetail) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope,
+            SharingStarted.Eagerly,
+            TrafficViewState(
+                _state.value.settings.language,
+                _state.value.stats,
+                _state.value.statsDetail,
+            ),
+        )
 
     private val _toasts = MutableSharedFlow<ToastMessage>(extraBufferCapacity = 64)
     val toasts: SharedFlow<ToastMessage> = _toasts.asSharedFlow()
@@ -232,6 +263,18 @@ class FerroxClient(context: Context) {
     @Synchronized
     fun start() {
         prepare()
+        beginRunning()
+    }
+
+    fun startAsync() {
+        scope.launch {
+            prepare()
+            beginRunning()
+        }
+    }
+
+    @Synchronized
+    private fun beginRunning() {
         if (started) return
         started = true
         scope.launch { ticker() }
@@ -628,21 +671,27 @@ class FerroxClient(context: Context) {
         var lastAt = nowMs()
         var frontRef: Front? = null
         var lastWidget = 0L
+        var lastWidgetConnection: ConnectionState? = null
         var pollCount = 0L
         var idlePolls = 0L
         var tunUp = 0L
         var tunDown = 0L
         var tunAt = 0L
         while (scope.isActive) {
-            delay(500)
+            val live = _state.value.connection
+            delay(if (live.isConnected || live.isBusy || currentFront != null) 1000L else 4000L)
             pollCount++
             flushLogs()
             val tick = nowMs()
             if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
                 _state.update { it.copy(exitInfo = null) }
             }
-            if (tick - lastWidget >= 30_000L) {
+            val connectionForWidget = _state.value.connection
+            val widgetChanged = connectionForWidget != lastWidgetConnection
+            val widgetPeriodic = connectionForWidget.isConnected && tick - lastWidget >= 30_000L
+            if (widgetChanged || widgetPeriodic) {
                 lastWidget = tick
+                lastWidgetConnection = connectionForWidget
                 bestEffort { FerroxWidgetProvider.refresh(appContext, _state.value) }
             }
             val front = currentFront

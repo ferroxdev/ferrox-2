@@ -28,7 +28,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
-import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.ConnectionStat
 import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.nowMs
@@ -44,8 +43,8 @@ import dev.ferrox.client.ui.formatSpeed
 
 @Composable
 fun TrafficScreen(client: FerroxClient) {
-    val state by client.state.collectAsStateWithLifecycle()
-    val t: (String) -> String = { I18n.t(state.settings.language, it) }
+    val state by client.trafficState.collectAsStateWithLifecycle()
+    val t: (String) -> String = { I18n.t(state.language, it) }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }
     LaunchedEffect(state.stats.upSpeed, state.stats.downSpeed) {
@@ -141,7 +140,7 @@ fun TrafficScreen(client: FerroxClient) {
                 }
             } else {
                 items(connections, key = { it.id }) { connection ->
-                    ConnectionRow(connection, state.settings.language)
+                    ConnectionRow(connection, state.language)
                 }
             }
         }

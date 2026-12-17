@@ -23,14 +23,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.os.BundleCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.ui.FerroxApp
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
-    private val client by lazy { FerroxClient.get(this) }
+    private val client by lazy { FerroxClient.get(this, start = false) }
     private var contentSet = false
     private var unlocked by mutableStateOf(false)
     private var authenticating = false
@@ -54,18 +58,22 @@ class MainActivity : FragmentActivity() {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         requestNotifications()
+        client.startAsync()
         val firstCreate = savedInstanceState == null
         if (!firstCreate) {
             processedIntent = savedInstanceState.getString(STATE_PROCESSED)
-            @Suppress("DEPRECATION")
-            pendingIntent = savedInstanceState.getParcelable<Intent>(STATE_PENDING)
+            pendingIntent = savedInstanceState
+                ?.let { BundleCompat.getParcelable(it, STATE_PENDING, Intent::class.java) }
         }
         val autoConnect = firstCreate && automaticIntent(intent)
-        if (client.state.value.settings.biometricLock) {
-            authenticate { enter(firstCreate, autoConnect) }
-        } else {
-            unlocked = true
-            enter(firstCreate, autoConnect)
+        lifecycleScope.launch {
+            val ready = client.state.first { it.ready }
+            if (ready.settings.biometricLock) {
+                authenticate { enter(firstCreate, autoConnect) }
+            } else {
+                unlocked = true
+                enter(firstCreate, autoConnect)
+            }
         }
     }
 
@@ -94,7 +102,12 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (client.state.value.settings.biometricLock && !unlocked) {
+        val ready = client.state.value
+        if (!ready.ready) {
+            pendingIntent = intent
+            return
+        }
+        if (ready.settings.biometricLock && !unlocked) {
             pendingIntent = intent
         } else {
             processIntent(intent)
