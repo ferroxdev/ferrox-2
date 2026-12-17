@@ -2266,6 +2266,7 @@ impl Inner {
             ConduitMode::Public => (common, Vec::new()),
             ConduitMode::Shirokhorshid | ConduitMode::Auto => (Vec::new(), vec![personal]),
         };
+        let params = tactics.parameters.as_ref();
         // The compartment in the offer is what the proxy pairs on, so it is also what orders and reduces the brokers: a personal ordering under a common offer (or the reverse) picks a broker the other side never selects.
         let configured =
             configured_inproxy_brokers(&self.settings, mode != ConduitMode::Public, params);
@@ -13753,7 +13754,7 @@ mod tests {
     fn tactics_restrict_probability_overlays_when_raw_is_silent() {
         let settings =
             Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
-        let server = Server::default();
+        let server = test_server(false);
         let params =
             json::parse(r#"{"RestrictDirectProviderIDsClientProbability":1.0}"#).expect("params");
         assert!(
