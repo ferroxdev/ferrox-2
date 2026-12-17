@@ -59,7 +59,7 @@ The decision's retired instructions are the decide probe's frame — `ferrox-cor
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 53457328 | scripts/count-ops.sh |
+| ops-retired-instructions | 53416368 | scripts/count-ops.sh |
 | syscalls-per-forwarded-question | UNBLESSED | scripts/count-ops.sh |
 | user-space-copies-per-forwarded-question | UNBLESSED | no copy checker yet |
 | seconds-per-forwarded-question | UNBLESSED | CI bench.yml (no cell yet) |

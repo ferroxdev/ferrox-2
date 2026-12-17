@@ -275,18 +275,9 @@ fn reachable_chain(links: usize) -> Vec<u8> {
     msg
 }
 
-fn reachable_fanout(count: usize) -> Vec<u8> {
+fn reachable_unrelated(count: usize) -> Vec<u8> {
     let mut msg = response("n0.test", 1, count as u16);
     for index in 0..count {
-        let target = format!("t{index}.test");
-        push_record(&mut msg, &Owner::Name("n0.test"), 5, 60, &cname(&target));
-    }
-    msg
-}
-
-fn reachable_unrelated() -> Vec<u8> {
-    let mut msg = response("n0.test", 1, 8);
-    for index in 0..8usize {
         let owner = format!("other{index}.test");
         let target = format!("target{index}.test");
         push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
@@ -385,35 +376,25 @@ fn main() {
             50_000,
             parse_answer_case(&cname_batch(), 50_000),
         ),
-        "reachable_cname_chain4" => (
-            "reachable_cname_chain4",
-            50_000,
-            reachable_case(&reachable_chain(4), b"n0.test", 50_000),
-        ),
-        "reachable_cname_chain8" => (
-            "reachable_cname_chain8",
-            50_000,
-            reachable_case(&reachable_chain(8), b"n0.test", 50_000),
-        ),
-        "reachable_cname_chain16" => (
-            "reachable_cname_chain16",
-            30_000,
-            reachable_case(&reachable_chain(16), b"n0.test", 30_000),
-        ),
         "reachable_cname_chain32" => (
             "reachable_cname_chain32",
             20_000,
             reachable_case(&reachable_chain(32), b"n0.test", 20_000),
         ),
-        "reachable_fanout32" => (
-            "reachable_fanout32",
-            20_000,
-            reachable_case(&reachable_fanout(32), b"n0.test", 20_000),
-        ),
         "reachable_unrelated8" => (
             "reachable_unrelated8",
             50_000,
-            reachable_case(&reachable_unrelated(), b"n0.test", 50_000),
+            reachable_case(&reachable_unrelated(8), b"n0.test", 50_000),
+        ),
+        "reachable_unrelated16" => (
+            "reachable_unrelated16",
+            30_000,
+            reachable_case(&reachable_unrelated(16), b"n0.test", 30_000),
+        ),
+        "reachable_unrelated32" => (
+            "reachable_unrelated32",
+            20_000,
+            reachable_case(&reachable_unrelated(32), b"n0.test", 20_000),
         ),
         "build_query_edns_v4" => (
             "build_query_edns_v4",
@@ -504,6 +485,32 @@ fn main() {
                 Some(Edns {
                     client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
                     padding: 0,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_v4_padding_64" => (
+            "build_query_edns_v4_padding_64",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                1,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))),
+                    padding: 64,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_v6_padding_64" => (
+            "build_query_edns_v6_padding_64",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 64,
                 }),
                 100_000,
             ),
