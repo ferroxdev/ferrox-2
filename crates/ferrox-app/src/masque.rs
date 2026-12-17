@@ -3368,6 +3368,7 @@ pub(crate) fn serve_inbound(
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
         packets,
+        dropped: AtomicU64::new(0),
         local: spec.pool.server.clone(),
     });
     let (to_tunnel, from_stack) = mpsc::sync_channel(QUEUE);
@@ -3459,6 +3460,7 @@ fn serve_cleartext_inbound(
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
         packets,
+        dropped: AtomicU64::new(0),
         local: spec.pool.server.clone(),
     });
     let (to_tunnel, from_stack) = mpsc::sync_channel(QUEUE);
@@ -3771,6 +3773,7 @@ pub(crate) struct Shared {
     pool: Mutex<AddressPool>,
     pub(crate) tunnels: Mutex<HashMap<IpAddr, TunnelQueue>>,
     packets: SyncSender<Packet>,
+    dropped: AtomicU64,
     local: Vec<IpAddr>,
 }
 
@@ -3899,6 +3902,7 @@ pub(crate) fn test_shared() -> Arc<Shared> {
         pool: Mutex::new(pool),
         tunnels: Mutex::new(HashMap::new()),
         packets,
+        dropped: AtomicU64::new(0),
     })
 }
 
@@ -4497,12 +4501,13 @@ fn worker(
             let path = conn.path_stats().next();
             if let Some(path) = path {
                 eprintln!(
-                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} dq={} cwnd={} rtt={:?} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
+                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} drops={} dq={} cwnd={} rtt={:?} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
                     diag_at.elapsed(),
                     worker_id,
                     diag_pkts,
                     diag_full,
                     diag_unsent,
+                    shared.dropped.load(Ordering::Relaxed),
                     conn.dgram_send_queue_len(),
                     path.cwnd,
                     path.rtt,
@@ -5290,11 +5295,17 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
             }
         }
         Some(Forward::Stack) => {
-            let _ = shared.packets.try_send(Packet {
-                peer: peer_key(addrs),
-                bytes: bytes::Bytes::copy_from_slice(packet).into(),
-                at: 0,
-            });
+            if shared
+                .packets
+                .try_send(Packet {
+                    peer: peer_key(addrs),
+                    bytes: bytes::Bytes::copy_from_slice(packet).into(),
+                    at: 0,
+                })
+                .is_err()
+            {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
         None => {}
     }
@@ -5329,11 +5340,17 @@ fn forward_owned(
             }
         }
         Forward::Stack => {
-            let _ = shared.packets.try_send(Packet {
-                peer: peer_key(addrs),
-                bytes: datagram.into(),
-                at: offset,
-            });
+            if shared
+                .packets
+                .try_send(Packet {
+                    peer: peer_key(addrs),
+                    bytes: datagram.into(),
+                    at: offset,
+                })
+                .is_err()
+            {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -6137,6 +6154,7 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
+            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let spec = ServerSpec {
@@ -6183,6 +6201,7 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
+            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let (blocked_tx, blocked_rx) = mpsc::sync_channel(1);
@@ -6220,6 +6239,7 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
+            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let spec = ServerSpec {
