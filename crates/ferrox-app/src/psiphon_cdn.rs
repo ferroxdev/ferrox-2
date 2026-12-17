@@ -1580,14 +1580,14 @@ impl ScanState {
     }
 
     fn load(&mut self) {
+        use std::io::Read as _;
         let Some(path) = &self.path else {
             return;
         };
         // Capped read: a corrupt or bloated sidecar must not allocate unboundedly on every dial round.
-        let Ok(mut file) = std::fs::File::open(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             return;
         };
-        use std::io::Read as _;
         let mut raw = Vec::new();
         if file
             .take(SCAN_FILE_CAP as u64 + 1)

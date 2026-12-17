@@ -150,11 +150,11 @@ fn decode(text: &str) -> Vec<Candidate> {
 
 /// The list the last process left, aged by what the filesystem saw; no file, an unreadable file and a file with no whole lines all read as no list.
 fn read_at(path: &std::path::Path) -> (u64, Vec<Candidate>) {
+    use std::io::Read as _;
     // Capped read: the cache file is own-process written, but a bloated/corrupt one must not allocate unboundedly at startup.
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return (0, Vec::new());
     };
-    use std::io::Read as _;
     let mut raw = Vec::new();
     if file
         .take(CATALOG_FILE_CAP as u64 + 1)
