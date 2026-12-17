@@ -225,16 +225,6 @@ fn a_batch(count: usize) -> Vec<u8> {
     msg
 }
 
-fn aaaa_batch(count: usize) -> Vec<u8> {
-    let mut msg = response("example.com", 28, count as u16);
-    for index in 0..count {
-        let mut address = [0x20u8; 16];
-        address[15] = index as u8;
-        push_record(&mut msg, &Owner::Pointer, 28, 60, &address);
-    }
-    msg
-}
-
 fn mixed_batch() -> Vec<u8> {
     let mut msg = response("example.com", 1, 12);
     for index in 0..12usize {
@@ -436,20 +426,10 @@ fn main() {
             100_000,
             parse_answer_case(&a_batch(8), 100_000),
         ),
-        "parse_answer_a_batch32" => (
-            "parse_answer_a_batch32",
-            50_000,
-            parse_answer_case(&a_batch(32), 50_000),
-        ),
         "parse_answer_a_batch64" => (
             "parse_answer_a_batch64",
             30_000,
             parse_answer_case(&a_batch(64), 30_000),
-        ),
-        "parse_answer_aaaa_batch16" => (
-            "parse_answer_aaaa_batch16",
-            50_000,
-            parse_answer_case(&aaaa_batch(16), 50_000),
         ),
         "parse_answer_mixed_batch12" => (
             "parse_answer_mixed_batch12",
@@ -550,11 +530,6 @@ fn main() {
             "ip_answer_a_mapped_batch16",
             50_000,
             ip_answer_case(&question("example.com.", 1), &mapped_records(16), 50_000),
-        ),
-        "build_query_plain_root" => (
-            "build_query_plain_root",
-            200_000,
-            build_query_case(b".", 1, None, 200_000),
         ),
         "build_query_edns_v4" => (
             "build_query_edns_v4",

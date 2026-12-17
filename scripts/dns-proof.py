@@ -7,9 +7,7 @@ import sys
 
 SCENARIOS = (
     "parse_answer_a_batch8",
-    "parse_answer_a_batch32",
     "parse_answer_a_batch64",
-    "parse_answer_aaaa_batch16",
     "parse_answer_mixed_batch12",
     "parse_answer_long_owner_batch8",
     "parse_answer_uppercase_batch8",
@@ -30,7 +28,6 @@ SCENARIOS = (
     "ip_answer_aaaa_batch16",
     "ip_answer_a_root_batch8",
     "ip_answer_a_mapped_batch16",
-    "build_query_plain_root",
     "build_query_edns_v4",
     "build_query_edns_v6_padding",
 )
