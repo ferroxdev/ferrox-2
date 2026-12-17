@@ -108,7 +108,14 @@ pub fn build_lane(
     }
     let chained = lane.chain_warp && lane.kind != LaneKind::Warp;
     let hidden_port = if chained {
-        Some(ephemeral_port())
+        // The hidden hop must not collide with the engine socks port (both are loopback listeners in one engine config; an ephemeral draw can repeat).
+        let mut port = ephemeral_port();
+        let mut guard = 0;
+        while port == socks_port && guard < 16 {
+            port = ephemeral_port();
+            guard += 1;
+        }
+        Some(port)
     } else {
         None
     };
