@@ -10,7 +10,7 @@
 //! datagram lane dials them, so this file builds and parses their packets
 //! directly and leaves their routing to the caller.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -50,9 +50,9 @@ const DIAL_RECV_BUFFER: usize = 512 * 1024;
 /// The send side of one flow: a stream moves this queue per round trip, and a
 /// tunnel's round trip is milliseconds, so the queue bounds a fast link.
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
-/// A tunnelled server flow keeps less in flight than a local dial, so a small
-/// client queue does not overflow on the first window.
-const SERVER_TCP_SEND_BUFFER: usize = 16 * 1024;
+/// A tunnelled server flow bounds its queue so one round trip of data fits the
+/// tunnel's client window.
+const SERVER_TCP_SEND_BUFFER: usize = 128 * 1024;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -2658,6 +2658,225 @@ impl ServerDiag {
     }
 }
 
+const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
+const RETX_MIN_RTO: Duration = Duration::from_millis(2);
+const RETX_MAX_RTO: Duration = Duration::from_millis(250);
+const RETX_SEGMENTS: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RetxKey {
+    key: DiagFlowKey,
+    dir: usize,
+}
+
+struct RetxSeg {
+    end: u32,
+    packet: Vec<u8>,
+    sent_at: StdInstant,
+    retransmitted: bool,
+}
+
+struct RetxFlow {
+    una: u32,
+    max_seq: u32,
+    segments: BTreeMap<u32, RetxSeg>,
+    last_progress: StdInstant,
+    last_retx: Option<StdInstant>,
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+    dup: bool,
+}
+
+impl RetxFlow {
+    fn new(now: StdInstant, seq: u32) -> Self {
+        Self {
+            una: seq,
+            max_seq: seq,
+            segments: BTreeMap::new(),
+            last_progress: now,
+            last_retx: None,
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rto: RETX_INITIAL_RTO,
+            dup: false,
+        }
+    }
+
+    fn base_rto(&self) -> Duration {
+        self.srtt.map_or(RETX_INITIAL_RTO, |srtt| {
+            (srtt + 4 * self.rttvar).clamp(RETX_MIN_RTO, RETX_MAX_RTO)
+        })
+    }
+
+    fn advance(&mut self, ack: u32, now: StdInstant) -> bool {
+        let delta = ack.wrapping_sub(self.una);
+        if delta == 0 || delta >= 1 << 30 {
+            return false;
+        }
+        if self.max_seq != self.una && ack.wrapping_sub(self.max_seq) as i32 > 0 {
+            return false;
+        }
+        self.una = ack;
+        let mut sample = None;
+        while let Some((&seq, seg)) = self.segments.iter().next() {
+            if seg.end.wrapping_sub(ack) as i32 > 0 {
+                break;
+            }
+            if !seg.retransmitted {
+                sample = Some(now.saturating_duration_since(seg.sent_at));
+            }
+            self.segments.remove(&seq);
+        }
+        if let Some(sample) = sample {
+            match self.srtt {
+                None => {
+                    self.srtt = Some(sample);
+                    self.rttvar = sample / 2;
+                }
+                Some(srtt) => {
+                    let diff = srtt.abs_diff(sample);
+                    if diff >= self.rttvar {
+                        self.rttvar += (diff - self.rttvar) / 4;
+                    } else {
+                        self.rttvar -= (self.rttvar - diff) / 4;
+                    }
+                    self.srtt = Some(if sample >= srtt {
+                        srtt + (sample - srtt) / 8
+                    } else {
+                        srtt - (srtt - sample) / 8
+                    });
+                }
+            }
+        }
+        self.last_progress = now;
+        self.last_retx = None;
+        self.rto = self.base_rto();
+        self.dup = false;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Retx {
+    flows: HashMap<RetxKey, RetxFlow>,
+}
+
+impl Retx {
+    fn observe(&mut self, packet: &[u8], now: StdInstant) {
+        let Some(seg) = tcp_diag(packet) else {
+            return;
+        };
+        if seg.flags & 0x10 == 0 {
+            return;
+        }
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir: 1 - dir };
+        if let Some(flow) = self.flows.get_mut(&rk) {
+            let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
+            if flow.advance(seg.ack, now) {
+                return;
+            }
+            if dup {
+                flow.dup = true;
+            }
+            return;
+        }
+        if seg.payload != 0 {
+            return;
+        }
+        if self.flows.len() >= 4096 {
+            return;
+        }
+        self.flows.insert(rk, RetxFlow::new(now, seg.ack));
+    }
+
+    fn record(&mut self, packet: Vec<u8>, headroom: usize, now: StdInstant) {
+        let Some(seg) = tcp_diag(&packet[headroom..]) else {
+            return;
+        };
+        if seg.payload == 0 {
+            return;
+        }
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir };
+        if self.flows.len() >= 4096 && !self.flows.contains_key(&rk) {
+            self.flows.clear();
+        }
+        let flow = self
+            .flows
+            .entry(rk)
+            .or_insert_with(|| RetxFlow::new(now, seg.seq));
+        let end = seg.seq.wrapping_add(seg.payload as u32);
+        if end.wrapping_sub(flow.una) as i32 <= 0 {
+            return;
+        }
+        if flow.segments.len() >= RETX_SEGMENTS {
+            return;
+        }
+        if flow.segments.is_empty() {
+            flow.last_progress = now;
+        }
+        flow.segments.entry(seg.seq).or_insert(RetxSeg {
+            end,
+            packet,
+            sent_at: now,
+            retransmitted: false,
+        });
+        if end.wrapping_sub(flow.max_seq) as i32 > 0 {
+            flow.max_seq = end;
+        }
+    }
+
+    fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.flows.retain(|_, flow| {
+            !flow.segments.is_empty()
+                || now.saturating_duration_since(flow.last_progress) < Duration::from_secs(10)
+        });
+        for flow in self.flows.values_mut() {
+            let Some((&seq, seg)) = flow.segments.iter().next() else {
+                continue;
+            };
+            if seq.wrapping_sub(flow.una) as i32 > 0 {
+                continue;
+            }
+            if seg.end.wrapping_sub(flow.una) as i32 <= 0 {
+                continue;
+            }
+            let waited = now.saturating_duration_since(flow.last_progress);
+            let dup_due = flow.dup
+                && flow
+                    .last_retx
+                    .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1));
+            let time_due = waited >= flow.rto
+                && flow
+                    .last_retx
+                    .is_none_or(|at| now.saturating_duration_since(at) >= flow.rto);
+            if !dup_due && !time_due {
+                continue;
+            }
+            if flow
+                .last_retx
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
+            {
+                continue;
+            }
+            let Some((_, seg)) = flow.segments.iter_mut().next() else {
+                continue;
+            };
+            out.push(seg.packet.clone());
+            seg.retransmitted = true;
+            flow.last_retx = Some(now);
+            flow.dup = false;
+            if !dup_due {
+                flow.rto = (flow.rto * 2).min(RETX_MAX_RTO);
+            }
+        }
+        out
+    }
+}
+
 struct ServerStack {
     device: QueueDevice,
     headroom: usize,
@@ -2685,6 +2904,7 @@ struct ServerStack {
     dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
     next_dial_generation: u64,
     diag: ServerDiag,
+    retx: Retx,
     next_report: u64,
 }
 
@@ -2764,6 +2984,7 @@ impl ServerStack {
             dial_rx,
             next_dial_generation: 1,
             diag: ServerDiag::default(),
+            retx: Retx::default(),
             next_report: 1000,
         }
     }
@@ -2823,7 +3044,9 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                let now = StdInstant::now();
                 self.diag.observe_in(&bytes[at..]);
+                self.retx.observe(&bytes[at..], now);
                 if is_syn(&bytes[at..]) {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
@@ -2972,6 +3195,10 @@ impl ServerStack {
             moved |= pump(flow, &mut self.sockets, up_ready);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        let retx_at = StdInstant::now();
+        for packet in self.retx.due(retx_at) {
+            self.device.tx.push_front(packet);
+        }
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
         while let Some(packet) = self.pending_tx.pop_front() {
             match self.to_tunnel.try_send(packet) {
@@ -2992,10 +3219,17 @@ impl ServerStack {
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
             let seg = tcp_diag(&packet[self.headroom..]);
+            let copy = seg
+                .is_some_and(|seg| seg.payload > 0)
+                .then(|| packet.clone());
+            let sent_at = StdInstant::now();
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
                     if let Some(seg) = seg {
                         self.diag.observe_seg(seg);
+                    }
+                    if let Some(copy) = copy {
+                        self.retx.record(copy, self.headroom, sent_at);
                     }
                 }
                 Flush::Blocked(packet) => {
@@ -3006,6 +3240,9 @@ impl ServerStack {
                 Flush::Partial(fragments) => {
                     if let Some(seg) = seg {
                         self.diag.observe_seg(seg);
+                    }
+                    if let Some(copy) = copy {
+                        self.retx.record(copy, self.headroom, sent_at);
                     }
                     self.diag.partial += 1;
                     self.pending_tx.extend(fragments);
