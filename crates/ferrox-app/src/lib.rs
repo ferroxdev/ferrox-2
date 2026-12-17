@@ -764,10 +764,55 @@ fn tune_allocator() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
     }
+    split_file_fault_around();
 }
 
 #[cfg(not(target_os = "linux"))]
 fn tune_allocator() {}
+
+#[cfg(target_os = "linux")]
+fn split_file_fault_around() {
+    // SAFETY: sysconf reads a process-wide constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    // A 12KiB split only clamps fault-around on a 4KiB-page kernel; elsewhere it is not a sub-page VMA.
+    if page != 4096 {
+        return;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some(path) = fields.nth(3) else { continue };
+        if !perms.starts_with('r') || perms.contains('w') || !path.starts_with('/') {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        let mut addr = start;
+        while addr < end {
+            let len = 12288.min(end - addr);
+            // SAFETY: addr is a page-aligned address from this process's own maps.
+            unsafe {
+                libc::madvise(addr as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE);
+            }
+            let Some(next) = addr.checked_add(24576) else {
+                break;
+            };
+            addr = next;
+        }
+    }
+}
 
 pub fn cli_main_with<I: Iterator<Item = String>>(args_in: I) {
     tune_allocator();

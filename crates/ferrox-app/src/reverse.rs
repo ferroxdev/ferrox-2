@@ -32,8 +32,10 @@ const FLOW_PENDING: usize = ferrox_core::mux::DEFAULT_CAP;
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const MONITOR: Duration = Duration::from_secs(2);
-/// The first tunnel is retried faster than the steady cadence, so a slow peer bind does not leave the portal empty for a full tick.
+/// The first tunnels are retried faster than the steady cadence, so a slow peer bind does not leave the portal empty for a full tick.
 const STARTUP_RETRY: Duration = Duration::from_millis(100);
+/// Sixteen tunnels carry the 32-flow 10 MiB burst at two flows each under one `VMess` 16-bit frame counter.
+const STARTUP_WORKERS: usize = 16;
 
 /// The reference's bridge worker idle bound: a portal that stops heartbeating for this long is gone.
 const WORKER_IDLE: Duration = Duration::from_secs(60);
@@ -1004,6 +1006,7 @@ pub(crate) fn portal_for_tag(tag: &str) -> Option<Arc<Portal>> {
 pub(crate) struct WorkerState {
     state: AtomicI32,
     closed: AtomicBool,
+    confirmed: AtomicBool,
     connections: AtomicU32,
     last_control: Mutex<Instant>,
 }
@@ -1013,6 +1016,7 @@ impl WorkerState {
         Arc::new(Self {
             state: AtomicI32::new(ACTIVE),
             closed: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
             connections: AtomicU32::new(0),
             last_control: Mutex::new(Instant::now()),
         })
@@ -1026,6 +1030,7 @@ impl WorkerState {
             self.closed.store(true, Ordering::Relaxed);
             return;
         };
+        self.confirmed.store(true, Ordering::Relaxed);
         self.state.store(control.state, Ordering::Relaxed);
     }
 
@@ -1041,6 +1046,10 @@ impl WorkerState {
 
     pub(crate) fn gone(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -1096,14 +1105,23 @@ where
 {
     let owned = tag.to_owned();
     let spawned = owned.clone();
+    let mut workers: Vec<BridgeHandle> = Vec::new();
+    while workers.len() < STARTUP_WORKERS {
+        let Some(handle) = start(&spawned) else {
+            break;
+        };
+        workers.push(handle);
+    }
     if std::thread::Builder::new()
         .name("ferrox-bridge-monitor".to_owned())
         .spawn(move || {
-            let mut workers: Vec<BridgeHandle> = Vec::new();
-            let mut attached = false;
+            let mut workers = workers;
             loop {
                 let usable = |state: &Arc<WorkerState>| {
-                    !state.gone() && !state.stale(WORKER_IDLE) && !state.draining()
+                    state.confirmed()
+                        && !state.gone()
+                        && !state.stale(WORKER_IDLE)
+                        && !state.draining()
                 };
                 let usable_count = workers
                     .iter()
@@ -1123,14 +1141,19 @@ where
                     }
                     !done
                 });
-                if (usable_count == 0 || connections / usable_count as u32 > 16)
+                let need_more = if usable_count == 0 {
+                    workers.len() < STARTUP_WORKERS
+                } else {
+                    connections / usable_count as u32 > 16
+                };
+                if need_more
                     && workers.len() < 32
                     && let Some(handle) = start(&spawned)
                 {
-                    attached = true;
                     workers.push(handle);
                 }
-                std::thread::sleep(if attached { MONITOR } else { STARTUP_RETRY });
+                let settled = usable_count > 0;
+                std::thread::sleep(if settled { MONITOR } else { STARTUP_RETRY });
             }
         })
         .is_err()
@@ -1182,6 +1205,20 @@ mod tests {
     fn a_truncated_message_is_refused_rather_than_guessed() {
         assert!(Control::decode(&[0x08]).is_none());
         assert!(Control::decode(&[0x9a, 0x06, 0x04, 0x01]).is_none());
+    }
+
+    #[test]
+    fn a_worker_is_confirmed_only_after_its_first_control() {
+        let worker = WorkerState::new();
+        assert!(!worker.confirmed());
+        worker.control(
+            &Control {
+                state: ACTIVE,
+                random: Vec::new(),
+            }
+            .encode(),
+        );
+        assert!(worker.confirmed());
     }
 
     #[test]
