@@ -13692,6 +13692,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_settings_overlay_tactics_only_where_raw_is_silent() {
+        let raw = json::parse(r#"{"ReplayRetainFailedProbability":0.25}"#).expect("raw");
+        let params = json::parse(
+            r#"{"ReplayRetainFailedProbability":0.9,"ReplayCandidateCount":3,"InproxyReplayRetainFailedProbability":0.1}"#,
+        )
+        .expect("params");
+        let overlaid = replay_settings_with(Some(&raw), Some(&params));
+        assert_eq!(overlaid.retain_failed, 0.25, "raw retain probability wins");
+        assert_eq!(
+            overlaid.candidate_count, 3,
+            "tactics fills the unnamed candidate count"
+        );
+        assert_eq!(
+            overlaid.inproxy_retain_failed, 0.1,
+            "tactics fills the unnamed inproxy retain probability"
+        );
+        let plain = replay_settings(Some(&raw));
+        assert_eq!(
+            plain.candidate_count, 10,
+            "no tactics: reference default stands"
+        );
+        assert_eq!(plain.retain_failed, 0.25);
+    }
+
+    #[test]
     fn a_flow_thread_can_carry_the_handshake() {
         const { assert!(DIAL_STACK >= 32 * 1024 * 1024) };
     }
