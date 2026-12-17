@@ -1,7 +1,7 @@
 //! MASQUE CONNECT-IP (RFC 9484) over CONNECT-UDP's two carriers: one `connect-ip` request with `capsule-protocol: ?1`, then `ADDRESS_ASSIGN` 1, `ADDRESS_REQUEST` 2 and `ROUTE_ADVERTISEMENT` 3 capsules decide what the stream carries, IP packets for every destination riding the type-0 DATAGRAM capsule with a zero context byte — arithmetic only, no socket, clock or heap.
 
 use super::frames::{quic_read, quic_varint, quic_varint_into, quic_varint_len};
-use super::hpack::{integer, integer_into};
+use super::hpack::{hpack_field_len, integer, integer_into, qpack_field_len};
 use std::net::IpAddr;
 
 /// The default URI template, RFC 9484 §3.2, up to the host the tunnel reaches.
@@ -78,6 +78,11 @@ pub enum IpProto {
 
 /// The default URI template's path for one target (RFC 9484 §3.2): only a colon is encoded, since of a DNS name, an IPv4 literal and an IPv6 literal only the last uses one.
 pub fn ip_path(host: &str, proto: IpProto, out: &mut Vec<u8>) {
+    out.reserve(ip_path_len(host, proto));
+    ip_path_into(host, proto, out);
+}
+
+fn ip_path_into(host: &str, proto: IpProto, out: &mut Vec<u8>) {
     out.extend_from_slice(PREFIX);
     for byte in host.bytes() {
         if byte == b':' {
@@ -161,7 +166,7 @@ fn qpack_field_lower(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 }
 
 /// The `:path` field line for one target, in either codec's own spelling: its length is known before the path is written, so the path never sits in a buffer of its own.
-fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, qpack: bool) {
+fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, path_len: usize, qpack: bool) {
     if qpack {
         out.push(0x30);
         integer_into(out, 3, 5);
@@ -170,8 +175,8 @@ fn path_field(out: &mut Vec<u8>, host: &str, proto: IpProto, qpack: bool) {
         integer(out, 7, 0x00, 5);
     }
     out.extend_from_slice(b":path");
-    integer(out, 7, 0x00, ip_path_len(host, proto));
-    ip_path(host, proto, out);
+    integer(out, 7, 0x00, path_len);
+    ip_path_into(host, proto, out);
 }
 
 /// The authorization field line, whose value is the pass behind the scheme: one length covers both halves and the bytes follow in place, because a `Bearer ` and a token are never more than a concatenation.
@@ -197,11 +202,21 @@ pub fn connect_ip(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = ip_path_len(host, proto);
+    out.reserve(
+        hpack_field_len(b":method".len(), b"CONNECT".len())
+            + hpack_field_len(b":protocol".len(), b"connect-ip".len())
+            + hpack_field_len(b":scheme".len(), b"https".len())
+            + hpack_field_len(b":authority".len(), edge_authority.len())
+            + hpack_field_len(b":path".len(), path_len)
+            + hpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
+            + hpack_field_len(b"capsule-protocol".len(), b"?1".len()),
+    );
     field(out, b":method", b"CONNECT");
     field(out, b":protocol", b"connect-ip");
     field(out, b":scheme", b"https");
     field(out, b":authority", edge_authority.as_bytes());
-    path_field(out, host, proto, false);
+    path_field(out, host, proto, path_len, false);
     bearer_field(out, bearer, false);
     field(out, b"capsule-protocol", b"?1");
 }
@@ -214,12 +229,22 @@ pub fn connect_ip_qpack(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    let path_len = ip_path_len(host, proto);
+    out.reserve(
+        2 + qpack_field_len(b":method".len(), b"CONNECT".len())
+            + qpack_field_len(b":protocol".len(), b"connect-ip".len())
+            + qpack_field_len(b":scheme".len(), b"https".len())
+            + qpack_field_len(b":authority".len(), edge_authority.len())
+            + qpack_field_len(b":path".len(), path_len)
+            + qpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
+            + qpack_field_len(b"capsule-protocol".len(), b"?1".len()),
+    );
     out.extend_from_slice(&[0x00, 0x00]);
     qpack_field(out, b":method", b"CONNECT");
     qpack_field(out, b":protocol", b"connect-ip");
     qpack_field(out, b":scheme", b"https");
     qpack_field(out, b":authority", edge_authority.as_bytes());
-    path_field(out, host, proto, true);
+    path_field(out, host, proto, path_len, true);
     bearer_field(out, bearer, true);
     qpack_field(out, b"capsule-protocol", b"?1");
 }
@@ -244,6 +269,18 @@ pub fn connect_ip_qpack_named_protocol(
     headers: &[(String, String)],
     out: &mut Vec<u8>,
 ) {
+    out.reserve(
+        2 + qpack_field_len(b":method".len(), b"CONNECT".len())
+            + qpack_field_len(b":protocol".len(), protocol.len())
+            + qpack_field_len(b":scheme".len(), b"https".len())
+            + qpack_field_len(b":authority".len(), authority.len())
+            + qpack_field_len(b":path".len(), path.len())
+            + headers
+                .iter()
+                .map(|(name, value)| qpack_field_len(name.len(), value.len()))
+                .sum::<usize>()
+            + qpack_field_len(b"capsule-protocol".len(), b"?1".len()),
+    );
     out.extend_from_slice(&[0x00, 0x00]);
     qpack_field(out, b":method", b"CONNECT");
     qpack_field(out, b":protocol", protocol);
@@ -289,41 +326,34 @@ pub fn address_request(id: u64, version: u8, address: &[u8], out: &mut Vec<u8>) 
     address_requests(&[(id, version, address)], out);
 }
 
-/// The bytes one valid request batch takes, or `None` when a batch is malformed.
-fn address_requests_len(entries: &[(u64, u8, &[u8])]) -> Option<usize> {
-    let valid = !entries.is_empty()
-        && entries
-            .iter()
-            .all(|(id, version, address)| match (version, address.len()) {
-                (4, 4) | (6, 16) => *id != 0,
-                _ => false,
-            });
-    if !valid {
+/// The body length one valid request batch takes, or `None` when a batch is malformed.
+fn address_requests_body_len(entries: &[(u64, u8, &[u8])]) -> Option<usize> {
+    if entries.is_empty() {
         return None;
     }
-    let body: usize = entries
-        .iter()
-        .map(|(id, _, address)| quic_varint_len(*id) + 1 + address.len() + 1)
-        .sum();
+    let mut body = 0usize;
+    for (id, version, address) in entries {
+        match (version, address.len()) {
+            (4, 4) | (6, 16) if *id != 0 => {}
+            _ => return None,
+        }
+        body += quic_varint_len(*id) + 1 + address.len() + 1;
+    }
+    Some(body)
+}
+
+/// The bytes one valid request batch takes, or `None` when a batch is malformed.
+fn address_requests_len(entries: &[(u64, u8, &[u8])]) -> Option<usize> {
+    let body = address_requests_body_len(entries)?;
     Some(quic_varint_len(ADDRESS_REQUEST) + quic_varint_len(body as u64) + body)
 }
 
 /// One `ADDRESS_REQUEST` capsule naming every address a client wants, which is how the reference asks for both families at once: a proxy replaces the peer's allowed sources with each answer, so a second request would leave the first family unroutable. An empty batch, a zero request id or an address whose width disagrees with its version is refused before any bytes are written.
 pub fn address_requests(entries: &[(u64, u8, &[u8])], out: &mut Vec<u8>) {
-    let valid = !entries.is_empty()
-        && entries
-            .iter()
-            .all(|(id, version, address)| match (version, address.len()) {
-                (4, 4) | (6, 16) => *id != 0,
-                _ => false,
-            });
-    if !valid {
+    let Some(length) = address_requests_body_len(entries) else {
         return;
-    }
-    let length: usize = entries
-        .iter()
-        .map(|(id, _, address)| quic_varint_len(*id) + 1 + address.len() + 1)
-        .sum();
+    };
+    out.reserve(quic_varint_len(ADDRESS_REQUEST) + quic_varint_len(length as u64) + length);
     quic_varint(out, ADDRESS_REQUEST);
     quic_varint(out, length as u64);
     for (id, version, address) in entries {
@@ -366,6 +396,7 @@ pub fn packet_len(packet: usize) -> usize {
 
 /// One IP packet as one DATAGRAM capsule: type zero, the context byte zero, then the packet unchanged.
 pub fn packet_encode(packet: &[u8], out: &mut Vec<u8>) {
+    out.reserve(packet_len(packet.len()));
     out.push(0x00);
     quic_varint(out, 1 + packet.len() as u64);
     out.push(0x00);
@@ -375,6 +406,7 @@ pub fn packet_encode(packet: &[u8], out: &mut Vec<u8>) {
 /// The same capsule without a context: the shape Cloudflare's WARP carries
 /// over HTTP/2, where the request stream is the only context there is.
 pub fn packet_encode_bare(packet: &[u8], out: &mut Vec<u8>) {
+    out.reserve(1 + quic_varint_len(packet.len() as u64) + packet.len());
     out.push(0x00);
     quic_varint(out, packet.len() as u64);
     out.extend_from_slice(packet);
@@ -604,6 +636,7 @@ pub fn address_assign_encode(assignments: &[Assigned], out: &mut Vec<u8>) {
     let body_len = assignments.iter().fold(0usize, |acc, a| {
         acc + quic_varint_len(a.request_id) + 1 + a.width() + 1
     });
+    out.reserve(quic_varint_len(ADDRESS_ASSIGN) + quic_varint_len(body_len as u64) + body_len);
     quic_varint(out, ADDRESS_ASSIGN);
     quic_varint(out, body_len as u64);
     for a in assignments {
@@ -622,6 +655,7 @@ pub fn route_advert_encode(routes: &[Route], out: &mut Vec<u8>) {
         return;
     }
     let body_len = routes.iter().fold(0usize, |acc, r| acc + 2 + 2 * r.width());
+    out.reserve(quic_varint_len(ROUTE_ADVERTISEMENT) + quic_varint_len(body_len as u64) + body_len);
     quic_varint(out, ROUTE_ADVERTISEMENT);
     quic_varint(out, body_len as u64);
     for r in routes {
@@ -994,7 +1028,6 @@ const ICMPV6_PACKET_TOO_BIG: u8 = 2;
 /// The ICMP Packet Too Big a narrow tunnel answers a packet too wide to carry: the version's error, this tunnel's MTU, and the start of the packet that did not fit, addressed back from where it came. `None` when the packet is not a whole IP header or the MTU is below the family's floor, which is a tunnel the reference refuses too.
 #[must_use]
 pub fn icmp_too_large(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
-    let mut answer = Vec::new();
     match packet.first()? >> 4 {
         4 => {
             if packet.len() < IPV4_HEADER || mtu < IPV4_MIN_MTU {
@@ -1006,7 +1039,20 @@ pub fn icmp_too_large(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
             }
             let data = &packet[..packet.len().min(header + 8)];
             let mtu = u16::try_from(mtu).ok()?;
-            let mut message = vec![
+            let message_len = 8 + data.len();
+            let total = u16::try_from(IPV4_HEADER + message_len).ok()?;
+            let mut head = [0u8; IPV4_HEADER];
+            head[0] = 0x45;
+            head[2..4].copy_from_slice(&total.to_be_bytes());
+            head[8] = HOP_LIMIT;
+            head[9] = ICMP_PROTOCOL;
+            head[12..16].copy_from_slice(&packet[16..20]);
+            head[16..20].copy_from_slice(&packet[12..16]);
+            let sum = ipv4_checksum(&head);
+            head[10..12].copy_from_slice(&sum.to_be_bytes());
+            let mut answer = Vec::with_capacity(IPV4_HEADER + message_len);
+            answer.extend_from_slice(&head);
+            answer.extend_from_slice(&[
                 ICMP_DESTINATION_UNREACHABLE,
                 ICMP_FRAGMENTATION_NEEDED,
                 0,
@@ -1015,22 +1061,11 @@ pub fn icmp_too_large(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
                 0,
                 (mtu >> 8) as u8,
                 mtu as u8,
-            ];
-            message.extend_from_slice(data);
-            let sum = checksum(&message);
-            message[2..4].copy_from_slice(&sum.to_be_bytes());
-            let mut head = [0u8; IPV4_HEADER];
-            head[0] = 0x45;
-            let total = u16::try_from(IPV4_HEADER + message.len()).ok()?;
-            head[2..4].copy_from_slice(&total.to_be_bytes());
-            head[8] = HOP_LIMIT;
-            head[9] = ICMP_PROTOCOL;
-            head[12..16].copy_from_slice(&packet[16..20]);
-            head[16..20].copy_from_slice(&packet[12..16]);
-            let sum = ipv4_checksum(&head);
-            head[10..12].copy_from_slice(&sum.to_be_bytes());
-            answer.extend_from_slice(&head);
-            answer.extend_from_slice(&message);
+            ]);
+            answer.extend_from_slice(data);
+            let sum = checksum(&answer[IPV4_HEADER..]);
+            answer[IPV4_HEADER + 2..IPV4_HEADER + 4].copy_from_slice(&sum.to_be_bytes());
+            Some(answer)
         }
         6 => {
             if packet.len() < IPV6_HEADER || mtu < IPV6_MIN_MTU {
@@ -1038,25 +1073,31 @@ pub fn icmp_too_large(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
             }
             let data = &packet[..packet.len().min(1232)];
             let mtu = u32::try_from(mtu).ok()?;
-            let mut message = vec![ICMPV6_PACKET_TOO_BIG, 0, 0, 0];
-            message.extend_from_slice(&mtu.to_be_bytes());
-            message.extend_from_slice(data);
-            let sum = pseudo_checksum(&packet[24..40], &packet[8..24], ICMPV6_PROTOCOL, &message);
-            message[2..4].copy_from_slice(&sum.to_be_bytes());
+            let message_len = 8 + data.len();
+            let payload = u16::try_from(message_len).ok()?;
             let mut head = [0u8; IPV6_HEADER];
             head[0] = 0x60;
-            let payload = u16::try_from(message.len()).ok()?;
             head[4..6].copy_from_slice(&payload.to_be_bytes());
             head[6] = ICMPV6_PROTOCOL;
             head[7] = HOP_LIMIT;
             head[8..24].copy_from_slice(&packet[24..40]);
             head[24..40].copy_from_slice(&packet[8..24]);
+            let mut answer = Vec::with_capacity(IPV6_HEADER + message_len);
             answer.extend_from_slice(&head);
-            answer.extend_from_slice(&message);
+            answer.extend_from_slice(&[ICMPV6_PACKET_TOO_BIG, 0, 0, 0]);
+            answer.extend_from_slice(&mtu.to_be_bytes());
+            answer.extend_from_slice(data);
+            let sum = pseudo_checksum(
+                &packet[24..40],
+                &packet[8..24],
+                ICMPV6_PROTOCOL,
+                &answer[IPV6_HEADER..],
+            );
+            answer[IPV6_HEADER + 2..IPV6_HEADER + 4].copy_from_slice(&sum.to_be_bytes());
+            Some(answer)
         }
-        _ => return None,
+        _ => None,
     }
-    Some(answer)
 }
 
 const ICMP_ECHO_REQUEST: u8 = 8;
@@ -1200,10 +1241,17 @@ pub fn udp_datagram(datagram: &UdpDatagram<'_>, out: &mut Vec<u8>) -> bool {
         return false;
     }
     let payload = UDP_HEADER + datagram.payload.len();
-    if datagram.source.len() == 4 {
-        if IPV4_HEADER + payload > u16::MAX as usize {
-            return false;
+    let header_len = match datagram.source.len() {
+        4 => {
+            if IPV4_HEADER + payload > u16::MAX as usize {
+                return false;
+            }
+            IPV4_HEADER
         }
+        _ => IPV6_HEADER,
+    };
+    out.reserve(header_len + UDP_HEADER + datagram.payload.len());
+    if datagram.source.len() == 4 {
         let mut header = [0u8; IPV4_HEADER];
         header[0] = 0x45;
         header[2..4].copy_from_slice(&((IPV4_HEADER + payload) as u16).to_be_bytes());
