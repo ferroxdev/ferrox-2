@@ -113,6 +113,7 @@ fn huffman() -> &'static Huffman {
 
 /// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled up to eight bytes at a time, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
 pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    out.reserve(decoded_bound(code.len()));
     let table = huffman();
     // The register is left-justified at the next unread bit, so consuming a symbol is one shift, and `held + 8 * (code.len() - cursor)` is the string's remaining bit count at every point of the walk.
     let mut held = 0u64;
@@ -192,6 +193,7 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 /// Encodes one Huffman-coded string: each symbol's canonical code from the same table the decoder derives, written MSB-first, the last byte padded with the EOS prefix.
 pub fn huffman_encode(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(huffman_len(bytes));
     let table = huffman();
     let mut acc = 0u64;
     let mut bits = 0u32;
@@ -715,10 +717,12 @@ fn qpack_name<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
 
 /// One QPACK literal field line: the `001` pattern, the name's three-bit length, the value's seven-bit length and nothing Huffman-coded. A value handed over in runs goes on the wire as one field with nothing joined first.
 fn qpack_line(out: &mut Vec<u8>, name: &str, value: &[&[u8]]) {
+    let value_len: usize = value.iter().map(|run| run.len()).sum();
+    out.reserve(qpack_field_len(name.len(), value_len));
     out.push(0x20);
     integer_into(out, 3, name.len());
     out.extend_from_slice(name.as_bytes());
-    integer(out, 7, 0x00, value.iter().map(|run| run.len()).sum());
+    integer(out, 7, 0x00, value_len);
     for run in value {
         out.extend_from_slice(run);
     }
@@ -743,6 +747,12 @@ fn integer_len(prefix: u8, value: usize) -> usize {
 #[must_use]
 pub fn qpack_field_len(name: usize, value: usize) -> usize {
     integer_len(3, name) + name + integer_len(7, value) + value
+}
+
+/// The bytes one HTTP/2 literal field line costs: the zero pattern octet, the name's length integer, the name, the value's length integer, the value.
+#[must_use]
+pub(crate) fn hpack_field_len(name: usize, value: usize) -> usize {
+    1 + integer_len(7, name) + name + integer_len(7, value) + value
 }
 
 /// The two zero bytes that open a QPACK field block: no dynamic state, no indexed name.
@@ -805,6 +815,11 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 
 /// One CONNECT request, three fields, literal names and values: the smallest header block a CONNECT can be written in, with the `Bearer` scheme the edge answers — a bare token is a 400.
 pub fn hpack_connect(target: &str, bearer: &str, out: &mut Vec<u8>) {
+    out.reserve(
+        hpack_field_len(":method".len(), "CONNECT".len())
+            + hpack_field_len(":authority".len(), target.len())
+            + hpack_field_len("proxy-authorization".len(), "Bearer ".len() + bearer.len()),
+    );
     for (name, value) in [(":method", "CONNECT"), (":authority", target)] {
         out.push(0x00);
         integer(out, 7, 0x00, name.len());
@@ -823,6 +838,11 @@ pub fn hpack_connect(target: &str, bearer: &str, out: &mut Vec<u8>) {
 
 /// The same three fields under QPACK: a required insert count of zero, fields named with the `001` literal pattern, and the scheme the edge answers written ahead of the token rather than joined onto it, since a bare token is a 400.
 pub fn qpack_connect(target: &str, bearer: &str, out: &mut Vec<u8>) {
+    out.reserve(
+        2 + qpack_field_len(":method".len(), "CONNECT".len())
+            + qpack_field_len(":authority".len(), target.len())
+            + qpack_field_len("proxy-authorization".len(), "Bearer ".len() + bearer.len()),
+    );
     out.extend_from_slice(&[0x00, 0x00]);
     qpack_line(out, ":method", &[b"CONNECT"]);
     qpack_line(out, ":authority", &[target.as_bytes()]);

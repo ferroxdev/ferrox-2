@@ -1,7 +1,7 @@
 //! MASQUE CONNECT-UDP over the HTTP/2 edge, one UDP target per stream: RFC 9298 §3.4 extended CONNECT with the default URI template, RFC 9297 §3.5 DATAGRAM capsules carrying RFC 9298 §5 payloads (context 0 plus the UDP bytes) — arithmetic only, nothing here opens a socket.
 
 use super::frames::{quic_read, quic_varint, quic_varint_into, quic_varint_len};
-use super::hpack::{integer, integer_into};
+use super::hpack::{hpack_field_len, integer, integer_into, qpack_field_len};
 
 /// The default URI template, RFC 9298 §2, up to the target host.
 const PREFIX: &[u8] = b"/.well-known/masque/udp/";
@@ -10,6 +10,7 @@ const BEARER: &[u8] = b"Bearer ";
 
 /// The default URI template's path for one target (RFC 9298 §2): only a colon is encoded, because of a DNS name, an IPv4 literal and an IPv6 literal only the last uses one.
 pub fn udp_path(target_host: &str, target_port: u16, out: &mut Vec<u8>) {
+    out.reserve(udp_path_len(target_host, target_port));
     out.extend_from_slice(PREFIX);
     for byte in target_host.bytes() {
         if byte == b':' {
@@ -61,6 +62,7 @@ fn decimal_len(mut value: u16) -> usize {
 
 /// One HTTP/2 literal field line: the new-name pattern, then the name with a 7-bit prefix and the value the same way.
 fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.reserve(hpack_field_len(name.len(), value.len()));
     out.push(0x00);
     integer(out, 7, 0x00, name.len());
     out.extend_from_slice(name);
@@ -70,6 +72,7 @@ fn field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 
 /// The same field line under QPACK's `001` pattern: the never-indexed bit set and a three-bit name prefix continuing into the following bytes.
 fn qpack_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.reserve(qpack_field_len(name.len(), value.len()));
     out.push(0x20);
     integer_into(out, 3, name.len());
     out.extend_from_slice(name);
@@ -104,6 +107,15 @@ pub fn connect_udp(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    out.reserve(
+        hpack_field_len(b":method".len(), b"CONNECT".len())
+            + hpack_field_len(b":protocol".len(), b"connect-udp".len())
+            + hpack_field_len(b":scheme".len(), b"https".len())
+            + hpack_field_len(b":authority".len(), edge_authority.len())
+            + hpack_field_len(b":path".len(), udp_path_len(target_host, target_port))
+            + hpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
+            + hpack_field_len(b"capsule-protocol".len(), b"?1".len()),
+    );
     field(out, b":method", b"CONNECT");
     field(out, b":protocol", b"connect-udp");
     field(out, b":scheme", b"https");
@@ -121,6 +133,17 @@ pub fn connect_udp_h1(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    out.reserve(
+        b"GET https://".len()
+            + edge_authority.len()
+            + udp_path_len(target_host, target_port)
+            + b" HTTP/1.1\r\nHost: ".len()
+            + edge_authority.len()
+            + b"\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nProxy-Authorization: ".len()
+            + BEARER.len()
+            + bearer.len()
+            + b"\r\n\r\n".len(),
+    );
     out.extend_from_slice(b"GET https://");
     out.extend_from_slice(edge_authority.as_bytes());
     udp_path(target_host, target_port, out);
@@ -142,6 +165,15 @@ pub fn connect_udp_qpack(
     bearer: &str,
     out: &mut Vec<u8>,
 ) {
+    out.reserve(
+        2 + qpack_field_len(b":method".len(), b"CONNECT".len())
+            + qpack_field_len(b":protocol".len(), b"connect-udp".len())
+            + qpack_field_len(b":scheme".len(), b"https".len())
+            + qpack_field_len(b":authority".len(), edge_authority.len())
+            + qpack_field_len(b":path".len(), udp_path_len(target_host, target_port))
+            + qpack_field_len(b"proxy-authorization".len(), BEARER.len() + bearer.len())
+            + qpack_field_len(b"capsule-protocol".len(), b"?1".len()),
+    );
     out.extend_from_slice(&[0x00, 0x00]);
     qpack_field(out, b":method", b"CONNECT");
     qpack_field(out, b":protocol", b"connect-udp");
@@ -168,6 +200,7 @@ pub fn datagram_len(payload: usize) -> usize {
 
 /// One UDP payload as one DATAGRAM capsule: type zero, the context byte zero, then the bytes unchanged.
 pub fn datagram_encode(payload: &[u8], out: &mut Vec<u8>) {
+    out.reserve(datagram_len(payload.len()));
     out.push(0x00);
     quic_varint(out, 1 + payload.len() as u64);
     out.push(0x00);
