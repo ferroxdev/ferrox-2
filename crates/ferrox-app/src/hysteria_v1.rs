@@ -3337,6 +3337,34 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_leaf_pin_ignores_verify_names() {
+        use sha2::Digest as _;
+
+        let (port, roots) = v1_server(30);
+        let pin: [u8; 32] = sha2::Sha256::digest(&roots[0]).into();
+        let dial = Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                version: 1,
+                auth: "v1-auth".to_owned(),
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(crate::config::HysteriaTls {
+                roots: Some(roots.into()),
+                cert_pins: Arc::from(vec![pin]),
+            }),
+            ech: None,
+            verify_names: Arc::from(["not-localhost.invalid".to_owned()]),
+        };
+        assert!(
+            connect(&dial).is_some(),
+            "a leaf pin accepts on the pin alone, as the reference's verifyPeerCert does"
+        );
+    }
+
+    #[test]
     fn a_v1_dial_applies_a_malformed_ech_list() {
         let (port, roots) = v1_server(30);
         let dial = Dial {

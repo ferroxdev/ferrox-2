@@ -1043,7 +1043,7 @@ mod legacy;
 mod rustls_backend;
 pub use rustls_backend::{
     PLAINTEXT_QUEUE, RustlsProvider, RustlsServerProvider, cert_matches_names,
-    quic_server_context_builder, verify_cert_pinned,
+    quic_server_context_builder, verify_cert_pinned, verify_cert_pinned_names,
 };
 
 pub mod shaped;

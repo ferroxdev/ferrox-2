@@ -722,7 +722,12 @@ pub(crate) fn verify_peer(dial: &Dial, conn: &QuicheConnection) -> bool {
             Some(chain) => chain.iter().map(|cert| cert.to_vec()).collect(),
             None => conn.peer_cert().map_or_default(|cert| vec![cert.to_vec()]),
         };
-        return ferrox_core::tls::verify_cert_pinned(&chain, &tls.cert_pins, &dial.host);
+        return ferrox_core::tls::verify_cert_pinned_names(
+            &chain,
+            &tls.cert_pins,
+            &dial.host,
+            &dial.verify_names,
+        );
     }
     dial.verify_names.is_empty()
         || conn
