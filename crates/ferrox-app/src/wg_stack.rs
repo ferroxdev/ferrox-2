@@ -2401,6 +2401,7 @@ struct TcpDiag {
     payload: usize,
     mss: Option<usize>,
     wscale: Option<u8>,
+    sack: usize,
 }
 
 impl TcpDiag {
@@ -2414,6 +2415,35 @@ impl TcpDiag {
         };
         (DiagFlowKey { v6: self.v6, a, b }, dir)
     }
+}
+
+fn tcp_sack_blocks(segment: &[u8]) -> usize {
+    let Some(header) = segment.get(12).map(|byte| usize::from(*byte >> 4) * 4) else {
+        return 0;
+    };
+    if header < 20 || header > segment.len() {
+        return 0;
+    }
+    let mut at = 20;
+    while at < header {
+        match segment[at] {
+            0 => break,
+            1 => at += 1,
+            kind => {
+                let Some(length) = segment.get(at + 1).copied().map(usize::from) else {
+                    break;
+                };
+                if length < 2 || at + length > header {
+                    break;
+                }
+                if kind == 5 && length >= 10 {
+                    return (length - 2) / 8;
+                }
+                at += length;
+            }
+        }
+    }
+    0
 }
 
 fn tcp_diag(packet: &[u8]) -> Option<TcpDiag> {
@@ -2468,6 +2498,7 @@ fn tcp_diag(packet: &[u8]) -> Option<TcpDiag> {
         payload,
         mss,
         wscale: tcp_wscale_option(segment),
+        sack: tcp_sack_blocks(segment),
     })
 }
 
@@ -2477,7 +2508,10 @@ struct ServerDiag {
     syn: u64,
     ack_pkts: u64,
     ack_pure: u64,
+    ack_dup: u64,
     ack_adv: u64,
+    sack_pkts: u64,
+    sack_blocks: u64,
     ack_bytes: u64,
     ack_max: u32,
     win_min: u32,
@@ -2532,6 +2566,13 @@ impl ServerDiag {
         self.ack_pkts += 1;
         if seg.payload == 0 {
             self.ack_pure += 1;
+            if flow.last_ack[dir].is_some_and(|last| seg.ack.wrapping_sub(last) as i32 <= 0) {
+                self.ack_dup += 1;
+            }
+        }
+        if seg.sack > 0 {
+            self.sack_pkts += 1;
+            self.sack_blocks += seg.sack as u64;
         }
         let win = u32::from(seg.window) << flow.wscale[dir];
         if self.win_n == 0 {
@@ -2556,10 +2597,7 @@ impl ServerDiag {
         }
     }
 
-    fn observe_out(&mut self, packet: &[u8]) {
-        let Some(seg) = tcp_diag(packet) else {
-            return;
-        };
+    fn observe_seg(&mut self, seg: TcpDiag) {
         let (key, dir) = seg.key_dir();
         let other = 1 - dir;
         if self.flows.len() >= 4096 && !self.flows.contains_key(&key) {
@@ -2950,15 +2988,22 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            self.diag.observe_out(&packet[self.headroom..]);
+            let seg = tcp_diag(&packet[self.headroom..]);
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                Flush::Sent => {}
+                Flush::Sent => {
+                    if let Some(seg) = seg {
+                        self.diag.observe_seg(seg);
+                    }
+                }
                 Flush::Blocked(packet) => {
                     self.diag.blocked += 1;
                     self.device.tx.push_front(packet);
                     break;
                 }
                 Flush::Partial(fragments) => {
+                    if let Some(seg) = seg {
+                        self.diag.observe_seg(seg);
+                    }
                     self.diag.partial += 1;
                     self.pending_tx.extend(fragments);
                     break;
@@ -3023,12 +3068,15 @@ impl ServerStack {
         let d = &self.diag;
         let win_avg = if d.win_n == 0 { 0 } else { d.win_sum / d.win_n };
         eprintln!(
-            "wg-diag t={} syn={} ack={} pure={} adv={} ack_bytes={} ack_max={} win={}..{} avg={} tx_segs={} tx_bytes={} tx_max={} hist={}/{}/{}/{}/{}/{} retx={}/{} blk={} part={} burst_full={} rx_full={} pending={} device_tx={} device_rx={} flight_sum={} flight_max={}",
+            "wg-diag t={} syn={} ack={} pure={} dup={} adv={} sack={}/{} ack_bytes={} ack_max={} win={}..{} avg={} tx_segs={} tx_bytes={} tx_max={} hist={}/{}/{}/{}/{}/{} retx={}/{} blk={} part={} burst_full={} rx_full={} pending={} device_tx={} device_rx={} flight_sum={} flight_max={}",
             elapsed_ms(self.started),
             d.syn,
             d.ack_pkts,
             d.ack_pure,
+            d.ack_dup,
             d.ack_adv,
+            d.sack_pkts,
+            d.sack_blocks,
             d.ack_bytes,
             d.ack_max,
             d.win_min,

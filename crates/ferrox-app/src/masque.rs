@@ -4405,18 +4405,26 @@ fn worker(
             return;
         }
         let sent_bytes_before = conn.stats().sent_bytes;
-        if send_at.is_some_and(|at| at <= Instant::now()) {
+        let now = Instant::now();
+        let flush_due = send_at.is_some_and(|at| at <= now);
+        if flush_due {
             send_at = None;
         }
         // A held datagram waits for the acknowledgement that frees the send queue; it wakes this worker as a datagram of its own, so polling a shorter grain only burns CPU.
         let mut wait = conn.timeout().unwrap_or(TICK).min(TICK);
-        if let Some(at) = send_at {
-            wait = wait.min(
-                at.saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(1)),
-            );
+        if !flush_due && let Some(at) = send_at {
+            wait = wait.min(at.saturating_duration_since(now));
         }
-        match rx.recv_timeout(wait) {
+        let arrival = if flush_due {
+            match rx.try_recv() {
+                Ok(arrival) => Ok(arrival),
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            }
+        } else {
+            rx.recv_timeout(wait)
+        };
+        match arrival {
             Ok(Arrival::Datagram(mut bytes, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut bytes, info);
