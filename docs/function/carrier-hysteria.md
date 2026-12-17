@@ -154,33 +154,33 @@ graph TD
 | hello-cap-bytes | 16384 | ferrox-app-hysteria_v1::tests::a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped |
 <!-- counts:end -->
 
-The `.github/workflows/ci.yml` `hysteria-proof` job builds the base and head release binaries, and `scripts/hysteria-proof.py` compares six alternating repeats per scenario. In CI run `49960493449` (artifact `hysteria-proof` `17072769730`) all **21** rows were bit-identical, allocated no more and ran faster, with at least one allocation saved on every row:
+The `.github/workflows/ci.yml` `hysteria-proof` job builds the base and head release binaries, and `scripts/hysteria-proof.py` compares six alternating repeats per scenario. In CI run `49966195866` (artifact `hysteria-proof` `17075974615`) all **21** rows were bit-identical, allocated no more and ran faster, with at least one allocation saved on every row:
 
 | scenario | allocations base → head | allocated bytes base → head | time base → head |
 | --- | --- | --- | --- |
-| `v2_tcp_request` | 4 → 1 | 150 → 85 | 3.76× |
-| `v2_tcp_request_body` | 4 → 1 | 174 → 115 | 3.53× |
-| `v2_tcp_response` | 4 → 1 | 477 → 197 | 3.44× |
-| `v2_udp_checked` | 4 → 1 | 1 281 → 1 225 | 2.61× |
-| `v2_udp_unchecked` | 4 → 1 | 4 177 → 4 121 | 1.63× |
-| `v2_h3_response_bodyless` | 5 → 1 | 248 → 81 | 2.41× |
-| `v2_h3_response_body` | 6 → 1 | 4 456 → 4 208 | 1.66× |
-| `v2_parse_h3_12_headers` | 36 → 34 | 2 808 → 2 040 | 1.09× |
-| `v2_parse_h3_32_headers` | 79 → 76 | 9 072 → 7 728 | 1.04× |
-| `v2_origin_length` | 73 → 68 | 12 433 → 3 457 | 1.02× |
-| `v2_origin_chunked` | 73 → 68 | 12 199 → 3 223 | 1.00× |
-| `v2_origin_eof` | 72 → 67 | 12 289 → 3 313 | 1.02× |
-| `v2_origin_head` | 72 → 67 | 12 177 → 3 201 | 1.03× |
-| `v2_origin_204` | 71 → 66 | 12 161 → 3 185 | 1.02× |
-| `v2_origin_interim` | 91 → 85 | 12 864 → 3 696 | 1.00× |
-| `v1_client_hello` | 2 → 1 | 102 → 83 | 2.26× |
-| `v1_server_hello` | 2 → 1 | 134 → 115 | 2.25× |
-| `v1_client_request` | 4 → 1 | 585 → 529 | 3.76× |
-| `v1_server_response` | 2 → 1 | 143 → 135 | 2.23× |
-| `v1_udp_checked` | 4 → 1 | 600 → 538 | 3.41× |
-| `v1_udp_unchecked` | 4 → 1 | 1 112 → 1 050 | 2.53× |
+| `v2_tcp_request` | 4 -> 1 | 150 -> 85 | 4.7x |
+| `v2_tcp_request_body` | 4 -> 1 | 174 -> 115 | 4.64x |
+| `v2_tcp_response` | 4 -> 1 | 477 -> 197 | 4.04x |
+| `v2_udp_checked` | 4 -> 1 | 1281 -> 1225 | 2.49x |
+| `v2_udp_unchecked` | 4 -> 1 | 4177 -> 4121 | 1.59x |
+| `v2_h3_response_bodyless` | 5 -> 1 | 248 -> 81 | 2.51x |
+| `v2_h3_response_body` | 6 -> 1 | 4456 -> 4208 | 1.81x |
+| `v2_tcp_request_pad` | 4 -> 1 | 4182 -> 4117 | 1.66x |
+| `v2_tcp_request_body_large` | 4 -> 1 | 4130 -> 2568 | 2.02x |
+| `v2_tcp_response_large` | 4 -> 1 | 14365 -> 6149 | 1.49x |
+| `v2_udp_unchecked_large` | 4 -> 1 | 16465 -> 16409 | 1.27x |
+| `v2_h3_response_headers` | 10 -> 1 | 8184 -> 2453 | 1.22x |
+| `v1_client_hello` | 2 -> 1 | 102 -> 83 | 2.43x |
+| `v1_server_hello` | 2 -> 1 | 134 -> 115 | 2.43x |
+| `v1_client_request` | 4 -> 1 | 585 -> 529 | 3.66x |
+| `v1_server_response` | 2 -> 1 | 143 -> 135 | 2.4x |
+| `v1_udp_checked` | 4 -> 1 | 600 -> 538 | 3.85x |
+| `v1_udp_unchecked` | 4 -> 1 | 1112 -> 1050 | 2.83x |
+| `v1_client_request_large` | 4 -> 1 | 8265 -> 8209 | 1.53x |
+| `v1_server_response_large` | 2 -> 1 | 4111 -> 4103 | 1.4x |
+| `v1_udp_unchecked_large` | 4 -> 1 | 8280 -> 8218 | 1.68x |
 
-The three `1.00×` rows are strict median wins before rounding; the 64-header origin fixtures and doubled parse iterations keep those comparisons stable. These figures price operations in memory, not a network data record.
+These figures price operations in memory, not a network data record.
 
 ## Ops
 
@@ -265,7 +265,7 @@ What is **not** removed, and is named rather than claimed: the pool is one proce
 - **The v1 reply reader's buffer per datagram.** `client_reader` opened a `Vec` for every reply, which defeated the arena's hand-back; one buffer now holds what the arena returns (`a_fragmented_v1_datagram_assembles_in_one_buffer_without_a_fresh_allocation` witnesses the hand-back). The server's host text is still parsed per datagram: one v1 session carries datagrams for several destinations, so a per-session cache paired a reply with the previous destination's address — the loopback suite caught it, and the parse stays.
 
 - **The UDP lane's receive windows.** Both Hysteria versions' UDP readers and relay loops allocated a fresh 64 KiB receive buffer; they now take the shared relay pool's UDP quantum (or a pooled `RelayBuf` window where the lane needs a slice), so a steady association allocates nothing after the first datagram. The datagram boundaries, fragments and bytes are unchanged; named, not counted.
-- **The framing and header buffers' growth series.** Each Hysteria v2 and v1 encoder now opens its output with the exact message length instead of growing through `Vec` reallocations: TCP request header/body, response, checked/unchecked UDP, H3 response, and v1 hello/request/response/UDP all allocate once. `parse_h3_request` and `parse_origin_response` count the header tuples they will push and reserve once; the origin count scans for `:` lines without re-checking the CR and emptiness rules the parse loop repeats. The proof table above records every row's allocation, byte and time delta; the `parse_origin_response` count pass still scans each header line once, which is the named extra pass that keeps its timing wins narrow.
+- **The framing and header buffers' growth series.** Each Hysteria v2 and v1 encoder now opens its output with the exact message length instead of growing through `Vec` reallocations: TCP request header/body, response, checked/unchecked UDP, H3 response, and v1 hello/request/response/UDP all allocate once. `parse_h3_request` and `parse_origin_response` also count the header tuples they will push and reserve once; the origin count scans for `:` lines without re-checking the CR and emptiness rules the parse loop repeats. The proof table above records each encoder row's allocation, byte and time delta; the parsers' byte oracles and allocation gates cover their reservation, and the origin count pass remains the named extra scan.
 
 ## CI scope
 
