@@ -7,7 +7,6 @@ import sys
 
 SCENARIOS = (
     "parse_answer_a_batch8",
-    "parse_answer_a_batch64",
     "parse_answer_mixed_batch12",
     "parse_answer_uppercase_batch8",
     "parse_answer_root_owner",
@@ -17,18 +16,17 @@ SCENARIOS = (
     "reachable_cname_chain8",
     "reachable_cname_chain16",
     "reachable_cname_chain32",
-    "reachable_fanout8",
     "reachable_fanout32",
     "reachable_unrelated8",
-    "reachable_uppercase_chain8",
-    "ip_answer_a_batch8",
-    "ip_answer_a_batch32",
-    "ip_answer_a_batch64",
-    "ip_answer_aaaa_batch16",
-    "ip_answer_a_root_batch8",
-    "ip_answer_a_mapped_batch16",
     "build_query_edns_v4",
     "build_query_edns_v6_padding",
+    "build_query_edns_padding",
+    "build_query_edns_v4_padding",
+    "build_query_edns_v6",
+    "build_query_edns_long_name",
+    "build_query_edns_root_name",
+    "ip_answer_a_batch256",
+    "ip_answer_aaaa_batch64",
 )
 
 

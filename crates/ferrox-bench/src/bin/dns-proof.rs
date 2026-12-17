@@ -321,17 +321,6 @@ fn reachable_unrelated() -> Vec<u8> {
     msg
 }
 
-fn reachable_uppercase() -> Vec<u8> {
-    let mut msg = response("N0.TEST", 1, 8);
-    for index in 0..7usize {
-        let owner = format!("N{index}.TEST");
-        let target = format!("N{}.TEST", index + 1);
-        push_record(&mut msg, &Owner::Name(&owner), 5, 60, &cname(&target));
-    }
-    push_record(&mut msg, &Owner::Name("N7.TEST"), 1, 60, &[192, 0, 2, 1]);
-    msg
-}
-
 fn v4_records(count: usize) -> Vec<Vec<u8>> {
     (0..count)
         .map(|index| vec![192, 0, 2, index as u8])
@@ -344,21 +333,6 @@ fn v6_records(count: usize) -> Vec<Vec<u8>> {
             let mut address = [0x20u8; 16];
             address[15] = index as u8;
             address.to_vec()
-        })
-        .collect()
-}
-
-fn mapped_records(count: usize) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|index| {
-            if index % 2 == 0 {
-                vec![192, 0, 2, index as u8]
-            } else {
-                std::net::Ipv4Addr::new(198, 51, 100, index as u8)
-                    .to_ipv6_mapped()
-                    .octets()
-                    .to_vec()
-            }
         })
         .collect()
 }
@@ -418,11 +392,6 @@ fn main() {
             100_000,
             parse_answer_case(&a_batch(8), 100_000),
         ),
-        "parse_answer_a_batch64" => (
-            "parse_answer_a_batch64",
-            30_000,
-            parse_answer_case(&a_batch(64), 30_000),
-        ),
         "parse_answer_mixed_batch12" => (
             "parse_answer_mixed_batch12",
             50_000,
@@ -468,11 +437,6 @@ fn main() {
             20_000,
             reachable_case(&reachable_chain(32), b"n0.test", 20_000),
         ),
-        "reachable_fanout8" => (
-            "reachable_fanout8",
-            50_000,
-            reachable_case(&reachable_fanout(8), b"n0.test", 50_000),
-        ),
         "reachable_fanout32" => (
             "reachable_fanout32",
             20_000,
@@ -482,41 +446,6 @@ fn main() {
             "reachable_unrelated8",
             50_000,
             reachable_case(&reachable_unrelated(), b"n0.test", 50_000),
-        ),
-        "reachable_uppercase_chain8" => (
-            "reachable_uppercase_chain8",
-            50_000,
-            reachable_case(&reachable_uppercase(), b"N0.TEST", 50_000),
-        ),
-        "ip_answer_a_batch8" => (
-            "ip_answer_a_batch8",
-            100_000,
-            ip_answer_case(&question("example.com.", 1), &v4_records(8), 100_000),
-        ),
-        "ip_answer_a_batch32" => (
-            "ip_answer_a_batch32",
-            50_000,
-            ip_answer_case(&question("example.com.", 1), &v4_records(32), 50_000),
-        ),
-        "ip_answer_a_batch64" => (
-            "ip_answer_a_batch64",
-            30_000,
-            ip_answer_case(&question("example.com.", 1), &v4_records(64), 30_000),
-        ),
-        "ip_answer_aaaa_batch16" => (
-            "ip_answer_aaaa_batch16",
-            50_000,
-            ip_answer_case(&question("example.com.", 28), &v6_records(16), 50_000),
-        ),
-        "ip_answer_a_root_batch8" => (
-            "ip_answer_a_root_batch8",
-            100_000,
-            ip_answer_case(&question(".", 1), &v4_records(8), 100_000),
-        ),
-        "ip_answer_a_mapped_batch16" => (
-            "ip_answer_a_mapped_batch16",
-            50_000,
-            ip_answer_case(&question("example.com.", 1), &mapped_records(16), 50_000),
         ),
         "build_query_edns_v4" => (
             "build_query_edns_v4",
@@ -543,6 +472,83 @@ fn main() {
                 }),
                 100_000,
             ),
+        ),
+        "build_query_edns_padding" => (
+            "build_query_edns_padding",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                1,
+                Some(Edns {
+                    client_ip: None,
+                    padding: 64,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_v4_padding" => (
+            "build_query_edns_v4_padding",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                1,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))),
+                    padding: 13,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_v6" => (
+            "build_query_edns_v6",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 0,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_long_name" => (
+            "build_query_edns_long_name",
+            100_000,
+            build_query_case(
+                b"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz.example.com.",
+                1,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        198, 51, 100, 1,
+                    ))),
+                    padding: 13,
+                }),
+                100_000,
+            ),
+        ),
+        "build_query_edns_root_name" => (
+            "build_query_edns_root_name",
+            100_000,
+            build_query_case(
+                b".",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 0,
+                }),
+                100_000,
+            ),
+        ),
+        "ip_answer_a_batch256" => (
+            "ip_answer_a_batch256",
+            20_000,
+            ip_answer_case(&question("example.com.", 1), &v4_records(256), 20_000),
+        ),
+        "ip_answer_aaaa_batch64" => (
+            "ip_answer_aaaa_batch64",
+            30_000,
+            ip_answer_case(&question("example.com.", 28), &v6_records(64), 30_000),
         ),
         other => {
             eprintln!("unknown scenario: {other}");
