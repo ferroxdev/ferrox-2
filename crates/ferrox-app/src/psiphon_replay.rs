@@ -66,7 +66,7 @@ struct Profile {
 }
 
 pub(crate) struct Cache {
-    settings: Settings,
+    settings: Mutex<Settings>,
     state: Mutex<State>,
 }
 
@@ -110,7 +110,7 @@ impl Cache {
     /// Build a cache that applies `settings` to every round.
     pub(crate) fn new(settings: Settings) -> Self {
         Self {
-            settings,
+            settings: Mutex::new(settings),
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 candidates: 0,
@@ -118,6 +118,16 @@ impl Cache {
                 attempts: 0,
             }),
         }
+    }
+
+    /// The current replay settings snapshot.
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    /// Replace the replay settings (tactics overlay recomputed it); entry state is untouched, so leases in flight finish under their observed profile.
+    pub(crate) fn update(&self, settings: Settings) {
+        *lock(&self.settings) = settings;
     }
 
     /// Start an establishment pass, resetting the candidate budget.
@@ -135,18 +145,20 @@ impl Cache {
 
     /// Whether this round moves stored dial parameters to the front of the list.
     pub(crate) fn wants_move_to_front(&self) -> bool {
-        if self.settings.disable || self.settings.candidate_count == 0 {
+        let settings = self.settings();
+        if settings.disable || settings.candidate_count == 0 {
             return false;
         }
         let state = lock(&self.state);
         if state.round == 0 {
             return true;
         }
-        coin(self.settings.later_round_move_to_front)
+        coin(settings.later_round_move_to_front)
     }
 
     /// Move entries that have stored dial parameters ahead of the rest, preserving order.
     pub(crate) fn move_to_front(&self, entries: &mut Vec<Server>) {
+        let settings = self.settings();
         let state = lock(&self.state);
         let mut replay = Vec::with_capacity(entries.len());
         let mut rest = Vec::with_capacity(entries.len());
@@ -154,7 +166,7 @@ impl Cache {
             let replayable = state.entries.get(&server.host).is_some_and(|entry| {
                 entry.succeeded
                     && entry.server_hash == hash_server(&server)
-                    && entry.last_used.elapsed() <= self.settings.profile(&server).ttl
+                    && entry.last_used.elapsed() <= settings.profile(&server).ttl
             });
             if replayable {
                 replay.push(server);
@@ -173,12 +185,13 @@ impl Cache {
 
     /// Choose the server and shape seed for one attempt.
     pub(crate) fn begin(self: &Arc<Self>, server: &Server, config_state: u64) -> Lease {
+        let settings = self.settings();
         let key = server.host.clone();
         let server_hash = hash_server(server);
-        let profile = self.settings.profile(server);
+        let profile = settings.profile(server);
         let mut state = lock(&self.state);
         let candidates_left =
-            self.settings.candidate_count < 0 || state.candidates < self.settings.candidate_count;
+            settings.candidate_count < 0 || state.candidates < settings.candidate_count;
         let mut selected = server.clone();
         let mut seed = random::<32>();
         let mut is_replay = false;
@@ -186,14 +199,14 @@ impl Cache {
         let mut observed_state = config_state;
         let attempt = state.attempts;
         state.attempts = state.attempts.saturating_add(1);
-        if !self.settings.disable
+        if !settings.disable
             && profile.ttl > Duration::ZERO
             && candidates_left
             && coin(profile.probability)
             && let Some(entry) = state.entries.get_mut(&key)
         {
-            let config_ok = entry.config_state == config_state
-                || coin(self.settings.ignore_changed_config_state);
+            let config_ok =
+                entry.config_state == config_state || coin(settings.ignore_changed_config_state);
             if entry.succeeded
                 && entry.server_hash == server_hash
                 && entry.last_used.elapsed() <= profile.ttl
@@ -278,9 +291,10 @@ impl Cache {
 
     /// Promote established sessions that reached the configured transfer targets.
     pub(crate) fn promote(&self, sessions: &[Arc<Session>]) {
+        let settings = self.settings();
         let mut state = lock(&self.state);
         state.entries.retain(|_, entry| {
-            let ttl = self.settings.profile(&entry.server).ttl;
+            let ttl = settings.profile(&entry.server).ttl;
             ttl.is_zero() || entry.last_used.elapsed() <= ttl
         });
         if state.entries.len() > 4096 {
@@ -303,9 +317,9 @@ impl Cache {
             };
             if entry.probe_session == Some(session.id()) {
                 if entry.established
-                    && session.bytes_up() >= self.settings.target_upstream
-                    && session.bytes_down() >= self.settings.target_downstream
-                    && session.age() >= self.settings.target_duration
+                    && session.bytes_up() >= settings.target_upstream
+                    && session.bytes_down() >= settings.target_downstream
+                    && session.age() >= settings.target_duration
                 {
                     if let Some(seed) = entry.next_seed.take() {
                         entry.seed = seed;
@@ -330,9 +344,9 @@ impl Cache {
                 continue;
             }
             if entry.established
-                && session.bytes_up() >= self.settings.target_upstream
-                && session.bytes_down() >= self.settings.target_downstream
-                && session.age() >= self.settings.target_duration
+                && session.bytes_up() >= settings.target_upstream
+                && session.bytes_down() >= settings.target_downstream
+                && session.age() >= settings.target_duration
             {
                 entry.succeeded = true;
                 entry.next_seed = None;
