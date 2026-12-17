@@ -178,6 +178,18 @@ impl SessionManager {
         })
     }
 
+    pub(crate) fn new_acknowledgment_packet_owned(&self, acknowledgment_ids: Vec<u32>) -> Packet {
+        debug_assert!(self.has_remote_session_id);
+        Packet {
+            opcode: Opcode::ACK_V1,
+            key_id: self.key_id,
+            local_session_id: self.local_session_id,
+            acknowledgment_ids,
+            remote_session_id: self.remote_session_id,
+            ..Packet::default()
+        }
+    }
+
     #[must_use]
     pub fn next_local_control_packet_id(&self) -> u32 {
         self.local_control_packet_id

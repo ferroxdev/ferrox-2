@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
-use ferrox_core::foxy::{connectip, hpack, masque};
+use ferrox_core::foxy::{Candidate, account, catalog, connectip, hpack, link, masque, pin};
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -514,6 +514,156 @@ fn qpack_connect_case() -> Bench {
     )
 }
 
+fn debug_checksum(value: &impl std::fmt::Debug) -> u64 {
+    bytes_checksum(format!("{value:?}").as_bytes())
+}
+
+fn hawk_normalised_case() -> Bench {
+    let body = vec![b'b'; 2048];
+    stateless(
+        100_000,
+        || {
+            account::hawk_normalised(
+                "post",
+                "/api/v1/token/refresh/with/some/path/segments/here",
+                "vpn.mozilla.org",
+                443,
+                &body,
+                u64::MAX,
+                "nonce-0123456789",
+            )
+        },
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn signed_header_case() -> Bench {
+    let body = vec![b'b'; 4096];
+    let signed = account::Signed {
+        method: "post",
+        path: "/api/v1/token/refresh/with/some/path/segments/here",
+        host: "vpn.mozilla.org",
+        port: 443,
+        body: &body,
+        timestamp: u64::MAX,
+        nonce: "nonce-0123456789",
+    };
+    let key = [0x5au8; 32];
+    stateless(
+        100_000,
+        || signed.header("token-id-0123456789abcdef0123456789", &key),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn login_body_case() -> Bench {
+    stateless(
+        100_000,
+        || {
+            account::login_body(
+                "user@example.test",
+                "stretched-password-value",
+                Some("email"),
+            )
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn token_body_case() -> Bench {
+    stateless(
+        100_000,
+        || account::token_body("fxa-credentials", Some("refresh-token-value")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn escape_json_case() -> Bench {
+    let value = "\"line\\n\\t\u{1f}\\\"".repeat(32);
+    stateless(
+        100_000,
+        || account::escape_json(&value),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn catalog_fixture() -> Vec<Candidate> {
+    use std::sync::Arc;
+    (0..12u32)
+        .map(|index| Candidate {
+            host: Arc::from(format!("edge-{index:02}.example.test")),
+            port: 443,
+            country: "US".to_owned(),
+            city: if index % 2 == 0 { "nyc" } else { "sf" }.to_owned(),
+        })
+        .collect()
+}
+
+fn catalog_country_case() -> Bench {
+    let edges = catalog_fixture();
+    stateless(
+        100_000,
+        || catalog::pinned(&edges, "us"),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_tier_case() -> Bench {
+    let edges = catalog_fixture();
+    stateless(
+        100_000,
+        || catalog::tier(&edges, "us", "nyc", 8),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn link_percent_decode_case() -> Bench {
+    let link = format!(
+        "foxy://%61uthority.example?{}#%6eame%20here",
+        (0..12)
+            .map(|index| format!("key{index}=value%20{index}%2F%0Aline%25%3D%26more{index}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    );
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn der_element(tag: u8, body: &[u8], out: &mut Vec<u8>) {
+    assert!(body.len() < 0x80);
+    out.push(tag);
+    out.push(body.len() as u8);
+    out.extend_from_slice(body);
+}
+
+fn pin_fixture() -> Vec<u8> {
+    let spki_body = [0x5au8; 29];
+    let mut spki = Vec::new();
+    der_element(0x30, &spki_body, &mut spki);
+    let mut tbs_body = Vec::new();
+    for index in 0..4u8 {
+        der_element(0x30, &[index], &mut tbs_body);
+    }
+    tbs_body.extend_from_slice(&spki);
+    let mut tbs = Vec::new();
+    der_element(0x30, &tbs_body, &mut tbs);
+    let mut leaf = Vec::new();
+    der_element(0x30, &tbs, &mut leaf);
+    leaf
+}
+
+fn spki_pin_case() -> Bench {
+    let leaf = pin_fixture();
+    stateless(
+        100_000,
+        || pin::spki_pin(&leaf).expect("leaf has spki"),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -525,6 +675,15 @@ fn main() {
         std::process::exit(2);
     }
     let (name, iters, bench) = match scenario.as_str() {
+        "hawk_normalised" => ("hawk_normalised", 100_000, hawk_normalised_case()),
+        "signed_header" => ("signed_header", 100_000, signed_header_case()),
+        "login_body" => ("login_body", 100_000, login_body_case()),
+        "token_body" => ("token_body", 100_000, token_body_case()),
+        "escape_json" => ("escape_json", 100_000, escape_json_case()),
+        "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
+        "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
+        "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),
+        "spki_pin" => ("spki_pin", 100_000, spki_pin_case()),
         "connect_ip_h2" => ("connect_ip_h2", 50_000, connect_ip_h2()),
         "connect_ip_qpack" => ("connect_ip_qpack", 50_000, connect_ip_qpack()),
         "connect_ip_qpack_named" => ("connect_ip_qpack_named", 20_000, connect_ip_qpack_named()),

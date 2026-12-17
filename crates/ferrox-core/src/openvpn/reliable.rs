@@ -175,7 +175,7 @@ impl OutgoingReliableState {
 
     /// Schedule and return every packet whose timer expired or that a fast
     /// retransmission threshold armed.
-    pub fn packets_ready_to_send(&mut self, now: Duration) -> Vec<&Packet> {
+    pub(crate) fn schedule_ready_to_send(&mut self, now: Duration) -> u64 {
         let mut ready = 0u64;
         for (index, in_flight) in self.in_flight_packets.iter_mut().enumerate() {
             let expired = in_flight
@@ -188,6 +188,17 @@ impl OutgoingReliableState {
                 ready |= 1u64 << index;
             }
         }
+        ready
+    }
+
+    pub(crate) fn ready_packet(&self, index: usize) -> &Packet {
+        &self.in_flight_packets[index].packet
+    }
+
+    /// Schedule and return every packet whose timer expired or that a fast
+    /// retransmission threshold armed.
+    pub fn packets_ready_to_send(&mut self, now: Duration) -> Vec<&Packet> {
+        let mut ready = self.schedule_ready_to_send(now);
         let mut packets = Vec::with_capacity(ready.count_ones() as usize);
         while ready != 0 {
             let index = ready.trailing_zeros() as usize;
@@ -239,22 +250,43 @@ impl IncomingReliableState {
         true
     }
 
+    fn ordered_run(&self) -> usize {
+        let mut expected = self.last_consumed_id;
+        let mut run = 0usize;
+        for packet in &self.pending_packets {
+            let next = expected.wrapping_add(1);
+            if packet.id != next {
+                break;
+            }
+            expected = next;
+            run += 1;
+        }
+        run
+    }
+
     /// Return the longest run of packets that starts at the next expected id.
     pub fn next_ordered_sequence(&mut self) -> Vec<Packet> {
-        let mut ready = Vec::new();
-        let mut last_consumed_id = self.last_consumed_id;
-        let pending_count = self.pending_packets.len();
-        for _ in 0..pending_count {
-            let packet = self.pending_packets.pop_front().unwrap();
-            if packet.id == last_consumed_id.wrapping_add(1) {
-                last_consumed_id = packet.id;
-                ready.push(packet);
-            } else if packet.id > last_consumed_id {
-                self.pending_packets.push_back(packet);
-            }
+        let run = self.ordered_run();
+        if run == 0 {
+            return Vec::new();
         }
-        self.last_consumed_id = last_consumed_id;
+        let mut ready = Vec::with_capacity(run);
+        self.last_consumed_id = self.last_consumed_id.wrapping_add(run as u32);
+        for _ in 0..run {
+            ready.push(self.pending_packets.pop_front().unwrap());
+        }
         ready
+    }
+
+    pub(crate) fn drain_ordered_sequence(&mut self, mut sink: impl FnMut(Packet)) {
+        let run = self.ordered_run();
+        if run == 0 {
+            return;
+        }
+        self.last_consumed_id = self.last_consumed_id.wrapping_add(run as u32);
+        for _ in 0..run {
+            sink(self.pending_packets.pop_front().unwrap());
+        }
     }
 }
 

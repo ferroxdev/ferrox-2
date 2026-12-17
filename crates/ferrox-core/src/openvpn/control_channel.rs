@@ -214,16 +214,17 @@ impl ControlChannel {
         if !self.has_pending_acknowledgment() {
             return Ok(None);
         }
+        if self.session.remote_session_id().is_none() {
+            return Err(ControlChannelError::Session(
+                SessionError::MissingRemoteSessionId,
+            ));
+        }
         let acknowledgment_ids = self
             .outgoing
             .take_acknowledgment_ids(RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET);
-        let packet = match self.session.new_acknowledgment_packet(&acknowledgment_ids) {
-            Ok(packet) => packet,
-            Err(error) => {
-                self.outgoing.return_acknowledgment_ids(&acknowledgment_ids);
-                return Err(ControlChannelError::Session(error));
-            }
-        };
+        let packet = self
+            .session
+            .new_acknowledgment_packet_owned(acknowledgment_ids);
         self.encode_packet(&packet, now_seconds).map(Some)
     }
 
@@ -252,11 +253,12 @@ impl ControlChannel {
         if packet.opcode.is_control() {
             self.incoming.try_insert_incoming_packet(packet);
         }
-        for packet in self.incoming.next_ordered_sequence() {
+        let readable = &mut self.readable;
+        self.incoming.drain_ordered_sequence(|packet| {
             if !packet.payload.is_empty() {
-                self.readable.push_back(packet.payload);
+                readable.push_back(packet.payload);
             }
-        }
+        });
         true
     }
 
@@ -266,16 +268,22 @@ impl ControlChannel {
         now: std::time::Duration,
         now_seconds: u32,
     ) -> Vec<Vec<u8>> {
-        let packets: Vec<Packet> = self
-            .outgoing
-            .packets_ready_to_send(now)
-            .into_iter()
-            .cloned()
-            .collect();
-        packets
-            .iter()
-            .filter_map(|packet| self.encode_packet(packet, now_seconds).ok())
-            .collect()
+        let mut ready = self.outgoing.schedule_ready_to_send(now);
+        let mut encoded = Vec::with_capacity(ready.count_ones() as usize);
+        while ready != 0 {
+            let index = ready.trailing_zeros() as usize;
+            ready &= ready - 1;
+            let Ok(raw) = self.outgoing.ready_packet(index).serialize() else {
+                continue;
+            };
+            let wire = match &mut self.protection {
+                ControlProtection::None => raw,
+                ControlProtection::Auth(auth) => auth.encode(&raw, now_seconds),
+                ControlProtection::Crypt(crypt) => crypt.encode(&raw, now_seconds),
+            };
+            encoded.push(wire);
+        }
+        encoded
     }
 }
 

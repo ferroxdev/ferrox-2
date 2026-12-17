@@ -4,8 +4,6 @@ use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use super::{push_reply_options, push_update_options};
-
 /// A 32- or 128-bit address with its prefix length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpPrefix {
@@ -180,23 +178,46 @@ const TIMEOUT_ACTION_EXIT: u8 = 2;
 const PEER_ID_MAX: u32 = (1 << 24) - 1;
 const OPTION_LINE_MAX_PARAMETERS: usize = 16;
 
-fn option_value<'a>(parameters: &'a [Cow<'a, str>]) -> Cow<'a, str> {
+enum OptionLine<'a> {
+    Borrowed {
+        values: [&'a str; OPTION_LINE_MAX_PARAMETERS],
+        len: usize,
+    },
+    Owned(Vec<Cow<'a, str>>),
+}
+
+impl OptionLine<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed { len, .. } => *len,
+            Self::Owned(values) => values.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&str> {
+        match self {
+            Self::Borrowed { values, len } => (index < *len).then(|| values[index]),
+            Self::Owned(values) => values.get(index).map(Cow::as_ref),
+        }
+    }
+}
+
+fn option_value(parameters: &OptionLine<'_>) -> Cow<'_, str> {
     if parameters.len() > 2 {
-        let capacity = parameters[1..]
-            .iter()
-            .map(|value| value.len())
+        let capacity = (1..parameters.len())
+            .map(|index| parameters.get(index).map_or(0, str::len))
             .sum::<usize>()
             + parameters.len().saturating_sub(2);
         let mut joined = String::with_capacity(capacity);
-        for (index, value) in parameters[1..].iter().enumerate() {
-            if index > 0 {
+        for index in 1..parameters.len() {
+            if index > 1 {
                 joined.push(' ');
             }
-            joined.push_str(value);
+            joined.push_str(parameters.get(index).unwrap_or(""));
         }
         Cow::Owned(joined)
     } else {
-        Cow::Borrowed(parameters.get(1).map_or("", |value| value.as_ref()))
+        Cow::Borrowed(parameters.get(1).unwrap_or(""))
     }
 }
 
@@ -207,23 +228,36 @@ impl PushedOptions {
     #[allow(clippy::too_many_lines)]
     pub fn parse(payload: &str, remote_host: Option<IpAddr>) -> Option<Self> {
         let payload = payload.trim_matches('\0').trim();
-        let (kind, lines) = if let Some(lines) = push_reply_options(payload) {
-            (PushedKind::Reply, lines)
+        let mut parts = payload.split(',');
+        let command = parts.next()?.trim();
+        let kind = if command.eq_ignore_ascii_case("PUSH_REPLY") {
+            PushedKind::Reply
+        } else if command.eq_ignore_ascii_case("PUSH_UPDATE") {
+            PushedKind::Update
         } else {
-            (PushedKind::Update, push_update_options(payload)?)
+            return None;
         };
         let mut wire = WireOptions::default();
         let mut continuation = 0u8;
-        for line in lines {
+        for line in parts.map(str::trim).filter(|option| !option.is_empty()) {
             let Some(parameters) = parse_option_line(line) else {
                 continue;
             };
-            let lowercase;
-            let name: &str = if parameters[0].bytes().any(|byte| byte.is_ascii_uppercase()) {
-                lowercase = parameters[0].to_ascii_lowercase();
-                &lowercase
+            let raw_name = parameters.get(0).unwrap_or("");
+            let mut lowered = [0u8; 32];
+            let owned_lower;
+            let name: &str = if raw_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                if raw_name.is_ascii() && raw_name.len() <= lowered.len() {
+                    for (slot, byte) in lowered.iter_mut().zip(raw_name.bytes()) {
+                        *slot = byte.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&lowered[..raw_name.len()]).unwrap_or(raw_name)
+                } else {
+                    owned_lower = raw_name.to_ascii_lowercase();
+                    &owned_lower
+                }
             } else {
-                parameters[0].as_ref()
+                raw_name
             };
             let value = option_value(&parameters);
             match name {
@@ -365,10 +399,10 @@ impl PushedOptions {
                         .push((name.to_owned(), value.trim().to_owned()));
                 }
                 "inactive" => {
-                    let fields: Vec<&str> = value.split_whitespace().collect();
-                    if let Some(first) = fields.first() {
+                    let mut fields = value.split_whitespace();
+                    if let Some(first) = fields.next() {
                         wire.inactive_timeout = Some(seconds(first));
-                        if let Some(minimum) = fields.get(1)
+                        if let Some(minimum) = fields.next()
                             && let Some(minimum) = parse_decimal_whole(minimum)
                             && minimum > 0
                         {
@@ -481,8 +515,7 @@ fn finalize(
     }
     if let Some(raw) = wire.route_gateway {
         let raw = raw.trim();
-        let fields: Vec<&str> = raw.split_whitespace().collect();
-        if let Some(first) = fields.first() {
+        if let Some(first) = raw.split_whitespace().next() {
             if first.eq_ignore_ascii_case("vpn_gateway") {
                 options.route_gateway_vpn = true;
             } else {
@@ -556,19 +589,56 @@ struct ParsedRoute {
     excluded: bool,
 }
 
+struct Fields<'a, const N: usize> {
+    values: [&'a str; N],
+    len: usize,
+}
+
+impl<'a, const N: usize> Fields<'a, N> {
+    fn new(value: &'a str) -> Self {
+        let mut values = [""; N];
+        let mut len = 0usize;
+        for token in value.split_whitespace() {
+            if len < N {
+                values[len] = token;
+                len += 1;
+            } else {
+                len = N;
+                break;
+            }
+        }
+        Self { values, len }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn at(&self, index: usize) -> &'a str {
+        self.values[index]
+    }
+}
+
 fn parse_ipv4_route(row: &str, remote_host: Option<IpAddr>) -> Result<ParsedRoute, &'static str> {
-    let tokens = fields(row);
+    let tokens = Fields::<3>::new(row);
     if tokens.is_empty() {
         return Err("empty route");
     }
     let mut next = 1;
-    let prefix = if tokens[0].contains('/') {
-        parse_ipv4_prefix(tokens[0])?
+    let prefix = if tokens.at(0).contains('/') {
+        parse_ipv4_prefix(tokens.at(0))?
     } else {
-        let address: Ipv4Addr = tokens[0].parse().map_err(|_| "parse route destination")?;
+        let address: Ipv4Addr = tokens
+            .at(0)
+            .parse()
+            .map_err(|_| "parse route destination")?;
         let mut bits = 32u8;
         if tokens.len() >= 2
-            && let Some(mask_bits) = parse_dotted_ipv4_mask(tokens[1])
+            && let Some(mask_bits) = parse_dotted_ipv4_mask(tokens.at(1))
         {
             bits = mask_bits;
             next = 2;
@@ -582,18 +652,18 @@ fn parse_ipv4_route(row: &str, remote_host: Option<IpAddr>) -> Result<ParsedRout
     let mut metric = 0;
     let mut excluded = false;
     if tokens.len() > next {
-        if let Some(value) = parse_decimal_whole(tokens[next]) {
+        if let Some(value) = parse_decimal_whole(tokens.at(next)) {
             metric = value;
             next += 1;
         } else {
-            let parsed = parse_route_gateway(tokens[next], remote_host, true)?;
+            let parsed = parse_route_gateway(tokens.at(next), remote_host, true)?;
             gateway = parsed.0;
             excluded = parsed.1;
             next += 1;
         }
     }
     if tokens.len() > next {
-        metric = parse_decimal_whole(tokens[next]).ok_or("parse route metric")?;
+        metric = parse_decimal_whole(tokens.at(next)).ok_or("parse route metric")?;
     }
     Ok(ParsedRoute {
         prefix,
@@ -604,28 +674,28 @@ fn parse_ipv4_route(row: &str, remote_host: Option<IpAddr>) -> Result<ParsedRout
 }
 
 fn parse_ipv6_route(row: &str, remote_host: Option<IpAddr>) -> Result<ParsedRoute, &'static str> {
-    let tokens = fields(row);
+    let tokens = Fields::<3>::new(row);
     if tokens.is_empty() {
         return Err("empty route-ipv6");
     }
-    let prefix = parse_ipv6_prefix(tokens[0])?.masked();
+    let prefix = parse_ipv6_prefix(tokens.at(0))?.masked();
     let mut next = 1;
     let mut gateway = None;
     let mut metric = 0;
     let mut excluded = false;
     if tokens.len() > next {
-        if let Some(value) = parse_decimal_whole(tokens[next]) {
+        if let Some(value) = parse_decimal_whole(tokens.at(next)) {
             metric = value;
             next += 1;
         } else {
-            let parsed = parse_route_gateway(tokens[next], remote_host, false)?;
+            let parsed = parse_route_gateway(tokens.at(next), remote_host, false)?;
             gateway = parsed.0;
             excluded = parsed.1;
             next += 1;
         }
     }
     if tokens.len() > next {
-        metric = parse_decimal_whole(tokens[next]).ok_or("parse route-ipv6 metric")?;
+        metric = parse_decimal_whole(tokens.at(next)).ok_or("parse route-ipv6 metric")?;
     }
     Ok(ParsedRoute {
         prefix,
@@ -672,59 +742,64 @@ fn parse_ifconfig(row: &str, topology: &str) -> Result<(IpPrefix, Option<IpAddr>
     if row.contains('/') {
         return parse_ipv4_prefix(row).map(|prefix| (prefix, None));
     }
-    let tokens = fields(row);
+    let tokens = Fields::<3>::new(row);
     if tokens.len() != 2 {
         return Err("invalid ifconfig");
     }
-    let local: Ipv4Addr = tokens[0].parse().map_err(|_| "parse ifconfig local")?;
-    let mask = parse_dotted_ipv4_mask(tokens[1]);
-    let raw_topology = topology.trim().to_ascii_lowercase();
-    let effective = if raw_topology.is_empty() {
-        if mask.is_some() { "subnet" } else { "net30" }
+    let local: Ipv4Addr = tokens.at(0).parse().map_err(|_| "parse ifconfig local")?;
+    let mask = parse_dotted_ipv4_mask(tokens.at(1));
+    let raw_topology = topology.trim();
+    let subnet = if raw_topology.is_empty() {
+        mask.is_some()
+    } else if raw_topology.eq_ignore_ascii_case("subnet") {
+        true
+    } else if raw_topology.eq_ignore_ascii_case("p2p") || raw_topology.eq_ignore_ascii_case("net30")
+    {
+        false
     } else {
-        raw_topology.as_str()
+        return Err("unsupported topology");
     };
-    match effective {
-        "subnet" => {
-            let bits = mask.ok_or("ifconfig subnet topology requires dotted-quad netmask")?;
-            Ok((
-                IpPrefix {
-                    address: IpAddr::V4(local),
-                    prefix_len: bits,
-                },
-                None,
-            ))
-        }
-        "p2p" | "net30" => {
-            let peer: Ipv4Addr = tokens[1].parse().map_err(|_| "parse ifconfig peer")?;
-            let prefix_len = if effective == "p2p" { 32 } else { 30 };
-            let peer = if mask.is_some_and(|bits| bits < 32) {
-                None
-            } else {
-                Some(IpAddr::V4(peer))
-            };
-            Ok((
-                IpPrefix {
-                    address: IpAddr::V4(local),
-                    prefix_len,
-                },
-                peer,
-            ))
-        }
-        _ => Err("unsupported topology"),
+    if subnet {
+        let bits = mask.ok_or("ifconfig subnet topology requires dotted-quad netmask")?;
+        Ok((
+            IpPrefix {
+                address: IpAddr::V4(local),
+                prefix_len: bits,
+            },
+            None,
+        ))
+    } else {
+        let peer: Ipv4Addr = tokens.at(1).parse().map_err(|_| "parse ifconfig peer")?;
+        let prefix_len = if raw_topology.eq_ignore_ascii_case("p2p") {
+            32
+        } else {
+            30
+        };
+        let peer = if mask.is_some_and(|bits| bits < 32) {
+            None
+        } else {
+            Some(IpAddr::V4(peer))
+        };
+        Ok((
+            IpPrefix {
+                address: IpAddr::V4(local),
+                prefix_len,
+            },
+            peer,
+        ))
     }
 }
 
 fn parse_ifconfig_ipv6(row: &str) -> Result<(IpPrefix, IpAddr), &'static str> {
-    let tokens = fields(row);
+    let tokens = Fields::<3>::new(row);
     if tokens.len() != 2 {
         return Err("ifconfig-ipv6 expects a local and a remote endpoint");
     }
-    let prefix = parse_ipv6_prefix(tokens[0])?;
+    let prefix = parse_ipv6_prefix(tokens.at(0))?;
     if !(64..=124).contains(&prefix.prefix_len) {
         return Err("ifconfig-ipv6 netbits must be between 64 and 124");
     }
-    let remote: Ipv6Addr = tokens[1].parse().map_err(|_| "parse ipv6 address")?;
+    let remote: Ipv6Addr = tokens.at(1).parse().map_err(|_| "parse ipv6 address")?;
     Ok((prefix, IpAddr::V6(remote)))
 }
 
@@ -767,10 +842,6 @@ fn parse_ipv6_prefix(token: &str) -> Result<IpPrefix, &'static str> {
         address: IpAddr::V6(address),
         prefix_len,
     })
-}
-
-fn fields(value: &str) -> Vec<&str> {
-    value.split_whitespace().collect()
 }
 
 fn parse_decimal_whole(token: &str) -> Option<i64> {
@@ -817,16 +888,17 @@ fn parse_dotted_ipv4_mask(token: &str) -> Option<u8> {
     (bits == prefix_mask32(ones as u8)).then_some(ones as u8)
 }
 
-fn parse_option_line(line: &str) -> Option<Vec<Cow<'_, str>>> {
+fn parse_option_line(line: &str) -> Option<OptionLine<'_>> {
     let bytes = line.as_bytes();
     if line.is_ascii()
         && !bytes
             .iter()
             .any(|byte| matches!(*byte, b'"' | b'\'' | b'\\'))
     {
-        let mut parameters = Vec::with_capacity(4);
+        let mut values = [""; OPTION_LINE_MAX_PARAMETERS];
+        let mut len = 0usize;
         let mut index = 0usize;
-        while index < bytes.len() && parameters.len() < OPTION_LINE_MAX_PARAMETERS {
+        while index < bytes.len() && len < OPTION_LINE_MAX_PARAMETERS {
             while index < bytes.len() && is_option_space(bytes[index]) {
                 index += 1;
             }
@@ -837,10 +909,16 @@ fn parse_option_line(line: &str) -> Option<Vec<Cow<'_, str>>> {
             while index < bytes.len() && !is_option_space(bytes[index]) {
                 index += 1;
             }
-            parameters.push(Cow::Borrowed(&line[start..index]));
+            values[len] = &line[start..index];
+            len += 1;
         }
-        return (!parameters.is_empty()).then_some(parameters);
+        return (len != 0).then_some(OptionLine::Borrowed { values, len });
     }
+    parse_option_line_escaped(line).map(OptionLine::Owned)
+}
+
+fn parse_option_line_escaped(line: &str) -> Option<Vec<Cow<'_, str>>> {
+    let bytes = line.as_bytes();
     let mut parameters = Vec::with_capacity(4);
     let mut parameter = String::new();
     let mut state = 0u8;

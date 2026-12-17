@@ -693,11 +693,18 @@ impl Candidate {
 
 #[must_use]
 pub fn candidates_for_country(candidates: &[Candidate], country: &str) -> Vec<Candidate> {
-    candidates
+    let matched = candidates
         .iter()
         .filter(|candidate| candidate.country.eq_ignore_ascii_case(country))
-        .cloned()
-        .collect()
+        .count();
+    let mut selected = Vec::with_capacity(matched);
+    selected.extend(
+        candidates
+            .iter()
+            .filter(|candidate| candidate.country.eq_ignore_ascii_case(country))
+            .cloned(),
+    );
+    selected
 }
 
 /// Stored edge first when it is in the pinned country, then that country's listed edges in order, one alternate more than the last.
