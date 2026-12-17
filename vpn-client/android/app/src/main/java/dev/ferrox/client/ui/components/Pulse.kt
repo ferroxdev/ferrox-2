@@ -24,7 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -36,19 +36,11 @@ import dev.ferrox.client.ui.theme.LocalFerroxColors
 
 @Composable
 fun FerroxMark(modifier: Modifier = Modifier, size: Dp = 30.dp) {
-    val colors = LocalFerroxColors.current
     Box(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(size * 0.30f))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(
-                        MaterialTheme.colorScheme.primary,
-                        colors.signal,
-                    ),
-                ),
-            ),
+            .background(MaterialTheme.colorScheme.primary),
         contentAlignment = Alignment.Center,
     ) {
         Icon(

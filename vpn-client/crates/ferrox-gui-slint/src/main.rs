@@ -1188,8 +1188,16 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
         Event::Settings(value) => {
             apply_settings(ui, &value);
             let start_minimized = value.start_minimized;
-            *state.settings.lock().expect("settings lock") = *value;
-            state.refresh_profiles(ui);
+            let profiles_changed = {
+                let mut settings = state.settings.lock().expect("settings lock");
+                let changed = settings.selected_profile != value.selected_profile
+                    || settings.lane != value.lane;
+                *settings = *value;
+                changed
+            };
+            if profiles_changed {
+                state.refresh_profiles(ui);
+            }
             if state.startup.swap(false, Ordering::Relaxed) && start_minimized {
                 let _ = ui.hide();
             }

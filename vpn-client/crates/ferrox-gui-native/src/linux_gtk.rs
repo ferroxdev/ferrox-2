@@ -562,7 +562,7 @@ fn build_ui(app: &Application, state: &Shared) {
     {
         let state = Rc::clone(state);
         let widgets = Rc::clone(&widgets);
-        gtk4::glib::timeout_add_local(Duration::from_millis(100), move || {
+        gtk4::glib::timeout_add_local(Duration::from_millis(200), move || {
             drain_and_refresh(&state, &widgets);
             gtk4::glib::ControlFlow::Continue
         });
@@ -580,12 +580,14 @@ fn install_css() {
 
 fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
     let mut shutdown = false;
+    let mut dirty = false;
     {
         let mut state = state.borrow_mut();
         let Some(events) = state.events.take() else {
             return;
         };
         while let Ok(event) = events.try_recv() {
+            dirty = true;
             if matches!(event, Event::Shutdown) {
                 shutdown = true;
             }
@@ -595,6 +597,17 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
         if shutdown && let Some(client) = state.client.take() {
             client.shutdown();
         }
+        dirty = dirty
+            || state.settings_dirty
+            || state.home_dirty
+            || state.profiles_dirty
+            || state.subs_dirty
+            || state.routing_dirty
+            || state.traffic_dirty
+            || state.logs_dirty;
+    }
+    if !dirty {
+        return;
     }
     refresh_widgets(state, widgets);
     if shutdown && let Some(window) = widgets.window.upgrade() {
