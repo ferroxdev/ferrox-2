@@ -1579,6 +1579,7 @@ struct Server {
     obfs: String,
     gecko: Option<(u16, u16)>,
     roots: Option<crate::config::HysteriaTls>,
+    verify_names: Arc<[String]>,
     insecure: bool,
 }
 
@@ -1607,6 +1608,7 @@ fn server_of(dial: &Dial) -> Server {
             .gecko
             .map(|gecko| (gecko.min_pkt, gecko.max_pkt)),
         roots: dial.roots.clone(),
+        verify_names: dial.verify_names.clone(),
         insecure: dial.config.insecure,
     }
 }
@@ -6011,6 +6013,41 @@ mod tests {
             server_of(&dial(None)),
             server_of(&dial(Some(plan))),
             "a hop never rides a plain connection"
+        );
+    }
+
+    #[test]
+    fn a_verify_name_requirement_is_its_own_pool_key() {
+        // A pooled lane proves its leaf against the dial's names, so a dial naming another peer must not ride it.
+        let dial = |names: Arc<[String]>| Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            config: hysteria::Config {
+                version: 2,
+                auth: "a".to_owned(),
+                cc: hysteria::Congestion::Bbr,
+                obfs_password: String::new(),
+                ..hysteria::Config::default()
+            },
+            roots: None,
+            ech: None,
+            verify_names: names,
+        };
+        assert_eq!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::default())),
+            "plain reuses plain"
+        );
+        assert_eq!(
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "the same name reuses itself"
+        );
+        assert_ne!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "a name requirement never rides an unchecked connection"
         );
     }
 

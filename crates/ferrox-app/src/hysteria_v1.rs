@@ -308,6 +308,7 @@ struct Server {
     /// A tuned QUIC lane is its own connection: its windows, controller profile and Brutal rates were negotiated, so a dial with another block may not ride it.
     quic: Option<ferrox_core::hysteria::QuicParams>,
     roots: Option<crate::config::HysteriaTls>,
+    verify_names: Arc<[String]>,
     /// A verifying dial may not ride a lane whose peer was accepted without the chain check.
     insecure: bool,
 }
@@ -331,6 +332,7 @@ fn server_of(dial: &Dial) -> Server {
         hop: dial.config.hop.clone(),
         quic: dial.config.quic,
         roots: dial.roots.clone(),
+        verify_names: dial.verify_names.clone(),
         insecure: dial.config.insecure,
     }
 }
@@ -2857,6 +2859,39 @@ mod tests {
         assert!(
             client_config(&pinned).is_some(),
             "a pinned v1 dial stages no root and verifies the leaf after the handshake"
+        );
+    }
+
+    #[test]
+    fn a_v1_verify_name_requirement_is_its_own_pool_key() {
+        // A pooled lane proves its leaf against the dial's names, so a dial naming another peer must not ride it.
+        let dial = |names: Arc<[String]>| Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            config: ferrox_core::hysteria::Config {
+                version: 1,
+                auth: "a".to_owned(),
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: None,
+            ech: None,
+            verify_names: names,
+        };
+        assert_eq!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::default())),
+            "plain reuses plain"
+        );
+        assert_eq!(
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "the same name reuses itself"
+        );
+        assert_ne!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "a name requirement never rides an unchecked connection"
         );
     }
 
