@@ -110,6 +110,13 @@ fn restore_replaced(
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn pending_scoped() -> &'static Mutex<Vec<ScopedPin>> {
+    static PENDING_SCOPED: std::sync::OnceLock<Mutex<Vec<ScopedPin>>> = std::sync::OnceLock::new();
+    PENDING_SCOPED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -648,6 +655,9 @@ pub(crate) struct Guard {
     /// Linux `strict_route` nft table state (probe succeeded and table installed); `None` on every other platform/plan and when the probe failed (park semantics then apply instead).
     #[cfg(target_os = "linux")]
     firewall: Mutex<Option<NftState>>,
+    /// Windows link-local v6 pins installed by scoped FFI (route_manager cannot carry their scope).
+    #[cfg(target_os = "windows")]
+    scoped: Mutex<Vec<ScopedPin>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
     pinning: Mutex<()>,
     plan: Plan,
@@ -668,6 +678,7 @@ impl Guard {
             Vec::with_capacity(plan.routes.len() + plan.keep.len() + plan.pins.len());
         let mut pinned = HashMap::with_capacity(plan.pins.len());
         let mut replaced: HashMap<(IpAddr, u8), Route> = HashMap::new();
+        let mut scoped_local: Vec<ScopedPin> = Vec::new();
         let mut kept = Vec::with_capacity(plan.keep.len());
         // Pre-existing routes adopted by the pins loop: a failed install's rollback must not delete routes it did not create.
         let mut adopted: Vec<Route> = Vec::new();
@@ -688,6 +699,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
@@ -706,6 +718,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(error);
                 }
@@ -730,6 +743,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 false,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -750,6 +764,7 @@ impl Guard {
                             &adopted,
                             &replaced,
                             false,
+                            &mut scoped_local,
                         );
                         return Err(error);
                     }
@@ -758,8 +773,13 @@ impl Guard {
         }
         for (destination, prefix) in plan.pins() {
             if windows_link_local_v6(*destination) {
+                #[cfg(target_os = "windows")]
+                if let Some(pin) = scoped_install(*destination, *prefix) {
+                    scoped_local.push(pin);
+                    continue;
+                }
                 eprintln!(
-                    "tun inbound: link-local IPv6 server edge {destination}/{prefix} cannot carry its scope on Windows; skipping its pin (the dial will fail closed)"
+                    "tun inbound: link-local IPv6 server edge {destination}/{prefix} cannot install its scoped pin on Windows; skipping its pin (the dial will fail closed)"
                 );
                 continue;
             }
@@ -810,6 +830,7 @@ impl Guard {
                                         &adopted,
                                         &replaced,
                                         false,
+                                        &mut scoped_local,
                                     );
                                     return Err(io::Error::new(
                                         io::ErrorKind::AlreadyExists,
@@ -826,6 +847,7 @@ impl Guard {
                                     &adopted,
                                     &replaced,
                                     false,
+                                    &mut scoped_local,
                                 );
                                 return Err(io::Error::new(
                                     io::ErrorKind::AlreadyExists,
@@ -843,6 +865,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 false,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -864,6 +887,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(error);
                 }
@@ -904,6 +928,7 @@ impl Guard {
                     &adopted,
                     &replaced,
                     firewall_installed,
+                    &mut scoped_local,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -918,6 +943,7 @@ impl Guard {
                     &adopted,
                     &replaced,
                     firewall_installed,
+                    &mut scoped_local,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -940,6 +966,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 firewall_installed,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -968,6 +995,7 @@ impl Guard {
                             &adopted,
                             &replaced,
                             firewall_installed,
+                            &mut scoped_local,
                         );
                         return Err(io::Error::new(
                             io::ErrorKind::AlreadyExists,
@@ -983,6 +1011,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         firewall_installed,
+                        &mut scoped_local,
                     );
                     return Err(io::Error::new(
                         error.kind(),
@@ -998,6 +1027,8 @@ impl Guard {
             replaced: Mutex::new(replaced),
             #[cfg(target_os = "linux")]
             firewall: Mutex::new(firewall_installed.then_some(NftState)),
+            #[cfg(target_os = "windows")]
+            scoped: Mutex::new(scoped_local),
             kept: Mutex::new(kept),
             pinning: Mutex::new(()),
             plan: plan.clone(),
@@ -1142,6 +1173,13 @@ impl Guard {
             return None;
         }
         if windows_link_local_v6(address) {
+            #[cfg(target_os = "windows")]
+            if let Some(pin) = scoped_install(address, bits) {
+                if let Ok(mut held) = self.scoped.lock() {
+                    held.push(pin);
+                }
+                return Some(true);
+            }
             return Some(false);
         }
         if self.local_now(address) {
@@ -1274,6 +1312,40 @@ impl Guard {
     fn unpin(&self, address: IpAddr) -> bool {
         let bits = if address.is_ipv4() { 32 } else { 128 };
         let key = (address, bits);
+        #[cfg(target_os = "windows")]
+        {
+            let mut removed: Vec<ScopedPin> = Vec::new();
+            if let Ok(mut held) = self.scoped.lock() {
+                let mut at = 0;
+                while at < held.len() {
+                    if held[at].key == key {
+                        removed.push(held.remove(at));
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+            if !removed.is_empty() {
+                let others: Vec<Arc<Self>> = capture().lock().map_or_default(|slot| {
+                    slot.iter()
+                        .filter_map(Weak::upgrade)
+                        .filter(|guard| !std::ptr::eq(Arc::as_ptr(guard), self))
+                        .collect()
+                });
+                let still_held = others.iter().any(|guard| {
+                    guard
+                        .scoped
+                        .lock()
+                        .is_ok_and(|held| held.iter().any(|held| held.key == key))
+                });
+                if !still_held {
+                    for pin in &removed {
+                        scoped_delete_pin(pin);
+                    }
+                }
+                return true;
+            }
+        }
         // Serialize the whole ownership change through the global pin table, so the last owner reads the route that is actually installed.
         let Ok(mut global) = installed_pins().lock() else {
             return false;
@@ -1368,9 +1440,19 @@ impl Guard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .collect();
+        #[cfg(target_os = "windows")]
+        let scoped: Vec<ScopedPin> = self
+            .scoped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        #[cfg(not(target_os = "windows"))]
+        let scoped: Vec<ScopedPin> = Vec::new();
         let queue_pending = |routes: Vec<Route>,
                              pinned: Vec<((IpAddr, u8), Route)>,
-                             replaced: Vec<((IpAddr, u8), Route)>| {
+                             replaced: Vec<((IpAddr, u8), Route)>,
+                             scoped: Vec<ScopedPin>| {
             pending_deletes()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1383,17 +1465,21 @@ impl Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(replaced);
+            pending_scoped()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(scoped);
             schedule_retry();
         };
         // A dial holding `route_read` must not lose its routes mid-connect: defer to the retry cleanup when the write side is contended.
         let write = route_lock().try_write();
         if write.is_err() {
-            queue_pending(routes, pinned, replaced);
+            queue_pending(routes, pinned, replaced, scoped);
             return;
         }
         let _write = write.ok();
         let Ok(mut manager) = self.manager.lock() else {
-            queue_pending(routes, pinned, replaced);
+            queue_pending(routes, pinned, replaced, scoped);
             return;
         };
         if let Ok(mut global) = installed_pins().lock() {
@@ -1408,6 +1494,10 @@ impl Guard {
             defer_delete(&mut manager, &route);
         }
         restore_replaced(&mut manager, replaced, &[]);
+        #[cfg(target_os = "windows")]
+        for pin in &scoped {
+            scoped_delete_pin(pin);
+        }
         // Firewall last: deleting it first would open a direct-leak window while capture routes still stand.
         #[cfg(target_os = "linux")]
         {
@@ -1422,6 +1512,111 @@ impl Guard {
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// One Windows link-local v6 pin installed by direct FFI with its scope intact (non-Windows carries only the key).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(dead_code)]
+#[derive(Clone)]
+struct ScopedPin {
+    key: (IpAddr, u8),
+    #[cfg(target_os = "windows")]
+    row: windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_install_row(
+    destination: IpAddr,
+    prefix: u8,
+) -> Option<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpForwardTable2,
+        InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, SOCKADDR_INET};
+    let IpAddr::V6(dest) = destination else {
+        return None;
+    };
+    // SAFETY: dest is the v6 host the pin names; the row is built zeroed and initialized before fields are set, mirroring route_manager's own conversion.
+    let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    let mut scope: u32 = 0;
+    let mut found = false;
+    // SAFETY: GetIpForwardTable2 allocates the table (exact-match nexthop/scope copied out; freed with FreeMibTable below).
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_INET6, &mut table) };
+    if rc == 0 && !table.is_null() {
+        // SAFETY: the table header and `dwNumEntries` rows are valid until freed.
+        let count = unsafe { (*table).dwNumEntries as usize };
+        let rows = unsafe { std::ptr::addr_of!((*table).Table[0]) };
+        for index in 0..count {
+            // SAFETY: index < dwNumEntries, inside the allocation.
+            let candidate = unsafe { &*rows.add(index) };
+            let addr = IpAddr::from(unsafe {
+                std::mem::transmute::<IN6_ADDR, [u8; 16]>(
+                    candidate.DestinationPrefix.Prefix.Ipv6.sin6_addr,
+                )
+            });
+            if addr == IpAddr::V6(dest) && candidate.DestinationPrefix.PrefixLength == prefix {
+                row.InterfaceIndex = candidate.InterfaceIndex;
+                row.InterfaceLuid = candidate.InterfaceLuid;
+                row.NextHop = candidate.NextHop;
+                row.Metric = candidate.Metric;
+                scope = candidate.DestinationPrefix.Prefix.Ipv6.sin6_scope_id;
+                found = true;
+                break;
+            }
+        }
+        // SAFETY: table came from GetIpForwardTable2 and is freed exactly once here.
+        unsafe { FreeMibTable(table as *const std::ffi::c_void) };
+    }
+    if !found {
+        // Best-route fallback: GetBestRoute2 fills a full row (nexthop scope included); scope for a link-local destination is its nexthop's interface scope.
+        let mut best: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        let mut probe: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        probe.si_family = AF_INET6;
+        probe.Ipv6.sin6_addr = unsafe { std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets()) };
+        // SAFETY: probe is a valid AF_INET6 sockaddr; best is a writable row out-param.
+        let rc = unsafe { GetBestRoute2(&probe, &mut best) };
+        if rc != 0 {
+            return None;
+        }
+        row.InterfaceIndex = best.InterfaceIndex;
+        row.InterfaceLuid = best.InterfaceLuid;
+        row.NextHop = best.NextHop;
+        row.Metric = best.Metric;
+        scope = best.NextHop.Ipv6.sin6_scope_id;
+        if scope == 0 {
+            scope = best.InterfaceIndex;
+        }
+    }
+    row.DestinationPrefix.PrefixLength = prefix;
+    row.DestinationPrefix.Prefix.si_family = AF_INET6;
+    row.DestinationPrefix.Prefix.Ipv6.sin6_addr =
+        unsafe { std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets()) };
+    row.DestinationPrefix.Prefix.Ipv6.sin6_scope_id = scope;
+    // SAFETY: row is fully initialized above with a v6 destination, nexthop, and interface identity.
+    let rc = unsafe { CreateIpForwardEntry2(&row) };
+    // 0 = NO_ERROR, 183 = ERROR_ALREADY_EXISTS (a prior guard's identical scoped pin: record it too, deletes are idempotent).
+    (rc == 0 || rc == 183).then_some(row)
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_delete_row(row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::DeleteIpForwardEntry2;
+    // SAFETY: row was created by `scoped_install_row` (or copied from one) and is only read here.
+    let _ = unsafe { DeleteIpForwardEntry2(row) };
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_install(destination: IpAddr, prefix: u8) -> Option<ScopedPin> {
+    scoped_install_row(destination, prefix).map(|row| ScopedPin {
+        key: (destination, prefix),
+        row,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scoped_delete_pin(_pin: &ScopedPin) {}
 
 /// Windows link-local v6 destinations cannot carry their scope through route_manager (its FFI zeroes `sin6_scope_id` both ways): installing such a pin would silently misroute, so pin creation warns and skips/refuses instead (dial-time binding then fails that edge closed rather than leaking into the capture).
 #[cfg(target_os = "windows")]
@@ -1450,7 +1645,12 @@ fn retire(
     adopted: &[Route],
     replaced: &HashMap<(IpAddr, u8), Route>,
     nft_installed: bool,
+    scoped: &mut Vec<ScopedPin>,
 ) {
+    // Scoped pins this install created are deleted with the rollback (their rows carry scope route_manager cannot delete).
+    for pin in scoped.drain(..) {
+        scoped_delete_pin(&pin);
+    }
     // A failed install that already installed the strict nft table must not strand it: rollback deletes it here, but only when THIS install created it (deleting unconditionally could drop a concurrent guard's table).
     #[cfg(target_os = "linux")]
     if nft_installed {
@@ -1927,7 +2127,12 @@ fn retry_pending(manager: &mut RouteManager) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    cleanup_routes(manager, routes, pinned, replaced);
+    let scoped = std::mem::take(
+        &mut *pending_scoped()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    cleanup_routes(manager, routes, pinned, replaced, scoped);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1936,6 +2141,7 @@ fn cleanup_routes(
     routes: Vec<Route>,
     pinned: Vec<((IpAddr, u8), Route)>,
     replaced: Vec<((IpAddr, u8), Route)>,
+    scoped: Vec<ScopedPin>,
 ) {
     let others: Vec<Arc<Guard>> = capture()
         .lock()
@@ -1982,6 +2188,17 @@ fn cleanup_routes(
     }
     drop(global);
     restore_replaced(manager, replaced, &others);
+    #[cfg(target_os = "windows")]
+    for pin in &scoped {
+        if !others.iter().any(|guard| {
+            guard
+                .scoped
+                .lock()
+                .is_ok_and(|held| held.iter().any(|held| held.key == pin.key))
+        }) {
+            scoped_delete_pin(pin);
+        }
+    }
     // Last deferred cleanup for the final guard: the strict table goes with the routes (startup sweep bounds any residue if this is skipped by a crash).
     #[cfg(target_os = "linux")]
     if others.is_empty() {
@@ -1994,6 +2211,7 @@ fn deferred_cleanup(
     routes: Vec<Route>,
     pinned: Vec<((IpAddr, u8), Route)>,
     replaced: Vec<((IpAddr, u8), Route)>,
+    scoped: Vec<ScopedPin>,
 ) {
     let _routes = route_write();
     let _operation = route_operation();
@@ -2010,10 +2228,14 @@ fn deferred_cleanup(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(replaced);
+        pending_scoped()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(scoped);
         schedule_retry();
         return;
     };
-    cleanup_routes(&mut manager, routes, pinned, replaced);
+    cleanup_routes(&mut manager, routes, pinned, replaced, scoped);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2101,11 +2323,20 @@ impl Drop for Guard {
                 .iter()
                 .map(|(key, route)| (*key, route.clone()))
                 .collect();
+            #[cfg(target_os = "windows")]
+            let scoped: Vec<ScopedPin> = self
+                .scoped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            #[cfg(not(target_os = "windows"))]
+            let scoped: Vec<ScopedPin> = Vec::new();
             let routes_queued = routes.clone();
             let pinned_queued = pinned.clone();
             let replaced_queued = replaced.clone();
+            let scoped_queued = scoped.clone();
             if std::thread::Builder::new()
-                .spawn(move || deferred_cleanup(routes, pinned, replaced))
+                .spawn(move || deferred_cleanup(routes, pinned, replaced, scoped))
                 .is_err()
             {
                 pending_deletes()
@@ -2120,6 +2351,10 @@ impl Drop for Guard {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(replaced_queued);
+                pending_scoped()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(scoped_queued);
                 schedule_retry();
             }
             return;
@@ -2157,6 +2392,18 @@ impl Drop for Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(replaced);
+            #[cfg(target_os = "windows")]
+            {
+                let scoped: Vec<ScopedPin> = self
+                    .scoped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                pending_scoped()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(scoped);
+            }
             schedule_retry();
         };
         let Ok(mut manager) = self.manager.lock() else {
@@ -2196,6 +2443,25 @@ impl Drop for Guard {
             .drain()
             .collect();
         restore_replaced(&mut manager, replaced, &others);
+        #[cfg(target_os = "windows")]
+        {
+            let scoped: Vec<ScopedPin> = self
+                .scoped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            for pin in &scoped {
+                if !others.iter().any(|guard| {
+                    guard
+                        .scoped
+                        .lock()
+                        .is_ok_and(|held| held.iter().any(|held| held.key == pin.key))
+                }) {
+                    scoped_delete_pin(pin);
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let armed = self
