@@ -1346,32 +1346,6 @@ fn tcp_mss_option(segment: &[u8]) -> Option<usize> {
     None
 }
 
-/// The value of a TCP window-scale option, when the segment carries one.
-fn tcp_wscale_option(segment: &[u8]) -> Option<u8> {
-    let header = usize::from(*segment.get(12)? >> 4) * 4;
-    if header < 20 || header > segment.len() {
-        return None;
-    }
-    let mut at = 20;
-    while at < header {
-        match segment[at] {
-            0 => break,
-            1 => at += 1,
-            kind => {
-                let length = usize::from(*segment.get(at + 1)?);
-                if length < 2 || at + length > header {
-                    break;
-                }
-                if kind == 3 && length == 3 {
-                    return Some(*segment.get(at + 2)?);
-                }
-                at += length;
-            }
-        }
-    }
-    None
-}
-
 /// Set a TCP segment's advertised MSS and its checksum, when it carries one.
 fn set_tcp_mss(packet: &mut [u8], at: usize, mss: u16) -> bool {
     let Some((ip_header, _, total)) = tcp_view(&packet[at..]) else {
@@ -2374,24 +2348,14 @@ fn elapsed_ms(started: StdInstant) -> u64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct DiagFlowKey {
+struct TcpFlowKey {
     v6: bool,
     a: ([u8; 16], u16),
     b: ([u8; 16], u16),
 }
 
-#[derive(Default)]
-struct DiagFlow {
-    wscale: [u8; 2],
-    mss: [usize; 2],
-    last_ack: [Option<u32>; 2],
-    acked: [u32; 2],
-    max_seq: [u32; 2],
-    seen_data: [bool; 2],
-}
-
 #[derive(Clone, Copy)]
-struct TcpDiag {
+struct TcpSegment {
     v6: bool,
     src: [u8; 16],
     dst: [u8; 16],
@@ -2400,15 +2364,12 @@ struct TcpDiag {
     seq: u32,
     ack: u32,
     flags: u8,
-    window: u16,
     payload: usize,
-    mss: Option<usize>,
-    wscale: Option<u8>,
-    sack: usize,
+    sack: bool,
 }
 
-impl TcpDiag {
-    fn key_dir(&self) -> (DiagFlowKey, usize) {
+impl TcpSegment {
+    fn key_dir(&self) -> (TcpFlowKey, usize) {
         let src = (self.src, self.src_port);
         let dst = (self.dst, self.dst_port);
         let (a, b, dir) = if src <= dst {
@@ -2416,16 +2377,16 @@ impl TcpDiag {
         } else {
             (dst, src, 1)
         };
-        (DiagFlowKey { v6: self.v6, a, b }, dir)
+        (TcpFlowKey { v6: self.v6, a, b }, dir)
     }
 }
 
-fn tcp_sack_blocks(segment: &[u8]) -> usize {
+fn tcp_has_sack_option(segment: &[u8]) -> bool {
     let Some(header) = segment.get(12).map(|byte| usize::from(*byte >> 4) * 4) else {
-        return 0;
+        return false;
     };
     if header < 20 || header > segment.len() {
-        return 0;
+        return false;
     }
     let mut at = 20;
     while at < header {
@@ -2440,16 +2401,16 @@ fn tcp_sack_blocks(segment: &[u8]) -> usize {
                     break;
                 }
                 if kind == 5 && length >= 10 {
-                    return (length - 2) / 8;
+                    return true;
                 }
                 at += length;
             }
         }
     }
-    0
+    false
 }
 
-fn tcp_diag(packet: &[u8]) -> Option<TcpDiag> {
+fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
     let (ip_header, tcp_header, total) = tcp_view(packet)?;
     let (v6, src, dst) = match packet.first()? >> 4 {
         4 => {
@@ -2469,203 +2430,42 @@ fn tcp_diag(packet: &[u8]) -> Option<TcpDiag> {
         _ => return None,
     };
     let segment = packet.get(ip_header..total)?;
-    let src_port = u16::from_be_bytes([*segment.first()?, *segment.get(1)?]);
-    let dst_port = u16::from_be_bytes([*segment.get(2)?, *segment.get(3)?]);
-    let seq = u32::from_be_bytes([
-        *segment.get(4)?,
-        *segment.get(5)?,
-        *segment.get(6)?,
-        *segment.get(7)?,
-    ]);
-    let ack = u32::from_be_bytes([
-        *segment.get(8)?,
-        *segment.get(9)?,
-        *segment.get(10)?,
-        *segment.get(11)?,
-    ]);
-    let flags = *segment.get(13)?;
-    let window = u16::from_be_bytes([*segment.get(14)?, *segment.get(15)?]);
-    let payload = total.saturating_sub(ip_header + tcp_header);
-    let mss = tcp_mss_option(segment)
-        .map(|offset| usize::from(u16::from_be_bytes([segment[offset], segment[offset + 1]])));
-    Some(TcpDiag {
+    Some(TcpSegment {
         v6,
         src,
         dst,
-        src_port,
-        dst_port,
-        seq,
-        ack,
-        flags,
-        window,
-        payload,
-        mss,
-        wscale: tcp_wscale_option(segment),
-        sack: tcp_sack_blocks(segment),
+        src_port: u16::from_be_bytes([*segment.first()?, *segment.get(1)?]),
+        dst_port: u16::from_be_bytes([*segment.get(2)?, *segment.get(3)?]),
+        seq: u32::from_be_bytes([
+            *segment.get(4)?,
+            *segment.get(5)?,
+            *segment.get(6)?,
+            *segment.get(7)?,
+        ]),
+        ack: u32::from_be_bytes([
+            *segment.get(8)?,
+            *segment.get(9)?,
+            *segment.get(10)?,
+            *segment.get(11)?,
+        ]),
+        flags: *segment.get(13)?,
+        payload: total.saturating_sub(ip_header + tcp_header),
+        sack: tcp_has_sack_option(segment),
     })
-}
-
-#[derive(Default)]
-struct ServerDiag {
-    flows: HashMap<DiagFlowKey, DiagFlow>,
-    syn: u64,
-    ack_pkts: u64,
-    ack_pure: u64,
-    ack_dup: u64,
-    ack_adv: u64,
-    sack_pkts: u64,
-    sack_blocks: u64,
-    ack_bytes: u64,
-    ack_max: u32,
-    win_min: u32,
-    win_max: u32,
-    win_sum: u64,
-    win_n: u64,
-    tx_segs: u64,
-    tx_bytes: u64,
-    tx_max: usize,
-    tx_512: u64,
-    tx_1024: u64,
-    tx_1240: u64,
-    tx_1344: u64,
-    tx_2048: u64,
-    tx_big: u64,
-    retx_segs: u64,
-    retx_bytes: u64,
-    blocked: u64,
-    partial: u64,
-    burst_full: u64,
-    rx_full: u64,
-    polls: u64,
-}
-
-impl ServerDiag {
-    fn observe_in(&mut self, packet: &[u8]) {
-        let Some(seg) = tcp_diag(packet) else {
-            return;
-        };
-        let (key, dir) = seg.key_dir();
-        if self.flows.len() >= 4096 && !self.flows.contains_key(&key) {
-            self.flows.clear();
-        }
-        let flow = self.flows.entry(key).or_default();
-        let other = 1 - dir;
-        if seg.flags & 0x02 != 0 {
-            if let Some(wscale) = seg.wscale {
-                flow.wscale[dir] = wscale.min(14);
-            }
-            if let Some(mss) = seg.mss {
-                flow.mss[dir] = mss;
-            }
-            self.syn += 1;
-            eprintln!(
-                "wg-syn v6={} sp={} dp={} mss={:?} wscale={} win={}",
-                seg.v6, seg.src_port, seg.dst_port, seg.mss, flow.wscale[dir], seg.window
-            );
-        }
-        if seg.flags & 0x10 == 0 || seg.flags & 0x02 != 0 {
-            return;
-        }
-        self.ack_pkts += 1;
-        if seg.payload == 0 {
-            self.ack_pure += 1;
-            if flow.last_ack[dir].is_some_and(|last| seg.ack.wrapping_sub(last) as i32 <= 0) {
-                self.ack_dup += 1;
-            }
-        }
-        if seg.sack > 0 {
-            self.sack_pkts += 1;
-            self.sack_blocks += seg.sack as u64;
-        }
-        let win = u32::from(seg.window) << flow.wscale[dir];
-        if self.win_n == 0 {
-            self.win_min = win;
-        } else {
-            self.win_min = self.win_min.min(win);
-        }
-        self.win_max = self.win_max.max(win);
-        self.win_sum += u64::from(win);
-        self.win_n += 1;
-        if let Some(last) = flow.last_ack[dir] {
-            let delta = seg.ack.wrapping_sub(last);
-            if delta > 0 && delta < 1 << 30 {
-                self.ack_adv += 1;
-                self.ack_bytes += u64::from(delta);
-                self.ack_max = self.ack_max.max(delta);
-            }
-        }
-        flow.last_ack[dir] = Some(seg.ack);
-        if seg.ack.wrapping_sub(flow.acked[other]) as i32 > 0 {
-            flow.acked[other] = seg.ack;
-        }
-    }
-
-    fn observe_seg(&mut self, seg: TcpDiag) {
-        let (key, dir) = seg.key_dir();
-        let other = 1 - dir;
-        if self.flows.len() >= 4096 && !self.flows.contains_key(&key) {
-            self.flows.clear();
-        }
-        let flow = self.flows.entry(key).or_default();
-        if seg.flags & 0x12 == 0x12
-            && seg.flags & 0x10 != 0
-            && seg.ack.wrapping_sub(flow.acked[other]) as i32 > 0
-        {
-            flow.acked[other] = seg.ack;
-        }
-        if seg.payload == 0 {
-            return;
-        }
-        self.tx_segs += 1;
-        self.tx_bytes += seg.payload as u64;
-        self.tx_max = self.tx_max.max(seg.payload);
-        match seg.payload {
-            0..=512 => self.tx_512 += 1,
-            513..=1024 => self.tx_1024 += 1,
-            1025..=1240 => self.tx_1240 += 1,
-            1241..=1344 => self.tx_1344 += 1,
-            1345..=2048 => self.tx_2048 += 1,
-            _ => self.tx_big += 1,
-        }
-        let end = seg.seq.wrapping_add(seg.payload as u32);
-        if flow.seen_data[dir] && end.wrapping_sub(flow.max_seq[dir]) as i32 <= 0 {
-            self.retx_segs += 1;
-            self.retx_bytes += seg.payload as u64;
-        }
-        if !flow.seen_data[dir] || end.wrapping_sub(flow.max_seq[dir]) as i32 > 0 {
-            flow.max_seq[dir] = end;
-        }
-        flow.seen_data[dir] = true;
-    }
-
-    fn flight(&self) -> (u64, u64) {
-        let mut sum = 0u64;
-        let mut max = 0u64;
-        for flow in self.flows.values() {
-            for dir in 0..2 {
-                if flow.seen_data[dir] && flow.last_ack[1 - dir].is_some() {
-                    let flight = u64::from(flow.max_seq[dir].wrapping_sub(flow.acked[dir]));
-                    if flight < 1 << 30 {
-                        sum += flight;
-                        if flight > max {
-                            max = flight;
-                        }
-                    }
-                }
-            }
-        }
-        (sum, max)
-    }
 }
 
 const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
 const RETX_MIN_RTO: Duration = Duration::from_millis(2);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
 const RETX_SEGMENTS: usize = 1024;
+const RETX_FLOWS: usize = 4096;
+const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
+const RETX_EMPTY_TTL: Duration = Duration::from_secs(10);
+const RETX_DUP_ACKS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RetxKey {
-    key: DiagFlowKey,
+    key: TcpFlowKey,
     dir: usize,
 }
 
@@ -2685,7 +2485,8 @@ struct RetxFlow {
     srtt: Option<Duration>,
     rttvar: Duration,
     rto: Duration,
-    dup: bool,
+    dups: u32,
+    need_retx: bool,
 }
 
 impl RetxFlow {
@@ -2699,7 +2500,8 @@ impl RetxFlow {
             srtt: None,
             rttvar: Duration::ZERO,
             rto: RETX_INITIAL_RTO,
-            dup: false,
+            dups: 0,
+            need_retx: false,
         }
     }
 
@@ -2711,15 +2513,15 @@ impl RetxFlow {
 
     fn advance(&mut self, ack: u32, now: StdInstant) -> bool {
         let delta = ack.wrapping_sub(self.una);
-        if delta == 0 || delta >= 1 << 30 {
-            return false;
-        }
-        if self.max_seq != self.una && ack.wrapping_sub(self.max_seq) as i32 > 0 {
+        if delta == 0 || delta >= 1 << 30 || ack.wrapping_sub(self.max_seq) as i32 > 0 {
             return false;
         }
         self.una = ack;
         let mut sample = None;
-        while let Some((&seq, seg)) = self.segments.iter().next() {
+        while let Some(&seq) = self.segments.keys().next() {
+            let Some(seg) = self.segments.get(&seq) else {
+                break;
+            };
             if seg.end.wrapping_sub(ack) as i32 > 0 {
                 break;
             }
@@ -2752,7 +2554,8 @@ impl RetxFlow {
         self.last_progress = now;
         self.last_retx = None;
         self.rto = self.base_rto();
-        self.dup = false;
+        self.dups = 0;
+        self.need_retx = false;
         true
     }
 }
@@ -2764,51 +2567,68 @@ struct Retx {
 
 impl Retx {
     fn observe(&mut self, packet: &[u8], now: StdInstant) {
-        let Some(seg) = tcp_diag(packet) else {
+        let Some(seg) = parse_tcp(packet) else {
             return;
         };
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir: 1 - dir };
+        if seg.flags & 0x04 != 0 {
+            self.flows.remove(&rk);
+            return;
+        }
         if seg.flags & 0x10 == 0 {
             return;
         }
-        let (key, dir) = seg.key_dir();
-        let rk = RetxKey { key, dir: 1 - dir };
         if let Some(flow) = self.flows.get_mut(&rk) {
             let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
             if flow.advance(seg.ack, now) {
                 return;
             }
             if dup {
-                flow.dup = true;
+                flow.dups = flow.dups.saturating_add(1);
+                if seg.sack || flow.dups >= RETX_DUP_ACKS {
+                    flow.need_retx = true;
+                }
+            } else if (seg.ack.wrapping_sub(flow.una) as i32) < 0 {
+                flow.need_retx = false;
             }
             return;
         }
         if seg.payload != 0 {
             return;
         }
-        if self.flows.len() >= 4096 {
+        if self.flows.len() >= RETX_FLOWS {
             return;
         }
         self.flows.insert(rk, RetxFlow::new(now, seg.ack));
     }
 
-    fn record(&mut self, packet: Vec<u8>, headroom: usize, now: StdInstant) {
-        let Some(seg) = tcp_diag(&packet[headroom..]) else {
-            return;
-        };
-        if seg.payload == 0 {
-            return;
-        }
+    fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir };
-        if self.flows.len() >= 4096 && !self.flows.contains_key(&rk) {
-            self.flows.clear();
+        if seg.flags & 0x04 != 0 {
+            self.flows.remove(&rk);
+            return;
         }
-        let flow = self
-            .flows
-            .entry(rk)
-            .or_insert_with(|| RetxFlow::new(now, seg.seq));
-        let end = seg.seq.wrapping_add(seg.payload as u32);
-        if end.wrapping_sub(flow.una) as i32 <= 0 {
+        let data_end = seg.seq.wrapping_add(seg.payload as u32);
+        let last_seq = if seg.flags & 0x01 != 0 {
+            data_end.wrapping_add(1)
+        } else {
+            data_end
+        };
+        if !self.flows.contains_key(&rk) {
+            if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
+                return;
+            }
+            self.flows.insert(rk, RetxFlow::new(now, seg.seq));
+        }
+        let Some(flow) = self.flows.get_mut(&rk) else {
+            return;
+        };
+        if last_seq.wrapping_sub(flow.max_seq) as i32 > 0 {
+            flow.max_seq = last_seq;
+        }
+        if seg.payload == 0 || data_end.wrapping_sub(flow.una) as i32 <= 0 {
             return;
         }
         if flow.segments.len() >= RETX_SEGMENTS {
@@ -2818,21 +2638,18 @@ impl Retx {
             flow.last_progress = now;
         }
         flow.segments.entry(seg.seq).or_insert(RetxSeg {
-            end,
+            end: data_end,
             packet,
             sent_at: now,
             retransmitted: false,
         });
-        if end.wrapping_sub(flow.max_seq) as i32 > 0 {
-            flow.max_seq = end;
-        }
     }
 
     fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.flows.retain(|_, flow| {
-            !flow.segments.is_empty()
-                || now.saturating_duration_since(flow.last_progress) < Duration::from_secs(10)
+            let age = now.saturating_duration_since(flow.last_progress);
+            age < RETX_FLOW_TTL && (!flow.segments.is_empty() || age < RETX_EMPTY_TTL)
         });
         for flow in self.flows.values_mut() {
             let Some((&seq, seg)) = flow.segments.iter().next() else {
@@ -2845,7 +2662,7 @@ impl Retx {
                 continue;
             }
             let waited = now.saturating_duration_since(flow.last_progress);
-            let dup_due = flow.dup
+            let dup_due = flow.need_retx
                 && flow
                     .last_retx
                     .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1));
@@ -2868,7 +2685,8 @@ impl Retx {
             out.push(seg.packet.clone());
             seg.retransmitted = true;
             flow.last_retx = Some(now);
-            flow.dup = false;
+            flow.need_retx = false;
+            flow.dups = 0;
             if !dup_due {
                 flow.rto = (flow.rto * 2).min(RETX_MAX_RTO);
             }
@@ -2903,9 +2721,7 @@ struct ServerStack {
     dial_tx: std::sync::mpsc::Sender<(SocketHandle, u64, Option<Connection>)>,
     dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
     next_dial_generation: u64,
-    diag: ServerDiag,
     retx: Retx,
-    next_report: u64,
 }
 
 impl ServerStack {
@@ -2983,9 +2799,7 @@ impl ServerStack {
             dial_tx,
             dial_rx,
             next_dial_generation: 1,
-            diag: ServerDiag::default(),
             retx: Retx::default(),
-            next_report: 1000,
         }
     }
 
@@ -3044,16 +2858,11 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                let now = StdInstant::now();
-                self.diag.observe_in(&bytes[at..]);
-                self.retx.observe(&bytes[at..], now);
+                self.retx.observe(&bytes[at..], StdInstant::now());
                 if is_syn(&bytes[at..]) {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
                     bytes = Buf::from(owned);
-                }
-                if self.device.rx.len() >= RX_PACKETS {
-                    self.diag.rx_full += 1;
                 }
                 self.device.push(bytes, at);
             }
@@ -3143,12 +2952,6 @@ impl ServerStack {
     /// Drive the server interface and hand off every completed flow.
     #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
-        self.diag.polls += 1;
-        let diag_at = elapsed_ms(self.started);
-        if diag_at >= self.next_report {
-            self.next_report = diag_at.saturating_add(1000);
-            self.report_diag();
-        }
         self.reap_workers();
         self.syn_ports.clear();
         self.reassembly.expire_due();
@@ -3218,41 +3021,30 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            let seg = tcp_diag(&packet[self.headroom..]);
+            let seg = parse_tcp(&packet[self.headroom..]);
             let copy = seg
-                .is_some_and(|seg| seg.payload > 0)
-                .then(|| packet.clone());
+                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
+                .map(|seg| (seg, packet.clone()));
             let sent_at = StdInstant::now();
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
-                    if let Some(seg) = seg {
-                        self.diag.observe_seg(seg);
-                    }
-                    if let Some(copy) = copy {
-                        self.retx.record(copy, self.headroom, sent_at);
+                    if let Some((seg, copy)) = copy {
+                        self.retx.record(seg, copy, sent_at);
                     }
                 }
                 Flush::Blocked(packet) => {
-                    self.diag.blocked += 1;
                     self.device.tx.push_front(packet);
                     break;
                 }
                 Flush::Partial(fragments) => {
-                    if let Some(seg) = seg {
-                        self.diag.observe_seg(seg);
+                    if let Some((seg, copy)) = copy {
+                        self.retx.record(seg, copy, sent_at);
                     }
-                    if let Some(copy) = copy {
-                        self.retx.record(copy, self.headroom, sent_at);
-                    }
-                    self.diag.partial += 1;
                     self.pending_tx.extend(fragments);
                     break;
                 }
                 Flush::Closed => return moved,
             }
-        }
-        if !self.device.tx.is_empty() {
-            self.diag.burst_full += 1;
         }
         self.flows.retain(|flow| {
             if flow.done {
@@ -3301,61 +3093,6 @@ impl ServerStack {
             }
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
-    }
-
-    fn report_diag(&self) {
-        let (flight_sum, flight_max) = self.diag.flight();
-        let d = &self.diag;
-        let win_avg = if d.win_n == 0 { 0 } else { d.win_sum / d.win_n };
-        eprintln!(
-            "wg-diag t={} syn={} ack={} pure={} dup={} adv={} sack={}/{} ack_bytes={} ack_max={} win={}..{} avg={} tx_segs={} tx_bytes={} tx_max={} hist={}/{}/{}/{}/{}/{} retx={}/{} blk={} part={} burst_full={} rx_full={} pending={} device_tx={} device_rx={} flight_sum={} flight_max={}",
-            elapsed_ms(self.started),
-            d.syn,
-            d.ack_pkts,
-            d.ack_pure,
-            d.ack_dup,
-            d.ack_adv,
-            d.sack_pkts,
-            d.sack_blocks,
-            d.ack_bytes,
-            d.ack_max,
-            d.win_min,
-            d.win_max,
-            win_avg,
-            d.tx_segs,
-            d.tx_bytes,
-            d.tx_max,
-            d.tx_512,
-            d.tx_1024,
-            d.tx_1240,
-            d.tx_1344,
-            d.tx_2048,
-            d.tx_big,
-            d.retx_segs,
-            d.retx_bytes,
-            d.blocked,
-            d.partial,
-            d.burst_full,
-            d.rx_full,
-            self.pending_tx.len(),
-            self.device.tx.len(),
-            self.device.rx.len(),
-            flight_sum,
-            flight_max
-        );
-        for flow in &self.flows {
-            let socket = self.sockets.get::<TcpSocket>(flow.handle);
-            let lp = socket.local_endpoint().map(|endpoint| endpoint.port);
-            let rp = socket.remote_endpoint().map(|endpoint| endpoint.port);
-            eprintln!(
-                "wg-flow lp={lp:?} rp={rp:?} state={:?} send_q={} cap={} recv_q={} can_send={}",
-                socket.state(),
-                socket.send_queue(),
-                socket.send_capacity(),
-                socket.recv_queue(),
-                socket.can_send()
-            );
-        }
     }
 
     fn listen(&mut self, port: u16) {
@@ -8634,5 +8371,114 @@ mod readiness_tests {
         assert_eq!(readiness.sync_locals(locals.iter()), &[false, false]);
         first_peer.write_all(b"x").expect("write");
         assert_eq!(readiness.sync_locals(locals.iter()), &[true, false]);
+    }
+}
+
+#[cfg(test)]
+mod retx_tests {
+    use super::*;
+
+    fn packet(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 20 + 20 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        p[28..32].copy_from_slice(&ack.to_be_bytes());
+        p[32] = 5 << 4;
+        p[33] = flags;
+        p[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        p[40..].copy_from_slice(payload);
+        p
+    }
+
+    fn ack(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, ack: u32) -> Vec<u8> {
+        packet(src, dst, sport, dport, 1, ack, 0x10, &[])
+    }
+
+    #[test]
+    fn the_head_is_retransmitted_and_acknowledged_segments_are_pruned() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        retx.observe(&ack(peer, local, 40000, 80, 1001), now);
+        let first = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[1; 100]);
+        let second = packet(local, peer, 80, 40000, 1101, 1, 0x18, &[2; 100]);
+        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
+        retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
+        assert!(retx.due(now + Duration::from_millis(1)).is_empty());
+        assert_eq!(
+            retx.due(now + Duration::from_millis(20)),
+            vec![first.clone()]
+        );
+        retx.observe(
+            &ack(peer, local, 40000, 80, 1101),
+            now + Duration::from_millis(21),
+        );
+        let flow = retx.flows.values().next().expect("flow");
+        assert_eq!(flow.una, 1101);
+        assert_eq!(flow.segments.len(), 1);
+        assert_eq!(flow.segments.values().next().unwrap().packet, second);
+    }
+
+    #[test]
+    fn a_fin_ack_removes_the_flow_and_rst_clears_it() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let fin = packet(local, peer, 80, 40000, 1001, 1, 0x19, &[3; 10]);
+        retx.record(parse_tcp(&fin).unwrap(), fin, now);
+        retx.observe(
+            &ack(peer, local, 40000, 80, 1012),
+            now + Duration::from_millis(1),
+        );
+        assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
+        let data = packet(local, peer, 80, 40000, 1012, 1, 0x18, &[4; 10]);
+        retx.record(parse_tcp(&data).unwrap(), data, now);
+        let rst = packet(peer, local, 40000, 80, 1012, 1, 0x14, &[]);
+        retx.observe(&rst, now);
+        assert!(retx.flows.is_empty());
+    }
+
+    #[test]
+    fn sack_or_three_duplicate_acks_trigger_fast_retransmit() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        retx.observe(&ack(peer, local, 40000, 80, 1001), now);
+        let data = packet(local, peer, 80, 40000, 1001, 1, 0x18, &[5; 100]);
+        retx.record(parse_tcp(&data).unwrap(), data, now);
+        let mut nr = packet(peer, local, 40000, 80, 1, 1001, 0x10, &[0; 12]);
+        nr[32] = 8 << 4;
+        nr[40] = 5;
+        nr[41] = 10;
+        nr[42..46].copy_from_slice(&1001u32.to_be_bytes());
+        nr[46..50].copy_from_slice(&1101u32.to_be_bytes());
+        retx.observe(&nr, now + Duration::from_millis(1));
+        let flow = retx.flows.values().next().expect("flow");
+        assert!(flow.need_retx);
+        assert_eq!(
+            retx.due(now + Duration::from_millis(2)).len(),
+            1,
+            "sack retransmits without waiting for the rto"
+        );
     }
 }

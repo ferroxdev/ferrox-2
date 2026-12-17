@@ -1249,8 +1249,7 @@ fn assemble(
         large_segments,
         dns: Vec::new(),
     });
-    let depth = if wake.is_some() { H2_INBOX } else { QUEUE };
-    let (packets_tx, packets_rx) = mpsc::sync_channel(depth);
+    let (packets_tx, packets_rx) = mpsc::sync_channel(QUEUE);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(QUEUE);
     let (flows, flow_rx) = mpsc::channel();
     let routes: UdpRoutes = Arc::default();
@@ -3369,7 +3368,6 @@ pub(crate) fn serve_inbound(
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
         packets,
-        dropped: AtomicU64::new(0),
         local: spec.pool.server.clone(),
     });
     let (to_tunnel, from_stack) = mpsc::sync_channel(QUEUE);
@@ -3461,7 +3459,6 @@ fn serve_cleartext_inbound(
         pool: Mutex::new(spec.pool.clone()),
         tunnels: Mutex::new(HashMap::new()),
         packets,
-        dropped: AtomicU64::new(0),
         local: spec.pool.server.clone(),
     });
     let (to_tunnel, from_stack) = mpsc::sync_channel(QUEUE);
@@ -3774,7 +3771,6 @@ pub(crate) struct Shared {
     pool: Mutex<AddressPool>,
     pub(crate) tunnels: Mutex<HashMap<IpAddr, TunnelQueue>>,
     packets: SyncSender<Packet>,
-    dropped: AtomicU64,
     local: Vec<IpAddr>,
 }
 
@@ -3903,7 +3899,6 @@ pub(crate) fn test_shared() -> Arc<Shared> {
         pool: Mutex::new(pool),
         tunnels: Mutex::new(HashMap::new()),
         packets,
-        dropped: AtomicU64::new(0),
     })
 }
 
@@ -4396,10 +4391,6 @@ fn worker(
         flow_at: 0,
     };
     let mut send_at: Option<Instant> = None;
-    let mut diag_at = Instant::now();
-    let mut diag_pkts = 0u64;
-    let mut diag_full = 0u64;
-    let mut diag_unsent = 0u64;
     loop {
         if conn.is_closed() {
             return;
@@ -4470,10 +4461,7 @@ fn worker(
             loop {
                 match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
                 {
-                    OwnedSend::Queued => {
-                        diag_pkts += 1;
-                        break;
-                    }
+                    OwnedSend::Queued => break,
                     OwnedSend::TooLarge(icmp) => {
                         let _ = shared.packets.try_send(Packet {
                             peer: [0u8; 32],
@@ -4483,13 +4471,11 @@ fn worker(
                         break;
                     }
                     OwnedSend::Full(again) => {
-                        diag_full += 1;
                         let queued = conn.dgram_send_queue_len();
                         if send_at.is_none_or(|at| at <= Instant::now()) {
                             send_at = quic::flush_paced(&mut conn, &sock);
                         }
                         if conn.dgram_send_queue_len() >= queued {
-                            diag_unsent += 1;
                             tunnel.unsent = Some(again);
                             break 'packets;
                         }
@@ -4504,42 +4490,6 @@ fn worker(
         }
         if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
-        }
-        if diag_at.elapsed() >= Duration::from_secs(1) {
-            let stats = conn.stats();
-            let path = conn.path_stats().next();
-            if let Some(path) = path {
-                eprintln!(
-                    "masque-diag t={:?} worker={} pkts={} full={} unsent={} drops={} dq={} cwnd={} rtt={:?} min_rtt={:?} rttvar={:?} delivery={} max_bw={:?} startup={:?} pto={} pmtu={} dgram_sent={} dgram_lost={} lost={} retrans={} sent_bytes={} recv_bytes={} lost_bytes={} stream_retx={}",
-                    diag_at.elapsed(),
-                    worker_id,
-                    diag_pkts,
-                    diag_full,
-                    diag_unsent,
-                    shared.dropped.load(Ordering::Relaxed),
-                    conn.dgram_send_queue_len(),
-                    path.cwnd,
-                    path.rtt,
-                    path.min_rtt,
-                    path.rttvar,
-                    path.delivery_rate,
-                    path.max_bandwidth,
-                    path.startup_exit,
-                    path.total_pto_count,
-                    path.pmtu,
-                    path.dgram_sent,
-                    path.dgram_lost,
-                    path.lost,
-                    path.retrans,
-                    path.sent_bytes,
-                    path.recv_bytes,
-                    path.lost_bytes,
-                    path.stream_retrans_bytes
-                );
-            } else {
-                eprintln!("masque-diag worker={} stats={:?}", worker_id, stats);
-            }
-            diag_at = Instant::now();
         }
     }
 }
@@ -5310,17 +5260,11 @@ pub(crate) fn forward(shared: &Arc<Shared>, spec: &ServerSpec, addrs: &[IpAddr],
             }
         }
         Some(Forward::Stack) => {
-            if shared
-                .packets
-                .try_send(Packet {
-                    peer: peer_key(addrs),
-                    bytes: bytes::Bytes::copy_from_slice(packet).into(),
-                    at: 0,
-                })
-                .is_err()
-            {
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            let _ = shared.packets.try_send(Packet {
+                peer: peer_key(addrs),
+                bytes: bytes::Bytes::copy_from_slice(packet).into(),
+                at: 0,
+            });
         }
         None => {}
     }
@@ -5355,17 +5299,11 @@ fn forward_owned(
             }
         }
         Forward::Stack => {
-            if shared
-                .packets
-                .try_send(Packet {
-                    peer: peer_key(addrs),
-                    bytes: datagram.into(),
-                    at: offset,
-                })
-                .is_err()
-            {
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            let _ = shared.packets.try_send(Packet {
+                peer: peer_key(addrs),
+                bytes: datagram.into(),
+                at: offset,
+            });
         }
     }
 }
@@ -6169,7 +6107,6 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
-            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let spec = ServerSpec {
@@ -6216,7 +6153,6 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
-            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let (blocked_tx, blocked_rx) = mpsc::sync_channel(1);
@@ -6254,7 +6190,6 @@ mod tests {
             pool: Mutex::new(AddressPool::default()),
             tunnels: Mutex::new(HashMap::new()),
             packets,
-            dropped: AtomicU64::new(0),
             local: Vec::new(),
         });
         let spec = ServerSpec {
