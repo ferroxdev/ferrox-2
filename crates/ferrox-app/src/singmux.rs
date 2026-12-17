@@ -596,6 +596,7 @@ impl Replies {
     }
 
     /// Returns a written reply's frame buffer to the session for the parser's next frame.
+    #[cfg(any(test, not(feature = "mux-zero-copy")))]
     pub(crate) fn recycle(&self, data: Vec<u8>) {
         self.inner.return_frame(data);
     }
