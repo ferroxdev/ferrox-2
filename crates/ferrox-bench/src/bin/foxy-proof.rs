@@ -644,6 +644,7 @@ fn pin_fixture() -> Vec<u8> {
     let mut spki = Vec::new();
     der_element(0x30, &spki_body, &mut spki);
     let mut tbs_body = Vec::new();
+    der_element(0x02, &[1], &mut tbs_body);
     for index in 0..4u8 {
         der_element(0x30, &[index], &mut tbs_body);
     }

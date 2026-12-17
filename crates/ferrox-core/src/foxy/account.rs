@@ -1,5 +1,7 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
+use std::fmt::Write as _;
+
 use crate::b64;
 use ring::{digest, hmac, pbkdf2};
 
@@ -263,7 +265,6 @@ impl Signed<'_> {
                     ", hash=\"\"".len() + hash.len()
                 },
         );
-        use std::fmt::Write as _;
         let _ = write!(
             header,
             "Hawk id=\"{token_id}\", ts=\"{}\", nonce=\"{}\", mac=\"{mac}\"",

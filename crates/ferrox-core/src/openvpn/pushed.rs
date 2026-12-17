@@ -178,6 +178,7 @@ const TIMEOUT_ACTION_EXIT: u8 = 2;
 const PEER_ID_MAX: u32 = (1 << 24) - 1;
 const OPTION_LINE_MAX_PARAMETERS: usize = 16;
 
+#[allow(clippy::large_enum_variant)]
 enum OptionLine<'a> {
     Borrowed {
         values: [&'a str; OPTION_LINE_MAX_PARAMETERS],
