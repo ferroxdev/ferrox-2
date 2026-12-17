@@ -764,6 +764,7 @@ pub(crate) fn tls_identity_from_settings(
         curves: Vec::new(),
         send_tickets: true,
         reject_unknown_sni: false,
+        client_ca: None,
         server_config_cache: std::sync::Arc::default(),
         issuer,
         ech_server_keys: None,

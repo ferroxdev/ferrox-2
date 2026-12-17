@@ -253,6 +253,18 @@ selftest_gaps() {
     || { echo "selftest: sing-box stopped serving AnyTLS" >&2; failed=1; }
   matrix_server_serves sing-box snell-raw-down-8 \
     || { echo "selftest: sing-box stopped serving Snell" >&2; failed=1; }
+  matrix_server_serves ferrox openvpn-tcp-down-8 \
+    || { echo "selftest: ferrox stopped serving OpenVPN" >&2; failed=1; }
+  matrix_server_serves sing-box openvpn-tcp-down-8 \
+    || { echo "selftest: sing-box stopped serving OpenVPN" >&2; failed=1; }
+  matrix_server_serves openvpn3 openvpn-tcp-down-8 \
+    && { echo "selftest: OpenVPN 3 was taken for an OpenVPN server" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-tcp-down-8 server \
+    | grep -q "OpenVPN servers" \
+    || { echo "selftest: the OpenVPN 3 server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core openvpn-tcp-down-8 client \
+    | grep -q "OpenVPN clients" \
+    || { echo "selftest: the xray-core OpenVPN client skip lost its reason" >&2; failed=1; }
   matrix_server_serves sshd ssh-raw-down-8 \
     || { echo "selftest: sshd stopped serving SSH" >&2; failed=1; }
   matrix_server_serves ferrox ssh-raw-down-8 \
@@ -736,7 +748,10 @@ ready = {"tag": "matrix-ready", "protocol": "socks", "listen": "127.0.0.1",
 server_tags = {o.get("tag") for o in direct}
 routing = doc.get("routing") or {}
 rules = [r for r in routing.get("rules", []) if r.get("outboundTag") in server_tags]
-server = {"inbounds": doc.get("inbounds", []) + [ready],
+inbounds = doc.get("inbounds", [])
+if "openvpn_server" not in doc:
+    inbounds = inbounds + [ready]
+server = {"inbounds": inbounds,
           "outbounds": direct or [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
 if "openvpn_server" in doc:
     server["openvpn_server"] = doc["openvpn_server"]
@@ -906,9 +921,42 @@ sys.exit(1)
 PY
 }
 
+matrix_openvpn_sink_alias_added=0
+matrix_openvpn_sink_alias_add() {
+  [[ "$(uname -s)" == Linux ]] || return 1
+  local sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}" ip
+  for ip in ip /usr/sbin/ip /sbin/ip; do
+    command -v "$ip" >/dev/null 2>&1 && break
+  done
+  command -v "$ip" >/dev/null 2>&1 || return 1
+  "$ip" -4 addr show dev lo 2>/dev/null | grep -Fq "$sink/" && return 0
+  local -a command=("$ip" -4 addr add "$sink/32" dev lo)
+  if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    command=(sudo -n "${command[@]}")
+  fi
+  "${command[@]}" >/dev/null 2>&1 || return 1
+  matrix_openvpn_sink_alias_added=1
+  return 0
+}
+matrix_openvpn_sink_alias_del() {
+  (( matrix_openvpn_sink_alias_added )) || return 0
+  matrix_openvpn_sink_alias_added=0
+  local sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}" ip
+  for ip in ip /usr/sbin/ip /sbin/ip; do
+    command -v "$ip" >/dev/null 2>&1 && break
+  done
+  command -v "$ip" >/dev/null 2>&1 || return 0
+  local -a command=("$ip" -4 addr del "$sink/32" dev lo)
+  if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    command=(sudo -n "${command[@]}")
+  fi
+  "${command[@]}" >/dev/null 2>&1 || true
+}
+
 server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
+  matrix_openvpn_sink_alias_del
   [[ -n "$server_pid" ]] || return 0
   local image owners owner pwsh list
   local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
@@ -991,7 +1039,7 @@ if [[ "$(uname -s)" == Linux ]] && engine_path openvpn >/dev/null \
     /*) export MATRIX_OPENVPN_PKI="$out/openvpn-pki" ;;
     *) export MATRIX_OPENVPN_PKI="$PWD/$out/openvpn-pki" ;;
   esac
-  export MATRIX_OPENVPN_SINK=10.8.0.1
+  export MATRIX_OPENVPN_SINK=10.8.0.3
   python3 scripts/run-openvpn.py pki "$MATRIX_OPENVPN_PKI" || fail "could not mint the OpenVPN matrix PKI"
 fi
 echo "servers: ${servers[*]}" >>"$out/commands.sh"
@@ -1082,7 +1130,7 @@ while read -r id traffic connections iterations payload duration_ms; do
     }
     if [[ "$id" == openvpn-* ]]; then
       readyport="$srvport"
-      export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+      export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
     else
       unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
     fi
@@ -1292,6 +1340,13 @@ PY
       server_bin="$(engine_path "$server")"
       matrix_stop_udp_port=""
       matrix_udp_carrier "$id" && matrix_stop_udp_port="$srvport"
+      if [[ "$id" == openvpn-* ]] && ! matrix_openvpn_sink_alias_add; then
+        cells_failed+=("$cell (cannot add the OpenVPN sink alias)")
+        echo "::error::$cell: cannot add ${MATRIX_OPENVPN_SINK:-10.8.0.3}/32 to lo" >&2
+        status=1
+        matrix_stop_server
+        continue
+      fi
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
       if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")

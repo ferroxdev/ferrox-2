@@ -157,9 +157,10 @@ matrix_server_serves() {
     sing-box:snell-*) return 0 ;;
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
-    ferrox:openvpn-*) return 1 ;;
+    openvpn3:openvpn-*) return 1 ;;
+    ferrox:openvpn-*) return 0 ;;
     xray-core:openvpn-*) return 1 ;;
-    sing-box:openvpn-*) return 1 ;;
+    sing-box:openvpn-*) return 0 ;;
     xray-core:*-quic-*) return 1 ;;
     sing-box:vless-quic-*) return 0 ;;
     sing-box:*) return 1 ;;
@@ -174,15 +175,22 @@ matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}"
   if [[ "$id" == openvpn-* ]]; then
     if [[ "$role" == server ]]; then
-      if [[ "$engine" != openvpn ]]; then
-        printf '%s\n' "official OpenVPN is the only OpenVPN server in this matrix"
-        return 0
-      fi
-    elif [[ "$engine" != openvpn3 && "$engine" != ferrox ]]; then
-      printf '%s\n' "official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
-      return 0
+      case "$engine" in
+        openvpn | ferrox | sing-box) return 1 ;;
+        *)
+          printf '%s\n' "official OpenVPN, ferrox and sing-box are the OpenVPN servers in this matrix"
+          return 0
+          ;;
+      esac
+    else
+      case "$engine" in
+        openvpn3 | ferrox | sing-box) return 1 ;;
+        *)
+          printf '%s\n' "official OpenVPN 3, sing-box and ferrox are the OpenVPN clients in this cell"
+          return 0
+          ;;
+      esac
     fi
-    return 1
   fi
   if [[ "$engine" == openvpn || "$engine" == openvpn3 ]]; then
     printf '%s\n' "official OpenVPN carries only the OpenVPN cells"
@@ -1625,10 +1633,10 @@ scenario_config() {
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     openvpn-*)
-      local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+      local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
       [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
       cat <<EOF
-{"inbounds": [], "openvpn_server": {"port": $port, "pki": "$dir", "sink": "$sink"},
+{"inbounds": [], "openvpn_server": {"tag": "matrix-server", "port": $port, "pki": "$dir", "sink": "$sink"},
  "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "tcp",
    "tls": {"server_name": "server.test", "certificate_path": "$dir/ca.pem",
            "client_certificate_path": "$dir/client.pem", "client_key_path": "$dir/client.key"},

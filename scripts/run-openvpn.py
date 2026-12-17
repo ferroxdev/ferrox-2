@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-SINK = "10.8.0.1"
+SINK = os.environ.get("MATRIX_OPENVPN_SINK", "10.8.0.3")
 CLIENT = "10.8.0.2"
 NETMASK = str(ipaddress.ip_network("10.8.0.0/24").netmask)
 
@@ -91,6 +91,7 @@ def server_profile(config, profile):
     settings = config.get("openvpn_server") or {}
     directory = settings.get("pki") or os.environ.get("MATRIX_OPENVPN_PKI")
     port = settings.get("port") or os.environ.get("MATRIX_OPENVPN_PORT")
+    sink = settings.get("sink") or SINK
     if not directory or not port:
         fail("the server cell has no pki or port")
     pki(directory)
@@ -103,7 +104,7 @@ dev tun
 duplicate-cn
 topology subnet
 server 10.8.0.0 {NETMASK}
-push "route {SINK} 255.255.255.255"
+push "route {sink} 255.255.255.255"
 keepalive 10 60
 ca {directory}/ca.pem
 cert {directory}/server.pem

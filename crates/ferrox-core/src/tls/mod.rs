@@ -664,6 +664,8 @@ pub struct TlsServerConfig {
     /// The identities the listener serves, in the order the block lists them: the SNI
     /// resolver takes the first whose names match, so element 0 is the fallback.
     pub certs: Vec<CertEntry>,
+    /// Trust anchors that authenticate a client certificate; `None` accepts no client auth.
+    pub client_ca: Option<std::sync::Arc<[Vec<u8>]>>,
     /// The protocols to offer, in preference order. Empty means no ALPN, which
     /// is what a server that only ever carries one protocol leaves it at.
     pub alpn: Vec<Vec<u8>>,
@@ -708,6 +710,7 @@ impl fmt::Debug for TlsServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsServerConfig")
             .field("certs", &self.certs)
+            .field("client_ca", &self.client_ca.as_ref().map(|ca| ca.len()))
             .field("alpn", &self.alpn)
             .field("min_version", &self.min_version)
             .field("max_version", &self.max_version)
@@ -895,6 +898,7 @@ pub fn parse_pem_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsServerCo
         cipher_suites: Vec::new(),
         curves: Vec::new(),
         certs: vec![parse_pem_entry(cert_pem, key_pem)?],
+        client_ca: None,
         send_tickets: true,
         reject_unknown_sni: false,
         server_config_cache: std::sync::Arc::default(),
@@ -904,6 +908,17 @@ pub fn parse_pem_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsServerCo
         kernel_tx: false,
         kernel_rx: false,
     })
+}
+
+/// Every `CERTIFICATE` block in a PEM bundle, the trust anchors a listener verifies clients with.
+pub fn parse_pem_certificates(pem: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+    let certs = pem_blocks(pem, "CERTIFICATE");
+    if certs.is_empty() {
+        return Err(TlsError::Other(
+            "tls CA file holds no CERTIFICATE block".to_owned(),
+        ));
+    }
+    Ok(certs)
 }
 
 /// One identity from a PEM pair: its whole chain, the key that signs for it, and the shape that key names.

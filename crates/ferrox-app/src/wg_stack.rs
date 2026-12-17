@@ -1958,6 +1958,7 @@ struct ClientStack {
     next_port: u16,
     race_bytes: usize,
     retiring: Vec<(SocketHandle, u16, bool)>,
+    pending_tx: VecDeque<Vec<u8>>,
     to_tunnel: ToTunnel,
     addresses: Vec<IpAddr>,
     peers: Vec<PeerConfig>,
@@ -1994,6 +1995,7 @@ impl ClientStack {
             next_port: 49_152,
             race_bytes: 0,
             retiring: Vec::new(),
+            pending_tx: VecDeque::new(),
             to_tunnel: to_tunnel.into(),
             addresses: config.addresses.clone(),
             peers: config.peers.clone(),
@@ -2222,12 +2224,34 @@ impl ClientStack {
             &mut self.race_bytes,
         );
         self.retiring = retiring;
+        while let Some(packet) = self.pending_tx.pop_front() {
+            match self.to_tunnel.try_send(packet) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(packet)) => {
+                    self.pending_tx.push_front(packet);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return moved,
+            }
+        }
         for _ in 0..TX_BURST {
+            if !self.pending_tx.is_empty() {
+                break;
+            }
             let Some(packet) = self.device.tx.pop_front() else {
                 break;
             };
-            if !send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                return moved;
+            match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
+                Flush::Sent => {}
+                Flush::Blocked(packet) => {
+                    self.device.tx.push_front(packet);
+                    break;
+                }
+                Flush::Partial(fragments) => {
+                    self.pending_tx.extend(fragments);
+                    break;
+                }
+                Flush::Closed => return moved,
             }
         }
         let mut retiring = std::mem::take(&mut self.retiring);
@@ -2246,7 +2270,7 @@ impl ClientStack {
             }
         });
         self.retiring = retiring;
-        moved || !self.device.tx.is_empty()
+        moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
 
     #[cfg(unix)]

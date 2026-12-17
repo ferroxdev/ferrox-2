@@ -81,7 +81,7 @@ pub fn exchange(
             .map_err(ClientHandshakeError::KeyMethod)?,
     )?;
     stream.flush()?;
-    let response = read_key_method2(stream)?;
+    let response = read_key_method2_raw(stream, true)?;
     let server =
         KeyMethod2Message::decode(&response, true).map_err(ClientHandshakeError::KeyMethod)?;
     let key_material = derive_key_material(
@@ -123,28 +123,53 @@ pub fn exchange(
     })
 }
 
-fn read_key_method2(stream: &mut impl Read) -> Result<Vec<u8>, ClientHandshakeError> {
+/// Why a key-method-2 record could not be read off the TLS stream.
+#[derive(Debug)]
+pub(super) enum KeyMethodReadError {
+    Io(std::io::Error),
+    KeyMethod(&'static str),
+}
+
+impl From<KeyMethodReadError> for ClientHandshakeError {
+    fn from(error: KeyMethodReadError) -> Self {
+        match error {
+            KeyMethodReadError::Io(error) => Self::Io(error),
+            KeyMethodReadError::KeyMethod(reason) => Self::KeyMethod(reason),
+        }
+    }
+}
+
+/// Read one key-method-2 record: its five-byte header, key source and four
+/// length-prefixed strings.
+pub(super) fn read_key_method2_raw(
+    stream: &mut impl Read,
+    from_server: bool,
+) -> Result<Vec<u8>, KeyMethodReadError> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&read_exact(stream, 5)?);
+    out.extend_from_slice(&read_exact(stream, 5).map_err(KeyMethodReadError::Io)?);
     let method = out[4];
     if method & 0x0f != 2 {
-        return Err(ClientHandshakeError::KeyMethod("unsupported key-method"));
+        return Err(KeyMethodReadError::KeyMethod("unsupported key-method"));
     }
-    out.extend_from_slice(&read_exact(stream, 64)?);
+    let source_len = if from_server { 64 } else { 48 + 64 };
+    out.extend_from_slice(&read_exact(stream, source_len).map_err(KeyMethodReadError::Io)?);
     for _ in 0..4 {
         let length = u16::from_be_bytes(
-            read_exact(stream, 2)?
+            read_exact(stream, 2)
+                .map_err(KeyMethodReadError::Io)?
                 .as_slice()
                 .try_into()
                 .expect("two bytes"),
-        ) as usize;
+        );
         out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&read_exact(stream, length)?);
+        out.extend_from_slice(
+            &read_exact(stream, usize::from(length)).map_err(KeyMethodReadError::Io)?,
+        );
     }
     Ok(out)
 }
 
-fn read_exact(stream: &mut impl Read, length: usize) -> Result<Vec<u8>, ClientHandshakeError> {
+fn read_exact(stream: &mut impl Read, length: usize) -> std::io::Result<Vec<u8>> {
     let mut buffer = vec![0u8; length];
     stream.read_exact(&mut buffer)?;
     Ok(buffer)
@@ -225,6 +250,27 @@ mod tests {
         let mut bytes = message;
         bytes.extend_from_slice(format!("PUSH_REPLY,{push}\0").as_bytes());
         bytes
+    }
+
+    #[test]
+    fn a_key_method_record_keeps_its_length_prefixes_on_the_stream() {
+        let message = KeyMethod2Message {
+            options_string: "V4".to_owned(),
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+            peer_info: "IV_PROTO=134\n".to_owned(),
+            key_source: KeySource {
+                pre_master: vec![9; 48],
+                random1: [3; 32],
+                random2: [4; 32],
+            },
+        };
+        let encoded = message.encode(false).expect("a client message");
+        let mut stream = Cursor::new(encoded.clone());
+        let raw = read_key_method2_raw(&mut stream, false).expect("the record reads");
+        assert_eq!(raw, encoded);
+        let parsed = KeyMethod2Message::decode(&raw, false).expect("the client message decodes");
+        assert_eq!(parsed, message);
     }
 
     #[test]

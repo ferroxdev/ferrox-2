@@ -10,33 +10,40 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::openvpn::{
     AuthDigest, ClientHandshakeConfig, ClientHandshakeError, CompressionSettings, ControlChannel,
-    ControlProtection, DATA_CHANNEL_PING, DataChannel, DataCipher, DataCodec, DataCompression,
-    FragmentReassembler, IpPrefix, OCC_EXIT, OCC_REQUEST, Opcode, PeerId, PushedOptions, SessionId,
-    StaticKey, TlsProtocol, advertised_data_ciphers, client_peer_info, exchange, occ_opcode,
+    ControlProtection, DATA_CHANNEL_PING, DEFAULT_DATA_CIPHERS, DataChannel, DataCipher, DataCodec,
+    DataCompression, FragmentReassembler, IpPrefix, OCC_EXIT, OCC_REQUEST, Opcode, PeerId,
+    PushedOptions, ServerHandshakeConfig, ServerPushConfig, SessionId, StaticKey, TlsProtocol,
+    accept_server_handshake, advertised_data_ciphers, client_peer_info, exchange, occ_opcode,
     occ_reply, tls_options_string,
 };
 use ferrox_core::openvpn::{
     RELIABLE_INITIAL_RETRANSMISSION_TIMEOUT, RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET,
     RELIABLE_MAXIMUM_RETRANSMISSION_TIMEOUT,
 };
-use ferrox_core::tls::{TlsConfig, TlsError, TlsProvider};
+use ferrox_core::tls::{
+    TlsConfig, TlsError, TlsProvider, TlsServerConfig, parse_pem_certificates, parse_pem_entry,
+};
 
-use crate::conn::{Connection, dial_tcp};
+use crate::conn::{Connection, Target, dial_tcp};
 use crate::json::Json;
 use crate::masque_h2::Wake;
-use crate::proxy::{Destination, resolve_endpoint};
+use crate::proxy::{Destination, Outbound, resolve_endpoint};
 use crate::wg_stack::{self, Buf, ClientFlow, Packet, ToTunnel, UdpRoutes};
 use crate::wireguard::DeviceConfig;
 
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_FRAME_OVERHEAD: usize = 2;
+const TUNNEL_BATCH: usize = 256;
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
 const DEFAULT_DNS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
 ];
+const SERVER_TUNNEL_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 1);
+const SERVER_CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
+const SERVER_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 
 #[derive(Clone, Debug)]
 struct Remote {
@@ -92,6 +99,8 @@ enum Wire {
     Tcp {
         stream: Connection,
         incoming: Vec<u8>,
+        cursor: usize,
+        chunk: Box<[u8]>,
         timeout: Option<Duration>,
     },
 }
@@ -149,6 +158,8 @@ impl Wire {
                     Self::Tcp {
                         stream,
                         incoming: Vec::new(),
+                        cursor: 0,
+                        chunk: vec![0u8; 65_536].into_boxed_slice(),
                         timeout: None,
                     },
                     address,
@@ -193,6 +204,31 @@ impl Wire {
         }
     }
 
+    fn send_many(&mut self, packets: &[Vec<u8>]) -> io::Result<()> {
+        if matches!(self, Self::Udp { .. }) {
+            for packet in packets {
+                self.send(packet)?;
+            }
+            return Ok(());
+        }
+        let Self::Tcp { stream, .. } = self else {
+            return Ok(());
+        };
+        let capacity = packets
+            .iter()
+            .map(|packet| TCP_FRAME_OVERHEAD + packet.len())
+            .sum();
+        let mut batch = Vec::with_capacity(capacity);
+        for packet in packets {
+            let length = u16::try_from(packet.len())
+                .map_err(|_| io::Error::other("openvpn TCP frame is longer than 65535 bytes"))?;
+            batch.extend_from_slice(&length.to_be_bytes());
+            batch.extend_from_slice(packet);
+        }
+        stream.write_all(&batch)?;
+        stream.flush()
+    }
+
     fn receive(&mut self, timeout: Duration, wake: Option<&Wake>) -> io::Result<Option<Vec<u8>>> {
         match self {
             Self::Udp {
@@ -223,6 +259,8 @@ impl Wire {
             Self::Tcp {
                 stream,
                 incoming,
+                cursor,
+                chunk,
                 timeout: armed,
             } => {
                 if wake.is_none() && *armed != Some(timeout) {
@@ -230,7 +268,7 @@ impl Wire {
                     *armed = Some(timeout);
                 }
                 loop {
-                    if let Some(packet) = extract_tcp_frame(incoming) {
+                    if let Some(packet) = extract_tcp_frame(incoming, cursor) {
                         return Ok(Some(packet));
                     }
                     if let Some(wake) = wake
@@ -238,10 +276,15 @@ impl Wire {
                     {
                         return Ok(None);
                     }
-                    let mut chunk = [0u8; 16_384];
-                    match stream.read(&mut chunk) {
+                    match stream.read(chunk) {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                        Ok(size) => incoming.extend_from_slice(&chunk[..size]),
+                        Ok(size) => {
+                            if *cursor > 0 {
+                                incoming.drain(..*cursor);
+                                *cursor = 0;
+                            }
+                            incoming.extend_from_slice(&chunk[..size]);
+                        }
                         Err(error) if TlsError::is_timeout(&error) => return Ok(None),
                         Err(error) => return Err(error),
                     }
@@ -272,17 +315,22 @@ fn readable<T>(_io: &T, _wake: &Wake, _timeout: Duration) -> io::Result<bool> {
     Ok(false)
 }
 
-fn extract_tcp_frame(incoming: &mut Vec<u8>) -> Option<Vec<u8>> {
-    if incoming.len() < TCP_FRAME_OVERHEAD {
+fn extract_tcp_frame(incoming: &mut Vec<u8>, cursor: &mut usize) -> Option<Vec<u8>> {
+    let rest = &incoming[*cursor..];
+    if rest.len() < TCP_FRAME_OVERHEAD {
         return None;
     }
-    let length = usize::from(u16::from_be_bytes([incoming[0], incoming[1]]));
-    let end = TCP_FRAME_OVERHEAD + length;
+    let length = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    let end = *cursor + TCP_FRAME_OVERHEAD + length;
     if incoming.len() < end {
         return None;
     }
-    let packet = incoming[TCP_FRAME_OVERHEAD..end].to_vec();
-    incoming.drain(..end);
+    let packet = incoming[*cursor + TCP_FRAME_OVERHEAD..end].to_vec();
+    *cursor = end;
+    if *cursor == incoming.len() {
+        incoming.clear();
+        *cursor = 0;
+    }
     Some(packet)
 }
 
@@ -310,6 +358,7 @@ struct ControlStream {
     handshaking: Arc<AtomicBool>,
     protection_overhead: usize,
     closed: bool,
+    flushed_raw: bool,
 }
 
 impl std::fmt::Debug for ControlStream {
@@ -350,6 +399,7 @@ impl ControlStream {
             handshaking,
             protection_overhead,
             closed: false,
+            flushed_raw: false,
         }
     }
 
@@ -421,13 +471,14 @@ impl ControlStream {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.outbound.drain(..).collect()
         };
-        for packet in outbound {
-            self.wire.send(&packet)?;
+        if !outbound.is_empty() {
+            self.wire.send_many(&outbound)?;
+            self.flushed_raw = true;
         }
         Ok(())
     }
 
-    fn process_packet(&mut self, raw: Vec<u8>) -> io::Result<()> {
+    fn process_packet_with(&mut self, raw: Vec<u8>, acknowledge: bool) -> io::Result<()> {
         let Some(first) = raw.first().copied() else {
             return Ok(());
         };
@@ -448,7 +499,8 @@ impl ControlStream {
                 self.plain.extend(payload);
             }
         }
-        if self.channel.has_pending_acknowledgment()
+        if acknowledge
+            && self.channel.has_pending_acknowledgment()
             && let Ok(Some(ack)) = self.channel.send_ack(now)
         {
             self.wire.send(&ack)?;
@@ -457,18 +509,57 @@ impl ControlStream {
     }
 
     fn pump(&mut self, timeout: Duration) -> io::Result<()> {
+        self.pump_with(timeout, true)
+    }
+
+    fn pump_with(&mut self, timeout: Duration, acknowledge: bool) -> io::Result<()> {
         if self.closed {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         self.maybe_retransmit()?;
         self.flush_outgoing()?;
         self.flush_raw()?;
+        let timeout = if std::mem::take(&mut self.flushed_raw) {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
         if let Some(raw) = self.wire.receive(timeout, self.wake.as_deref())? {
-            self.process_packet(raw)?;
+            self.process_packet_with(raw, acknowledge)?;
+            if self.wake.is_some() {
+                for _ in 1..TUNNEL_BATCH {
+                    let Some(raw) = self.wire.receive(Duration::ZERO, self.wake.as_deref())? else {
+                        break;
+                    };
+                    self.process_packet_with(raw, acknowledge)?;
+                }
+            }
             self.flush_outgoing()?;
             self.flush_raw()?;
         }
         Ok(())
+    }
+
+    fn await_hard_reset_server(&mut self) -> io::Result<()> {
+        loop {
+            if self.channel.session().remote_session_id().is_some() {
+                let reset =
+                    self.channel
+                        .send_hard_reset_server(now_seconds())
+                        .map_err(|error| {
+                            io::Error::other(format!("openvpn server hard reset: {error:?}"))
+                        })?;
+                self.wire.send(&reset)?;
+                return Ok(());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "openvpn server hard reset timed out",
+                ));
+            }
+            self.pump_with(Duration::from_millis(20), false)?;
+        }
     }
 
     fn await_hard_reset(&mut self) -> io::Result<()> {
@@ -497,7 +588,9 @@ impl Read for ControlStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.pump(Duration::from_millis(5))?;
+        if self.plain.is_empty() {
+            self.pump(Duration::from_millis(5))?;
+        }
         if self.plain.is_empty() {
             if self.handshaking.load(Ordering::Relaxed) {
                 while self.plain.is_empty() {
@@ -951,7 +1044,8 @@ fn run_client(
         ping_restart,
         &mut fragments,
         from_tunnel,
-        &tunnel,
+        &tunnel.packets,
+        tunnel.wake.as_deref(),
         stop,
     )
     .map_err(|error| format!("openvpn: tunnel: {error}"))?;
@@ -959,8 +1053,8 @@ fn run_client(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tunnel(
-    session: &mut ferrox_core::tls::ClientSession<ControlStream>,
+fn run_tunnel<S: Read + Write>(
+    session: &mut S,
     shared: &Arc<Mutex<RawQueues>>,
     mut data: DataChannel,
     compression: DataCompression,
@@ -968,7 +1062,8 @@ fn run_tunnel(
     ping_restart: Option<Duration>,
     fragments: &mut Option<FragmentReassembler>,
     from_tunnel: &Receiver<Vec<u8>>,
-    tunnel: &Tunnel,
+    packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut plaintext = [0u8; 512];
@@ -985,7 +1080,7 @@ fn run_tunnel(
             ));
         }
         let identity_compression = compression.is_identity();
-        for _ in 0..64 {
+        for _ in 0..TUNNEL_BATCH {
             match from_tunnel.try_recv() {
                 Ok(packet) => {
                     let encoded = if identity_compression {
@@ -1035,8 +1130,8 @@ fn run_tunnel(
                 &mut data,
                 compression,
                 fragments,
-                &tunnel.packets,
-                tunnel.wake.as_deref(),
+                packets,
+                wake,
                 shared,
                 stop,
             );
@@ -1129,6 +1224,314 @@ fn finish_inbound(
     {
         wake.post();
     }
+}
+
+#[derive(Clone, Debug)]
+struct OpenVpnServerConfig {
+    address: SocketAddr,
+    tls: Arc<TlsServerConfig>,
+    data_ciphers: Vec<String>,
+    fallback_cipher: String,
+    auth: String,
+    mtu: u32,
+    peer_id: Option<u32>,
+    replay_window: u32,
+    compression: CompressionSettings,
+    push: ServerPushConfig,
+}
+
+impl OpenVpnServerConfig {
+    #[allow(clippy::too_many_lines)]
+    fn parse(settings: &Json) -> Result<Self, String> {
+        let pki = field_str(settings, "pki", "pki")
+            .filter(|path| !path.is_empty())
+            .ok_or("openvpn_server: pki names no directory")?;
+        let listen = field_str(settings, "listen", "listen")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("0.0.0.0");
+        let ip = listen
+            .parse::<IpAddr>()
+            .map_err(|_| format!("openvpn_server: listen `{listen}` is not an IP"))?;
+        let network = field_str(settings, "network", "network").unwrap_or("tcp");
+        if !matches!(network, "tcp" | "tcp4" | "tcp6") {
+            return Err(format!(
+                "openvpn_server: unsupported network `{network}` (expected tcp, tcp4 or tcp6)"
+            ));
+        }
+        if (network == "tcp4" && !ip.is_ipv4()) || (network == "tcp6" && !ip.is_ipv6()) {
+            return Err(format!("openvpn_server: `{network}` cannot listen on {ip}"));
+        }
+        let port = field_u32(settings, "port", "port").unwrap_or(u32::from(DEFAULT_PORT));
+        let port =
+            u16::try_from(port).map_err(|_| "openvpn_server: port is out of range".to_owned())?;
+        let sink = field_str(settings, "sink", "sink")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("10.8.0.1")
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "openvpn_server: sink is not an IPv4 address".to_owned())?;
+        let directory = std::path::Path::new(pki);
+        let read_pem = |name: &str| {
+            let path = directory.join(name);
+            std::fs::read(&path)
+                .map_err(|error| format!("openvpn_server: {}: {error}", path.display()))
+        };
+        let cert_pem = read_pem("server.pem")?;
+        let key_pem = read_pem("server.key")?;
+        let ca_pem = read_pem("ca.pem")?;
+        let cert = parse_pem_entry(&cert_pem, &key_pem)
+            .map_err(|error| format!("openvpn_server: server certificate: {error}"))?;
+        let client_ca = parse_pem_certificates(&ca_pem)
+            .map_err(|error| format!("openvpn_server: client CA: {error}"))?;
+        let tls = Arc::new(TlsServerConfig {
+            certs: vec![cert],
+            client_ca: Some(client_ca.into()),
+            alpn: Vec::new(),
+            min_version: Some(0x0303),
+            max_version: None,
+            cipher_suites: Vec::new(),
+            curves: Vec::new(),
+            send_tickets: true,
+            reject_unknown_sni: false,
+            server_config_cache: Arc::default(),
+            issuer: None,
+            ech_server_keys: None,
+            master_key_log: None,
+            kernel_tx: false,
+            kernel_rx: false,
+        });
+        let mut data_ciphers = string_list(
+            settings
+                .get("data_ciphers")
+                .or_else(|| settings.get("dataCiphers")),
+        );
+        if data_ciphers.is_empty() {
+            data_ciphers = DEFAULT_DATA_CIPHERS
+                .iter()
+                .map(|cipher| (*cipher).to_owned())
+                .collect();
+        }
+        let fallback_cipher = field_str(settings, "fallback_cipher", "fallbackCipher")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("AES-256-GCM")
+            .to_owned();
+        let auth = field_str(settings, "auth", "auth")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("SHA256")
+            .to_owned();
+        let mtu = field_u32(settings, "mtu", "mtu").unwrap_or(1500);
+        let peer_id = match field_u32(settings, "peer_id", "peerId") {
+            Some(id) if id <= 0xFF_FFFF => Some(id),
+            Some(_) => return Err("openvpn_server: peer_id is out of range".to_owned()),
+            None => None,
+        };
+        let replay_window = field_u32(settings, "replay_window", "replayWindow").unwrap_or(0);
+        let compression = CompressionSettings::resolve(
+            field_str(settings, "compression", "compression").unwrap_or(""),
+            field_str(settings, "compression_lzo", "compressionLzo").unwrap_or(""),
+        )
+        .map_err(|error| format!("openvpn_server: compression: {error:?}"))?;
+        let push = ServerPushConfig {
+            topology: Some("subnet".to_owned()),
+            ifconfig: Some(format!("{SERVER_CLIENT_ADDRESS} {SERVER_NETMASK}")),
+            route_gateway: Some(SERVER_TUNNEL_ADDRESS.to_string()),
+            routes: vec![(sink.to_string(), "255.255.255.255".to_owned())],
+            ping: Some(10),
+            ping_restart: Some(60),
+        };
+        Ok(Self {
+            address: SocketAddr::new(ip, port),
+            tls,
+            data_ciphers,
+            fallback_cipher,
+            auth,
+            mtu,
+            peer_id,
+            replay_window,
+            compression,
+            push,
+        })
+    }
+}
+
+pub(crate) fn serve_server(settings: &Json, out: Outbound, test: bool) -> Result<(), String> {
+    let config = Arc::new(OpenVpnServerConfig::parse(settings)?);
+    if test {
+        return Ok(());
+    }
+    let address = config.address;
+    let listener = crate::conn::Listener::bind(&Target::Ip(address))
+        .map_err(|error| format!("openvpn_server: cannot listen on {address}: {error}"))?;
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server".to_owned())
+        .spawn(move || {
+            for accepted in listener.incoming() {
+                let Ok(stream) = accepted else {
+                    continue;
+                };
+                let config = Arc::clone(&config);
+                let out = out.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ferrox-openvpn-server-conn".to_owned())
+                    .spawn(move || {
+                        if let Err(error) = run_server_connection(&config, out, stream) {
+                            eprintln!("openvpn_server: {error}");
+                        }
+                    });
+            }
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the accept thread: {error}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_server_connection(
+    config: &OpenVpnServerConfig,
+    out: Outbound,
+    stream: Connection,
+) -> Result<(), String> {
+    let remote = stream
+        .peer_addr()
+        .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_write_timeout(Some(DIAL_TIMEOUT))
+        .map_err(|error| format!("openvpn_server: write timeout: {error}"))?;
+    let local = random_session_id()?;
+    let shared = Arc::new(Mutex::new(RawQueues {
+        outbound: VecDeque::new(),
+        inbound: VecDeque::new(),
+    }));
+    let handshaking = Arc::new(AtomicBool::new(true));
+    let wake = Wake::new();
+    let mut control = ControlStream::new(
+        Wire::Tcp {
+            stream,
+            incoming: Vec::new(),
+            cursor: 0,
+            chunk: vec![0u8; 65_536].into_boxed_slice(),
+            timeout: None,
+        },
+        remote,
+        local,
+        ControlProtection::None,
+        0,
+        Arc::clone(&shared),
+        Arc::clone(&handshaking),
+        wake,
+    );
+    control
+        .await_hard_reset_server()
+        .map_err(|error| format!("openvpn_server: hard reset: {error}"))?;
+    let client_session = control
+        .channel
+        .session()
+        .remote_session_id()
+        .ok_or("openvpn_server: the client sent no session id")?;
+    let mut session = ferrox_core::tls::accept(&config.tls, control)
+        .map_err(|error| format!("openvpn_server: TLS accept: {error}"))?;
+    session
+        .handshake()
+        .map_err(|error| format!("openvpn_server: TLS handshake: {error}"))?;
+    let ciphers: Vec<&str> = config.data_ciphers.iter().map(String::as_str).collect();
+    let handshake = accept_server_handshake(
+        &mut session,
+        &ServerHandshakeConfig {
+            client_session_id: &client_session,
+            server_session_id: &local,
+            protocol: TlsProtocol::from_network(
+                if config.address.is_ipv6() {
+                    "tcp6"
+                } else {
+                    "tcp"
+                },
+                false,
+            ),
+            tls_auth: false,
+            compression: config.compression,
+            data_ciphers: &ciphers,
+            fallback_cipher: &config.fallback_cipher,
+            auth: &config.auth,
+            mtu: config.mtu,
+            peer_id: config.peer_id,
+            push: &config.push,
+        },
+    )
+    .map_err(|error| format!("openvpn_server: key method: {error}"))?;
+    handshaking.store(false, Ordering::Relaxed);
+    let cipher = DataCipher::from_name(&handshake.selected_cipher).ok_or_else(|| {
+        format!(
+            "openvpn_server: unsupported data cipher `{}`",
+            handshake.selected_cipher
+        )
+    })?;
+    let codec = DataCodec::new(&handshake.key_material, true, cipher, config.replay_window)
+        .map_err(|error| format!("openvpn_server: data codec: {error}"))?;
+    let peer_id = handshake.peer_id.map(|id| {
+        PeerId([
+            ((id >> 16) & 0xff) as u8,
+            ((id >> 8) & 0xff) as u8,
+            (id & 0xff) as u8,
+        ])
+    });
+    let data = DataChannel::new(codec, 0, peer_id);
+    let compression = DataCompression::new(config.compression);
+    let ping_interval = config
+        .push
+        .ping
+        .map(|seconds| Duration::from_secs(u64::from(seconds)));
+    let ping_restart = config
+        .push
+        .ping_restart
+        .map(|seconds| Duration::from_secs(u64::from(seconds)));
+    let mut fragments = None;
+    let headroom = data.header_length();
+    let mtu = usize::try_from(config.mtu).unwrap_or(1500);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
+    let (packets, packet_rx) = mpsc::sync_channel::<Packet>(256);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stack_stop = Arc::clone(&stop);
+    let stack_out = out;
+    let device = DeviceConfig {
+        secret: [0u8; 32],
+        addresses: vec![IpAddr::V4(SERVER_TUNNEL_ADDRESS)],
+        peers: Vec::new(),
+        mtu,
+        reserved: [0; 3],
+        is_client: Some(false),
+        no_kernel_tun: true,
+        large_segments: false,
+        dns: Vec::new(),
+    };
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server-stack".to_owned())
+        .spawn(move || {
+            wg_stack::server(
+                device,
+                to_tunnel,
+                packet_rx,
+                stack_out,
+                headroom,
+                mtu,
+                None,
+                Some(stack_stop),
+            );
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the stack thread: {error}"))?;
+    let outcome = run_tunnel(
+        &mut session,
+        &shared,
+        data,
+        compression,
+        ping_interval,
+        ping_restart,
+        &mut fragments,
+        &from_tunnel,
+        &packets,
+        None,
+        &stop,
+    );
+    stop.store(true, Ordering::Relaxed);
+    outcome.map_err(|error| format!("openvpn_server: tunnel: {error}"))
 }
 
 impl OpenVpnClientConfig {
@@ -1752,13 +2155,23 @@ mod tests {
     #[test]
     fn a_tcp_frame_keeps_each_packet_and_waits_for_the_rest() {
         let mut incoming = vec![0, 3, b'a', b'b'];
-        assert_eq!(extract_tcp_frame(&mut incoming), None);
+        let mut cursor = 0;
+        assert_eq!(extract_tcp_frame(&mut incoming, &mut cursor), None);
         incoming.push(b'c');
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"abc".to_vec()));
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut cursor),
+            Some(b"abc".to_vec())
+        );
         assert_eq!(incoming.len(), 0);
         incoming.extend_from_slice(&[0, 1, b'd', 0, 1, b'e']);
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"d".to_vec()));
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"e".to_vec()));
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut cursor),
+            Some(b"d".to_vec())
+        );
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut cursor),
+            Some(b"e".to_vec())
+        );
     }
 
     #[test]

@@ -2482,17 +2482,33 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
         None => builder.with_safe_default_protocol_versions(),
     }
     .map_err(|e| TlsError::Other(format!("rustls protocol versions: {e}")))?;
+    let builder = match &cfg.client_ca {
+        Some(chain) => {
+            let mut roots = RootStore::empty();
+            for der in chain.as_ref() {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der.clone()))
+                    .map_err(|e| TlsError::Other(format!("rustls client CA: {e}")))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                Arc::clone(&crypto_provider),
+            )
+            .build()
+            .map_err(|e| TlsError::Other(format!("rustls client verifier: {e}")))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
     let ticket_identity = ticket_identity(&cfg.certs);
     let mut config = if cfg.certs.len() == 1 && !cfg.reject_unknown_sni && cfg.issuer.is_none() {
         let entry = cfg.certs.into_iter().next().expect("one identity");
         let key = key_of(&entry);
         match entry.ocsp.and_then(|ocsp| ocsp.response) {
             Some(response) => builder
-                .with_no_client_auth()
                 .with_single_cert_with_ocsp(chain_of(entry.cert_chain), key, response)
                 .map_err(|e| TlsError::Other(format!("rustls server identity: {e}")))?,
             None => builder
-                .with_no_client_auth()
                 .with_single_cert(chain_of(entry.cert_chain), key)
                 .map_err(|e| TlsError::Other(format!("rustls server identity: {e}")))?,
         }
@@ -2513,15 +2529,13 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
             key.ocsp = entry.ocsp.and_then(|ocsp| ocsp.response);
             identities.push((Arc::new(key), names));
         }
-        builder
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(IdentityResolver {
-                identities,
-                reject: cfg.reject_unknown_sni,
-                issuer: cfg.issuer.clone(),
-                issued: Mutex::new(std::collections::HashMap::new()),
-                provider: Arc::clone(&crypto_provider),
-            }))
+        builder.with_cert_resolver(Arc::new(IdentityResolver {
+            identities,
+            reject: cfg.reject_unknown_sni,
+            issuer: cfg.issuer.clone(),
+            issued: Mutex::new(std::collections::HashMap::new()),
+            provider: Arc::clone(&crypto_provider),
+        }))
     };
     config.alpn_protocols.clear();
     config.alpn_protocols.extend(cfg.alpn.iter().cloned());
@@ -4662,6 +4676,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: false,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,
@@ -6154,6 +6169,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: false,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,
@@ -6214,6 +6230,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: false,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,
@@ -6275,6 +6292,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: true,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,

@@ -169,13 +169,14 @@ jobs:
         with:
           path: target/parity-engines
           key: matrix-engines-v2-${{ inputs.os }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', '.github/workflows/benchmark-matrix-os.yml') }}
-      - name: install the OpenVPN runtime libraries
+      - name: install the OpenVPN build inputs
         if: runner.os == 'Linux' && contains(inputs.cells, 'openvpn-')
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq liblz4-dev libjsoncpp-dev libxxhash-dev \
-            libcap-dev liblzo2-dev libcap-ng-dev libnl-3-dev libnl-genl-3-dev
+          sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
+            libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
+            liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
       - name: allow the kernel WireGuard client to open a link
         if: runner.os == 'Linux' && contains(inputs.cells, 'wireguard-kernel')
         shell: bash

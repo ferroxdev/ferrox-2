@@ -1,8 +1,8 @@
 # OpenVPN
 
-The OpenVPN client endpoint is carried; the server role is not. The wire half
-both roles share lives in `crates/ferrox-core/src/openvpn/mod.rs`, and the
-client lane that dials it is `crates/ferrox-app/src/openvpn.rs`: the packet framing, the
+The OpenVPN client and TCP server endpoints are carried; the UDP server is not.
+The wire half both roles share lives in `crates/ferrox-core/src/openvpn/mod.rs`,
+and both lanes live in `crates/ferrox-app/src/openvpn.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
 `tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
@@ -13,7 +13,12 @@ TLS client or server advertises. A config that names
 `protocol: openvpn` builds a client: it resolves `server` or `servers`, dials UDP
 or TCP, runs the control-channel TLS handshake and key-method 2, installs the
 pushed address, MTU and DNS on the userspace stack, and carries TCP and UDP
-flows. The server role is open work.
+flows. A top-level `openvpn_server` loads `ca.pem`, `server.pem` and
+`server.key` from its `pki` directory, binds TCP, waits for the client hard
+reset, answers with the server hard reset, completes TLS with client-CA
+verification and key-method 2, answers `PUSH_REQUEST` with a subnet address,
+route and keepalive push, and runs every accepted connection through the same
+control channel, data channel and userspace stack. The UDP server is open work.
 
 The packet framing keeps the reference's five-bit opcode and three-bit key id,
 the eight-byte session ids, the acknowledgement list and the `P_DATA_V2` peer
@@ -35,11 +40,12 @@ bound is the endpoint's, because `ferrox-core` reads no clock.
 
 The data channel is `packet id || tag || ciphertext`, with the packet id in the
 first four nonce bytes, the slot's HMAC key prefix as the other eight, and the
-packet id appended to the associated data. AES-128-GCM, AES-192-GCM,
-AES-256-GCM and ChaCha20-Poly1305 are carried. The CBC data channel is
-`hmac || iv || ciphertext`: the plaintext is the four-byte packet id followed by
-the payload and PKCS#7 padding, the IV is the caller's so a record replays, and
-the slot's `auth` HMAC covers the IV and ciphertext (AES-128/192/256-CBC, with
+packet id, plus the `P_DATA_V2` opcode and peer id, as associated data.
+AES-128-GCM, AES-192-GCM, AES-256-GCM and ChaCha20-Poly1305 are carried.
+The CBC data channel is `hmac || iv || ciphertext`: the plaintext is the
+four-byte packet id followed by the payload and PKCS#7 padding, the IV is the
+caller's so a record replays, and the slot's `auth` HMAC covers the IV and
+ciphertext (AES-128/192/256-CBC, with
 `auth NONE` carrying no tag). The stream data channel is the same
 `hmac || iv || ciphertext` frame, with the IV a deterministic packet id and the
 caller's session timestamp, AES-128/192/256-CFB or -OFB over the payload, and
@@ -162,12 +168,15 @@ replay window and one HMAC family serve both control wrappers and both data
 channels, one `ControlChannel` owns the reliable send/receive pair, the
 session ids and either static-key wrapper, one `DataChannel` owns the
 `P_DATA_V1`/`P_DATA_V2` prefix, the data packet id and the replay window, and
-one client exchange owns key-method 2 and the pushed reply, and the two static-key slots are derived once and read by slot index
+one shared key-method-2 reader and one push builder serve the client and server
+exchanges, the same tunnel pump carries both sessions, and the two static-key
+slots are derived once and read by slot index
 rather than through the reference's per-codec key material views. AES-GCM and
 ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library; AES-CBC rides the same `aes` block cipher.
 
-What was not removed, and is not carried: the server role, generating a
+What was not removed, and is not carried: the UDP server, server-side
+`tls-auth`/`tls-crypt` control wrapping, generating a
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers
 (BF/CAST/DES/ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the
 compression framing (so an inbound LZO or LZ4 payload is refused), and route
@@ -182,9 +191,10 @@ No CI benchmark has measured an OpenVPN data record, so
 `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
 The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
 `openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C
-server serves them, and ferrox is measured beside the official OpenVPN 3
-client. The lane is Linux-only because both comparators need a real TUN device,
-so other runners report it skipped rather than green.
+server, ferrox and sing-box serve them, and the official OpenVPN 3 client,
+ferrox and sing-box are measured as clients. The lane is Linux-only because
+both official comparators need a real TUN device, so other runners report it
+skipped rather than green.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/openvpn.rs
@@ -192,6 +202,7 @@ so other runners report it skipped rather than green.
 - paths: crates/ferrox-core/src/openvpn/challenge.rs
 - paths: crates/ferrox-core/src/openvpn/key_method.rs
 - paths: crates/ferrox-core/src/openvpn/client_handshake.rs
+- paths: crates/ferrox-core/src/openvpn/server_handshake.rs
 - paths: crates/ferrox-core/src/openvpn/control.rs
 - paths: crates/ferrox-core/src/openvpn/control_channel.rs
 - paths: crates/ferrox-core/src/openvpn/data_channel.rs

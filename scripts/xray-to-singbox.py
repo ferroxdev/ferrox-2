@@ -355,6 +355,13 @@ def convert(document):
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": tag},
         }
+    if protocol == "openvpn":
+        endpoint = _openvpn_client(settings, tag)
+        return {
+            "endpoints": [endpoint],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": tag},
+        }
     outbound = {"type": protocol, "tag": tag}
 
     if protocol == "vless":
@@ -735,9 +742,124 @@ def _server_inbound(inbound):
     return converted
 
 
+def _openvpn_client(settings, tag):
+    server = settings.get("server")
+    server_port = settings.get("server_port")
+    if not server:
+        remotes = settings.get("servers")
+        if isinstance(remotes, list) and remotes:
+            remote = _first(remotes, "`servers`")
+            server = remote.get("server")
+            server_port = remote.get("server_port", server_port)
+    if not server or not server_port:
+        raise ValueError("the OpenVPN client needs a server and a server port")
+    endpoint = {
+        "type": "openvpn-client",
+        "tag": tag,
+        "server": server,
+        "server_port": int(server_port),
+    }
+    for key in (
+        "mode",
+        "network",
+        "username",
+        "password",
+        "auth",
+        "data_ciphers",
+        "data_ciphers_fallback",
+        "compression",
+        "compression_lzo",
+        "allow_compression",
+        "mtu",
+        "mss_fix",
+        "mss_fix_disabled",
+        "fragment",
+        "replay_window",
+        "ping_interval",
+        "ping_restart",
+        "route_no_pull",
+    ):
+        if key in settings:
+            endpoint[key] = settings[key]
+    if "fallback_cipher" in settings:
+        endpoint["data_ciphers_fallback"] = settings["fallback_cipher"]
+    tls = settings.get("tls")
+    if isinstance(tls, dict):
+        converted_tls = {}
+        for key in (
+            "server_name",
+            "server_name_type",
+            "certificate",
+            "certificate_path",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+            "peer_fingerprint",
+            "certificate_profile",
+            "version_min",
+            "version_max",
+            "cipher",
+            "groups",
+        ):
+            if key in tls:
+                converted_tls[key] = tls[key]
+        if converted_tls:
+            endpoint["tls"] = converted_tls
+    return endpoint
+
+
+def _openvpn_server(settings):
+    port = settings.get("port")
+    pki = settings.get("pki")
+    if not port:
+        raise ValueError("the OpenVPN server needs a port")
+    if not pki:
+        raise ValueError("the OpenVPN server needs a pki directory")
+    sink = settings.get("sink", "10.8.0.1")
+    ciphers = settings.get("data_ciphers")
+    if isinstance(ciphers, str):
+        ciphers = [ciphers]
+    if not isinstance(ciphers, list) or not ciphers:
+        ciphers = ["AES-256-GCM"]
+    endpoint = {
+        "type": "openvpn-server",
+        "tag": settings.get("tag", "openvpn-server"),
+        "listen": settings.get("listen", "0.0.0.0"),
+        "listen_port": int(port),
+        "network": "tcp",
+        "address": ["10.8.0.1/24"],
+        "topology": "subnet",
+        "tls": {
+            "certificate_path": f"{pki}/server.pem",
+            "key_path": f"{pki}/server.key",
+            "client_certificate_path": f"{pki}/ca.pem",
+            "verify_client_certificate": "require",
+            "version_min": "1.2",
+            "remote_certificate_tls": "client",
+        },
+        "data_ciphers": ciphers,
+        "data_ciphers_fallback": settings.get("fallback_cipher", "AES-256-GCM"),
+        "auth": settings.get("auth", "SHA256"),
+        "mtu": int(settings.get("mtu", 1500)),
+        "duplicate_cn": True,
+        "push": {
+            "routes": [f"{sink}/32"],
+            "ping_interval": "10s",
+            "ping_restart": "60s",
+        },
+        "ping_interval": "10s",
+        "ping_restart": "60s",
+    }
+    return endpoint
+
+
 def convert_server(document):
     inbounds = document.get("inbounds")
-    if not isinstance(inbounds, list) or not inbounds:
+    if not isinstance(inbounds, list):
+        raise ValueError("`inbounds` must be an array")
+    server = document.get("openvpn_server")
+    if not inbounds and server is None:
         raise ValueError("`inbounds` must be a non-empty array")
     converted = {
         "inbounds": [],
@@ -749,6 +871,8 @@ def convert_server(document):
             converted.setdefault("endpoints", []).append(_wireguard_server(inbound))
         else:
             converted["inbounds"].append(_server_inbound(inbound))
+    if server is not None:
+        converted.setdefault("endpoints", []).append(_openvpn_server(server))
     return converted
 
 
