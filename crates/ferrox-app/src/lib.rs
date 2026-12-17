@@ -2089,6 +2089,24 @@ fn serve_source(label: &str, bytes: &[u8], format: SourceFormat, expand_env: boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deeply_nested_yaml_is_refused_instead_of_overflowing() {
+        // 200 levels of flow nesting: the conversion depth bound must refuse it (the JSON parser's own limit would only fire after conversion recursed the whole tree).
+        let mut doc = String::from("a: ");
+        for _ in 0..200 {
+            doc.push('[');
+        }
+        doc.push('1');
+        for _ in 0..200 {
+            doc.push(']');
+        }
+        let result = crate::config_text(doc.as_bytes(), crate::SourceFormat::Yaml);
+        assert!(
+            result.is_err(),
+            "deep YAML nesting must be refused: {result:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_argv_is_an_error_not_a_panic() {

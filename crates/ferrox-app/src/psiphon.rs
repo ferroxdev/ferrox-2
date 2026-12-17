@@ -13353,6 +13353,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tactics_broker_specs_fill_keys_raw_config_never_named() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let params = json::parse(&format!(
+            r#"{{"InproxyClientBrokerSpecs":[{{"BrokerPublicKey":"{secret}","BrokerRootObfuscationSecret":"{secret}","BrokerFrontingSpecs":[{{"Host":"front.example","Addresses":["192.0.2.1"]}}]}}]}}"#
+        ))
+        .expect("params");
+        let brokers = configured_inproxy_brokers(&settings, false, Some(&params));
+        assert_eq!(
+            brokers.len(),
+            1,
+            "the tactics broker spec must be picked up"
+        );
+        assert!(
+            configured_inproxy_brokers(&settings, false, None).is_empty(),
+            "without tactics no brokers are configured"
+        );
+    }
+
+    #[test]
+    fn tactics_restrict_probability_overlays_when_raw_is_silent() {
+        let settings =
+            Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
+        let mut server = test_server(false);
+        server.provider_id = Some("P1".to_owned());
+        let params = json::parse(
+            r#"{"RestrictDirectProviderIDsClientProbability":1.0,"RestrictDirectProviderRegions":{"P1":[""]}}"#,
+        )
+        .expect("params");
+        assert!(
+            settings.restricted_with(Some(&params), &server, false),
+            "tactics probability 1.0 restricts every direct candidate"
+        );
+        assert!(
+            !settings.restricted_with(None, &server, false),
+            "without tactics the default probability restricts nothing"
+        );
+    }
+
+    #[test]
+    fn tactics_incompatible_networks_overlay_when_raw_is_silent() {
+        let settings = Settings::from_json(Some(
+            &json::parse(r#"{"NetworkType":"MOBILE"}"#).expect("settings"),
+        ))
+        .expect("settings");
+        let params =
+            json::parse(r#"{"InproxyClientIncompatibleNetworkTypes":["mobile"]}"#).expect("params");
+        assert!(
+            settings.inproxy_incompatible_with(Some(&params)),
+            "tactics naming the measured network type must mark the client incompatible"
+        );
+        let raw_named = Settings::from_json(Some(
+            &json::parse(
+                r#"{"NetworkType":"MOBILE","InproxyClientIncompatibleNetworkTypes":["wifi"]}"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        assert!(
+            !raw_named.inproxy_incompatible_with(Some(&params)),
+            "an explicit raw list wins over tactics"
+        );
+    }
+
+    #[test]
     fn a_flow_thread_can_carry_the_handshake() {
         const { assert!(DIAL_STACK >= 32 * 1024 * 1024) };
     }
