@@ -29659,7 +29659,7 @@ enum WarmReadKind {
     Ws(crate::ws::WsReader<TlsHalf<TlsWarmSession>>),
     HttpUpgrade(crate::httpupgrade::UpReader<TlsHalf<TlsWarmSession>>),
     HttpHeader(crate::httpheader::HeadReader<TlsHalf<TlsWarmSession>>),
-    Grpc(crate::grpc::GrpcReader<TlsHalf<TlsWarmSession>>),
+    Grpc(Box<crate::grpc::GrpcReader<TlsHalf<TlsWarmSession>>>),
     Xhttp(Box<dyn WindowRead + Send>),
 }
 
@@ -29804,8 +29804,7 @@ impl Write for WarmWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Ws(writer) => writer.write(buf),
-            Self::HttpUpgrade(writer) => writer.write(buf),
-            Self::HttpHeader(writer) => writer.write(buf),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => writer.write(buf),
             Self::Grpc(writer) => {
                 if CarrierSink::send(writer, buf) {
                     Ok(buf.len())
@@ -29826,8 +29825,7 @@ impl Write for WarmWriter {
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         match self {
             Self::Ws(writer) => writer.write_vectored(bufs),
-            Self::HttpUpgrade(writer) => writer.write_vectored(bufs),
-            Self::HttpHeader(writer) => writer.write_vectored(bufs),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => writer.write_vectored(bufs),
             Self::Grpc(writer) => writer.write_vectored(bufs),
             Self::Xhttp(writer) => writer.write_vectored(bufs),
         }
@@ -29836,8 +29834,7 @@ impl Write for WarmWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Ws(writer) => writer.flush(),
-            Self::HttpUpgrade(writer) => writer.flush(),
-            Self::HttpHeader(writer) => writer.flush(),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => writer.flush(),
             Self::Grpc(_) | Self::Xhttp(_) => Ok(()),
         }
     }
@@ -29847,8 +29844,9 @@ impl CarrierSink for WarmWriter {
     fn send(&self, bytes: &[u8]) -> bool {
         match self {
             Self::Ws(writer) => CarrierSink::send(writer, bytes),
-            Self::HttpUpgrade(writer) => CarrierSink::send(writer, bytes),
-            Self::HttpHeader(writer) => CarrierSink::send(writer, bytes),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::send(writer, bytes)
+            }
             Self::Grpc(writer) => CarrierSink::send(writer, bytes),
             Self::Xhttp(writer) => CarrierSink::send(writer, bytes),
         }
@@ -29857,8 +29855,9 @@ impl CarrierSink for WarmWriter {
     fn push(&self, bytes: &[u8]) -> Push {
         match self {
             Self::Ws(writer) => CarrierSink::push(writer, bytes),
-            Self::HttpUpgrade(writer) => CarrierSink::push(writer, bytes),
-            Self::HttpHeader(writer) => CarrierSink::push(writer, bytes),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::push(writer, bytes)
+            }
             Self::Grpc(writer) => CarrierSink::push(writer, bytes),
             Self::Xhttp(writer) => CarrierSink::push(writer, bytes),
         }
@@ -29867,8 +29866,9 @@ impl CarrierSink for WarmWriter {
     fn push_ready(&self, bytes: &[u8]) -> Push {
         match self {
             Self::Ws(writer) => CarrierSink::push_ready(writer, bytes),
-            Self::HttpUpgrade(writer) => CarrierSink::push_ready(writer, bytes),
-            Self::HttpHeader(writer) => CarrierSink::push_ready(writer, bytes),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::push_ready(writer, bytes)
+            }
             Self::Grpc(writer) => CarrierSink::push_ready(writer, bytes),
             Self::Xhttp(writer) => CarrierSink::push_ready(writer, bytes),
         }
@@ -29877,8 +29877,7 @@ impl CarrierSink for WarmWriter {
     fn settle(&self) -> Settle {
         match self {
             Self::Ws(writer) => CarrierSink::settle(writer),
-            Self::HttpUpgrade(writer) => CarrierSink::settle(writer),
-            Self::HttpHeader(writer) => CarrierSink::settle(writer),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => CarrierSink::settle(writer),
             Self::Grpc(writer) => CarrierSink::settle(writer),
             Self::Xhttp(writer) => CarrierSink::settle(writer),
         }
@@ -29887,8 +29886,7 @@ impl CarrierSink for WarmWriter {
     fn progress(&self) -> bool {
         match self {
             Self::Ws(writer) => CarrierSink::progress(writer),
-            Self::HttpUpgrade(writer) => CarrierSink::progress(writer),
-            Self::HttpHeader(writer) => CarrierSink::progress(writer),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => CarrierSink::progress(writer),
             Self::Grpc(writer) => CarrierSink::progress(writer),
             Self::Xhttp(writer) => CarrierSink::progress(writer),
         }
@@ -29897,8 +29895,9 @@ impl CarrierSink for WarmWriter {
     fn read_window(&self) -> Option<usize> {
         match self {
             Self::Ws(writer) => CarrierSink::read_window(writer),
-            Self::HttpUpgrade(writer) => CarrierSink::read_window(writer),
-            Self::HttpHeader(writer) => CarrierSink::read_window(writer),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::read_window(writer)
+            }
             Self::Grpc(writer) => CarrierSink::read_window(writer),
             Self::Xhttp(writer) => CarrierSink::read_window(writer),
         }
@@ -29907,8 +29906,9 @@ impl CarrierSink for WarmWriter {
     fn wait_for_room(&self, turn: Duration) {
         match self {
             Self::Ws(writer) => CarrierSink::wait_for_room(writer, turn),
-            Self::HttpUpgrade(writer) => CarrierSink::wait_for_room(writer, turn),
-            Self::HttpHeader(writer) => CarrierSink::wait_for_room(writer, turn),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::wait_for_room(writer, turn)
+            }
             Self::Grpc(writer) => CarrierSink::wait_for_room(writer, turn),
             Self::Xhttp(writer) => CarrierSink::wait_for_room(writer, turn),
         }
@@ -29917,8 +29917,7 @@ impl CarrierSink for WarmWriter {
     fn close(&self) {
         match self {
             Self::Ws(writer) => CarrierSink::close(writer),
-            Self::HttpUpgrade(writer) => CarrierSink::close(writer),
-            Self::HttpHeader(writer) => CarrierSink::close(writer),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => CarrierSink::close(writer),
             Self::Grpc(writer) => CarrierSink::close(writer),
             Self::Xhttp(writer) => CarrierSink::close(writer),
         }
@@ -29927,8 +29926,9 @@ impl CarrierSink for WarmWriter {
     fn upload_done(&self) {
         match self {
             Self::Ws(writer) => CarrierSink::upload_done(writer),
-            Self::HttpUpgrade(writer) => CarrierSink::upload_done(writer),
-            Self::HttpHeader(writer) => CarrierSink::upload_done(writer),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::upload_done(writer)
+            }
             Self::Grpc(writer) => CarrierSink::upload_done(writer),
             Self::Xhttp(writer) => CarrierSink::upload_done(writer),
         }
@@ -29937,8 +29937,9 @@ impl CarrierSink for WarmWriter {
     fn target_failed(&self, error: &std::io::Error) {
         match self {
             Self::Ws(writer) => CarrierSink::target_failed(writer, error),
-            Self::HttpUpgrade(writer) => CarrierSink::target_failed(writer, error),
-            Self::HttpHeader(writer) => CarrierSink::target_failed(writer, error),
+            Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
+                CarrierSink::target_failed(writer, error)
+            }
             Self::Grpc(writer) => CarrierSink::target_failed(writer, error),
             Self::Xhttp(writer) => CarrierSink::target_failed(writer, error),
         }
@@ -30222,7 +30223,7 @@ fn open_warm_carrier(
             let (reader, writer) = tls_grpc(server, session, &plan.host, settings)?;
             WarmCarrier {
                 reader: WarmReader {
-                    kind: WarmReadKind::Grpc(reader),
+                    kind: WarmReadKind::Grpc(Box::new(reader)),
                     buffer: None,
                 },
                 writer: WarmWriter::Grpc(writer),
@@ -30249,7 +30250,11 @@ fn open_warm_carrier(
     Some((raw, carrier))
 }
 
-fn warm_carrier_refill(key: WarmCarrierKey, cfg: Arc<ferrox_core::tls::TlsConfig>, plan: WarmPlan) {
+fn warm_carrier_refill(
+    key: &WarmCarrierKey,
+    cfg: Arc<ferrox_core::tls::TlsConfig>,
+    plan: WarmPlan,
+) {
     if !TLS_WARM_ON.load(Ordering::Relaxed) {
         return;
     }
@@ -30310,7 +30315,7 @@ fn warm_carrier_refill(key: WarmCarrierKey, cfg: Arc<ferrox_core::tls::TlsConfig
             }
         });
     if spawned.is_err() {
-        warm_carrier_done(&key);
+        warm_carrier_done(key);
     }
 }
 
@@ -30322,12 +30327,12 @@ fn dial_warm_carrier(
     if warm_eligible(None) {
         let key = warm_carrier_key(server, cfg, plan);
         if let Some(carrier) = warm_carrier_take(&key) {
-            warm_carrier_refill(key, Arc::clone(cfg), plan.clone());
+            warm_carrier_refill(&key, Arc::clone(cfg), plan.clone());
             return Some(carrier);
         }
         let dial = FlowDial::capture();
         let (_, carrier) = open_warm_carrier(server, cfg, plan, &dial)?;
-        warm_carrier_refill(key, Arc::clone(cfg), plan.clone());
+        warm_carrier_refill(&key, Arc::clone(cfg), plan.clone());
         return Some(carrier);
     }
     let dial = FlowDial::capture();
@@ -30791,9 +30796,7 @@ fn dial_tls_carried_stream(
     if warm_eligible(carrier.tcp_mask())
         && let Some(plan) = warm_plan(carrier, host, headers, heartbeat, false)
     {
-        let Some(carrier) = dial_warm_carrier(server, tls, &plan) else {
-            return None;
-        };
+        let carrier = dial_warm_carrier(server, tls, &plan)?;
         let (reader, writer) = carrier.into_carried();
         return Some(CarrierStream {
             reader: Box::new(reader) as Box<dyn Read + Send>,
@@ -33110,20 +33113,20 @@ fn dial_trojan_warm(
     trojan: &TrojanOut,
     header: &[u8],
     reader: WarmReader,
-    writer: WarmWriter,
+    writer: &WarmWriter,
 ) {
     match &trojan.carrier {
         Carrier::Ws { .. } => {
             if !writer.write_header(header) {
                 return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             }
-            relay_sink_window_before_join(reader, &writer, client);
+            relay_sink_window_before_join(reader, writer, client);
         }
         Carrier::HttpUpgrade { .. } => {
             if !writer.write_header(header) {
                 return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             }
-            relay_sink(reader, &writer, client, |_| {});
+            relay_sink(reader, writer, client, |_| {});
         }
         Carrier::Grpc(_) => {
             if !writer.write_header(header) {
@@ -33131,7 +33134,7 @@ fn dial_trojan_warm(
             }
             relay_sink_window_with(
                 reader,
-                &writer,
+                writer,
                 client,
                 warm_grpc_mark_dead,
                 warm_grpc_request_ended,
@@ -33141,13 +33144,13 @@ fn dial_trojan_warm(
             if !writer.write_header(header) {
                 return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             }
-            relay_sink_xhttp_drained(reader, &writer, client);
+            relay_sink_xhttp_drained(reader, writer, client);
         }
         Carrier::HttpHeader { .. } => {
             if !writer.write_header(header) {
                 return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             }
-            relay_sink(reader, &writer, client, |_| {});
+            relay_sink(reader, writer, client, |_| {});
         }
         _ => {}
     }
@@ -33189,7 +33192,7 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
             return;
         };
         let (reader, writer) = carrier.into_carried();
-        dial_trojan_warm(client, server, trojan, header, reader, writer);
+        dial_trojan_warm(client, server, trojan, header, reader, &writer);
         return;
     }
     let Some(session) = dial_tls_session_warm(server, cfg, trojan.carrier.tcp_mask()) else {
@@ -33779,13 +33782,13 @@ fn dial_shadowsocks(
             && let Some(cfg) = ss.tls.as_ref()
             && warm_eligible(ss.carrier.tcp_mask())
             && let Some(plan) = warm_plan(&ss.carrier, &ss.host, &ss.headers, ss.heartbeat, false)
-            && match (&plan.carrier, *rung) {
+            && matches!(
+                (&plan.carrier, *rung),
                 (WarmCarrierSpec::Ws { .. }, Rung::Ws)
-                | (WarmCarrierSpec::HttpUpgrade { .. }, Rung::HttpUpgrade)
-                | (WarmCarrierSpec::Grpc(_), Rung::Grpc)
-                | (WarmCarrierSpec::Xhttp(_), Rung::Xhttp) => true,
-                _ => false,
-            }
+                    | (WarmCarrierSpec::HttpUpgrade { .. }, Rung::HttpUpgrade)
+                    | (WarmCarrierSpec::Grpc(_), Rung::Grpc)
+                    | (WarmCarrierSpec::Xhttp(_), Rung::Xhttp)
+            )
         {
             let Some(carrier) = dial_warm_carrier(server, cfg, &plan) else {
                 if climb_or_hold(ladder, *rung, Stage::SocketConnected, Kind::Unreachable) {
