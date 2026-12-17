@@ -29548,7 +29548,7 @@ fn warm_run(job: WarmJob) {
     }
 }
 
-fn warm_worker(jobs: std::sync::mpsc::Receiver<WarmJob>) {
+fn warm_worker(jobs: &std::sync::mpsc::Receiver<WarmJob>) {
     while let Ok(job) = jobs.recv() {
         warm_run(job);
     }
@@ -29578,7 +29578,7 @@ fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
                 let (sender, jobs) = std::sync::mpsc::channel();
                 let spawned = thread::Builder::new()
                     .name(format!("ferrox-warm-tls-{index}"))
-                    .spawn(move || warm_worker(jobs));
+                    .spawn(move || warm_worker(&jobs));
                 if spawned.is_ok() {
                     state.senders.push(sender);
                 }
