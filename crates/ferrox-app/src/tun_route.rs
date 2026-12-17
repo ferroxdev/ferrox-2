@@ -111,6 +111,7 @@ fn restore_replaced(
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(clippy::type_complexity)]
 fn pending_scoped() -> &'static Mutex<Vec<ScopedPin>> {
     static PENDING_SCOPED: std::sync::OnceLock<Mutex<Vec<ScopedPin>>> = std::sync::OnceLock::new();
     PENDING_SCOPED.get_or_init(|| Mutex::new(Vec::new()))
@@ -1546,7 +1547,7 @@ fn scoped_install_row(
     let rc = unsafe { GetIpForwardTable2(AF_INET6, &mut table) };
     if rc == 0 && !table.is_null() {
         // SAFETY: the table header and `dwNumEntries` rows are valid until freed.
-        let count = unsafe { (*table).dwNumEntries as usize };
+        let count = unsafe { (*table).NumEntries as usize };
         let rows = unsafe { std::ptr::addr_of!((*table).Table[0]) };
         for index in 0..count {
             // SAFETY: index < dwNumEntries, inside the allocation.
@@ -1561,7 +1562,14 @@ fn scoped_install_row(
                 row.InterfaceLuid = candidate.InterfaceLuid;
                 row.NextHop = candidate.NextHop;
                 row.Metric = candidate.Metric;
-                scope = candidate.DestinationPrefix.Prefix.Ipv6.sin6_scope_id;
+                scope = unsafe {
+                    candidate
+                        .DestinationPrefix
+                        .Prefix
+                        .Ipv6
+                        .Anonymous
+                        .sin6_scope_id
+                };
                 found = true;
                 break;
             }
@@ -1574,9 +1582,21 @@ fn scoped_install_row(
         let mut best: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
         let mut probe: SOCKADDR_INET = unsafe { std::mem::zeroed() };
         probe.si_family = AF_INET6;
-        probe.Ipv6.sin6_addr = unsafe { std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets()) };
-        // SAFETY: probe is a valid AF_INET6 sockaddr; best is a writable row out-param.
-        let rc = unsafe { GetBestRoute2(&probe, &mut best) };
+        unsafe {
+            probe.Ipv6.sin6_addr = std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets());
+        }
+        // SAFETY: probe is a valid AF_INET6 sockaddr; best is a writable row out-param; null LUID/index/source means any interface, destination-only lookup.
+        let rc = unsafe {
+            GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &probe,
+                0,
+                &mut best,
+                std::ptr::null_mut(),
+            )
+        };
         if rc != 0 {
             return None;
         }
@@ -1584,16 +1604,18 @@ fn scoped_install_row(
         row.InterfaceLuid = best.InterfaceLuid;
         row.NextHop = best.NextHop;
         row.Metric = best.Metric;
-        scope = best.NextHop.Ipv6.sin6_scope_id;
+        scope = unsafe { best.NextHop.Ipv6.Anonymous.sin6_scope_id };
         if scope == 0 {
             scope = best.InterfaceIndex;
         }
     }
     row.DestinationPrefix.PrefixLength = prefix;
     row.DestinationPrefix.Prefix.si_family = AF_INET6;
-    row.DestinationPrefix.Prefix.Ipv6.sin6_addr =
-        unsafe { std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets()) };
-    row.DestinationPrefix.Prefix.Ipv6.sin6_scope_id = scope;
+    unsafe {
+        row.DestinationPrefix.Prefix.Ipv6.sin6_addr =
+            std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets());
+    }
+    unsafe { row.DestinationPrefix.Prefix.Ipv6.Anonymous.sin6_scope_id = scope };
     // SAFETY: row is fully initialized above with a v6 destination, nexthop, and interface identity.
     let rc = unsafe { CreateIpForwardEntry2(&row) };
     // 0 = NO_ERROR, 183 = ERROR_ALREADY_EXISTS (a prior guard's identical scoped pin: record it too, deletes are idempotent).
@@ -1613,6 +1635,11 @@ fn scoped_install(destination: IpAddr, prefix: u8) -> Option<ScopedPin> {
         key: (destination, prefix),
         row,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_delete_pin(pin: &ScopedPin) {
+    scoped_delete_row(&pin.row);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2143,6 +2170,8 @@ fn cleanup_routes(
     replaced: Vec<((IpAddr, u8), Route)>,
     scoped: Vec<ScopedPin>,
 ) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = &scoped;
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
