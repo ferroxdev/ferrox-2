@@ -860,7 +860,7 @@ fn conduit_timeout_with(settings: &Settings, params: Option<&Json>) -> Duration 
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConduitMode {
     Auto,
     Public,
