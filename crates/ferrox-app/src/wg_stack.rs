@@ -51,7 +51,7 @@ const DIAL_RECV_BUFFER: usize = 512 * 1024;
 /// tunnel's round trip is milliseconds, so the queue bounds a fast link.
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
 /// A tunnelled server flow keeps less in flight than a local dial, so a small
-/// client queue does not turn one lost segment into a window collapse.
+/// client queue does not overflow on the first window.
 const SERVER_TCP_SEND_BUFFER: usize = 128 * 1024;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
@@ -3136,7 +3136,7 @@ impl ServerStack {
         );
         socket.set_nagle_enabled(false);
         socket.set_ack_delay(None);
-        socket.set_congestion_control(CongestionControl::None);
+        socket.set_congestion_control(CongestionControl::Reno);
         if socket.listen(IpListenEndpoint { addr: None, port }).is_ok() {
             let handle = self.sockets.add(socket);
             listeners.push(Listener {
