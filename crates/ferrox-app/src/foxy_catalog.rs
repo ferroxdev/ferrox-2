@@ -305,6 +305,23 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_cache_file_reads_as_no_list() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-foxy-catalogue-{}-oversized",
+            std::process::id()
+        ));
+        let mut text = String::with_capacity((8 * 1024 * 1024) + 4096);
+        while text.len() <= (8 * 1024 * 1024) {
+            text.push_str("filler line without tabs\n");
+        }
+        text.push_str("edge.sfo\t8443\tUS\tSFO\n");
+        std::fs::write(&path, text).expect("writes");
+        let (_, read) = read_at(&path);
+        assert!(read.is_empty(), "an oversized cache file is no list at all");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn every_published_country_becomes_the_edges_it_can_be_dialed_on() {
         let edges = edges_of(&parsed());
         let named: Vec<String> = edges
