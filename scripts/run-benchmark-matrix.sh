@@ -382,6 +382,9 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-rs vless-encryption-raw-down-8 client \
     | grep -q "encryption" \
     || { echo "selftest: the xray-rs VLESS encryption skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-raw-mux-down-8 client \
+    | grep -q "never wires it" \
+    || { echo "selftest: the xray-rs mux skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core tuic-raw-down-8 client \
     | grep -q "no TUIC client" \
     || { echo "selftest: the xray-core TUIC client skip lost its reason" >&2; failed=1; }

@@ -189,6 +189,8 @@ def transport_block(stream):
                     continue
                 value = xmux[source]
                 if target in ("keep_alive_period", "max_reusable") and isinstance(value, int) and not isinstance(value, bool):
+                    if value == 0:
+                        continue
                     value = f"{value}s"
                 mapped[target] = value
             if mapped:
@@ -377,6 +379,16 @@ def selftest():
             },
         }
     }, xhttp
+    xhttp_zero = transport_block({
+        "network": "xhttp",
+        "xhttpSettings": {
+            "path": "/tunnel",
+            "xmux": {"maxConnections": 2, "hKeepAlivePeriod": 0, "hMaxReusableSecs": 0},
+        },
+    })
+    assert xhttp_zero == {
+        "xhttp": {"path": "/tunnel", "xmux": {"max_connections": 2}},
+    }, xhttp_zero
     assert split_early_data("/p?ed=-1") == ("/p", 4294967295)
     assert split_early_data("/interop-ws?ed=") == ("/interop-ws?ed=", 0)
     pinned = tls_block({

@@ -585,6 +585,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "xray-rs at this pin has no Hysteria transport"; return 0 ;;
       wireguard-*)
         printf '%s\n' "xray-rs's WireGuard settings parser does not read the matrix's Xray dialect"; return 0 ;;
+      *-mux-*)
+        printf '%s\n' "xray-rs at this pin parses mux but never wires it"; return 0 ;;
       *-grpc-*)
         printf '%s\n' "xray-rs at this pin declares gRPC stream settings but does not wire them"; return 0 ;;
       *-kcp-*)
