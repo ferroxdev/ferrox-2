@@ -8,6 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The reference keeps a successful candidate for a week and a failed one on
 /// cooldown for two hours.
+/// Upper bound for the on-disk scan sidecar; the writer only ever appends recorded candidates, so a larger file is corrupt or foreign.
+const SCAN_FILE_CAP: usize = 16 * 1024 * 1024;
+
 const SCAN_SUCCESS_TTL: Duration = Duration::from_hours(168);
 const SCAN_FAILURE_COOLDOWN: Duration = Duration::from_hours(2);
 /// The reference caps the numbered candidate space at `MaxInt32`.
@@ -1580,7 +1583,17 @@ impl ScanState {
         let Some(path) = &self.path else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        // Capped read: a corrupt or bloated sidecar must not allocate unboundedly on every dial round.
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return;
+        };
+        use std::io::Read as _;
+        let mut raw = Vec::new();
+        if file.take(SCAN_FILE_CAP + 1).read_to_end(&mut raw).is_err() || raw.len() > SCAN_FILE_CAP
+        {
+            return;
+        }
+        let Ok(text) = String::from_utf8(raw) else {
             return;
         };
         let now_unix = Self::unix_now();
