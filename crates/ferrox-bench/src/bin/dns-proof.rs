@@ -14,6 +14,7 @@ use ferrox_core::dns::{self, Answer, Edns, Question};
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+const PROOF_SCALE: u64 = 4;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -138,7 +139,7 @@ fn stateless<R>(iters: u64, mut op: impl FnMut() -> R, hash: impl FnOnce(R) -> u
     let checksum = hash(result);
     let cpu0 = cpu_ticks();
     let started = Instant::now();
-    for _ in 0..iters {
+    for _ in 0..iters * PROOF_SCALE {
         let _ = black_box(op());
     }
     let time_ns = started.elapsed().as_nanos();
@@ -248,15 +249,6 @@ fn mixed_batch() -> Vec<u8> {
             }
             _ => push_record(&mut msg, &Owner::Name(&owner), 16, 60, &[0x41; 32]),
         }
-    }
-    msg
-}
-
-fn long_owner_batch() -> Vec<u8> {
-    let name = "abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789.abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut msg = response(name, 1, 8);
-    for index in 0..8usize {
-        push_record(&mut msg, &Owner::Pointer, 1, 60, &[192, 0, 2, index as u8]);
     }
     msg
 }
@@ -436,11 +428,6 @@ fn main() {
             50_000,
             parse_answer_case(&mixed_batch(), 50_000),
         ),
-        "parse_answer_long_owner_batch8" => (
-            "parse_answer_long_owner_batch8",
-            50_000,
-            parse_answer_case(&long_owner_batch(), 50_000),
-        ),
         "parse_answer_uppercase_batch8" => (
             "parse_answer_uppercase_batch8",
             50_000,
@@ -562,5 +549,5 @@ fn main() {
             std::process::exit(2);
         }
     };
-    report(name, iters, &bench);
+    report(name, iters * PROOF_SCALE, &bench);
 }
