@@ -107,10 +107,15 @@ pub fn tls_options_string(
     auth: Option<&str>,
     tun_mtu: u32,
 ) -> String {
+    use std::fmt::Write as _;
+
     let tun_mtu = if tun_mtu == 0 { 1500 } else { tun_mtu };
     let link_mtu = tun_mtu + 50;
-    let mut options = format!(
-        "V4,dev-type tun,link-mtu {link_mtu},tun-mtu {tun_mtu},proto {}",
+    let mut options = String::with_capacity(192);
+    options.push_str("V4,dev-type tun,link-mtu ");
+    let _ = write!(
+        options,
+        "{link_mtu},tun-mtu {tun_mtu},proto {}",
         protocol.as_str()
     );
     if compression.framing_enabled() {
@@ -124,7 +129,7 @@ pub fn tls_options_string(
     options.push_str(auth);
     if let Some(bits) = cipher_key_bits(cipher) {
         options.push_str(",keysize ");
-        options.push_str(&bits.to_string());
+        let _ = write!(options, "{bits}");
     }
     if tls_auth {
         options.push_str(",tls-auth");
@@ -198,7 +203,9 @@ pub fn client_peer_info(
     mtu: u32,
     allow_compression: AllowCompression,
 ) -> String {
-    let mut peer_info = String::new();
+    use std::fmt::Write as _;
+
+    let mut peer_info = String::with_capacity(256);
     peer_info.push_str("IV_VER=");
     peer_info.push_str(TLS_ADVERTISED_VERSION);
     peer_info.push('\n');
@@ -209,15 +216,20 @@ pub fn client_peer_info(
         peer_info.push_str("IV_NCP=2\n");
     }
     peer_info.push_str("IV_CIPHERS=");
-    peer_info.push_str(&ciphers.join(":"));
+    for (index, cipher) in ciphers.iter().enumerate() {
+        if index != 0 {
+            peer_info.push(':');
+        }
+        peer_info.push_str(cipher);
+    }
     peer_info.push('\n');
     peer_info.push_str("IV_PROTO=");
-    peer_info.push_str(&client_iv_proto(request_push).to_string());
+    let _ = write!(peer_info, "{}", client_iv_proto(request_push));
     peer_info.push('\n');
     if request_push {
         peer_info.push_str("IV_SSO=webauth,openurl,crtext\n");
         peer_info.push_str("IV_MTU=");
-        peer_info.push_str(&(if mtu == 0 { 1500 } else { mtu }).to_string());
+        let _ = write!(peer_info, "{}", if mtu == 0 { 1500 } else { mtu });
         peer_info.push('\n');
     }
     peer_info.push_str("IV_LZ4=1\nIV_LZ4v2=1\n");
@@ -233,11 +245,14 @@ pub fn client_peer_info(
 /// The peer-info a TLS server sends.
 #[must_use]
 pub fn server_peer_info(ciphers: &[&str]) -> String {
-    let mut peer_info = String::new();
+    use std::fmt::Write as _;
+
+    let mut peer_info = String::with_capacity(128);
     peer_info.push_str("IV_PROTO=");
-    peer_info.push_str(
-        &(TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_TLS_KEY_EXPORT | TLS_IV_PROTO_CC_EXIT_NOTIFY)
-            .to_string(),
+    let _ = write!(
+        peer_info,
+        "{}",
+        TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_TLS_KEY_EXPORT | TLS_IV_PROTO_CC_EXIT_NOTIFY
     );
     peer_info.push('\n');
     if supports_ncp_v2(ciphers) {
@@ -245,7 +260,12 @@ pub fn server_peer_info(ciphers: &[&str]) -> String {
     }
     if !ciphers.is_empty() {
         peer_info.push_str("IV_CIPHERS=");
-        peer_info.push_str(&ciphers.join(":"));
+        for (index, cipher) in ciphers.iter().enumerate() {
+            if index != 0 {
+                peer_info.push(':');
+            }
+            peer_info.push_str(cipher);
+        }
         peer_info.push('\n');
     }
     peer_info

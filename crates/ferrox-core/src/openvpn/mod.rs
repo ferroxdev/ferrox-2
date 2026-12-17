@@ -226,6 +226,7 @@ impl Packet {
         if body.len() < position + needed {
             return Err(PacketError::TooShort);
         }
+        packet.acknowledgment_ids.reserve(acknowledgment_count);
         for _ in 0..acknowledgment_count {
             packet.acknowledgment_ids.push(u32::from_be_bytes(
                 body[position..position + 4].try_into().unwrap(),
@@ -255,9 +256,9 @@ impl Packet {
 
     /// Write the packet in the reference framing.
     pub fn serialize(&self) -> Result<Vec<u8>, PacketError> {
-        let mut out = Vec::with_capacity(1 + self.payload.len() + 16);
-        out.push((self.opcode.0 << 3) | (self.key_id & 0x07));
         if self.opcode == Opcode::DATA_V2 {
+            let mut out = Vec::with_capacity(1 + self.peer_id.0.len() + self.payload.len());
+            out.push((self.opcode.0 << 3) | (self.key_id & 0x07));
             out.extend_from_slice(&self.peer_id.0);
             out.extend_from_slice(&self.payload);
             return Ok(out);
@@ -265,6 +266,23 @@ impl Packet {
         if self.opcode.is_control() || self.opcode.is_acknowledgment() {
             let count = u8::try_from(self.acknowledgment_ids.len())
                 .map_err(|_| PacketError::TooManyAcknowledments)?;
+            let capacity = 1
+                + SESSION_ID_LENGTH
+                + 1
+                + self.acknowledgment_ids.len() * PACKET_ID_LENGTH
+                + if self.acknowledgment_ids.is_empty() {
+                    0
+                } else {
+                    SESSION_ID_LENGTH
+                }
+                + if self.opcode == Opcode::ACK_V1 {
+                    0
+                } else {
+                    PACKET_ID_LENGTH
+                }
+                + self.payload.len();
+            let mut out = Vec::with_capacity(capacity);
+            out.push((self.opcode.0 << 3) | (self.key_id & 0x07));
             out.extend_from_slice(&self.local_session_id.0);
             out.push(count);
             for acknowledgment in &self.acknowledgment_ids {
@@ -279,6 +297,8 @@ impl Packet {
             out.extend_from_slice(&self.payload);
             return Ok(out);
         }
+        let mut out = Vec::with_capacity(1 + self.payload.len());
+        out.push((self.opcode.0 << 3) | (self.key_id & 0x07));
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
@@ -462,30 +482,51 @@ impl StaticKey {
         } else {
             text
         };
-        let mut hex = String::with_capacity(body.len());
+        let mut hex = [0u8; 512];
+        let mut hex_len = 0usize;
         for field in body.split_whitespace() {
-            hex.push_str(field);
+            let bytes = field.as_bytes();
+            if hex_len <= 512 && bytes.len() <= 512 - hex_len {
+                hex[hex_len..hex_len + bytes.len()].copy_from_slice(bytes);
+            }
+            hex_len = hex_len.saturating_add(bytes.len());
         }
-        if hex.len() != 512 {
+        if hex_len != 512 {
             return Err("static key must contain exactly 256 bytes");
         }
         let mut material = [0u8; 256];
-        let bytes = hex.as_bytes();
-        for (index, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            material[index] = (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?;
+        for (index, chunk) in hex.as_chunks::<2>().0.iter().enumerate() {
+            let high = HEX_NIBBLES[usize::from(chunk[0])];
+            let low = HEX_NIBBLES[usize::from(chunk[1])];
+            if high == INVALID_HEX_NIBBLE || low == INVALID_HEX_NIBBLE {
+                return Err("static key has a non-hex digit");
+            }
+            material[index] = (high << 4) | low;
         }
         Ok(Self::from_material(&material))
     }
 }
 
-fn hex_nibble(byte: u8) -> Result<u8, &'static str> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err("static key has a non-hex digit"),
+const INVALID_HEX_NIBBLE: u8 = u8::MAX;
+
+const fn hex_nibbles() -> [u8; 256] {
+    let mut table = [INVALID_HEX_NIBBLE; 256];
+    let mut digit = 0u8;
+    while digit < 10 {
+        table[(b'0' + digit) as usize] = digit;
+        digit += 1;
     }
+    let mut letter = 0u8;
+    while letter < 6 {
+        let nibble = letter + 10;
+        table[(b'a' + letter) as usize] = nibble;
+        table[(b'A' + letter) as usize] = nibble;
+        letter += 1;
+    }
+    table
 }
+
+const HEX_NIBBLES: [u8; 256] = hex_nibbles();
 
 /// The send and receive slot for a `key-direction` setting, plus the slot an
 /// incoming packet may also use while the direction is still ambiguous.
@@ -535,29 +576,40 @@ impl LongPacketId {
 
 // --- HMAC, against the standard the PRF is defined in ---------------------
 
-fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+fn hmac_md5_prefixed(key: &[u8], prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 16] {
     let mut block = [0u8; 64];
     if key.len() > 64 {
         block[..16].copy_from_slice(&md5::compute(key).0);
     } else {
         block[..key.len()].copy_from_slice(key);
     }
-    let mut inner = Vec::with_capacity(64 + 64);
-    inner.extend(block.map(|byte| byte ^ 0x36));
-    for part in parts {
-        inner.extend_from_slice(part);
+    let mut inner = md5::Context::new();
+    let ipad = block.map(|byte| byte ^ 0x36);
+    inner.consume(ipad);
+    if let Some(prefix) = prefix {
+        inner.consume(prefix);
     }
-    let digest = md5::compute(&inner).0;
-    let mut outer = Vec::with_capacity(64 + 16);
-    outer.extend(block.map(|byte| byte ^ 0x5c));
-    outer.extend_from_slice(&digest);
-    md5::compute(&outer).0
+    for &part in suffix {
+        inner.consume(part);
+    }
+    let digest = inner.finalize().0;
+    let mut outer = md5::Context::new();
+    let opad = block.map(|byte| byte ^ 0x5c);
+    outer.consume(opad);
+    outer.consume(digest);
+    outer.finalize().0
 }
 
-fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    let mut context = ring::hmac::Context::with_key(&key);
-    for part in parts {
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    hmac_md5_prefixed(key, None, parts)
+}
+
+fn hmac_sha1_with_key(key: &ring::hmac::Key, prefix: Option<&[u8]>, suffix: &[&[u8]]) -> [u8; 20] {
+    let mut context = ring::hmac::Context::with_key(key);
+    if let Some(prefix) = prefix {
+        context.update(prefix);
+    }
+    for part in suffix {
         context.update(part);
     }
     let mut out = [0u8; 20];
@@ -565,9 +617,14 @@ fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
     out
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let mut context = ring::hmac::Context::with_key(&key);
+#[cfg(test)]
+fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    hmac_sha1_with_key(&key, None, parts)
+}
+
+fn hmac_sha256_with_key(key: &ring::hmac::Key, parts: &[&[u8]]) -> [u8; 32] {
+    let mut context = ring::hmac::Context::with_key(key);
     for part in parts {
         context.update(part);
     }
@@ -576,15 +633,9 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA512, key);
-    let mut context = ring::hmac::Context::with_key(&key);
-    for part in parts {
-        context.update(part);
-    }
-    let mut out = [0u8; 64];
-    out.copy_from_slice(context.sign().as_ref());
-    out
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    hmac_sha256_with_key(&key, parts)
 }
 
 /// The HMAC a `tls-auth` key uses.
@@ -618,15 +669,6 @@ impl AuthDigest {
             Self::Sha512 => 64,
         }
     }
-
-    fn mac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-        match self {
-            Self::Md5 => hmac_md5(key, parts).to_vec(),
-            Self::Sha1 => hmac_sha1(key, parts).to_vec(),
-            Self::Sha256 => hmac_sha256(key, parts).to_vec(),
-            Self::Sha512 => hmac_sha512(key, parts).to_vec(),
-        }
-    }
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
@@ -640,12 +682,48 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Clone, Debug)]
+struct AuthKey {
+    bytes: Vec<u8>,
+    hmac: Option<ring::hmac::Key>,
+}
+
+impl AuthKey {
+    fn new(digest: AuthDigest, key: &[u8]) -> Self {
+        let algorithm = match digest {
+            AuthDigest::Md5 => None,
+            AuthDigest::Sha1 => Some(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
+            AuthDigest::Sha256 => Some(ring::hmac::HMAC_SHA256),
+            AuthDigest::Sha512 => Some(ring::hmac::HMAC_SHA512),
+        };
+        Self {
+            bytes: key.to_vec(),
+            hmac: algorithm.map(|algorithm| ring::hmac::Key::new(algorithm, key)),
+        }
+    }
+
+    fn mac(&self, digest: AuthDigest, parts: &[&[u8]]) -> ([u8; 64], usize) {
+        let len = digest.size();
+        let mut out = [0u8; 64];
+        if let Some(key) = &self.hmac {
+            let mut context = ring::hmac::Context::with_key(key);
+            for part in parts {
+                context.update(part);
+            }
+            out[..len].copy_from_slice(context.sign().as_ref());
+        } else {
+            out[..len].copy_from_slice(&hmac_md5(&self.bytes, parts));
+        }
+        (out, len)
+    }
+}
+
 /// The `tls-auth` control-channel wrapper: an HMAC and a long-form packet id
 /// between the header and the body.
 #[derive(Clone, Debug)]
 pub struct ControlAuth {
-    send_key: Vec<u8>,
-    receive_keys: Vec<Vec<u8>>,
+    send_key: AuthKey,
+    receive_keys: Vec<AuthKey>,
     digest: AuthDigest,
     send: LongPacketId,
     receive: ReplayWindow,
@@ -656,10 +734,16 @@ impl ControlAuth {
     pub fn new(key: &StaticKey, direction: i8, digest: AuthDigest) -> Self {
         let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
         let size = digest.size();
-        let send_key = key.slots[send_slot].hmac_key[..size].to_vec();
-        let mut receive_keys = vec![key.slots[receive_slot].hmac_key[..size].to_vec()];
+        let send_key = AuthKey::new(digest, &key.slots[send_slot].hmac_key[..size]);
+        let mut receive_keys = vec![AuthKey::new(
+            digest,
+            &key.slots[receive_slot].hmac_key[..size],
+        )];
         if fallback_slot != receive_slot {
-            receive_keys.push(key.slots[fallback_slot].hmac_key[..size].to_vec());
+            receive_keys.push(AuthKey::new(
+                digest,
+                &key.slots[fallback_slot].hmac_key[..size],
+            ));
         }
         Self {
             send_key,
@@ -679,12 +763,12 @@ impl ControlAuth {
         let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
         let packet_id = self.send.next(now_seconds);
-        let digest = self
-            .digest
-            .mac(&self.send_key, &[packet_id.as_slice(), header, body]);
-        let mut out = Vec::with_capacity(raw.len() + digest.len() + packet_id.len());
+        let (digest, digest_len) = self
+            .send_key
+            .mac(self.digest, &[packet_id.as_slice(), header, body]);
+        let mut out = Vec::with_capacity(raw.len() + digest_len + packet_id.len());
         out.extend_from_slice(header);
-        out.extend_from_slice(&digest);
+        out.extend_from_slice(&digest[..digest_len]);
         out.extend_from_slice(&packet_id);
         out.extend_from_slice(body);
         out
@@ -704,8 +788,8 @@ impl ControlAuth {
         let packet_id = &raw[id_start..id_start + TLS_CONTROL_PACKET_ID_LENGTH];
         let body = &raw[id_start + TLS_CONTROL_PACKET_ID_LENGTH..];
         for key in &self.receive_keys {
-            let expected = self.digest.mac(key, &[packet_id, header, body]);
-            if !constant_time_equal(received, &expected) {
+            let (expected, expected_len) = key.mac(self.digest, &[packet_id, header, body]);
+            if !constant_time_equal(received, &expected[..expected_len]) {
                 continue;
             }
             let sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
@@ -722,11 +806,15 @@ impl ControlAuth {
     }
 }
 
-fn ctr_aes256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
+fn ctr_aes256_in_place(key: &[u8; 32], iv: &[u8; 16], data: &mut [u8]) {
     let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(key, iv)
         .expect("a 32-byte key and a 16-byte iv are valid");
-    cipher.apply_keystream(&mut out);
+    cipher.apply_keystream(data);
+}
+
+fn ctr_aes256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    ctr_aes256_in_place(key, iv, &mut out);
     out
 }
 
@@ -738,12 +826,25 @@ pub struct CryptKeys {
     pub auth: [u8; 32],
 }
 
+#[derive(Clone, Debug)]
+struct CryptDirection {
+    keys: CryptKeys,
+    auth: ring::hmac::Key,
+}
+
+impl CryptDirection {
+    fn new(keys: CryptKeys) -> Self {
+        let auth = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &keys.auth);
+        Self { keys, auth }
+    }
+}
+
 /// The `tls-crypt` control-channel wrapper: the body encrypted under a tag
 /// derived from its own HMAC, packet id in the clear.
 #[derive(Clone, Debug)]
 pub struct ControlCrypt {
-    send: CryptKeys,
-    receive: Vec<CryptKeys>,
+    send: CryptDirection,
+    receive: Vec<CryptDirection>,
     send_state: LongPacketId,
     receive_state: ReplayWindow,
 }
@@ -760,10 +861,14 @@ impl ControlCrypt {
     #[must_use]
     pub fn new(key: &StaticKey, direction: i8) -> Self {
         let (send_slot, receive_slot, fallback_slot) = resolve_key_direction(direction);
-        let send = crypt_keys_from_slot(&key.slots[send_slot]);
-        let mut receive = vec![crypt_keys_from_slot(&key.slots[receive_slot])];
+        let send = CryptDirection::new(crypt_keys_from_slot(&key.slots[send_slot]));
+        let mut receive = vec![CryptDirection::new(crypt_keys_from_slot(
+            &key.slots[receive_slot],
+        ))];
         if fallback_slot != receive_slot {
-            receive.push(crypt_keys_from_slot(&key.slots[fallback_slot]));
+            receive.push(CryptDirection::new(crypt_keys_from_slot(
+                &key.slots[fallback_slot],
+            )));
         }
         Self {
             send,
@@ -780,15 +885,19 @@ impl ControlCrypt {
         let header = &raw[..TLS_CONTROL_HEADER_LENGTH];
         let body = &raw[TLS_CONTROL_HEADER_LENGTH..];
         let packet_id = self.send_state.next(now_seconds);
-        let tag = hmac_sha256(&self.send.auth, &[header, packet_id.as_slice(), body]);
+        let tag = hmac_sha256_with_key(&self.send.auth, &[header, packet_id.as_slice(), body]);
         let mut tag_iv = [0u8; 16];
         tag_iv.copy_from_slice(&tag[..16]);
-        let ciphertext = ctr_aes256(&self.send.encrypt, &tag_iv, body);
         let mut out = Vec::with_capacity(header.len() + packet_id.len() + tag.len() + body.len());
         out.extend_from_slice(header);
         out.extend_from_slice(&packet_id);
         out.extend_from_slice(&tag);
-        out.extend_from_slice(&ciphertext);
+        out.extend_from_slice(body);
+        ctr_aes256_in_place(
+            &self.send.keys.encrypt,
+            &tag_iv,
+            &mut out[header.len() + packet_id.len() + tag.len()..],
+        );
         out
     }
 
@@ -807,10 +916,15 @@ impl ControlCrypt {
         let ciphertext = &raw[body_start..];
         let mut tag_iv = [0u8; 16];
         tag_iv.copy_from_slice(&tag[..16]);
-        for keys in &self.receive {
-            let plaintext = ctr_aes256(&keys.encrypt, &tag_iv, ciphertext);
-            let expected = hmac_sha256(&keys.auth, &[header, packet_id, &plaintext]);
+        let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+        out.extend_from_slice(header);
+        out.extend_from_slice(ciphertext);
+        for direction in &self.receive {
+            ctr_aes256_in_place(&direction.keys.encrypt, &tag_iv, &mut out[header.len()..]);
+            let expected =
+                hmac_sha256_with_key(&direction.auth, &[header, packet_id, &out[header.len()..]]);
             if !constant_time_equal(tag, &expected) {
+                ctr_aes256_in_place(&direction.keys.encrypt, &tag_iv, &mut out[header.len()..]);
                 continue;
             }
             let sequence = u32::from_be_bytes(packet_id[..4].try_into().unwrap());
@@ -818,9 +932,6 @@ impl ControlCrypt {
             if !self.receive_state.accept_long_form(sequence, timestamp) {
                 return None;
             }
-            let mut out = Vec::with_capacity(header.len() + plaintext.len());
-            out.extend_from_slice(header);
-            out.extend_from_slice(&plaintext);
             return Some(out);
         }
         None
@@ -861,6 +972,16 @@ pub fn unwrap_tls_crypt_v2_client_key(
     let mut tag_iv = [0u8; 16];
     tag_iv.copy_from_slice(&wrapped[..16]);
     let ciphertext = &wrapped[TLS_CRYPT_TAG_LENGTH..wrapped.len() - 2];
+    if ciphertext.len() == TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH {
+        let mut material = [0u8; TLS_CRYPT_V2_CLIENT_KEY_DATA_LENGTH];
+        material.copy_from_slice(ciphertext);
+        ctr_aes256_in_place(&encrypt, &tag_iv, &mut material);
+        let expected = hmac_sha256(&server_key[64..96], &[length_bytes, material.as_slice()]);
+        if !constant_time_equal(&wrapped[..TLS_CRYPT_TAG_LENGTH], &expected) {
+            return None;
+        }
+        return Some(material);
+    }
     let plaintext = ctr_aes256(&encrypt, &tag_iv, ciphertext);
     let expected = hmac_sha256(&server_key[64..96], &[length_bytes, plaintext.as_slice()]);
     if !constant_time_equal(&wrapped[..TLS_CRYPT_TAG_LENGTH], &expected) {
@@ -1322,11 +1443,6 @@ fn cbc_decrypt_blocks(block: &AesBlock, iv: &[u8; CBC_BLOCK_SIZE], data: &mut [u
     }
 }
 
-fn pkcs7_pad(data: &mut Vec<u8>, block_size: usize) {
-    let padding = block_size - data.len() % block_size;
-    data.resize(data.len() + padding, padding as u8);
-}
-
 fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
     let padding = usize::from(*data.last()?);
     if padding == 0 || padding > block_size || padding > data.len() {
@@ -1342,41 +1458,35 @@ fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
     Some(&data[..start])
 }
 
-fn prepend_tag(auth: Option<AuthDigest>, key: &[u8], protected: Vec<u8>) -> Vec<u8> {
-    let Some(auth) = auth else {
-        return protected;
-    };
-    let tag = auth.mac(key, &[&protected]);
-    let mut out = Vec::with_capacity(tag.len() + protected.len());
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&protected);
-    out
-}
-
-fn split_verified<'a>(auth: Option<AuthDigest>, key: &[u8], payload: &'a [u8]) -> Option<&'a [u8]> {
+fn split_verified<'a>(
+    auth: Option<AuthDigest>,
+    key: Option<&AuthKey>,
+    payload: &'a [u8],
+) -> Option<&'a [u8]> {
     let Some(auth) = auth else {
         return Some(payload);
     };
+    let key = key?;
     let size = auth.size();
     if payload.len() < size {
         return None;
     }
     let (tag, rest) = payload.split_at(size);
-    let expected = auth.mac(key, &[rest]);
-    constant_time_equal(tag, &expected).then_some(rest)
+    let (expected, expected_len) = key.mac(auth, &[rest]);
+    constant_time_equal(tag, &expected[..expected_len]).then_some(rest)
 }
 
 #[derive(Clone, Debug)]
 struct CbcDirection {
     cipher: AesBlock,
-    hmac_key: Vec<u8>,
+    hmac_key: Option<AuthKey>,
 }
 
 impl CbcDirection {
-    fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, hmac_size: usize) -> Self {
+    fn from_slot(slot: &StaticKeySlot, cipher: CbcCipher, auth: Option<AuthDigest>) -> Self {
         Self {
             cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
-            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+            hmac_key: auth.map(|digest| AuthKey::new(digest, &slot.hmac_key[..digest.size()])),
         }
     }
 }
@@ -1409,7 +1519,6 @@ impl CbcDataCodec {
         material.copy_from_slice(&key_material[..256]);
         let key = StaticKey::from_material(&material);
         let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
-        let hmac_size = auth.map_or(0, AuthDigest::size);
         let window_size = if replay_window_size == 0 {
             DEFAULT_REPLAY_WINDOW
         } else {
@@ -1417,8 +1526,8 @@ impl CbcDataCodec {
         };
         Ok(Self {
             auth,
-            send: CbcDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
-            receive: CbcDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            send: CbcDirection::from_slot(&key.slots[send_slot], cipher, auth),
+            receive: CbcDirection::from_slot(&key.slots[receive_slot], cipher, auth),
             replay: ReplayWindow::new(window_size),
         })
     }
@@ -1426,20 +1535,28 @@ impl CbcDataCodec {
     /// Seal one payload, returning the on-wire bytes.
     #[must_use]
     pub fn encode(&self, packet_id: u32, iv: &[u8; CBC_BLOCK_SIZE], payload: &[u8]) -> Vec<u8> {
-        let mut ciphertext = Vec::with_capacity(PACKET_ID_LENGTH + payload.len() + CBC_BLOCK_SIZE);
-        ciphertext.extend_from_slice(&packet_id.to_be_bytes());
-        ciphertext.extend_from_slice(payload);
-        pkcs7_pad(&mut ciphertext, CBC_BLOCK_SIZE);
-        cbc_encrypt_blocks(&self.send.cipher, iv, &mut ciphertext);
-        let mut protected = Vec::with_capacity(CBC_BLOCK_SIZE + ciphertext.len());
-        protected.extend_from_slice(iv);
-        protected.extend_from_slice(&ciphertext);
-        prepend_tag(self.auth, &self.send.hmac_key, protected)
+        let tag_size = self.auth.map_or(0, AuthDigest::size);
+        let mut out = Vec::with_capacity(
+            tag_size + CBC_BLOCK_SIZE + PACKET_ID_LENGTH + payload.len() + CBC_BLOCK_SIZE,
+        );
+        out.resize(tag_size, 0);
+        out.extend_from_slice(iv);
+        let ciphertext_start = out.len();
+        out.extend_from_slice(&packet_id.to_be_bytes());
+        out.extend_from_slice(payload);
+        let padding = CBC_BLOCK_SIZE - (PACKET_ID_LENGTH + payload.len()) % CBC_BLOCK_SIZE;
+        out.resize(out.len() + padding, padding as u8);
+        cbc_encrypt_blocks(&self.send.cipher, iv, &mut out[ciphertext_start..]);
+        if let (Some(auth), Some(key)) = (self.auth, self.send.hmac_key.as_ref()) {
+            let (tag, tag_len) = key.mac(auth, &[&out[tag_size..]]);
+            out[..tag_size].copy_from_slice(&tag[..tag_len]);
+        }
+        out
     }
 
     /// Open one payload; a replayed packet id is refused after the tag verifies.
     pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
+        let protected = split_verified(self.auth, self.receive.hmac_key.as_ref(), payload)?;
         if protected.len() < CBC_BLOCK_SIZE * 2 || !protected.len().is_multiple_of(CBC_BLOCK_SIZE) {
             return None;
         }
@@ -1447,15 +1564,21 @@ impl CbcDataCodec {
         iv.copy_from_slice(&protected[..CBC_BLOCK_SIZE]);
         let mut plaintext = protected[CBC_BLOCK_SIZE..].to_vec();
         cbc_decrypt_blocks(&self.receive.cipher, &iv, &mut plaintext);
-        let plaintext = pkcs7_unpad(&plaintext, CBC_BLOCK_SIZE)?;
-        if plaintext.len() < PACKET_ID_LENGTH {
-            return None;
-        }
-        let packet_id = u32::from_be_bytes(plaintext[..PACKET_ID_LENGTH].try_into().unwrap());
+        let (plaintext_len, packet_id) = {
+            let unpadded = pkcs7_unpad(&plaintext, CBC_BLOCK_SIZE)?;
+            if unpadded.len() < PACKET_ID_LENGTH {
+                return None;
+            }
+            let packet_id = u32::from_be_bytes(unpadded[..PACKET_ID_LENGTH].try_into().unwrap());
+            (unpadded.len(), packet_id)
+        };
         if !self.replay.accept(packet_id) {
             return None;
         }
-        Some((packet_id, plaintext[PACKET_ID_LENGTH..].to_vec()))
+        plaintext.truncate(plaintext_len);
+        plaintext.copy_within(PACKET_ID_LENGTH.., 0);
+        plaintext.truncate(plaintext_len - PACKET_ID_LENGTH);
+        Some((packet_id, plaintext))
     }
 }
 
@@ -1558,15 +1681,15 @@ fn ofb_xor(cipher: &AesBlock, iv: &mut [u8; CBC_BLOCK_SIZE], data: &mut [u8]) {
 struct StreamDirection {
     cipher: AesBlock,
     mode: StreamMode,
-    hmac_key: Vec<u8>,
+    hmac_key: Option<AuthKey>,
 }
 
 impl StreamDirection {
-    fn from_slot(slot: &StaticKeySlot, cipher: StreamCipher, hmac_size: usize) -> Self {
+    fn from_slot(slot: &StaticKeySlot, cipher: StreamCipher, auth: Option<AuthDigest>) -> Self {
         Self {
             cipher: AesBlock::new(cipher.key_length(), &slot.cipher_key),
             mode: cipher.mode(),
-            hmac_key: slot.hmac_key[..hmac_size].to_vec(),
+            hmac_key: auth.map(|digest| AuthKey::new(digest, &slot.hmac_key[..digest.size()])),
         }
     }
 
@@ -1606,7 +1729,6 @@ impl StreamDataCodec {
         material.copy_from_slice(&key_material[..256]);
         let key = StaticKey::from_material(&material);
         let (send_slot, receive_slot) = if server { (1, 0) } else { (0, 1) };
-        let hmac_size = auth.map_or(0, AuthDigest::size);
         let window_size = if replay_window_size == 0 {
             DEFAULT_REPLAY_WINDOW
         } else {
@@ -1614,8 +1736,8 @@ impl StreamDataCodec {
         };
         Ok(Self {
             auth,
-            send: StreamDirection::from_slot(&key.slots[send_slot], cipher, hmac_size),
-            receive: StreamDirection::from_slot(&key.slots[receive_slot], cipher, hmac_size),
+            send: StreamDirection::from_slot(&key.slots[send_slot], cipher, auth),
+            receive: StreamDirection::from_slot(&key.slots[receive_slot], cipher, auth),
             replay: ReplayWindow::new(window_size),
         })
     }
@@ -1626,19 +1748,26 @@ impl StreamDataCodec {
         let mut header = [0u8; CBC_BLOCK_SIZE];
         header[..PACKET_ID_LENGTH].copy_from_slice(&packet_id.to_be_bytes());
         header[PACKET_ID_LENGTH..PACKET_ID_LENGTH * 2].copy_from_slice(&timestamp.to_be_bytes());
-        let mut ciphertext = payload.to_vec();
+        let tag_size = self.auth.map_or(0, AuthDigest::size);
+        let mut out = Vec::with_capacity(tag_size + CBC_BLOCK_SIZE + payload.len());
+        out.resize(tag_size, 0);
+        out.extend_from_slice(&header);
+        let ciphertext_start = out.len();
+        out.extend_from_slice(payload);
         let mut state = header;
-        self.send.apply(true, &mut state, &mut ciphertext);
-        let mut protected = Vec::with_capacity(CBC_BLOCK_SIZE + ciphertext.len());
-        protected.extend_from_slice(&header);
-        protected.extend_from_slice(&ciphertext);
-        prepend_tag(self.auth, &self.send.hmac_key, protected)
+        self.send
+            .apply(true, &mut state, &mut out[ciphertext_start..]);
+        if let (Some(auth), Some(key)) = (self.auth, self.send.hmac_key.as_ref()) {
+            let (tag, tag_len) = key.mac(auth, &[&out[tag_size..]]);
+            out[..tag_size].copy_from_slice(&tag[..tag_len]);
+        }
+        out
     }
 
     /// Open one payload; a replayed long-form id is refused after the tag
     /// verifies.
     pub fn decode(&mut self, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        let protected = split_verified(self.auth, &self.receive.hmac_key, payload)?;
+        let protected = split_verified(self.auth, self.receive.hmac_key.as_ref(), payload)?;
         if protected.len() <= CBC_BLOCK_SIZE {
             return None;
         }
@@ -1729,7 +1858,16 @@ impl KeyMethod2Message {
     /// Write the payload a key-method-2 exchange sends. `from_server` is true
     /// when this is the server's reply, which carries no pre-master.
     pub fn encode(&self, from_server: bool) -> Result<Vec<u8>, &'static str> {
-        let mut out = Vec::with_capacity(256);
+        let length_prefixed = |value: &str| 2 + value.len() + 1;
+        let capacity = 4
+            + 1
+            + if from_server { 0 } else { 48 }
+            + 64
+            + length_prefixed(&self.options_string)
+            + length_prefixed(&self.username)
+            + length_prefixed(&self.password)
+            + length_prefixed(&self.peer_info);
+        let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(&0u32.to_be_bytes());
         out.push(KEY_METHOD_2);
         if !from_server {
@@ -1800,38 +1938,40 @@ impl KeyMethod2Message {
     }
 }
 
-fn tls1_phash_md5(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+fn tls1_phash_md5(secret: &[u8], seed: &[&[u8]], output_length: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(output_length);
-    let mut iteration = hmac_md5(secret, &[seed]).to_vec();
+    let mut iteration = hmac_md5_prefixed(secret, None, seed);
     while out.len() < output_length {
-        out.extend_from_slice(&hmac_md5(secret, &[&iteration, seed]));
+        let block = hmac_md5_prefixed(secret, Some(&iteration[..]), seed);
+        let take = (output_length - out.len()).min(block.len());
+        out.extend_from_slice(&block[..take]);
         if out.len() >= output_length {
             break;
         }
-        iteration = hmac_md5(secret, &[&iteration]).to_vec();
+        iteration = hmac_md5_prefixed(secret, Some(&iteration[..]), &[]);
     }
-    out.truncate(output_length);
     out
 }
 
-fn tls1_phash_sha1(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(output_length);
-    let mut iteration = hmac_sha1(secret, &[seed]).to_vec();
-    while out.len() < output_length {
-        out.extend_from_slice(&hmac_sha1(secret, &[&iteration, seed]));
-        if out.len() >= output_length {
+fn tls1_phash_sha1_xor(secret: &[u8], seed: &[&[u8]], out: &mut [u8]) {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
+    let mut offset = 0usize;
+    let mut iteration = hmac_sha1_with_key(&key, None, seed);
+    while offset < out.len() {
+        let block = hmac_sha1_with_key(&key, Some(&iteration[..]), seed);
+        let take = (out.len() - offset).min(block.len());
+        for (target, byte) in out[offset..offset + take].iter_mut().zip(&block[..take]) {
+            *target ^= byte;
+        }
+        offset += take;
+        if offset >= out.len() {
             break;
         }
-        iteration = hmac_sha1(secret, &[&iteration]).to_vec();
+        iteration = hmac_sha1_with_key(&key, Some(&iteration[..]), &[]);
     }
-    out.truncate(output_length);
-    out
 }
 
-/// The `OpenVPN` TLS-1 PRF: MD5 over the first half of the secret XOR SHA-1 over
-/// the second.
-#[must_use]
-pub fn openvpn_tls1_prf(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+fn tls1_prf_parts(secret: &[u8], seed: &[&[u8]], output_length: usize) -> Vec<u8> {
     if output_length == 0 {
         return Vec::new();
     }
@@ -1839,12 +1979,16 @@ pub fn openvpn_tls1_prf(secret: &[u8], seed: &[u8], output_length: usize) -> Vec
     let split = half + (secret.len() & 1);
     let first = &secret[..split];
     let second = &secret[half..half + split];
-    let mut md5 = tls1_phash_md5(first, seed, output_length);
-    let sha1 = tls1_phash_sha1(second, seed, output_length);
-    for (left, right) in md5.iter_mut().zip(&sha1) {
-        *left ^= right;
-    }
-    md5
+    let mut out = tls1_phash_md5(first, seed, output_length);
+    tls1_phash_sha1_xor(second, seed, &mut out);
+    out
+}
+
+/// The `OpenVPN` TLS-1 PRF: MD5 over the first half of the secret XOR SHA-1 over
+/// the second.
+#[must_use]
+pub fn openvpn_tls1_prf(secret: &[u8], seed: &[u8], output_length: usize) -> Vec<u8> {
+    tls1_prf_parts(secret, &[seed], output_length)
 }
 
 /// The labelled PRF over both session ids.
@@ -1858,19 +2002,17 @@ pub fn openvpn_prf(
     server_session_id: &[u8],
     output_length: usize,
 ) -> Vec<u8> {
-    let mut seed = Vec::with_capacity(
-        label.len()
-            + client_seed.len()
-            + server_seed.len()
-            + client_session_id.len()
-            + server_session_id.len(),
-    );
-    seed.extend_from_slice(label);
-    seed.extend_from_slice(client_seed);
-    seed.extend_from_slice(server_seed);
-    seed.extend_from_slice(client_session_id);
-    seed.extend_from_slice(server_session_id);
-    openvpn_tls1_prf(secret, &seed, output_length)
+    tls1_prf_parts(
+        secret,
+        &[
+            label,
+            client_seed,
+            server_seed,
+            client_session_id,
+            server_session_id,
+        ],
+        output_length,
+    )
 }
 
 /// Derive the 256-byte data-channel key material from the key-method-2 source.
@@ -1953,12 +2095,9 @@ fn push_command_options<'a>(payload: &'a str, command: &str) -> Option<Vec<&'a s
     if !parts.next()?.trim().eq_ignore_ascii_case(command) {
         return None;
     }
-    Some(
-        parts
-            .map(str::trim)
-            .filter(|option| !option.is_empty())
-            .collect(),
-    )
+    let mut selected = Vec::with_capacity(payload.len() / 16 + 1);
+    selected.extend(parts.map(str::trim).filter(|option| !option.is_empty()));
+    Some(selected)
 }
 
 /// The value of one option in a `PUSH_REPLY`, splitting it at the first space.
@@ -1974,8 +2113,13 @@ pub fn push_update_value<'a>(payload: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn push_command_value<'a>(payload: &'a str, command: &str, key: &str) -> Option<&'a str> {
-    push_command_options(payload, command)?
-        .into_iter()
+    let mut parts = payload.split(',');
+    if !parts.next()?.trim().eq_ignore_ascii_case(command) {
+        return None;
+    }
+    parts
+        .map(str::trim)
+        .filter(|option| !option.is_empty())
         .find_map(|option| {
             let (name, value) = option.split_once(' ')?;
             (name == key).then_some(value)

@@ -305,6 +305,74 @@ jobs:
             exit 1
           fi
 
+  openvpn-proof:
+    name: OpenVPN proof
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          path: base
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-proof
+          cache-on-failure: true
+      - name: build the base proof binary
+        shell: bash
+        run: |
+          mkdir -p base/crates/ferrox-bench/src/bin
+          cp crates/ferrox-bench/src/bin/openvpn-proof.rs base/crates/ferrox-bench/src/bin/openvpn-proof.rs
+          cargo build --locked --release -p ferrox-bench --bin openvpn-proof \
+            --manifest-path base/Cargo.toml \
+            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof-base"
+          cp target/openvpn-proof-base/release/openvpn-proof /tmp/openvpn-proof-base
+      - name: build the head proof binary
+        shell: bash
+        run: |
+          cargo build --locked --release -p ferrox-bench --bin openvpn-proof \
+            --target-dir "$GITHUB_WORKSPACE/target/openvpn-proof-head"
+          cp target/openvpn-proof-head/release/openvpn-proof /tmp/openvpn-proof-head
+      - name: run and compare the OpenVPN proof rows
+        shell: bash
+        run: |
+          mkdir -p target/openvpn-proof-results
+          : > target/openvpn-proof-results/base.jsonl
+          : > target/openvpn-proof-results/head.jsonl
+          mapfile -t scenarios < <(python3 scripts/openvpn-proof.py list)
+          for repeat in 1 2 3 4 5 6; do
+            for scenario in "${scenarios[@]}"; do
+              if (( repeat % 2 == 1 )); then
+                /tmp/openvpn-proof-base "$scenario" >> target/openvpn-proof-results/base.jsonl
+                /tmp/openvpn-proof-head "$scenario" >> target/openvpn-proof-results/head.jsonl
+              else
+                /tmp/openvpn-proof-head "$scenario" >> target/openvpn-proof-results/head.jsonl
+                /tmp/openvpn-proof-base "$scenario" >> target/openvpn-proof-results/base.jsonl
+              fi
+            done
+          done
+          python3 scripts/openvpn-proof.py compare \
+            target/openvpn-proof-results/base.jsonl \
+            target/openvpn-proof-results/head.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: publish the OpenVPN proof rows
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openvpn-proof
+          path: target/openvpn-proof-results/*.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
   engine-macos:
     name: engine macos
     if: github.event_name == 'workflow_dispatch' && (inputs.macos || vars.FERROX_MACOS_RUNNERS == 'true')
@@ -331,7 +399,7 @@ jobs:
 
   result:
     name: result
-    needs: [plan, gates, lint, test, links]
+    needs: [plan, gates, lint, test, links, openvpn-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

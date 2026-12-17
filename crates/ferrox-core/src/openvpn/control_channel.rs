@@ -133,12 +133,17 @@ impl ControlChannel {
 
     /// Unwrap and parse one datagram, leaving the session check to the caller.
     pub fn decode(&mut self, raw: &[u8], _now_seconds: u32) -> Option<Packet> {
-        let raw = match &mut self.protection {
-            ControlProtection::None => raw.to_vec(),
-            ControlProtection::Auth(auth) => auth.decode(raw)?,
-            ControlProtection::Crypt(crypt) => crypt.decode(raw)?,
-        };
-        Packet::parse(&raw).ok()
+        match &mut self.protection {
+            ControlProtection::None => Packet::parse(raw).ok(),
+            ControlProtection::Auth(auth) => {
+                let raw = auth.decode(raw)?;
+                Packet::parse(&raw).ok()
+            }
+            ControlProtection::Crypt(crypt) => {
+                let raw = crypt.decode(raw)?;
+                Packet::parse(&raw).ok()
+            }
+        }
     }
 
     /// Serialize and wrap one already-built packet.

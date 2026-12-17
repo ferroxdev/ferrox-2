@@ -87,24 +87,21 @@ impl OutgoingReliableState {
         {
             self.pending_acknowledgment_ids.insert(packet.id);
         }
-        for &acknowledged_id in &packet.acknowledgment_ids {
-            let mut index = 0;
-            while index < self.in_flight_packets.len() {
-                let in_flight = &mut self.in_flight_packets[index];
-                if acknowledged_id == in_flight.packet.id {
-                    let last = self.in_flight_packets.len() - 1;
-                    self.in_flight_packets.swap(index, last);
-                    self.in_flight_packets.pop();
-                    continue;
-                }
-                if acknowledged_id > in_flight.packet.id {
-                    in_flight.higher_packet_acknowledges =
-                        in_flight.higher_packet_acknowledges.saturating_add(1);
-                }
-                index += 1;
+        let acknowledgments = &packet.acknowledgment_ids;
+        self.in_flight_packets.retain_mut(|in_flight| {
+            if acknowledgments.contains(&in_flight.packet.id) {
+                return false;
             }
-        }
-        self.in_flight_packets.sort_by_key(|entry| entry.packet.id);
+            let mut higher = 0u32;
+            for &acknowledged_id in acknowledgments {
+                if acknowledged_id > in_flight.packet.id {
+                    higher = higher.saturating_add(1);
+                }
+            }
+            in_flight.higher_packet_acknowledges =
+                in_flight.higher_packet_acknowledges.saturating_add(higher);
+            true
+        });
     }
 
     #[must_use]
@@ -156,13 +153,18 @@ impl OutgoingReliableState {
             return false;
         }
         let packet_id = packet.id;
-        self.in_flight_packets.push(InFlightPacket {
-            packet,
-            retransmission_deadline: None,
-            higher_packet_acknowledges: 0,
-            retransmission_count: 0,
-        });
-        self.in_flight_packets.sort_by_key(|entry| entry.packet.id);
+        let position = self
+            .in_flight_packets
+            .partition_point(|entry| entry.packet.id <= packet_id);
+        self.in_flight_packets.insert(
+            position,
+            InFlightPacket {
+                packet,
+                retransmission_deadline: None,
+                higher_packet_acknowledges: 0,
+                retransmission_count: 0,
+            },
+        );
         debug_assert!(
             self.in_flight_packets
                 .iter()
@@ -174,7 +176,7 @@ impl OutgoingReliableState {
     /// Schedule and return every packet whose timer expired or that a fast
     /// retransmission threshold armed.
     pub fn packets_ready_to_send(&mut self, now: Duration) -> Vec<&Packet> {
-        let mut ready = Vec::new();
+        let mut ready = 0u64;
         for (index, in_flight) in self.in_flight_packets.iter_mut().enumerate() {
             let expired = in_flight
                 .retransmission_deadline
@@ -183,13 +185,16 @@ impl OutgoingReliableState {
                 in_flight.higher_packet_acknowledges >= RELIABLE_FAST_RETRANSMISSION_ACK_THRESHOLD;
             if expired || fast {
                 in_flight.schedule_for_retransmission(now);
-                ready.push(index);
+                ready |= 1u64 << index;
             }
         }
-        ready
-            .into_iter()
-            .map(|index| &self.in_flight_packets[index].packet)
-            .collect()
+        let mut packets = Vec::with_capacity(ready.count_ones() as usize);
+        while ready != 0 {
+            let index = ready.trailing_zeros() as usize;
+            ready &= ready - 1;
+            packets.push(&self.in_flight_packets[index].packet);
+        }
+        packets
     }
 }
 
@@ -197,7 +202,6 @@ impl OutgoingReliableState {
 #[derive(Clone, Debug, Default)]
 pub struct IncomingReliableState {
     pending_packets: VecDeque<Packet>,
-    buffered_ids: BTreeSet<u32>,
     last_consumed_id: u32,
 }
 
@@ -212,7 +216,11 @@ impl IncomingReliableState {
         if packet.id <= self.last_consumed_id {
             return false;
         }
-        if self.buffered_ids.contains(&packet.id) {
+        if self
+            .pending_packets
+            .iter()
+            .any(|pending| pending.id == packet.id)
+        {
             return false;
         }
         let next_expected_id = self.last_consumed_id.wrapping_add(1);
@@ -222,18 +230,22 @@ impl IncomingReliableState {
         if self.pending_packets.len() >= RELIABLE_RECEIVE_BUFFER_SIZE {
             return false;
         }
-        self.buffered_ids.insert(packet.id);
-        self.pending_packets.push_back(packet);
+        let position = self
+            .pending_packets
+            .iter()
+            .position(|pending| pending.id > packet.id)
+            .unwrap_or(self.pending_packets.len());
+        self.pending_packets.insert(position, packet);
         true
     }
 
     /// Return the longest run of packets that starts at the next expected id.
     pub fn next_ordered_sequence(&mut self) -> Vec<Packet> {
-        let mut pending: Vec<Packet> = self.pending_packets.drain(..).collect();
-        pending.sort_by_key(|packet| packet.id);
         let mut ready = Vec::new();
         let mut last_consumed_id = self.last_consumed_id;
-        for packet in pending {
+        let pending_count = self.pending_packets.len();
+        for _ in 0..pending_count {
+            let packet = self.pending_packets.pop_front().unwrap();
             if packet.id == last_consumed_id.wrapping_add(1) {
                 last_consumed_id = packet.id;
                 ready.push(packet);
@@ -242,11 +254,6 @@ impl IncomingReliableState {
             }
         }
         self.last_consumed_id = last_consumed_id;
-        self.buffered_ids = self
-            .pending_packets
-            .iter()
-            .map(|packet| packet.id)
-            .collect();
         ready
     }
 }
