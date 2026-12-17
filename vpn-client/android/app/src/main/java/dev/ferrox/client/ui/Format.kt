@@ -10,9 +10,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val timeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
-    .withZone(ZoneId.systemDefault())
 private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
-    .withZone(ZoneId.systemDefault())
 
 fun copyPlain(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
@@ -63,10 +61,10 @@ fun formatDuration(millis: Long): String {
 
 fun formatTime(millis: Long): String {
     if (millis <= 0) return "—"
-    return timeFormatter.format(Instant.ofEpochMilli(millis))
+    return timeFormatter.format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
 }
 
 fun formatClock(millis: Long): String {
     if (millis <= 0) return "--:--:--"
-    return clockFormatter.format(Instant.ofEpochMilli(millis))
+    return clockFormatter.format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
 }

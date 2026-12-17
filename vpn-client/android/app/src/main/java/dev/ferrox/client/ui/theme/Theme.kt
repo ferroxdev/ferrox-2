@@ -109,7 +109,7 @@ private val DarkFerroxColors = FerroxColors(
 )
 
 private val LightFerroxColors = FerroxColors(
-    connected = Color(0xFF248A3D),
+    connected = Color(0xFF1A7F37),
     onConnected = Color.White,
     warning = Color(0xFF9A6400),
     neutral = Color(0xFF6B7280),
