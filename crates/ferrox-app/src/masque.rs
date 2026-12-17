@@ -32,8 +32,6 @@ use crate::wg_stack::{
 use crate::wireguard::DeviceConfig;
 
 const TICK: Duration = Duration::from_millis(10);
-/// The sub-millisecond pacer waits use the Windows high-resolution timer instead of a millisecond receive timeout.
-const SHORT_WAIT: Duration = Duration::from_millis(2);
 const DEMUX_POLL: Duration = Duration::from_millis(100);
 const WARP_ASSIGN_WAIT: Duration = Duration::from_millis(250);
 /// Reconnect schedule: the first dial is immediate, a failure doubles from a second to a
@@ -4349,81 +4347,6 @@ struct Tunnel {
     flow_at: usize,
 }
 
-/// A high-resolution pacing timer; `recv_timeout` rounds sub-millisecond waits to the Windows millisecond clock.
-#[cfg(windows)]
-struct PacerTimer(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl PacerTimer {
-    fn new() -> Option<Self> {
-        // SAFETY: no security attributes or name are passed, and `handle` is checked before close.
-        let handle = unsafe {
-            windows_sys::Win32::System::Threading::CreateWaitableTimerExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                windows_sys::Win32::System::Threading::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                windows_sys::Win32::System::Threading::TIMER_ALL_ACCESS,
-            )
-        };
-        (!handle.is_null()).then_some(Self(handle))
-    }
-
-    fn wait(&self, duration: Duration) -> bool {
-        let due = -(duration.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64);
-        // SAFETY: `self.0` is a live timer handle and `due` is a valid relative due time.
-        unsafe {
-            windows_sys::Win32::System::Threading::SetWaitableTimer(
-                self.0,
-                &due,
-                0,
-                None,
-                std::ptr::null(),
-                0,
-            ) != 0
-                && windows_sys::Win32::System::Threading::WaitForSingleObject(
-                    self.0,
-                    windows_sys::Win32::System::Threading::INFINITE,
-                ) == windows_sys::Win32::Foundation::WAIT_OBJECT_0
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for PacerTimer {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is the handle returned by CreateWaitableTimerExW, closed once here.
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn wait_short(
-    rx: &Receiver<Arrival>,
-    wait: Duration,
-    timer: Option<&PacerTimer>,
-) -> Result<Arrival, mpsc::RecvTimeoutError> {
-    match rx.try_recv() {
-        Ok(arrival) => Ok(arrival),
-        Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
-        Err(mpsc::TryRecvError::Empty) => {
-            if let Some(timer) = timer
-                && timer.wait(wait)
-            {
-                Err(mpsc::RecvTimeoutError::Timeout)
-            } else {
-                rx.recv_timeout(wait)
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn wait_short(rx: &Receiver<Arrival>, wait: Duration) -> Result<Arrival, mpsc::RecvTimeoutError> {
-    rx.recv_timeout(wait)
-}
-
 fn sweep_due_timer(conn: &mut QuicheConnection) {
     if conn.timeout().is_some_and(|left| left.is_zero()) {
         conn.on_timeout();
@@ -4473,8 +4396,6 @@ fn worker(
         flow_at: 0,
     };
     let mut send_at: Option<Instant> = None;
-    #[cfg(windows)]
-    let timer = PacerTimer::new();
     let mut diag_at = Instant::now();
     let mut diag_pkts = 0u64;
     let mut diag_full = 0u64;
@@ -4500,12 +4421,6 @@ fn worker(
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             }
-        } else if send_at.is_some() && wait < SHORT_WAIT {
-            #[cfg(windows)]
-            let arrival = wait_short(&rx, wait, timer.as_ref());
-            #[cfg(not(windows))]
-            let arrival = wait_short(&rx, wait);
-            arrival
         } else {
             rx.recv_timeout(wait)
         };
