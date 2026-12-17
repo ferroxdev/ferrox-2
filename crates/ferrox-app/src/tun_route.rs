@@ -1641,7 +1641,7 @@ fn scoped_delete_pin(pin: &ScopedPin) {
     scoped_delete_row(&pin.row);
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scoped_delete_pin(_pin: &ScopedPin) {}
 
 /// Windows link-local v6 destinations cannot carry their scope through route_manager (its FFI zeroes `sin6_scope_id` both ways): installing such a pin would silently misroute, so pin creation warns and skips/refuses instead (dial-time binding then fails that edge closed rather than leaking into the capture).
