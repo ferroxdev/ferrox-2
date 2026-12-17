@@ -2196,11 +2196,22 @@ fn apply_spec_quic(config: &mut quiche::Config, spec: &ClientSpec) {
     if let Some(params) = spec.quic {
         quic::apply_hysteria_quic(config, &params, false);
     }
-    let _ = quic::apply_lane_congestion(
-        config,
-        masque_controller(spec.quic.as_ref()),
-        spec.quic.as_ref(),
-    );
+    apply_masque_congestion(config, spec.quic.as_ref());
+}
+
+fn apply_masque_congestion(
+    config: &mut quiche::Config,
+    params: Option<&ferrox_core::hysteria::QuicParams>,
+) {
+    let controller = masque_controller(params);
+    let _ = quic::apply_lane_congestion(config, controller, params);
+    if matches!(
+        controller,
+        Some(ferrox_core::hysteria::Congestion::Bbr | ferrox_core::hysteria::Congestion::Brutal)
+    ) {
+        // xray's BBR starts at 32 packets where quiche's ten caps the first ACK clock.
+        config.set_initial_congestion_window_packets(32);
+    }
 }
 
 /// The WARP TLS handshake: the client presents the certificate minted from the
@@ -3291,11 +3302,7 @@ pub(crate) fn serve_inbound(
     if let Some(params) = spec.quic {
         quic::apply_hysteria_quic(&mut config, &params, true);
     }
-    let _ = quic::apply_lane_congestion(
-        &mut config,
-        masque_controller(spec.quic.as_ref()),
-        spec.quic.as_ref(),
-    );
+    apply_masque_congestion(&mut config, spec.quic.as_ref());
     let tcp = identity
         .alpn
         .iter()
