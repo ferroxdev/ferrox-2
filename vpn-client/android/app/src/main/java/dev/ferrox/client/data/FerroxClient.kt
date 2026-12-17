@@ -139,7 +139,11 @@ class FerroxClient(context: Context) {
     val coreState: StateFlow<AppState> = state
         .map { it.copy(stats = Stats(), logs = emptyList()) }
         .distinctUntilChanged()
-        .stateIn(scope, SharingStarted.Eagerly, _state.value)
+        .stateIn(
+            scope,
+            SharingStarted.Eagerly,
+            _state.value.copy(stats = Stats(), logs = emptyList()),
+        )
 
     val logsState: StateFlow<LogsViewState> = state
         .map { LogsViewState(it.settings.language, it.logs) }

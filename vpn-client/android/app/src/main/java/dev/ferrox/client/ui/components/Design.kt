@@ -66,11 +66,12 @@ fun SectionHeader(title: String, modifier: Modifier = Modifier, action: (@Compos
 fun SettingsGroup(
     modifier: Modifier = Modifier,
     title: String? = null,
+    action: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (title != null) {
-            SectionHeader(title)
+            SectionHeader(title, action = action)
         }
         Surface(
             modifier = Modifier.fillMaxWidth(),

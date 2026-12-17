@@ -76002,7 +76002,7 @@ mod tests {
             stream.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut stream, &buf[..n]));
         });
-        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let relay = std::sync::Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -76027,7 +76027,9 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
+        let serving_relay = std::sync::Arc::clone(&relay);
+        let serving =
+            thread::spawn(move || serve_socks_udp_vless(&serving_relay, &vless, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -76039,6 +76041,9 @@ mod tests {
         let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(5), "the SOCKS UDP front");
         join_thread_within(answering, Duration::from_secs(5), "the answering server");
     }
@@ -76099,7 +76104,7 @@ mod tests {
             stream.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut stream, &buf[..n]));
         });
-        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let relay = std::sync::Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -76130,7 +76135,9 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
+        let serving_relay = std::sync::Arc::clone(&relay);
+        let serving =
+            thread::spawn(move || serve_socks_udp_vless(&serving_relay, &vless, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -76142,6 +76149,9 @@ mod tests {
         let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(5), "the VLESS skip front");
         join_thread_within(answering, Duration::from_secs(5), "the answering server");
     }
@@ -76179,7 +76189,7 @@ mod tests {
             second.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut second, &buf[..n]));
         });
-        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let relay = std::sync::Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -76204,7 +76214,9 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
+        let serving_relay = std::sync::Arc::clone(&relay);
+        let serving =
+            thread::spawn(move || serve_socks_udp_vless(&serving_relay, &vless, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -76220,6 +76232,9 @@ mod tests {
         let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(5), "the SOCKS UDP front");
         join_thread_within(answering, Duration::from_secs(5), "the answering server");
     }
@@ -76422,7 +76437,7 @@ mod tests {
             let _ = second_tx.send(second);
             drop(first);
         });
-        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let relay = std::sync::Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         let relay_addr = relay.local_addr().expect("addr");
         relay
             .set_read_timeout(Some(Duration::from_millis(700)))
@@ -76447,7 +76462,9 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
+        let serving_relay = std::sync::Arc::clone(&relay);
+        let serving =
+            thread::spawn(move || serve_socks_udp_vless(&serving_relay, &vless, None, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let attacker = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut head = Vec::new();
@@ -76465,6 +76482,9 @@ mod tests {
                 .expect("the second probe"),
             "a later sender opened a new uplink"
         );
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(3), "the VLESS UDP front");
         join_thread_within(answering, Duration::from_secs(3), "the VLESS server");
     }

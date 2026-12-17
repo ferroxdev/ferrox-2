@@ -325,6 +325,160 @@ const MAX_PROFILES: usize = 4096;
 const MAX_RAW_PROFILE_BYTES: usize = 64 * 1024;
 const MAX_YAML_FLOW_DEPTH: usize = 64;
 
+/// Expanded-node budget for YAML documents: alias replay is counted as the deserializer emits it, so a billion-laughs document aborts during the counting pass instead of materializing gigabytes first.
+const MAX_YAML_EXPANDED_NODES: usize = 200_000;
+const MAX_YAML_PARSE_DEPTH: usize = 64;
+
+struct YamlBudget {
+    nodes: std::cell::Cell<usize>,
+}
+
+impl YamlBudget {
+    fn step(&self) -> Result<(), String> {
+        let next = self.nodes.get() + 1;
+        if next > MAX_YAML_EXPANDED_NODES {
+            return Err("yaml: expanded node budget exceeded".to_owned());
+        }
+        self.nodes.set(next);
+        Ok(())
+    }
+}
+
+use ::serde::de::{DeserializeSeed as _, VariantAccess as _};
+
+struct BudgetSeed<'a> {
+    budget: &'a YamlBudget,
+    depth: usize,
+}
+
+struct BudgetVisitor<'a> {
+    budget: &'a YamlBudget,
+    depth: usize,
+}
+
+impl<'de> ::serde::de::Visitor<'de> for BudgetVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: ::serde::de::Error>(self, _value: bool) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_i64<E: ::serde::de::Error>(self, _value: i64) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_u64<E: ::serde::de::Error>(self, _value: u64) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_f64<E: ::serde::de::Error>(self, _value: f64) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_str<E: ::serde::de::Error>(self, _value: &str) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_string<E: ::serde::de::Error>(self, _value: String) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_unit<E: ::serde::de::Error>(self) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_none<E: ::serde::de::Error>(self) -> Result<(), E> {
+        self.budget.step().map_err(E::custom)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
+        BudgetSeed {
+            budget: self.budget,
+            depth: self.depth,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A: ::serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
+        if self.depth > MAX_YAML_PARSE_DEPTH {
+            return Err(::serde::de::Error::custom("yaml: nesting too deep"));
+        }
+        while seq
+            .next_element_seed(BudgetSeed {
+                budget: self.budget,
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: ::serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
+        if self.depth > MAX_YAML_PARSE_DEPTH {
+            return Err(::serde::de::Error::custom("yaml: nesting too deep"));
+        }
+        while let Some(()) = map.next_key_seed::<BudgetSeed<'_>>(BudgetSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            map.next_value_seed(BudgetSeed {
+                budget: self.budget,
+                depth: self.depth + 1,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A: ::serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        self.budget.step().map_err(::serde::de::Error::custom)?;
+        let (_variant, access) = data.variant::<String>()?;
+        access.newtype_variant_seed(BudgetSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })
+    }
+}
+
+impl<'de> ::serde::de::DeserializeSeed<'de> for BudgetSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BudgetVisitor {
+            budget: self.budget,
+            depth: self.depth,
+        })
+    }
+}
+
+/// Parse YAML into a `Value` only after a counting pass proves the alias-expanded document fits the node/depth budget. Used at every remote-content YAML entry (subscriptions, raw config launch).
+pub(crate) fn yaml_value_budgeted(text: &str) -> Result<serde_yaml_ng::Value, String> {
+    let budget = YamlBudget {
+        nodes: std::cell::Cell::new(0),
+    };
+    for document in serde_yaml_ng::Deserializer::from_str(text) {
+        BudgetSeed {
+            budget: &budget,
+            depth: 0,
+        }
+        .deserialize(document)
+        .map_err(|error| error.to_string())?;
+    }
+    serde_yaml_ng::from_str(text).map_err(|error| error.to_string())
+}
+
 /// Shapes the YAML deserializer cannot be trusted with: aliases used before their anchor (or as a mapping key) and flow nesting past the depth a Clash document needs. Detected without parsing, so the guard itself never recurses.
 pub(crate) fn yaml_unsafe_shape(text: &str) -> bool {
     let mut depth = 0usize;
@@ -422,7 +576,7 @@ pub fn detect_format(text: &str) -> SubscriptionFormat {
         }
     }
     if !yaml_unsafe_shape(trimmed)
-        && let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed)
+        && let Ok(value) = yaml_value_budgeted(trimmed)
         && let Some(mapping) = value.as_mapping()
         && mapping.contains_key(serde_yaml_ng::Value::String("proxies".to_owned()))
     {
@@ -496,7 +650,7 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
         ));
     }
     let value: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(text).map_err(|error| ImportError(format!("clash: {error}")))?;
+        yaml_value_budgeted(text).map_err(|error| ImportError(format!("clash: {error}")))?;
     let proxies = value
         .get("proxies")
         .and_then(serde_yaml_ng::Value::as_sequence)
@@ -783,6 +937,30 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yaml_budget_rejects_alias_expansion_and_accepts_plain_documents() {
+        use std::fmt::Write as _;
+        let plain = "proxies:\n  - name: a\n    type: socks5\n";
+        assert!(yaml_value_budgeted(plain).is_ok());
+        // Billion-laughs shape: each level references the previous anchor nine times.
+        let mut doc = String::from("a: &a [\"lol\"]\n");
+        let mut prev = "a".to_owned();
+        for level in 0..12 {
+            let name = format!("l{level}");
+            let _ = writeln!(
+                doc,
+                "{name}: &{name} [{}]",
+                vec![format!("*{prev}"); 9].join(",")
+            );
+            prev = name;
+        }
+        doc.push_str("proxies: [*l11]\n");
+        assert!(
+            yaml_value_budgeted(&doc).is_err(),
+            "alias expansion past the node budget must be refused before materialization"
+        );
+    }
 
     #[test]
     fn a_vless_link_parses() {

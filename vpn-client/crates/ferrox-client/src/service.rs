@@ -471,6 +471,10 @@ impl Service {
     }
 
     fn connect_raw(&mut self, text: &str, format: &str) {
+        if text.len() > 10 * 1024 * 1024 {
+            self.fail("config: unsupported or oversized document");
+            return;
+        }
         if self.state.is_connected() || self.state.is_busy() {
             self.toast(
                 ToastLevel::Error,
@@ -486,16 +490,20 @@ impl Service {
                     return;
                 }
             },
-            "yaml" => match serde_yaml_ng::from_str(text) {
+            "yaml" => match import::yaml_value_budgeted(text)
+                .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+            {
                 Ok(value) => value,
                 Err(error) => {
                     self.fail(&format!("YAML: {error}"));
                     return;
                 }
             },
-            _ => match serde_json::from_str::<serde_json::Value>(text)
-                .or_else(|_| serde_yaml_ng::from_str::<serde_json::Value>(text))
-            {
+            _ => match serde_json::from_str::<serde_json::Value>(text).or_else(|_| {
+                import::yaml_value_budgeted(text).and_then(|value| {
+                    serde_json::to_value(value).map_err(|error| error.to_string())
+                })
+            }) {
                 Ok(value) => value,
                 Err(error) => {
                     self.fail(&format!("config: {error}"));
@@ -1509,7 +1517,9 @@ impl Service {
             return;
         }
         let value: serde_json::Value = if format == "yaml" {
-            match serde_yaml_ng::from_str(text) {
+            match import::yaml_value_budgeted(text)
+                .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+            {
                 Ok(value) => value,
                 Err(error) => {
                     self.events.emit(Event::ConfigValid {

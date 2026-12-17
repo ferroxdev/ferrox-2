@@ -46,16 +46,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -115,7 +112,6 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.nowMs
 import dev.ferrox.client.ui.components.FerroxSegmented
-import dev.ferrox.client.ui.components.MetricBlock
 import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.components.SettingsGroup
 import dev.ferrox.client.ui.components.Sparkline
@@ -151,7 +147,7 @@ fun HomeScreen(
     onNavigate: (String) -> Unit,
     onAddProfile: () -> Unit,
 ) {
-    val state by client.state.collectAsStateWithLifecycle()
+    val state by client.coreState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val settings = state.settings
@@ -179,7 +175,6 @@ fun HomeScreen(
         is ConnectionState.Failed -> t("failed")
         is ConnectionState.Disconnected -> t("disconnected")
     }
-    val modeLabel = if (wantsTun) t("tun_mode") else t("local_proxy")
     val serverName = when {
         usingLane -> lane.kind.label
         selected == null -> t("no_profiles")
@@ -261,8 +256,6 @@ fun HomeScreen(
     var foxyPasswordInput by remember { mutableStateOf("") }
     var showRoute by rememberSaveable { mutableStateOf(false) }
     var shakeX by remember { mutableStateOf(0f) }
-    val upHistory = remember { mutableStateListOf<Long>() }
-    val downHistory = remember { mutableStateListOf<Long>() }
     LaunchedEffect(state.connection) {
         if (connected) client.checkExit()
         if (state.connection is ConnectionState.Failed) {
@@ -271,12 +264,6 @@ fun HomeScreen(
                 delay(45)
             }
         }
-    }
-    LaunchedEffect(state.stats.upSpeed, state.stats.downSpeed) {
-        upHistory.add(state.stats.upSpeed)
-        downHistory.add(state.stats.downSpeed)
-        if (upHistory.size > 60) upHistory.removeAt(0)
-        if (downHistory.size > 60) downHistory.removeAt(0)
     }
 
     LazyColumn(
@@ -289,9 +276,9 @@ fun HomeScreen(
                 modifier = Modifier.offset(x = shakeX.dp),
                 statusText = statusText,
                 statusColor = statusColor,
-                modeLabel = modeLabel,
                 serverName = serverName,
                 subtitle = subtitle,
+                changeLabel = t("change_lane"),
                 connected = connected,
                 busy = busy,
                 heroColor = heroColor,
@@ -303,10 +290,7 @@ fun HomeScreen(
                 onPower = power,
                 onLongPress = { showRoute = true },
                 onOpenRoute = { showRoute = true },
-                latency = if (usingLane) null else selected?.latencyMs,
-                latencyLabel = t("latency"),
-                uptimeLabel = t("uptime"),
-                uptimeStart = state.stats.startedMs,
+                latency = if (usingLane) null else selected?.latencyMs?.takeIf { it > 0 },
                 exitIp = state.exitInfo?.ip,
                 exitCountry = state.exitInfo?.countryCode,
                 exitLabel = t("exit"),
@@ -316,13 +300,8 @@ fun HomeScreen(
         item(key = "route") {
             RouteStrip(
                 language = settings.language,
-                selected = selected,
-                usingLane = usingLane,
-                laneKind = lane.kind,
-                region = lane.region,
                 wantsTun = wantsTun,
                 busy = busy,
-                onOpenRoute = { showRoute = true },
                 onMode = { tun ->
                     if (tun != wantsTun) {
                         client.updateSettings(
@@ -380,20 +359,7 @@ fun HomeScreen(
             }
         }
         item(key = "traffic") {
-            TrafficOverview(
-                language = settings.language,
-                upSpeed = state.stats.upSpeed,
-                downSpeed = state.stats.downSpeed,
-                upTotal = state.stats.upBytes,
-                downTotal = state.stats.downBytes,
-                upHistory = upHistory,
-                downHistory = downHistory,
-                server = if (usingLane) lane.region.ifBlank { t("automatic") } else {
-                    selected?.address?.ifBlank { "—" } ?: "—"
-                },
-                uptimeStart = state.stats.startedMs,
-                connections = state.stats.activeConnections,
-            )
+            HomeTraffic(client)
         }
         if (state.profiles.isEmpty() && !usingLane) {
             item(key = "empty") {
@@ -420,11 +386,7 @@ fun HomeScreen(
             }
         }
         item(key = "activity") {
-            ActivityCard(
-                language = settings.language,
-                logs = state.logs,
-                onOpenLogs = { onNavigate("logs") },
-            )
+            HomeActivity(client, onOpenLogs = { onNavigate("logs") })
         }
     }
 
@@ -474,13 +436,48 @@ fun HomeScreen(
 }
 
 @Composable
+private fun HomeTraffic(client: FerroxClient) {
+    val state by client.trafficState.collectAsStateWithLifecycle()
+    val stats = state.stats
+    val upHistory = remember { mutableStateListOf<Long>() }
+    val downHistory = remember { mutableStateListOf<Long>() }
+    LaunchedEffect(stats.upSpeed, stats.downSpeed) {
+        upHistory.add(stats.upSpeed)
+        downHistory.add(stats.downSpeed)
+        if (upHistory.size > 60) upHistory.removeAt(0)
+        if (downHistory.size > 60) downHistory.removeAt(0)
+    }
+    TrafficOverview(
+        language = state.language,
+        upSpeed = stats.upSpeed,
+        downSpeed = stats.downSpeed,
+        upTotal = stats.upBytes,
+        downTotal = stats.downBytes,
+        upHistory = upHistory,
+        downHistory = downHistory,
+        uptimeStart = stats.startedMs,
+        connections = stats.activeConnections,
+    )
+}
+
+@Composable
+private fun HomeActivity(client: FerroxClient, onOpenLogs: () -> Unit) {
+    val state by client.logsState.collectAsStateWithLifecycle()
+    ActivityCard(
+        language = state.language,
+        logs = state.logs,
+        onOpenLogs = onOpenLogs,
+    )
+}
+
+@Composable
 private fun ConnectionCore(
     modifier: Modifier,
     statusText: String,
     statusColor: Color,
-    modeLabel: String,
     serverName: String,
     subtitle: String,
+    changeLabel: String,
     connected: Boolean,
     busy: Boolean,
     heroColor: Color,
@@ -492,9 +489,6 @@ private fun ConnectionCore(
     onLongPress: () -> Unit,
     onOpenRoute: () -> Unit,
     latency: Int?,
-    latencyLabel: String,
-    uptimeLabel: String,
-    uptimeStart: Long,
     exitIp: String?,
     exitCountry: String?,
     exitLabel: String,
@@ -521,30 +515,8 @@ private fun ConnectionCore(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 PulseStatusPill(statusText, accent, active = connected)
-                Surface(
-                    onClick = onOpenRoute,
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.7.dp, ferrox.cardBorder),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            modeLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                        Icon(
-                            Icons.Filled.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
+                if (latency != null) {
+                    PulseStatusPill("$latency ms", MaterialTheme.colorScheme.primary)
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -558,22 +530,47 @@ private fun ConnectionCore(
                 onLongPress = onLongPress,
             )
             Spacer(Modifier.height(8.dp))
-            Text(
-                serverName,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Surface(
+                onClick = onOpenRoute,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = Color.Transparent,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        Text(
+                            serverName,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.ExpandMore,
+                        contentDescription = changeLabel,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             AnimatedVisibility(
                 visible = error != null,
                 enter = fadeIn(tween(180)) + expandVertically(tween(200)),
@@ -595,23 +592,6 @@ private fun ConnectionCore(
                 TextButton(onClick = onAddProfile) { Text(addProfileLabel) }
             }
             Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MetricBlock(
-                    label = latencyLabel,
-                    value = latency?.let { "$it ms" } ?: "—",
-                    icon = Icons.Filled.Speed,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricBlock(
-                    label = uptimeLabel,
-                    value = UptimeText(uptimeStart),
-                    icon = Icons.Filled.CloudDone,
-                    modifier = Modifier.weight(1f),
-                )
-            }
             Surface(
                 onClick = onCheckExit,
                 modifier = Modifier.fillMaxWidth(),
@@ -798,96 +778,49 @@ private fun BusyRing(color: Color) {
 @Composable
 private fun RouteStrip(
     language: Language,
-    selected: Profile?,
-    usingLane: Boolean,
-    laneKind: LaneKind,
-    region: String,
     wantsTun: Boolean,
     busy: Boolean,
-    onOpenRoute: () -> Unit,
     onMode: (Boolean) -> Unit,
     onTestAll: () -> Unit,
 ) {
     val t: (String) -> String = { I18n.t(language, it) }
     val ferrox = LocalFerroxColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FerroxSegmented(
+            options = listOf(true, false),
+            selected = wantsTun,
+            label = { if (it) t("tun_mode") else t("local_proxy") },
+            onSelect = onMode,
+            modifier = Modifier.weight(1f),
+            enabled = !busy,
+        )
         Surface(
-            onClick = onOpenRoute,
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            onClick = onTestAll,
+            enabled = !busy,
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
             border = BorderStroke(0.8.dp, ferrox.cardBorder),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    Icons.Filled.Public,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        t("server"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        if (usingLane) laneKind.label else selected?.name ?: t("select"),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        if (usingLane) region.ifBlank { t("automatic_region") } else {
-                            selected?.let { "${it.protocol.label} · ${it.endpoint()}" } ?: t("no_profiles")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (!usingLane) {
-                    selected?.latencyMs?.takeIf { it > 0 }?.let { latency ->
-                        PulseStatusPill("$latency ms", MaterialTheme.colorScheme.primary)
-                    }
-                }
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowForward,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            FerroxSegmented(
-                options = listOf(true, false),
-                selected = wantsTun,
-                label = { if (it) t("tun_mode") else t("local_proxy") },
-                onSelect = onMode,
-                modifier = Modifier.weight(1f),
-                enabled = !busy,
-            )
-            Surface(
-                onClick = onTestAll,
-                enabled = !busy,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(0.8.dp, ferrox.cardBorder),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(
                     Icons.Filled.Bolt,
-                    contentDescription = t("test_all"),
+                    contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(12.dp).size(20.dp),
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    t("test_all"),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
                 )
             }
         }
@@ -1021,7 +954,6 @@ private fun TrafficOverview(
     downTotal: Long,
     upHistory: List<Long>,
     downHistory: List<Long>,
-    server: String,
     uptimeStart: Long,
     connections: Int,
 ) {
@@ -1057,9 +989,8 @@ private fun TrafficOverview(
                 Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
-                    CompactMetric(t("server"), server)
                     CompactMetric(t("uptime"), UptimeText(uptimeStart))
                     CompactMetric(t("connections"), connections.toString())
                 }
@@ -1123,7 +1054,15 @@ private fun ActivityCard(
 ) {
     val t: (String) -> String = { I18n.t(language, it) }
     val ferrox = LocalFerroxColors.current
-    SettingsGroup(title = t("recent_activity")) {
+    SettingsGroup(
+        title = t("recent_activity"),
+        action = {
+            TextButton(
+                onClick = onOpenLogs,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) { Text(t("open_logs")) }
+        },
+    ) {
         val recent = logs.takeLast(4).reversed()
         if (recent.isEmpty()) {
             Text(
@@ -1164,9 +1103,6 @@ private fun ActivityCard(
                 if (index != recent.lastIndex) {
                     HorizontalDivider(color = ferrox.cardBorder)
                 }
-            }
-            TextButton(onClick = onOpenLogs, modifier = Modifier.padding(horizontal = 6.dp)) {
-                Text(t("open_logs"))
             }
         }
     }

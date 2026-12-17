@@ -3,7 +3,6 @@ package dev.ferrox.client.ui
 import android.app.Activity
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -75,7 +73,6 @@ import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.Theme
-import dev.ferrox.client.ui.components.FerroxMark
 import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.screens.DnsScreen
 import dev.ferrox.client.ui.screens.HomeScreen
@@ -159,7 +156,6 @@ fun FerroxApp(client: FerroxClient) {
                 serversTab = 0
                 go("servers")
             }
-            val rtl = settings.language.rightToLeft
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth >= 840.dp && maxHeight >= 560.dp
                 Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -179,11 +175,11 @@ fun FerroxApp(client: FerroxClient) {
                         topBar = {
                             FerroxTopBar(
                                 title = if (current == "home") I18n.t(settings.language, "app") else title,
-                                subtitle = if (current == "home") I18n.t(settings.language, "connection") else null,
                                 connection = connection,
                                 language = settings.language,
                                 compact = !wide,
-                                showActions = current != "settings" && current != "logs",
+                                showStatus = current != "home",
+                                showActions = current != "home" && current != "settings" && current != "logs",
                                 onLogs = { go("logs") },
                                 onSettings = { go("settings") },
                             )
@@ -205,16 +201,10 @@ fun FerroxApp(client: FerroxClient) {
                             modifier = Modifier
                                 .padding(padding)
                                 .then(if (wide) Modifier.navigationBarsPadding() else Modifier),
-                            enterTransition = {
-                                val direction = if (rtl) -1 else 1
-                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { direction * it / 18 }
-                            },
-                            exitTransition = { fadeOut(tween(120)) },
-                            popEnterTransition = {
-                                val direction = if (rtl) -1 else 1
-                                fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -direction * it / 18 }
-                            },
-                            popExitTransition = { fadeOut(tween(120)) },
+                            enterTransition = { fadeIn(tween(80)) },
+                            exitTransition = { fadeOut(tween(50)) },
+                            popEnterTransition = { fadeIn(tween(80)) },
+                            popExitTransition = { fadeOut(tween(50)) },
                         ) {
                             composable("home") {
                                 HomeScreen(client, onNavigate = go, onAddProfile = openProfiles)
@@ -256,10 +246,10 @@ fun FerroxApp(client: FerroxClient) {
 @Composable
 private fun FerroxTopBar(
     title: String,
-    subtitle: String?,
     connection: ConnectionState,
     language: dev.ferrox.client.model.Language,
     compact: Boolean,
+    showStatus: Boolean,
     showActions: Boolean,
     onLogs: () -> Unit,
     onSettings: () -> Unit,
@@ -285,10 +275,6 @@ private fun FerroxTopBar(
             .padding(start = if (compact) 18.dp else 30.dp, end = if (compact) 10.dp else 22.dp, top = 10.dp, bottom = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (compact) {
-                FerroxMark(size = 30.dp)
-                Spacer(Modifier.width(10.dp))
-            }
             Column(Modifier.weight(1f)) {
                 Text(
                     title,
@@ -297,21 +283,14 @@ private fun FerroxTopBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (subtitle != null) {
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
-            PulseStatusPill(
-                label = I18n.t(language, statusKey),
-                color = statusColor,
-                active = connection.isConnected,
-            )
+            if (showStatus) {
+                PulseStatusPill(
+                    label = I18n.t(language, statusKey),
+                    color = statusColor,
+                    active = connection.isConnected,
+                )
+            }
             if (showActions) {
                 Spacer(Modifier.width(4.dp))
                 IconButton(onClick = onLogs) {
@@ -345,15 +324,13 @@ private fun FerroxRail(
         modifier = Modifier.statusBarsPadding().navigationBarsPadding().width(88.dp),
         containerColor = MaterialTheme.colorScheme.surface,
         header = {
-            Column(
-                Modifier.padding(top = 18.dp, bottom = 22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+            Box(
+                Modifier.fillMaxWidth().padding(top = 22.dp, bottom = 22.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                FerroxMark(size = 34.dp)
-                Spacer(Modifier.height(8.dp))
                 Text(
                     "FERROX",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -4390,14 +4390,32 @@ fn worker(
         flow: Vec::new(),
         flow_at: 0,
     };
+    let mut send_at: Option<Instant> = None;
     loop {
         if conn.is_closed() {
             return;
         }
         let sent_bytes_before = conn.stats().sent_bytes;
+        let now = Instant::now();
+        let flush_due = send_at.is_some_and(|at| at <= now);
+        if flush_due {
+            send_at = None;
+        }
         // A held datagram waits for the acknowledgement that frees the send queue; it wakes this worker as a datagram of its own, so polling a shorter grain only burns CPU.
-        let wait = conn.timeout().unwrap_or(TICK).min(TICK);
-        match rx.recv_timeout(wait) {
+        let mut wait = conn.timeout().unwrap_or(TICK).min(TICK);
+        if !flush_due && let Some(at) = send_at {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+        let arrival = if flush_due {
+            match rx.try_recv() {
+                Ok(arrival) => Ok(arrival),
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            }
+        } else {
+            rx.recv_timeout(wait)
+        };
+        match arrival {
             Ok(Arrival::Datagram(mut bytes, from)) => {
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(&mut bytes, info);
@@ -4454,7 +4472,9 @@ fn worker(
                     }
                     OwnedSend::Full(again) => {
                         let queued = conn.dgram_send_queue_len();
-                        quic::flush_egress(&mut conn, &sock);
+                        if send_at.is_none_or(|at| at <= Instant::now()) {
+                            send_at = quic::flush_paced(&mut conn, &sock);
+                        }
                         if conn.dgram_send_queue_len() >= queued {
                             tunnel.unsent = Some(again);
                             break 'packets;
@@ -4465,7 +4485,9 @@ fn worker(
             }
         }
         register_sources(&mut conn, &routes, worker_id, &tx, &mut tunnel.registered);
-        quic::flush_egress(&mut conn, &sock);
+        if send_at.is_none_or(|at| at <= Instant::now()) {
+            send_at = quic::flush_paced(&mut conn, &sock);
+        }
         if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
         }
