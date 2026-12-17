@@ -32832,7 +32832,9 @@ fn dial_shadowsocks(
             && (*rung != Rung::Raw || attempt.explicit)
             && warm_eligible(ss.carrier.tcp_mask())
         {
-            ss.tls.as_ref().and_then(|cfg| warm_take(&warm_key(server, cfg)))
+            ss.tls
+                .as_ref()
+                .and_then(|cfg| warm_take(&warm_key(server, cfg)))
         } else {
             None
         };
