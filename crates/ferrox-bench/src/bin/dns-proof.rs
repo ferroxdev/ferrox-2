@@ -285,22 +285,6 @@ fn reachable_unrelated(count: usize) -> Vec<u8> {
     msg
 }
 
-fn v4_records(count: usize) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|index| vec![192, 0, 2, index as u8])
-        .collect()
-}
-
-fn v6_records(count: usize) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|index| {
-            let mut address = [0x20u8; 16];
-            address[15] = index as u8;
-            address.to_vec()
-        })
-        .collect()
-}
-
 fn parse_answer_case(message: &[u8], iters: u64) -> Bench {
     stateless(
         iters,
@@ -314,14 +298,6 @@ fn reachable_case(message: &[u8], queried: &[u8], iters: u64) -> Bench {
         iters,
         || dns::reachable_owners(black_box(message), black_box(queried)),
         |names| names_checksum(names.as_ref()),
-    )
-}
-
-fn ip_answer_case(question: &Question, records: &[Vec<u8>], iters: u64) -> Bench {
-    stateless(
-        iters,
-        || dns::ip_answer(black_box(question), 0, 60, black_box(records)),
-        |bytes| option_bytes_checksum(bytes.as_deref()),
     )
 }
 
@@ -515,15 +491,31 @@ fn main() {
                 100_000,
             ),
         ),
-        "ip_answer_a_batch256" => (
-            "ip_answer_a_batch256",
-            20_000,
-            ip_answer_case(&question("example.com.", 1), &v4_records(256), 20_000),
+        "build_query_edns_padding_128" => (
+            "build_query_edns_padding_128",
+            100_000,
+            build_query_case(
+                b"example.com.",
+                1,
+                Some(Edns {
+                    client_ip: None,
+                    padding: 128,
+                }),
+                100_000,
+            ),
         ),
-        "ip_answer_aaaa_batch64" => (
-            "ip_answer_aaaa_batch64",
-            30_000,
-            ip_answer_case(&question("example.com.", 28), &v6_records(64), 30_000),
+        "build_query_edns_long_name_v6" => (
+            "build_query_edns_long_name_v6",
+            100_000,
+            build_query_case(
+                b"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz.example.com.",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 13,
+                }),
+                100_000,
+            ),
         ),
         other => {
             eprintln!("unknown scenario: {other}");

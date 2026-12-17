@@ -24,8 +24,8 @@ SCENARIOS = (
     "build_query_edns_root_name",
     "build_query_edns_v4_padding_64",
     "build_query_edns_v6_padding_64",
-    "ip_answer_a_batch256",
-    "ip_answer_aaaa_batch64",
+    "build_query_edns_padding_128",
+    "build_query_edns_long_name_v6",
 )
 
 
