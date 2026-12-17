@@ -1107,6 +1107,10 @@ const GSO_SEGMENTS: usize = 48;
 #[cfg(not(target_os = "linux"))]
 const PACING_SLACK: Duration = Duration::from_millis(1);
 
+/// The most packets one non-Linux pacing sweep releases, below the peer's 128-frame datagram queue.
+#[cfg(not(target_os = "linux"))]
+const PACED_BURST: usize = 64;
+
 /// Sends queued packets in paced bursts and returns when the next packet is due.
 #[cfg(target_os = "linux")]
 pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Option<Instant> {
@@ -1124,7 +1128,12 @@ pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Optio
     let mut room = Unfilled::<MAX_DATAGRAM>::new();
     let out = room.as_mut();
     let deadline = Instant::now() + PACING_SLACK;
-    while let Ok((written, info)) = conn.send(out) {
+    let mut sent = 0usize;
+    while sent < PACED_BURST {
+        let Ok((written, info)) = conn.send(out) else {
+            break;
+        };
+        sent += 1;
         let at = info.at;
         if !sock.send_or_hold(&out[..written], info.to) {
             break;
@@ -1132,6 +1141,9 @@ pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Optio
         if at > deadline {
             return Some(at);
         }
+    }
+    if sent == PACED_BURST {
+        return Some(deadline);
     }
     None
 }
