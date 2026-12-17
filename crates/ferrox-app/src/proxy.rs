@@ -400,8 +400,6 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     if !test {
         crate::shutdown::watch();
     }
-    // A served lane keeps one TLS session ahead of the next flow; `-test` and unit dials stay literal.
-    TLS_WARM_ON.store(!test, Ordering::Relaxed);
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
@@ -2391,7 +2389,7 @@ impl Drop for OutboundTag {
 }
 
 /// xray's `sendThrough`: the source a flow leaves from, one address or a fresh host in a CIDR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SendThrough {
     Address(IpAddr),
     Cidr { base: IpAddr, prefix: u8 },
@@ -2591,12 +2589,11 @@ impl Drop for ProbeDeadlineGuard {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) struct FlowDial {
     source: Option<SendThrough>,
     sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
     strategy: Option<FreedomDomain>,
-    tag: Option<String>,
 }
 
 impl FlowDial {
@@ -2605,12 +2602,10 @@ impl FlowDial {
             source: SEND_THROUGH.with(std::cell::Cell::get),
             sockopts: DIAL_SOCKOPTS.with(|cell| cell.borrow().clone()),
             strategy: TARGET_STRATEGY.with(std::cell::Cell::get),
-            tag: OUTBOUND_TAG.with(|cell| cell.borrow().clone()),
         }
     }
 
     pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _tag = OutboundTag::enter(self.tag.as_deref());
         let _source = SendThroughGuard::enter(self.source);
         let _sockopts = DialSockoptsGuard::enter(self.sockopts.clone());
         let _strategy = TargetStrategyGuard::enter(self.strategy);
@@ -7660,7 +7655,7 @@ impl FreedomRedirect {
 
 /// The family preference the reference's `domainStrategy` names. `AsIs` leaves a name to the
 /// system dial; every other value resolves it here first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum FreedomDomain {
     #[default]
     AsIs,
@@ -25765,8 +25760,8 @@ fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts
             }
             let (mut read, write, close) = match &vless.tls {
                 Some(cfg) => udp_carried_session(
-                    dial_tls_session_warm(&server, cfg, mask)?,
-                    || dial_tls_session_warm(&server, cfg, mask),
+                    dial_tls_session(&server, cfg, mask)?,
+                    || dial_tls_session(&server, cfg, mask),
                     &vless.host,
                     &vless.carrier,
                     &vless.headers,
@@ -26127,13 +26122,13 @@ fn open_vmess_udp_stream(vmess: &VmessOut, dest: &SocketAddr) -> Option<CarriedV
             dest,
         );
     }
-    if let Some(cfg) = vmess.tls.as_ref() {
-        let session = dial_tls_session_warm(&server, cfg, mask)?;
+    if let Some(cfg) = vmess.tls.as_deref() {
+        let session = dial_tls_session(&server, cfg, mask)?;
         return open_vmess_udp_session(
             vmess,
             &server,
             session,
-            || dial_tls_session_warm(&server, cfg, mask),
+            || dial_tls_session(&server, cfg, mask),
             dest,
         );
     }
@@ -26748,7 +26743,7 @@ fn dial_trojan_udp_uplink(
     let (read, write, close): UdpCarriedParts = match (
         &trojan.carrier,
         trojan.reality.as_deref(),
-        trojan.tls.as_ref(),
+        trojan.tls.as_deref(),
     ) {
         (Carrier::Raw(_), Some(cfg), _) => {
             let mut session = dial_reality_session(&server, cfg, mask)?;
@@ -26764,7 +26759,7 @@ fn dial_trojan_udp_uplink(
             (Box::new(half.clone()), Box::new(half), Arc::new(close))
         }
         (Carrier::Raw(_), None, Some(cfg)) => {
-            let mut session = dial_tls_session_warm(&server, cfg, mask)?;
+            let mut session = dial_tls_session(&server, cfg, mask)?;
             if session.write_all(&header).is_err() {
                 return None;
             }
@@ -26827,10 +26822,10 @@ fn dial_trojan_udp_uplink(
             )?
         }
         (carrier, None, Some(cfg)) => {
-            let session = dial_tls_session_warm(&server, cfg, mask)?;
+            let session = dial_tls_session(&server, cfg, mask)?;
             trojan_udp_session(
                 session,
-                || dial_tls_session_warm(&server, cfg, mask),
+                || dial_tls_session(&server, cfg, mask),
                 carrier,
                 trojan,
                 &header,
@@ -27191,10 +27186,10 @@ fn open_vless_mux(vless: &VlessOut) -> Option<MuxUplink> {
             dial_reality_session(&server, cfg, mask)
         });
     }
-    if let Some(cfg) = vless.tls.as_ref() {
-        let session = dial_tls_session_warm(&server, cfg, mask)?;
+    if let Some(cfg) = vless.tls.as_deref() {
+        let session = dial_tls_session(&server, cfg, mask)?;
         return vless_mux_session(&server, vless, session, || {
-            dial_tls_session_warm(&server, cfg, mask)
+            dial_tls_session(&server, cfg, mask)
         });
     }
     vless_mux_plain(&server, vless)
@@ -27524,7 +27519,7 @@ fn open_ss_mux(ss: &ShadowsocksOut) -> Option<MuxUplink> {
         let (read, write, raw) = session.into_halves()?;
         (Box::new(read), Box::new(write), connection_closer(&raw))
     } else {
-        match (&ss.carrier, ss.tls.as_ref()) {
+        match (&ss.carrier, ss.tls.as_deref()) {
             (Carrier::Raw(_), None) => {
                 let stream = dial_or_report(&server)?.with_mask(ss.carrier.tcp_mask());
                 let read = stream.try_clone().ok()?;
@@ -27532,7 +27527,7 @@ fn open_ss_mux(ss: &ShadowsocksOut) -> Option<MuxUplink> {
                 (Box::new(read), Box::new(write), connection_closer(&stream))
             }
             (Carrier::Raw(_), Some(cfg)) => {
-                let session = dial_tls_session_warm(&server, cfg, ss.carrier.tcp_mask())?;
+                let session = dial_tls_session(&server, cfg, ss.carrier.tcp_mask())?;
                 let (read, write, raw) = session.into_halves()?;
                 let close = connection_closer(&raw);
                 (Box::new(read), Box::new(write), close)
@@ -27585,7 +27580,7 @@ fn open_ss_mux_2022(ss: &ShadowsocksOut) -> Option<MuxUplink> {
                 let (read, write, raw) = session.into_halves()?;
                 return ss2022_mux_up(read, write, connection_closer(&raw), ss);
             }
-            match ss.tls.as_ref() {
+            match ss.tls.as_deref() {
                 None => {
                     let stream = dial_or_report(&server)?.with_mask(ss.carrier.tcp_mask());
                     let read = stream.try_clone().ok()?;
@@ -27593,7 +27588,7 @@ fn open_ss_mux_2022(ss: &ShadowsocksOut) -> Option<MuxUplink> {
                     ss2022_mux_up(read, write, connection_closer(&stream), ss)
                 }
                 Some(cfg) => {
-                    let session = dial_tls_session_warm(&server, cfg, ss.carrier.tcp_mask())?;
+                    let session = dial_tls_session(&server, cfg, ss.carrier.tcp_mask())?;
                     let (read, write, raw) = session.into_halves()?;
                     ss2022_mux_up(read, write, connection_closer(&raw), ss)
                 }
@@ -28043,10 +28038,10 @@ fn open_trojan_mux(trojan: &TrojanOut) -> Option<MuxUplink> {
             dial_reality_session(&server, cfg, mask)
         });
     }
-    if let Some(cfg) = trojan.tls.as_ref() {
-        let session = dial_tls_session_warm(&server, cfg, mask)?;
+    if let Some(cfg) = trojan.tls.as_deref() {
+        let session = dial_tls_session(&server, cfg, mask)?;
         return trojan_mux_session(&server, trojan, session, || {
-            dial_tls_session_warm(&server, cfg, mask)
+            dial_tls_session(&server, cfg, mask)
         });
     }
     trojan_mux_plain(&server, trojan)
@@ -29403,253 +29398,11 @@ pub(crate) fn dial_tls_session(
     dial_tls_session_until(server, cfg, mask, None)
 }
 
-/// One reserved TLS session for the next flow that reaches the same edge under the same client
-/// config and dial context. The config stays in the entry so its address cannot be reused by a later trust store.
-struct WarmTls {
-    at: Instant,
-    _config: Arc<ferrox_core::tls::TlsConfig>,
-    session: ferrox_core::tls::ClientSession<Connection>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct WarmKey {
-    server: SocketAddr,
-    config: usize,
-    dial: FlowDial,
-}
-
-struct WarmJob {
-    key: WarmKey,
-    config: Arc<ferrox_core::tls::TlsConfig>,
-}
-
-struct WarmState {
-    entries: HashMap<WarmKey, WarmTls>,
-    warming: HashSet<WarmKey>,
-    worker: Option<std::sync::mpsc::Sender<WarmJob>>,
-}
-
-static TLS_WARM_ON: AtomicBool = AtomicBool::new(false);
-static TLS_WARM: Mutex<Option<WarmState>> = Mutex::new(None);
-const WARM_MAX_AGE: Duration = Duration::from_secs(10);
-const WARM_MAX_ENTRIES: usize = 64;
-
-fn warm_key(server: &SocketAddr, cfg: &Arc<ferrox_core::tls::TlsConfig>) -> WarmKey {
-    WarmKey {
-        server: *server,
-        config: Arc::as_ptr(cfg) as usize,
-        dial: FlowDial::capture(),
-    }
-}
-
-/// A session the peer has already ended, or one that sent application bytes before a request, is
-/// not a carrier. Post-handshake tickets are consumed here and leave the session usable.
-fn warm_session_dead(session: &mut ferrox_core::tls::ClientSession<Connection>) -> bool {
-    if ferrox_core::tls::TlsProvider::closed(session) {
-        return true;
-    }
-    #[cfg(any(unix, windows))]
-    {
-        if session.get_ref().set_nonblocking(true).is_err() {
-            return true;
-        }
-        let mut byte = [0u8; 1];
-        let dead = match session.read(&mut byte) {
-            Err(error) if is_timeout(&error) => false,
-            Ok(_) | Err(_) => true,
-        };
-        dead || session.get_ref().set_nonblocking(false).is_err()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-fn warm_take(key: &WarmKey) -> Option<ferrox_core::tls::ClientSession<Connection>> {
-    let entry = {
-        let mut state = TLS_WARM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.as_mut()?.entries.remove(key)?
-    };
-    if entry.at.elapsed() > WARM_MAX_AGE {
-        return None;
-    }
-    let mut session = entry.session;
-    if warm_session_dead(&mut session) {
-        return None;
-    }
-    Some(session)
-}
-
-fn warm_put(
-    key: WarmKey,
-    config: Arc<ferrox_core::tls::TlsConfig>,
-    session: ferrox_core::tls::ClientSession<Connection>,
-) {
-    let mut session = session;
-    let live = !warm_session_dead(&mut session);
-    let mut guard = TLS_WARM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let state = guard.get_or_insert_with(|| WarmState {
-        entries: HashMap::new(),
-        warming: HashSet::new(),
-        worker: None,
-    });
-    state.warming.remove(&key);
-    if !live {
-        return;
-    }
-    state
-        .entries
-        .retain(|_, entry| entry.at.elapsed() <= WARM_MAX_AGE);
-    let oldest = (state.entries.len() >= WARM_MAX_ENTRIES && !state.entries.contains_key(&key))
-        .then(|| {
-            state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.at)
-                .map(|(key, _)| key.clone())
-        })
-        .flatten();
-    if let Some(oldest) = oldest {
-        state.entries.remove(&oldest);
-    }
-    state.entries.entry(key).or_insert_with(|| WarmTls {
-        at: Instant::now(),
-        _config: config,
-        session,
-    });
-}
-
-fn warm_done(key: &WarmKey) {
-    let mut guard = TLS_WARM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(state) = guard.as_mut() {
-        state.warming.remove(key);
-    }
-}
-
-fn warm_run(job: WarmJob) {
-    let dial = job.key.dial.clone();
-    let key = job.key;
-    let config = job.config;
-    let session = dial.run(|| dial_tls_session_quiet(&key.server, config.as_ref(), None));
-    if let Some(session) = session {
-        warm_put(key, config, session);
-    } else {
-        warm_done(&key);
-    }
-}
-
-fn warm_worker(jobs: &std::sync::mpsc::Receiver<WarmJob>) {
-    while let Ok(job) = jobs.recv() {
-        warm_run(job);
-    }
-}
-
-/// Dial one session ahead of the next flow. The captured dial context carries `sendThrough`,
-/// socket options and the `dialerProxy` hop, so the idle session reaches the same edge as a flow.
-fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
-    if !TLS_WARM_ON.load(Ordering::Relaxed) {
-        return;
-    }
-    let sender = {
-        let mut guard = TLS_WARM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.get_or_insert_with(|| WarmState {
-            entries: HashMap::new(),
-            warming: HashSet::new(),
-            worker: None,
-        });
-        if state.entries.contains_key(key) || !state.warming.insert(key.clone()) {
-            return;
-        }
-        if state.worker.is_none() {
-            let (sender, jobs) = std::sync::mpsc::channel();
-            let spawned = thread::Builder::new()
-                .name("ferrox-warm-tls".to_owned())
-                .spawn(move || warm_worker(&jobs));
-            if spawned.is_ok() {
-                state.worker = Some(sender);
-            }
-        }
-        state.worker.clone()
-    };
-    let Some(sender) = sender else {
-        warm_done(key);
-        return;
-    };
-    let job = WarmJob {
-        key: key.clone(),
-        config,
-    };
-    if sender.send(job).is_err() {
-        {
-            let mut guard = TLS_WARM
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(state) = guard.as_mut() {
-                state.worker = None;
-            }
-        }
-        warm_done(key);
-    }
-}
-
-fn warm_eligible(mask: Option<&ferrox_core::finalmask::Chain>) -> bool {
-    TLS_WARM_ON.load(Ordering::Relaxed)
-        && mask.is_none()
-        && PROBE_DEADLINE.with(std::cell::Cell::get).is_none()
-}
-
-/// A carrier's TLS open, with one reserved handshake ahead of it. Probe and masked dials stay on
-/// [`dial_tls_session`]: a probe owns a clock no idle session may carry, and a mask is per-flow.
-fn dial_tls_session_warm(
-    server: &SocketAddr,
-    cfg: &Arc<ferrox_core::tls::TlsConfig>,
-    mask: Option<&ferrox_core::finalmask::Chain>,
-) -> Option<ferrox_core::tls::ClientSession<Connection>> {
-    if warm_eligible(mask) {
-        let key = warm_key(server, cfg);
-        if let Some(session) = warm_take(&key) {
-            warm_refill(&key, Arc::clone(cfg));
-            return Some(session);
-        }
-        let session = dial_tls_session(server, cfg, mask)?;
-        warm_refill(&key, Arc::clone(cfg));
-        return Some(session);
-    }
-    dial_tls_session(server, cfg, mask)
-}
-
 pub(crate) fn dial_tls_session_until(
     server: &SocketAddr,
     cfg: &ferrox_core::tls::TlsConfig,
     mask: Option<&ferrox_core::finalmask::Chain>,
     deadline: Option<Instant>,
-) -> Option<ferrox_core::tls::ClientSession<Connection>> {
-    dial_tls_session_inner(server, cfg, mask, deadline, true)
-}
-
-fn dial_tls_session_quiet(
-    server: &SocketAddr,
-    cfg: &ferrox_core::tls::TlsConfig,
-    mask: Option<&ferrox_core::finalmask::Chain>,
-) -> Option<ferrox_core::tls::ClientSession<Connection>> {
-    dial_tls_session_inner(server, cfg, mask, None, false)
-}
-
-fn dial_tls_session_inner(
-    server: &SocketAddr,
-    cfg: &ferrox_core::tls::TlsConfig,
-    mask: Option<&ferrox_core::finalmask::Chain>,
-    deadline: Option<Instant>,
-    note: bool,
 ) -> Option<ferrox_core::tls::ClientSession<Connection>> {
     let mut retry = None;
     let mut ready = None;
@@ -29663,9 +29416,7 @@ fn dial_tls_session_inner(
         let (uplink, fast) = match dial_kind_until(server, fast, deadline) {
             Ok(uplink) => uplink,
             Err(failure) => {
-                if note {
-                    note_dial_failure(server, failure);
-                }
+                note_dial_failure(server, failure);
                 return None;
             }
         };
@@ -29707,9 +29458,7 @@ fn dial_tls_session_inner(
             let _ = uplink.set_write_timeout(Some(left));
         }
         let Ok(mut session) = ferrox_core::tls::connect(current, uplink) else {
-            if note {
-                note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
-            }
+            note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
             return None;
         };
         match session.handshake() {
@@ -29730,9 +29479,7 @@ fn dial_tls_session_inner(
                 retry = Some(next);
             }
             Err(error) => {
-                if note {
-                    note_dial_failure(server, tls_failure(&error));
-                }
+                note_dial_failure(server, tls_failure(&error));
                 return None;
             }
         }
@@ -29747,9 +29494,7 @@ fn dial_tls_session_inner(
         .set_read_timeout(Some(SESSION_POLL))
         .is_err()
     {
-        if note {
-            note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
-        }
+        note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
         return None;
     }
     Some(session)
@@ -29846,9 +29591,9 @@ type AnyTlsServerSession =
 
 pub(crate) fn anytls_dial_session(
     server: &SocketAddr,
-    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    cfg: &ferrox_core::tls::TlsConfig,
 ) -> Option<ferrox_core::tls::ClientSession<Connection>> {
-    dial_tls_session_warm(server, cfg, None)
+    dial_tls_session(server, cfg, None)
 }
 
 pub(crate) fn tls_client_halves(
@@ -30088,7 +29833,7 @@ fn tls_xhttp<S: Dialed, D: Dialed>(
 /// its CONNECT or SOCKS handshake without knowing which carrier carried it.
 fn dial_tls_carried_stream(
     server: &SocketAddr,
-    tls: &Arc<ferrox_core::tls::TlsConfig>,
+    tls: &ferrox_core::tls::TlsConfig,
     carrier: &Carrier,
     host: &str,
     headers: &[(String, String)],
@@ -30107,7 +29852,7 @@ fn dial_tls_carried_stream(
             writer: Box::new(writer) as Box<dyn Write + Send>,
         });
     }
-    let session = dial_tls_session_warm(server, tls, carrier.tcp_mask())?;
+    let session = dial_tls_session(server, tls, carrier.tcp_mask())?;
     match carrier {
         Carrier::Ws { path, ed } => {
             let (reader, writer) =
@@ -30142,7 +29887,7 @@ fn dial_tls_carried_stream(
             let (reader, writer) = tls_xhttp(
                 server,
                 session,
-                || dial_tls_session_warm(server, tls, carrier.tcp_mask()),
+                || dial_tls_session(server, tls, carrier.tcp_mask()),
                 host,
                 settings,
                 false,
@@ -31852,7 +31597,7 @@ fn dial_vless_tls(
             }
         }
     }
-    let Some(mut session) = dial_tls_session_warm(server, tls, vless.carrier.tcp_mask()) else {
+    let Some(mut session) = dial_tls_session(server, cfg, vless.carrier.tcp_mask()) else {
         return;
     };
     // The session is this relay's one shared half: its read holds the lock the other direction's write wants, so it starts on the shared grain and the adaptive grain lengthens it once the flow is quiet.
@@ -32040,8 +31785,8 @@ fn tls_lane(
 ) -> Option<ferrox_core::tls::ClientSession<Connection>> {
     vless
         .tls
-        .as_ref()
-        .and_then(|cfg| dial_tls_session_warm(server, cfg, vless.carrier.tcp_mask()))
+        .as_deref()
+        .and_then(|cfg| dial_tls_session(server, cfg, vless.carrier.tcp_mask()))
 }
 
 fn reality_lane(
@@ -32311,7 +32056,7 @@ fn dial_vless_reality(
 }
 
 fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut, header: &[u8]) {
-    let Some(cfg) = trojan.tls.as_ref() else {
+    let Some(cfg) = trojan.tls.as_deref() else {
         return;
     };
     if let Carrier::Xhttp { settings } = &trojan.carrier
@@ -32333,7 +32078,7 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
         relay_sink_xhttp_drained(reader, &writer, client);
         return;
     }
-    let Some(session) = dial_tls_session_warm(server, cfg, trojan.carrier.tcp_mask()) else {
+    let Some(session) = dial_tls_session(server, cfg, trojan.carrier.tcp_mask()) else {
         return;
     };
     // The session is this relay's one shared half: its read holds the lock the other direction's write wants, so it starts on the shared grain and the adaptive grain lengthens it once the flow is quiet.
@@ -32345,7 +32090,7 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
         return;
     }
     dial_trojan_session(client, server, trojan, header, session, false, || {
-        dial_tls_session_warm(server, cfg, trojan.carrier.tcp_mask())
+        dial_tls_session(server, cfg, trojan.carrier.tcp_mask())
     });
 }
 
@@ -32677,7 +32422,7 @@ fn dial_vmess_tls(
     vmess: &VmessOut,
     target: &Destination,
 ) {
-    let Some(cfg) = vmess.tls.as_ref() else {
+    let Some(cfg) = vmess.tls.as_deref() else {
         return;
     };
     if let Carrier::Xhttp { settings } = &vmess.carrier
@@ -32721,13 +32466,13 @@ fn dial_vmess_tls(
         );
         return;
     }
-    let Some(session) = dial_tls_session_warm(server, cfg, vmess.carrier.tcp_mask()) else {
+    let Some(session) = dial_tls_session(server, cfg, vmess.carrier.tcp_mask()) else {
         return;
     };
     match &vmess.carrier {
         Carrier::Raw(_) => vmess_tls_raw(client, server, session, vmess, target),
         _ => vmess_tls_carried(client, server, session, vmess, target, false, || {
-            dial_tls_session_warm(server, cfg, vmess.carrier.tcp_mask())
+            dial_tls_session(server, cfg, vmess.carrier.tcp_mask())
         }),
     }
 }
@@ -32819,7 +32564,7 @@ fn dial_shadowsocks(
     let params = stream_params(&ss.carrier);
     let explicit = rung_of(&ss.carrier);
     if explicit.is_none() {
-        if let Some(cfg) = ss.tls.as_ref() {
+        if let Some(cfg) = ss.tls.as_deref() {
             if dial_ss_tls_headed(client, server, ss, target, cfg) {
                 return;
             }
@@ -32856,27 +32601,12 @@ fn dial_shadowsocks(
         } else {
             break;
         };
-        let warmed = if ss.reality.is_none()
-            && ss.tls.is_some()
-            && (*rung != Rung::Raw || attempt.explicit)
-            && warm_eligible(ss.carrier.tcp_mask())
-        {
-            ss.tls
-                .as_ref()
-                .and_then(|cfg| warm_take(&warm_key(server, cfg)))
-        } else {
-            None
-        };
-        let uplink = if let Some(session) = warmed {
-            SsUplink::Warmed(session)
-        } else {
-            match dial(server) {
-                Ok(uplink) => SsUplink::Dialed(uplink.with_mask(ss.carrier.tcp_mask())),
-                Err(failure) => {
-                    let _stop = ladder.record_failure(*rung, &failure);
-                    note_dial_failure(server, failure);
-                    return;
-                }
+        let uplink = match dial(server) {
+            Ok(uplink) => uplink.with_mask(ss.carrier.tcp_mask()),
+            Err(failure) => {
+                let _stop = ladder.record_failure(*rung, &failure);
+                note_dial_failure(server, failure);
+                return;
             }
         };
         if dial_ss_rung(client, server, uplink, ss, target, &attempt, ladder) {
@@ -32937,12 +32667,12 @@ fn dial_ss_tls_headed(
     server: &SocketAddr,
     ss: &ShadowsocksOut,
     target: &Destination,
-    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    cfg: &ferrox_core::tls::TlsConfig,
 ) -> bool {
     let Carrier::HttpHeader { path, .. } = &ss.carrier else {
         return false;
     };
-    let Some(session) = dial_tls_session_warm(server, cfg, ss.carrier.tcp_mask()) else {
+    let Some(session) = dial_tls_session(server, cfg, ss.carrier.tcp_mask()) else {
         return true;
     };
     let Some((reader, sink)) = tls_httpheader(server, session, &ss.host, path, &ss.headers) else {
@@ -33033,12 +32763,7 @@ where
 #[derive(Clone, Copy)]
 struct TlsDial<'a> {
     server: &'a SocketAddr,
-    cfg: &'a Arc<ferrox_core::tls::TlsConfig>,
-}
-
-enum SsUplink {
-    Dialed(Connection),
-    Warmed(ferrox_core::tls::ClientSession<Connection>),
+    cfg: &'a ferrox_core::tls::TlsConfig,
 }
 
 #[derive(Clone, Copy)]
@@ -33068,7 +32793,7 @@ fn reality_session_on(
 
 fn dial_ss_tls_rung(
     client: &Connection,
-    uplink: SsUplink,
+    uplink: Connection,
     ss: &ShadowsocksOut,
     target: &Destination,
     attempt: &RungAttempt<'_>,
@@ -33080,16 +32805,9 @@ fn dial_ss_tls_rung(
     if rung == Rung::Raw && !attempt.explicit {
         return climb_or_hold(ladder, rung, Stage::RequestSent, Kind::Dropped);
     }
-    let session = match uplink {
-        SsUplink::Warmed(session) => session,
-        SsUplink::Dialed(uplink) => match tls_session_on(uplink, cfg) {
-            Some(session) => session,
-            None => return climb_or_hold(ladder, rung, Stage::SocketConnected, Kind::Dropped),
-        },
+    let Some(session) = tls_session_on(uplink, cfg) else {
+        return climb_or_hold(ladder, rung, Stage::SocketConnected, Kind::Dropped);
     };
-    if warm_eligible(ss.carrier.tcp_mask()) {
-        warm_refill(&warm_key(server, cfg), Arc::clone(cfg));
-    }
     match rung {
         Rung::Raw => {
             let Some((reader, writer, raw)) = session.into_halves() else {
@@ -33159,7 +32877,7 @@ fn dial_ss_tls_rung(
             let Some((reader, writer)) = tls_xhttp(
                 server,
                 session,
-                || dial_tls_session_warm(server, cfg, ss.carrier.tcp_mask()),
+                || dial_tls_session(server, cfg, ss.carrier.tcp_mask()),
                 &ss.host,
                 settings,
                 false,
@@ -33288,16 +33006,13 @@ fn dial_ss_reality_rung(
 fn dial_ss_rung(
     client: &Connection,
     server: &SocketAddr,
-    uplink: SsUplink,
+    uplink: Connection,
     ss: &ShadowsocksOut,
     target: &Destination,
     attempt: &RungAttempt<'_>,
     ladder: &Ladder,
 ) -> bool {
     if let Some(cfg) = ss.reality.as_deref() {
-        let SsUplink::Dialed(uplink) = uplink else {
-            return climb_or_hold(ladder, attempt.rung, Stage::SocketConnected, Kind::Local);
-        };
         return dial_ss_reality_rung(
             client,
             uplink,
@@ -33308,7 +33023,7 @@ fn dial_ss_rung(
             RealityDial { server, cfg },
         );
     }
-    if let Some(cfg) = ss.tls.as_ref() {
+    if let Some(cfg) = ss.tls.as_deref() {
         return dial_ss_tls_rung(
             client,
             uplink,
@@ -33319,9 +33034,6 @@ fn dial_ss_rung(
             TlsDial { server, cfg },
         );
     }
-    let SsUplink::Dialed(uplink) = uplink else {
-        return climb_or_hold(ladder, attempt.rung, Stage::SocketConnected, Kind::Local);
-    };
     match attempt.rung {
         Rung::Raw => {
             if !attempt.explicit {
@@ -36890,7 +36602,7 @@ fn dial_socks_tls_client(
         return;
     }
     if matches!(socks.carrier, Carrier::Raw(_)) {
-        let Some(session) = dial_tls_session_warm(server, cfg, socks.carrier.tcp_mask()) else {
+        let Some(session) = dial_tls_session(server, cfg, socks.carrier.tcp_mask()) else {
             return;
         };
         let Some((reader, writer, _)) = session.into_halves() else {
@@ -43057,7 +42769,7 @@ fn dial_http_tls_carried(
     server: &SocketAddr,
     http: &HttpOut,
     target: &Destination,
-    cfg: &Arc<ferrox_core::tls::TlsConfig>,
+    cfg: &ferrox_core::tls::TlsConfig,
 ) {
     use ferrox_core::vless_encryption::SplitIo as _;
     let Some(mut stream) = dial_tls_carried_stream(
@@ -43168,7 +42880,7 @@ fn dial_http_outbound(
     _ladder: &Ladder,
 ) {
     use ferrox_core::vless_encryption::SplitIo as _;
-    if let Some(cfg) = http.tls.as_ref() {
+    if let Some(cfg) = http.tls.as_deref() {
         if matches!(http.carrier, Carrier::Kcp(_)) {
             let Some((conn, session)) =
                 kcp_tls_session(&http.carrier, &http.address, http.port, cfg)
@@ -43191,7 +42903,7 @@ fn dial_http_outbound(
             return;
         }
         if matches!(http.carrier, Carrier::Raw(_)) {
-            let Some(session) = dial_tls_session_warm(server, cfg, http.carrier.tcp_mask()) else {
+            let Some(session) = dial_tls_session(server, cfg, http.carrier.tcp_mask()) else {
                 return;
             };
             let Some((reader, writer, _)) = session.into_halves() else {
@@ -73782,101 +73494,6 @@ mod tests {
         );
     }
 
-    /// The pool hands one live session to exactly one flow; a key never holds two and a taken
-    /// key is empty, so the refill thread is the only writer that can fill it again.
-    #[test]
-    fn a_warm_tls_session_is_handed_to_exactly_one_flow() {
-        let (server_config, client_config) = carried_tls_configs();
-        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
-        let server: SocketAddr = listener.local_addr().expect("addr");
-        let (ready, accepted) = std::sync::mpsc::channel();
-        let (release, hold) = std::sync::mpsc::channel();
-        let serving = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accepts");
-            let mut tls = ferrox_core::tls::accept(&server_config, stream).expect("accepts tls");
-            tls.handshake().expect("handshakes");
-            let _ = ready.send(());
-            let _ = hold.recv_timeout(Duration::from_secs(10));
-        });
-        let config = Arc::new(client_config);
-        let key = warm_key(&server, &config);
-        let session = dial_tls_session(&server, &config, None).expect("dialled");
-        accepted
-            .recv_timeout(Duration::from_secs(5))
-            .expect("server handshook");
-        warm_put(key.clone(), Arc::clone(&config), session);
-        let session = warm_take(&key).expect("the reserved session is handed out");
-        assert_eq!(session.get_ref().peer_addr().ok(), Some(server));
-        assert!(warm_take(&key).is_none(), "one reserved session, one flow");
-        drop(session);
-        let _ = release.send(());
-        serving.join().expect("joins");
-    }
-
-    #[test]
-    fn a_warm_session_with_unsolicited_bytes_is_dropped() {
-        let (server_config, client_config) = carried_tls_configs();
-        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
-        let server: SocketAddr = listener.local_addr().expect("addr");
-        let (ready, accepted) = std::sync::mpsc::channel();
-        let (release, hold) = std::sync::mpsc::channel();
-        let serving = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accepts");
-            let mut tls = ferrox_core::tls::accept(&server_config, stream).expect("accepts tls");
-            tls.handshake().expect("handshakes");
-            tls.write_all(b"x").expect("writes");
-            tls.flush().expect("flushes");
-            let _ = ready.send(());
-            let _ = hold.recv_timeout(Duration::from_secs(10));
-        });
-        let config = Arc::new(client_config);
-        let session = dial_tls_session(&server, &config, None).expect("dialled");
-        accepted
-            .recv_timeout(Duration::from_secs(5))
-            .expect("server handshook");
-        thread::sleep(Duration::from_millis(100));
-        let key = warm_key(&server, &config);
-        warm_put(key.clone(), Arc::clone(&config), session);
-        assert!(warm_take(&key).is_none(), "unsolicited bytes make it dead");
-        let _ = release.send(());
-        serving.join().expect("joins");
-    }
-
-    #[test]
-    fn warm_keys_compare_the_whole_dial_context() {
-        let (_, client_config) = carried_tls_configs();
-        let config = Arc::new(client_config);
-        let server: SocketAddr = "127.0.0.1:443".parse().expect("server");
-        let plain = warm_key(&server, &config);
-        {
-            let _source = SendThroughGuard::enter(Some(SendThrough::Address(
-                "127.0.0.2".parse().expect("source"),
-            )));
-            let sourced = warm_key(&server, &config);
-            assert_ne!(plain, sourced);
-        }
-        {
-            let _strategy = TargetStrategyGuard::enter(Some(FreedomDomain::UseIp4));
-            let resolved = warm_key(&server, &config);
-            assert_ne!(plain, resolved);
-        }
-        {
-            let _tag = OutboundTag::enter(Some("edge"));
-            let tagged = warm_key(&server, &config);
-            assert_ne!(plain, tagged);
-        }
-    }
-
-    #[test]
-    fn a_flow_dial_carries_the_outbound_tag() {
-        let tag = OutboundTag::enter(Some("edge"));
-        let dial = FlowDial::capture();
-        drop(tag);
-        let seen = dial.run(|| OUTBOUND_TAG.with(|cell| cell.borrow().clone()));
-        assert_eq!(seen.as_deref(), Some("edge"));
-        assert!(OUTBOUND_TAG.with(|cell| cell.borrow().is_none()));
-    }
-
     #[test]
     fn production_tls_first_ws_matches_the_seam() {
         let (server_config, client_config) = carried_tls_configs();
@@ -94792,7 +94409,6 @@ mod tests {
             source: None,
             sockopts: Some(Arc::new(options)),
             strategy: None,
-            tag: None,
         };
         let first = dial
             .run(|| flow_datagram(target))
