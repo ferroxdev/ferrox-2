@@ -25,7 +25,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -84,9 +83,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -399,25 +395,6 @@ fun HomeScreen(
                 connections = state.stats.activeConnections,
             )
         }
-        item(key = "session") {
-            SessionCard(
-                language = settings.language,
-                statusText = statusText,
-                statusColor = statusColor,
-                server = serverName,
-                endpoint = subtitle,
-                mode = modeLabel,
-                latency = if (usingLane) null else selected?.latencyMs,
-                uptimeStart = state.stats.startedMs,
-                exitIp = state.exitInfo?.ip,
-                exitCountry = state.exitInfo?.countryCode,
-                connections = state.stats.activeConnections,
-                totalConnections = state.stats.totalConnections,
-                socksPort = state.socksPort,
-                httpPort = state.httpPort,
-                onCheckExit = { client.checkExit() },
-            )
-        }
         if (state.profiles.isEmpty() && !usingLane) {
             item(key = "empty") {
                 Surface(
@@ -535,15 +512,6 @@ private fun ConnectionCore(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .drawBehind {
-                    drawRect(
-                        Brush.radialGradient(
-                            colors = listOf(glow.copy(alpha = 0.22f), Color.Transparent),
-                            center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.40f),
-                            radius = size.width * 0.74f,
-                        ),
-                    )
-                }
                 .padding(horizontal = 20.dp, vertical = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -705,7 +673,7 @@ private fun ConnectionOrb(
     var pressed by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessHigh),
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
         label = "orb-scale",
     )
     val ring = when {
@@ -713,10 +681,18 @@ private fun ConnectionOrb(
         connected -> color
         else -> MaterialTheme.colorScheme.outline
     }
-    val inner = if (connected) color else MaterialTheme.colorScheme.surfaceContainerHigh
+    val inner by animateColorAsState(
+        targetValue = when {
+            connected -> color
+            failed -> MaterialTheme.colorScheme.errorContainer
+            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+        animationSpec = tween(240),
+        label = "orb-inner",
+    )
     Box(
         modifier = Modifier
-            .size(188.dp)
+            .size(148.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -752,73 +728,48 @@ private fun ConnectionOrb(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val stroke = 4.dp.toPx()
+            val edge = size.minDimension / 2f - 2.dp.toPx()
             drawCircle(
-                color = ring.copy(alpha = 0.08f),
-                radius = size.minDimension / 2f - stroke,
-                style = Stroke(width = 14.dp.toPx()),
+                color = ring.copy(alpha = if (connected) 0.16f else 0.06f),
+                radius = edge,
             )
             drawCircle(
-                color = ring.copy(alpha = 0.22f),
-                radius = size.minDimension / 2f - stroke,
-                style = Stroke(width = 1.dp.toPx()),
+                color = ring.copy(alpha = if (connected) 0.55f else 0.24f),
+                radius = edge,
+                style = Stroke(width = 1.2.dp.toPx()),
             )
-            if (connected) {
-                drawArc(
-                    brush = Brush.sweepGradient(listOf(ring, ring.copy(alpha = 0.18f), ring)),
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = androidx.compose.ui.geometry.Offset(stroke, stroke),
-                    size = androidx.compose.ui.geometry.Size(
-                        size.width - stroke * 2,
-                        size.height - stroke * 2,
-                    ),
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
-                )
-            }
-            if (failed) {
-                drawArc(
-                    color = ring.copy(alpha = 0.65f),
-                    startAngle = -90f,
-                    sweepAngle = 270f,
-                    useCenter = false,
-                    topLeft = androidx.compose.ui.geometry.Offset(stroke, stroke),
-                    size = androidx.compose.ui.geometry.Size(
-                        size.width - stroke * 2,
-                        size.height - stroke * 2,
-                    ),
-                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
-                )
-            }
         }
         if (busy) {
             BusyRing(color = MaterialTheme.colorScheme.primary)
         }
-        Box(
-            Modifier
-                .size(134.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(inner.copy(alpha = 0.86f), inner.copy(alpha = 0.42f)),
-                    ),
-                ),
-            contentAlignment = Alignment.Center,
+        Surface(
+            modifier = Modifier.size(112.dp),
+            shape = CircleShape,
+            color = inner,
+            border = BorderStroke(
+                1.dp,
+                if (connected) Color.White.copy(alpha = 0.16f) else ring.copy(alpha = 0.12f),
+            ),
         ) {
-            if (busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(38.dp),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    strokeWidth = 2.5.dp,
-                )
-            } else {
-                Icon(
-                    Icons.Filled.PowerSettingsNew,
-                    contentDescription = null,
-                    tint = if (connected) LocalFerroxColors.current.onConnected else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(44.dp),
-                )
+            Box(contentAlignment = Alignment.Center) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        strokeWidth = 2.5.dp,
+                    )
+                } else {
+                    Icon(
+                        Icons.Filled.PowerSettingsNew,
+                        contentDescription = null,
+                        tint = if (connected) {
+                            LocalFerroxColors.current.onConnected
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        modifier = Modifier.size(38.dp),
+                    )
+                }
             }
         }
     }
@@ -830,16 +781,16 @@ private fun BusyRing(color: Color) {
     val angle by transition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing)),
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
         label = "busy-angle",
     )
-    Canvas(Modifier.size(158.dp)) {
+    Canvas(Modifier.size(148.dp)) {
         drawArc(
             color = color.copy(alpha = 0.9f),
             startAngle = angle,
-            sweepAngle = 86f,
+            sweepAngle = 80f,
             useCenter = false,
-            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+            style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
         )
     }
 }
@@ -1136,11 +1087,6 @@ private fun TrafficTile(
         Column(
             Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(color.copy(alpha = 0.12f), Color.Transparent),
-                    ),
-                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -1166,126 +1112,6 @@ private fun TrafficTile(
                 modifier = Modifier.fillMaxWidth().height(28.dp),
             )
         }
-    }
-}
-
-@Composable
-private fun SessionCard(
-    language: Language,
-    statusText: String,
-    statusColor: Color,
-    server: String,
-    endpoint: String,
-    mode: String,
-    latency: Int?,
-    uptimeStart: Long,
-    exitIp: String?,
-    exitCountry: String?,
-    connections: Int,
-    totalConnections: Long,
-    socksPort: Int,
-    httpPort: Int,
-    onCheckExit: () -> Unit,
-) {
-    val t: (String) -> String = { I18n.t(language, it) }
-    val ferrox = LocalFerroxColors.current
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    Surface(
-        onClick = { expanded = !expanded },
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(0.8.dp, ferrox.cardBorder),
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    Icons.Filled.Speed,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp),
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        t("connection"),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "$statusText · $endpoint",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                PulseStatusPill(statusText, statusColor, active = statusColor == ferrox.connected)
-                Icon(
-                    Icons.Filled.ExpandMore,
-                    contentDescription = if (expanded) t("hide") else t("details"),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .graphicsLayer { rotationZ = if (expanded) 180f else 0f },
-                )
-            }
-            AnimatedVisibility(
-                visible = expanded,
-                enter = fadeIn(tween(160)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(120)) + shrinkVertically(tween(180)),
-            ) {
-                Column(
-                    Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    HorizontalDivider(color = ferrox.cardBorder)
-                    InfoLine(t("server"), server)
-                    InfoLine(t("mode"), mode)
-                    InfoLine(t("latency"), latency?.let { "$it ms" } ?: "—")
-                    InfoLine(t("uptime"), UptimeText(uptimeStart))
-                    InfoLine(t("exit"), listOfNotNull(exitIp, exitCountry).joinToString(" · ").ifBlank { "—" })
-                    InfoLine(t("connections"), "$connections / $totalConnections")
-                    val ports = listOfNotNull(
-                        socksPort.takeIf { it > 0 }?.let { "SOCKS :$it" },
-                        httpPort.takeIf { it > 0 }?.let { "HTTP :$it" },
-                    ).joinToString(" · ")
-                    if (ports.isNotBlank()) InfoLine(t("local_proxy"), ports)
-                    TextButton(onClick = onCheckExit) {
-                        Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(t("check_exit_ip"))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoLine(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-        Text(
-            value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

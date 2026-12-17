@@ -136,21 +136,21 @@ export global Theme {
     in-out property <bool> force-dark: false;
     in-out property <bool> force-light: false;
     out property <bool> dark: force-dark || (!force-light && Palette.color-scheme == ColorScheme.dark);
-    out property <color> bg: dark ? #070810 : #f6f7fc;
-    out property <color> panel: dark ? #0d0f18 : #ffffff;
-    out property <color> panel-alt: dark ? #151824 : #f2f4fa;
-    out property <color> text: dark ? #e8ebf6 : #11131b;
-    out property <color> muted: dark ? #aeb4c7 : #4b5163;
-    out property <color> accent: dark ? #8f98ff : #4a4fb8;
-    out property <color> accent-pressed: dark ? #727cf0 : #3a3f9e;
-    out property <color> accent-soft: dark ? #1c2140 : #e2e3ff;
-    out property <color> on-accent: dark ? #11143c : #ffffff;
-    out property <color> success: dark ? #63e3c3 : #0a7a63;
-    out property <color> warning: dark ? #ffc66e : #9a6400;
-    out property <color> danger: dark ? #ff7e85 : #b3261e;
-    out property <color> border: dark ? #4a5268 : #e3e6ef;
-    out property <color> hover: dark ? #151824 : #eceff7;
-    out property <color> selected: dark ? #1a2040 : #e2e3ff;
+    out property <color> bg: dark ? #090b10 : #f5f6f8;
+    out property <color> panel: dark ? #11141b : #ffffff;
+    out property <color> panel-alt: dark ? #181c26 : #eef1f6;
+    out property <color> text: dark ? #eef1f6 : #11131b;
+    out property <color> muted: dark ? #9aa3b2 : #5f6b7a;
+    out property <color> accent: dark ? #5e9eff : #2563eb;
+    out property <color> accent-pressed: dark ? #3b82f6 : #1d4ed8;
+    out property <color> accent-soft: dark ? #10233d : #e5efff;
+    out property <color> on-accent: dark ? #071426 : #ffffff;
+    out property <color> success: dark ? #30d158 : #1a7f37;
+    out property <color> warning: dark ? #ffd60a : #9a6400;
+    out property <color> danger: dark ? #ff453a : #d70015;
+    out property <color> border: dark ? #2b3343 : #e2e6ed;
+    out property <color> hover: dark ? #1c2230 : #e9edf5;
+    out property <color> selected: dark ? #122c4f : #e5efff;
     out property <color> shadow: dark ? #00000066 : #1d2b4412;
 }
 
@@ -908,8 +908,8 @@ export component AppWindow inherits Window {
                 height: 58px;
                 Rectangle {
                     width: 36px; height: 36px; border-radius: 10px;
-                    background: @linear-gradient(140deg, #5b8cff 0%, #7c5cff 100%);
-                    drop-shadow-color: #5b8cff44; drop-shadow-blur: 14px;
+                    background: Theme.accent;
+                    drop-shadow-color: #00000030; drop-shadow-blur: 8px;
                     Icon {
                         x: 9px; y: 9px;
                         commands: Icons.shield;
@@ -1057,7 +1057,7 @@ export component AppWindow inherits Window {
 
                 Card {
                     min-height: 248px;
-                    surface: @linear-gradient(158deg, Theme.panel 58%, Theme.accent-soft 100%);
+                    surface: Theme.panel;
                     HorizontalLayout {
                         padding: 22px; spacing: 22px;
                         VerticalLayout {

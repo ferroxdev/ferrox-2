@@ -19,6 +19,7 @@ import dev.ferrox.client.model.ExitInfo
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.LaneRegion
 import dev.ferrox.client.model.LaneSettings
+import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.LogEntry
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.Profile
@@ -55,6 +56,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,6 +66,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -74,6 +77,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -94,12 +98,32 @@ private val clientJson = Json {
     coerceInputValues = true
 }
 
+data class LogsViewState(val language: Language, val logs: List<LogEntry>)
+
+data class TrafficViewState(
+    val language: Language,
+    val stats: Stats,
+    val statsDetail: Boolean,
+)
+
+private data class WidgetState(
+    val connection: ConnectionState,
+    val language: Language,
+    val selectedProfile: Long?,
+    val lane: LaneSettings,
+    val profiles: List<Profile>,
+    val tun: Boolean,
+    val mode: ProxyMode,
+)
+
 private fun JsonObject.text(key: String): String? =
     (this[key] as? JsonPrimitive)?.contentOrNull
 
 class FerroxClient(context: Context) {
     private val appContext = context.applicationContext
     private val repository = StoreRepository(appContext)
+    private val pendingLogs = mutableListOf<LogEntry>()
+    private val tickerWake = Channel<Unit>(Channel.CONFLATED)
     private val engine = Engine(appContext, repository) { line -> onEngineLog(line) }
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO +
@@ -116,6 +140,28 @@ class FerroxClient(context: Context) {
         .map { it.copy(stats = Stats(), logs = emptyList()) }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, _state.value)
+
+    val logsState: StateFlow<LogsViewState> = state
+        .map { LogsViewState(it.settings.language, it.logs) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope,
+            SharingStarted.Eagerly,
+            LogsViewState(_state.value.settings.language, _state.value.logs),
+        )
+
+    val trafficState: StateFlow<TrafficViewState> = state
+        .map { TrafficViewState(it.settings.language, it.stats, it.statsDetail) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope,
+            SharingStarted.Eagerly,
+            TrafficViewState(
+                _state.value.settings.language,
+                _state.value.stats,
+                _state.value.statsDetail,
+            ),
+        )
 
     private val _toasts = MutableSharedFlow<ToastMessage>(extraBufferCapacity = 64)
     val toasts: SharedFlow<ToastMessage> = _toasts.asSharedFlow()
@@ -232,8 +278,38 @@ class FerroxClient(context: Context) {
     @Synchronized
     fun start() {
         prepare()
+        beginRunning()
+    }
+
+    fun startAsync() {
+        scope.launch {
+            prepare()
+            beginRunning()
+        }
+    }
+
+    @Synchronized
+    private fun beginRunning() {
         if (started) return
         started = true
+        scope.launch {
+            _state
+                .map {
+                    WidgetState(
+                        connection = it.connection,
+                        language = it.settings.language,
+                        selectedProfile = it.settings.selectedProfile,
+                        lane = it.settings.lane,
+                        profiles = it.profiles,
+                        tun = it.settings.tun,
+                        mode = it.settings.mode,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect {
+                    bestEffort { FerroxWidgetProvider.refresh(appContext, _state.value) }
+                }
+        }
         scope.launch { ticker() }
         scope.launch { autoUpdate() }
         scope.launch { watchdog() }
@@ -627,23 +703,21 @@ class FerroxClient(context: Context) {
         var lastDown = 0L
         var lastAt = nowMs()
         var frontRef: Front? = null
-        var lastWidget = 0L
         var pollCount = 0L
         var idlePolls = 0L
         var tunUp = 0L
         var tunDown = 0L
         var tunAt = 0L
         while (scope.isActive) {
-            delay(500)
-            pollCount++
             flushLogs()
+            val live = _state.value.connection
+            withTimeoutOrNull(if (live.isConnected || live.isBusy || currentFront != null) 1000L else 4000L) {
+                tickerWake.receive()
+            }
+            pollCount++
             val tick = nowMs()
             if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
                 _state.update { it.copy(exitInfo = null) }
-            }
-            if (tick - lastWidget >= 30_000L) {
-                lastWidget = tick
-                bestEffort { FerroxWidgetProvider.refresh(appContext, _state.value) }
             }
             val front = currentFront
             if (front == null) {
@@ -891,8 +965,6 @@ class FerroxClient(context: Context) {
             result
         }
 
-    private val pendingLogs = mutableListOf<LogEntry>()
-
     private fun log(level: LogLevel, source: String, message: String) {
         val capped = if (message.length > 2048) message.take(2048) + "…[truncated]" else message
         val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = capped)
@@ -900,6 +972,7 @@ class FerroxClient(context: Context) {
             pendingLogs.add(entry)
             pendingLogs.size >= 256
         }
+        tickerWake.trySend(Unit)
         if (shouldFlush) flushLogs()
     }
 
