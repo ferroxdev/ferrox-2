@@ -33059,7 +33059,7 @@ fn dial_ss_tls_rung(
         },
     };
     if warm_eligible(ss.carrier.tcp_mask()) {
-        warm_refill(warm_key(server, cfg), Arc::clone(cfg));
+        warm_refill(&warm_key(server, cfg), Arc::clone(cfg));
     }
     match rung {
         Rung::Raw => {
