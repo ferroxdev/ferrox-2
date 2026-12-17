@@ -644,7 +644,7 @@ fn pushed_routes_bench() -> Bench {
         (0..24)
             .map(|index| {
                 if index % 2 == 0 {
-                    format!("route 10.{}.0.0/16 10.8.0.1 {}", index, index)
+                    format!("route 10.{index}.0.0/16 10.8.0.1 {index}")
                 } else {
                     format!("route-ipv6 2001:db8:{index}::/48 2001:db8::1 {index}")
                 }
@@ -716,7 +716,7 @@ fn control_receive_ordered_bench() -> Bench {
             }
             accepted
         },
-        |accepted| u64::from(accepted),
+        u64::from,
     )
 }
 
