@@ -29418,15 +29418,23 @@ struct WarmKey {
     dial: FlowDial,
 }
 
+struct WarmJob {
+    key: WarmKey,
+    config: Arc<ferrox_core::tls::TlsConfig>,
+}
+
 struct WarmState {
     entries: HashMap<WarmKey, WarmTls>,
     warming: HashSet<WarmKey>,
+    senders: Vec<std::sync::mpsc::Sender<WarmJob>>,
+    next: usize,
 }
 
 static TLS_WARM_ON: AtomicBool = AtomicBool::new(false);
 static TLS_WARM: Mutex<Option<WarmState>> = Mutex::new(None);
 const WARM_MAX_AGE: Duration = Duration::from_secs(10);
 const WARM_MAX_ENTRIES: usize = 64;
+const WARM_WORKERS: usize = 2;
 
 fn warm_key(server: &SocketAddr, cfg: &Arc<ferrox_core::tls::TlsConfig>) -> WarmKey {
     WarmKey {
@@ -29490,6 +29498,8 @@ fn warm_put(
     let state = guard.get_or_insert_with(|| WarmState {
         entries: HashMap::new(),
         warming: HashSet::new(),
+        senders: Vec::new(),
+        next: 0,
     });
     state.warming.remove(&key);
     if !live {
@@ -29526,38 +29536,80 @@ fn warm_done(key: &WarmKey) {
     }
 }
 
+fn warm_run(job: WarmJob) {
+    let dial = job.key.dial.clone();
+    let key = job.key;
+    let config = job.config;
+    let session = dial.run(|| dial_tls_session_quiet(&key.server, config.as_ref(), None));
+    if let Some(session) = session {
+        warm_put(key, config, session);
+    } else {
+        warm_done(&key);
+    }
+}
+
+fn warm_worker(jobs: std::sync::mpsc::Receiver<WarmJob>) {
+    while let Ok(job) = jobs.recv() {
+        warm_run(job);
+    }
+}
+
 /// Dial one session ahead of the next flow. The captured dial context carries `sendThrough`,
 /// socket options and the `dialerProxy` hop, so the idle session reaches the same edge as a flow.
 fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
     if !TLS_WARM_ON.load(Ordering::Relaxed) {
         return;
     }
-    {
+    let sender = {
         let mut guard = TLS_WARM
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = guard.get_or_insert_with(|| WarmState {
             entries: HashMap::new(),
             warming: HashSet::new(),
+            senders: Vec::new(),
+            next: 0,
         });
         if state.entries.contains_key(key) || !state.warming.insert(key.clone()) {
             return;
         }
-    }
-    let dial = key.dial.clone();
-    let thread_key = key.clone();
-    let spawned = thread::Builder::new()
-        .name("ferrox-warm-tls".to_owned())
-        .spawn(move || {
-            if let Some(session) =
-                dial.run(|| dial_tls_session_quiet(&thread_key.server, config.as_ref(), None))
-            {
-                warm_put(thread_key, config, session);
-            } else {
-                warm_done(&thread_key);
+        if state.senders.is_empty() {
+            for index in 0..WARM_WORKERS {
+                let (sender, jobs) = std::sync::mpsc::channel();
+                let spawned = thread::Builder::new()
+                    .name(format!("ferrox-warm-tls-{index}"))
+                    .spawn(move || warm_worker(jobs));
+                if spawned.is_ok() {
+                    state.senders.push(sender);
+                }
             }
-        });
-    if spawned.is_err() {
+        }
+        if state.senders.is_empty() {
+            None
+        } else {
+            let index = state.next % state.senders.len();
+            state.next = index.wrapping_add(1);
+            Some(state.senders[index].clone())
+        }
+    };
+    let Some(sender) = sender else {
+        warm_done(key);
+        return;
+    };
+    let job = WarmJob {
+        key: key.clone(),
+        config,
+    };
+    if sender.send(job).is_err() {
+        {
+            let mut guard = TLS_WARM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = guard.as_mut() {
+                state.senders.clear();
+                state.next = 0;
+            }
+        }
         warm_done(key);
     }
 }
