@@ -26,7 +26,24 @@ def normalize_xhttp(doc):
             xhttp["mode"] = "packet-up"
 
 
+def selftest():
+    """Check that only HTTP/3 `auto` modes are rewritten."""
+    h3 = {"outbounds": [{"streamSettings": {"network": "xhttp", "tlsSettings": {"alpn": ["h3"]}, "xhttpSettings": {"mode": "auto"}}}]}
+    normalize_xhttp(h3)
+    assert h3["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"] == "packet-up"
+    h1 = {"outbounds": [{"streamSettings": {"network": "xhttp", "tlsSettings": {"alpn": ["http/1.1"]}, "xhttpSettings": {"mode": "auto"}}}]}
+    normalize_xhttp(h1)
+    assert h1["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"] == "auto"
+    explicit = {"inbounds": [{"streamSettings": {"network": "splithttp", "splithttpSettings": {"mode": "stream-up", "httpVersion": "3"}}}]}
+    normalize_xhttp(explicit)
+    assert explicit["inbounds"][0]["streamSettings"]["splithttpSettings"]["mode"] == "stream-up"
+    print("zeronet-config selftest: ok")
+
+
 def main():
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        return
     if len(sys.argv) != 3:
         print("usage: zeronet-config.py <in.json> <out.json>", file=sys.stderr)
         raise SystemExit(2)

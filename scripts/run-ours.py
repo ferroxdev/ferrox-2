@@ -179,14 +179,18 @@ def transport_block(stream):
             names = {
                 "maxConnections": "max_connections",
                 "maxConcurrency": "max_concurrency",
-                "cMaxReuseTimes": "c_max_reuse_times",
-                "hKeepAlivePeriod": "h_keep_alive_period",
-                "hMaxRequestTimes": "h_max_request_times",
-                "hMaxReusableSecs": "h_max_reusable_secs",
+                "cMaxReuseTimes": "max_reuse_times",
+                "hKeepAlivePeriod": "keep_alive_period",
+                "hMaxRequestTimes": "max_request_times",
+                "hMaxReusableSecs": "max_reusable",
             }
             for source, target in names.items():
-                if source in xmux:
-                    mapped[target] = xmux[source]
+                if source not in xmux:
+                    continue
+                value = xmux[source]
+                if target in ("keep_alive_period", "max_reusable") and isinstance(value, int) and not isinstance(value, bool):
+                    value = f"{value}s"
+                mapped[target] = value
             if mapped:
                 block["xmux"] = mapped
         return {"xhttp": block}
@@ -366,10 +370,10 @@ def selftest():
             "xmux": {
                 "max_connections": 2,
                 "max_concurrency": 4,
-                "c_max_reuse_times": 5,
-                "h_keep_alive_period": 6,
-                "h_max_request_times": 7,
-                "h_max_reusable_secs": 8,
+                "max_reuse_times": 5,
+                "keep_alive_period": "6s",
+                "max_request_times": 7,
+                "max_reusable": "8s",
             },
         }
     }, xhttp

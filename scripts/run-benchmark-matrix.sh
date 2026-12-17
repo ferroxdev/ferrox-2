@@ -220,10 +220,11 @@ selftest_gaps() {
     || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
-  for engine in rxray xray-rs; do
-    matrix_wireguard_index "$engine" >/dev/null \
-      || { echo "selftest: $engine has no WireGuard client identity" >&2; failed=1; }
-  done
+  matrix_wireguard_index rxray >/dev/null \
+    || { echo "selftest: rxray has no WireGuard client identity" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs wireguard-raw-down-8 client \
+    | grep -q "WireGuard" \
+    || { echo "selftest: the xray-rs WireGuard skip lost its reason" >&2; failed=1; }
   [[ "$(matrix_scenario_shards warp-gool-down-8)" == 1 ]] \
     || { echo "selftest: an unsharded row reports a shard count" >&2; failed=1; }
   [[ "$(matrix_scenario_shards warp-gool-down-8-shard2)" == 2 ]] \
@@ -337,8 +338,50 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-rs masque-down-8 client \
     | grep -q "no MASQUE" \
     || { echo "selftest: the xray-rs MASQUE skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason xray-rs hysteria-v1-down-8 client >/dev/null \
-    && { echo "selftest: the xray-rs Hysteria v1 client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs hysteria-v1-down-8 client \
+    | grep -q "no Hysteria" \
+    || { echo "selftest: the xray-rs Hysteria v1 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-hysteria-down-8 client \
+    | grep -q "no Hysteria" \
+    || { echo "selftest: the xray-rs VLESS-over-Hysteria skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason aerion hysteria-v1-down-8 client \
+    | grep -q "Hysteria2, not Hysteria v1" \
+    || { echo "selftest: the Aerion Hysteria v1 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason aerion vless-hysteria-down-8 client \
+    | grep -q "VLESS-over-Hysteria" \
+    || { echo "selftest: the Aerion VLESS-over-Hysteria skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ours hysteria-v1-down-8 client \
+    | grep -q "adapter does not map" \
+    || { echo "selftest: the ours Hysteria v1 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-tls-raw-down-8 client \
+    | grep -q "self-signed" \
+    || { echo "selftest: the xray-rs TLS verification skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-raw-down-8 client >/dev/null \
+    && { echo "selftest: the xray-rs VLESS raw client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-reality-raw-down-8 client \
+    | grep -q "REALITY" \
+    || { echo "selftest: the xray-rs REALITY skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vmess-raw-down-8 client >/dev/null \
+    && { echo "selftest: the xray-rs VMess raw client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vmess-ws-down-8 client \
+    | grep -q "raw TCP" \
+    || { echo "selftest: the xray-rs non-raw VMess skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs trojan-raw-down-8 client >/dev/null \
+    && { echo "selftest: the xray-rs Trojan raw client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs shadowsocks-raw-down-8 client \
+    | grep -q "does not encrypt" \
+    || { echo "selftest: the xray-rs Shadowsocks skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-xhttp-streamone-down-8 client \
+    | grep -q "packet-up" \
+    || { echo "selftest: the xray-rs XHTTP stream-one skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-xhttp-packets-down-8 client >/dev/null \
+    && { echo "selftest: the xray-rs XHTTP packet-up client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-grpc-down-8 client \
+    | grep -q "gRPC" \
+    || { echo "selftest: the xray-rs gRPC skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-rs vless-encryption-raw-down-8 client \
+    | grep -q "encryption" \
+    || { echo "selftest: the xray-rs VLESS encryption skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core tuic-raw-down-8 client \
     | grep -q "no TUIC client" \
     || { echo "selftest: the xray-core TUIC client skip lost its reason" >&2; failed=1; }

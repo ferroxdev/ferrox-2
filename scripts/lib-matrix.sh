@@ -521,7 +521,7 @@ matrix_engine_skip_reason() {
         printf '%s\n' "aerion at this pin has no MASQUE or WARP outbound"; return 0 ;;
       wireguard-*)
         printf '%s\n' "aerion at this pin has no WireGuard outbound"; return 0 ;;
-      hysteria-*)
+      hysteria-v1-*)
         printf '%s\n' "aerion at this pin implements Hysteria2, not Hysteria v1"; return 0 ;;
       trojan-raw-*|trojan-reality-*)
         printf '%s\n' "aerion's Trojan client requires TLS without REALITY"; return 0 ;;
@@ -544,8 +544,10 @@ matrix_engine_skip_reason() {
     case "$id" in
       vmess-*)
         printf '%s\n' "ours at this pin has no VMess outbound"; return 0 ;;
-      hysteria-*|*-hysteria-*)
-        printf '%s\n' "ours at this pin has no Hysteria v1 or VLESS-over-Hysteria transport"; return 0 ;;
+      hysteria-*)
+        printf '%s\n' "the ours adapter does not map the Xray Hysteria v1 outbound yet"; return 0 ;;
+      *-hysteria-*)
+        printf '%s\n' "ours at this pin has no VLESS-over-Hysteria transport"; return 0 ;;
       masque-*|warp-*)
         printf '%s\n' "ours at this pin has no MASQUE or WARP outbound"; return 0 ;;
       wireguard-*)
@@ -579,6 +581,42 @@ matrix_engine_skip_reason() {
     case "$id" in
       masque-*|warp-*)
         printf '%s\n' "xray-rs at this pin has no MASQUE or WARP carrier"; return 0 ;;
+      hysteria-*|*-hysteria-*)
+        printf '%s\n' "xray-rs at this pin has no Hysteria transport"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "xray-rs's WireGuard settings parser does not read the matrix's Xray dialect"; return 0 ;;
+      *-grpc-*)
+        printf '%s\n' "xray-rs at this pin declares gRPC stream settings but does not wire them"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "xray-rs at this pin has no KCP transport wiring"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "xray-rs at this pin has no QUIC transport"; return 0 ;;
+      *-xhttp-h3-*)
+        printf '%s\n' "xray-rs's XHTTP dial speaks HTTP/1.1 only"; return 0 ;;
+      *-xhttp-h2-*|*-xhttp-h2c-*)
+        printf '%s\n' "xray-rs's XHTTP dial speaks HTTP/1.1 only"; return 0 ;;
+      *-xhttp-streamone-*|*-xhttp-streamup-*)
+        printf '%s\n' "xray-rs's XHTTP dial implements packet-up only"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "xray-rs at this pin does not read the VLESS encryption field"; return 0 ;;
+      *-reality-*)
+        printf '%s\n' "xray-rs at this pin never seals the REALITY ClientHello"; return 0 ;;
+      *-tls-*)
+        printf '%s\n' "xray-rs at this pin ignores caCertFile and pinnedPeerCertSha256, so the matrix's self-signed TLS peer cannot verify"; return 0 ;;
+      vmess-*)
+        case "$id" in
+          vmess-raw-*) ;;
+          *)
+            printf '%s\n' "xray-rs's VMess outbound carries only raw TCP"; return 0 ;;
+        esac ;;
+      trojan-*)
+        case "$id" in
+          trojan-raw-*) ;;
+          *)
+            printf '%s\n' "xray-rs's Trojan outbound carries only raw TCP"; return 0 ;;
+        esac ;;
+      shadowsocks-*|shadowsocks2022-*)
+        printf '%s\n' "xray-rs's Shadowsocks outbound does not encrypt the stream"; return 0 ;;
     esac
   fi
   case "$engine:$id" in
@@ -802,7 +840,7 @@ matrix_wireguard_server_public() {
 # key lets one engine's handshake lock every other engine out of the server for its
 # retry interval.
 matrix_wireguard_engines() {
-  printf '%s\n' ferrox aether xray-core sing-box rxray xray-rs
+  printf '%s\n' ferrox aether xray-core sing-box rxray
 }
 
 matrix_wireguard_index() {
