@@ -251,12 +251,15 @@ jobs:
           rm -rf target/benchmark-matrix
           mkdir -p target/benchmark-matrix/cells
           first=""
+          bad=0
           for bundle in cell-bundles/matrix-cell-"$OS"-*/; do
             [[ -z "$first" && -f "$bundle/manifest.txt" ]] && first="$bundle"
             if [[ ! -f "$bundle/summary.txt" ]]; then
               echo "::error::$bundle has no summary; the cell job did not finish"
+              bad=1
             elif grep -Eq '^cells failed: [1-9]' "$bundle/summary.txt"; then
               echo "::error::$bundle reported a failed cell; publishing the measured cells"
+              bad=1
             fi
             if compgen -G "$bundle/cells/*" >/dev/null; then
               cp -r "$bundle"/cells/* target/benchmark-matrix/cells/
@@ -267,6 +270,7 @@ jobs:
               echo "::notice::$bundle measured no cells because every scenario skipped; its commands stay in commands.sh"
             else
               echo "::error::$bundle has no cells and its summary does not name a clean, fully skipped cell run"
+              bad=1
             fi
             if [[ -f "$bundle/commands.sh" ]]; then
               cat "$bundle/commands.sh" >> target/benchmark-matrix/commands.sh
@@ -292,6 +296,10 @@ jobs:
             --results target/benchmark-matrix/matrix-results.json \
             --charts target/benchmark-matrix/charts \
             --bundle-readme target/benchmark-matrix/README.md
+          if [[ "$bad" != 0 ]]; then
+            echo "::error::the bundle contains failed or incomplete cell jobs; the measured cells and table were published"
+            exit 1
+          fi
       - name: refuse a leg that fell off its record
         if: ${{ !cancelled() && startsWith(inputs.os, 'ubuntu') }}
         shell: bash
@@ -312,7 +320,7 @@ jobs:
         run: |
           cells="$(find target/benchmark-matrix/cells -name cell.json | wc -l)"
           echo "cells with a report: $cells"
-          if [[ "$cells" == "0" ]]; then
+          if [[ "$cells" -eq 0 ]]; then
             echo "::error::no matrix cell produced a report on $OS; \
               the run above exited 0 without measuring anything"
             exit 1

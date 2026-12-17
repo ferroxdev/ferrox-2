@@ -320,14 +320,14 @@ matrix_engine_skip_reason() {
           shadowsocks-raw-*) ;;
           *) printf '%s\n' "corduit's Shadowsocks has no stream layer"; return 0 ;;
         esac ;;
-      snell-*)
-        printf '%s\n' "corduit at this pin has no Snell outbound"; return 0 ;;
+      snell-v6-*)
+        printf '%s\n' "corduit has no Snell v6"; return 0 ;;
       vless-*-up-*)
         printf '%s\n' "corduit's VLESS waits for the server response header before writing, so an upload-only row deadlocks"; return 0 ;;
     esac
     case "$id" in
-      vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
-        printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
+      vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*)
+        printf '%s\n' "corduit's VLESS carries only raw TCP with TLS"; return 0 ;;
     esac
     return 1
   fi
@@ -420,7 +420,10 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet | ours | aerion | clash-rs | mihomo | concord) ;;
+        zeronet)
+          printf '%s\n' "zeronet at this pin implements its own AnyTLS v2 framing, not the standard AnyTLS dialect this matrix pairs"
+          return 0 ;;
+        ferrox | sing-box | xray-core-rust | ours | aerion | clash-rs | mihomo | concord) ;;
         *)
           printf '%s\n' "$engine at this pin has no AnyTLS client"
           return 0
@@ -532,9 +535,6 @@ matrix_engine_skip_reason() {
   fi
   if [[ "$engine" == zeronet ]]; then
     case "$id" in
-      anytls-*)
-        printf '%s\n' "zeronet at this pin implements its own AnyTLS v2 framing, not the standard AnyTLS dialect this matrix pairs"
-        return 0 ;;
       *-xhttp-h3-*)
         printf '%s\n' "zeronet at this pin has no xhttp over HTTP/3 dial"
         return 0 ;;
@@ -565,7 +565,7 @@ matrix_engine_skip_reason() {
         printf '%s\n' "aerion at this pin has no WireGuard outbound"; return 0 ;;
       hysteria-v1-*)
         printf '%s\n' "aerion at this pin implements Hysteria2, not Hysteria v1"; return 0 ;;
-      trojan-raw-*|trojan-reality-*|trojan-grpc-*|trojan-httpupgrade-*)
+      trojan-raw-*|trojan-ws-*|trojan-grpc-*|trojan-httpupgrade-*|trojan-xhttp-*|trojan-reality-*)
         printf '%s\n' "aerion's Trojan client requires TLS without REALITY"; return 0 ;;
       vmess-*-mux-*|trojan-*-mux-*|shadowsocks-raw-mux-*|shadowsocks2022-raw-mux-*)
         printf '%s\n' "aerion expresses Mux.Cool on VLESS only"; return 0 ;;
@@ -756,8 +756,8 @@ matrix_engine_skip_reason() {
       printf '%s\n' "$engine at this pin has no WARP carrier" ;;
     aerion:vmess-reality-*|aerion:*-encryption-*|shar-core:*-encryption-*)
       printf '%s\n' "$engine at this pin has no VMess REALITY or VLESS encryption field" ;;
-    aerion:*-xhttp-h3-*|shar-core:*-xhttp-h3-*)
-      printf '%s\n' "$engine at this pin dials XHTTP over TCP, not HTTP/3" ;;
+    shar-core:*-xhttp-h3-*)
+      printf '%s\n' "shar-core at this pin dials XHTTP over TCP, not HTTP/3" ;;
     ours:*-kcp-*|ours:*-quic-*|ours:*-hysteria-*|ours:*-xhttp-h2c-*|ours:*-grpc-multi-*)
       printf '%s\n' "ours at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
     aerion:*-kcp-*|aerion:*-quic-*|aerion:*-hysteria-*|aerion:*-xhttp-h2c-*|aerion:*-grpc-multi-*)

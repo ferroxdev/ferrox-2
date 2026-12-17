@@ -89,7 +89,6 @@ if [[ $fast == 0 ]]; then
   python3 scripts/patch-sing-box.py --selftest
   python3 scripts/patch-xray-rs.py --selftest
   python3 scripts/run-ours.py --selftest
-  python3 scripts/zeronet-config.py --selftest
   ./scripts/claim-target.sh --selftest
   ./scripts/count-ops.sh --selftest
 

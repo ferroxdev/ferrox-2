@@ -114,28 +114,24 @@ def tls_block(stream, address):
 
 def split_early_data(path):
     """Split Xray's `?ed=N` path suffix into the bare path and the budget."""
-    head, fragment_sep, fragment = path.partition("#")
-    base, query_sep, query = head.partition("?")
+    base, query_sep, query = path.partition("?")
     if not query_sep:
         return path, 0
-    pairs = query.split("&")
-    first = None
-    for pair in pairs:
-        if pair.startswith("ed="):
-            first = pair[3:]
-            break
-    if not first:
+    length = None
+    kept = []
+    for pair in query.split("&"):
+        raw = pair[3:] if pair.startswith("ed=") else ""
+        if length is None and raw.isascii() and raw.isdigit():
+            value = int(raw, 10)
+            if value <= 0xFFFFFFFF:
+                length = value
+                continue
+        kept.append(pair)
+    if length is None:
         return path, 0
-    kept = [pair for pair in pairs if pair and not pair.startswith("ed=")]
-    bare = base + ("?" + "&".join(kept) if kept else "")
-    if fragment_sep:
-        bare += "#" + fragment
-    try:
-        value = int(first, 10)
-    except ValueError:
-        value = 0
-    value = max(-(1 << 63), min(value, (1 << 63) - 1))
-    return bare, value & 0xFFFFFFFF
+    if not kept:
+        return base, length
+    return f"{base}?{'&'.join(kept)}", length
 
 
 def transport_block(stream):
@@ -348,11 +344,17 @@ def selftest():
     }, ws
     plain = transport_block({"network": "ws", "wsSettings": {"path": "/tunnel"}})
     assert plain == {"ws": {"path": "/tunnel"}}, plain
-    empty = transport_block({
+    duplicate = transport_block({
         "network": "ws",
         "wsSettings": {"path": "/tunnel?ed=&ed=4"},
     })
-    assert empty == {"ws": {"path": "/tunnel?ed=&ed=4"}}, empty
+    assert duplicate == {
+        "ws": {
+            "path": "/tunnel?ed=",
+            "max_early_data": 4,
+            "early_data_header_name": "Sec-WebSocket-Protocol",
+        }
+    }, duplicate
     upgrade = transport_block({
         "network": "httpupgrade",
         "httpupgradeSettings": {"path": "/tunnel?ed=2048", "host": "carrier.test"},
@@ -397,7 +399,7 @@ def selftest():
     assert xhttp_zero == {
         "xhttp": {"path": "/tunnel", "xmux": {"max_connections": 2}},
     }, xhttp_zero
-    assert split_early_data("/p?ed=-1") == ("/p", 4294967295)
+    assert split_early_data("/p?ed=-1") == ("/p?ed=-1", 0)
     assert split_early_data("/interop-ws?ed=") == ("/interop-ws?ed=", 0)
     pinned = tls_block({
         "security": "tls",

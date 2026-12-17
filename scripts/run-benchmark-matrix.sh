@@ -271,14 +271,12 @@ selftest_gaps() {
   matrix_engine_skip_reason zeronet snell-raw-down-8 server \
     | grep -q "Snell server comparators" \
     || { echo "selftest: the ZeroNet Snell server skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason corduit snell-raw-down-8 client \
-    | grep -q "no Snell outbound" \
-    || { echo "selftest: the Corduit Snell v4 skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason corduit snell-obfs-http-raw-down-8 client \
-    | grep -q "no Snell outbound" \
-    || { echo "selftest: the Corduit Snell obfs skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit snell-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Corduit Snell v4 client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corduit snell-obfs-http-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Corduit Snell obfs client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason corduit snell-v6-raw-down-8 client \
-    | grep -q "no Snell outbound" \
+    | grep -q "no Snell v6" \
     || { echo "selftest: the Corduit Snell v6 skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the xray-core-rust TUIC client is skipped" >&2; failed=1; }
@@ -386,6 +384,12 @@ selftest_gaps() {
   matrix_engine_skip_reason aerion trojan-grpc-down-8 client \
     | grep -q "Trojan" \
     || { echo "selftest: the Aerion Trojan gRPC skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason aerion trojan-ws-down-8 client \
+    | grep -q "Trojan" \
+    || { echo "selftest: the Aerion Trojan WebSocket skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason aerion trojan-xhttp-down-8 client \
+    | grep -q "Trojan" \
+    || { echo "selftest: the Aerion Trojan XHTTP skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason aerion vless-xhttp-down-8 client \
     | grep -q "XHTTP" \
     || { echo "selftest: the Aerion XHTTP down skip lost its reason" >&2; failed=1; }
@@ -548,7 +552,7 @@ selftest_gaps() {
     | grep -q "upload-only" \
     || { echo "selftest: the corduit VLESS upload skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason corduit vless-raw-down-8 client \
-    | grep -q "raw TLS or REALITY" \
+    | grep -q "raw TCP with TLS" \
     || { echo "selftest: the corduit plain-VLESS skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason corduit vmess-ws-down-8 client >/dev/null \
     && { echo "selftest: the corduit VMess WebSocket client is skipped" >&2; failed=1; }
@@ -1415,15 +1419,6 @@ print(json.dumps(doc, separators=(",", ":")))
 PY
 )"
           client_args+=(--outbound-config-for "ferrox-splice=$splice_client")
-          ;;
-        zeronet)
-          python3 scripts/zeronet-config.py \
-            "$celldir/client.json" "$celldir/client-zeronet.json" || {
-            cells_failed+=("$cell (could not normalize the zeronet client config)")
-            status=1
-            continue 2
-          }
-          client_args+=(--outbound-config-for "zeronet=$(cat "$celldir/client-zeronet.json")")
           ;;
         sing-box)
           if [[ "$id" == wireguard-raw-* ]]; then

@@ -316,6 +316,10 @@ pub fn verify_cert_pinned_names(
     let Some((leaf, rest)) = chain.split_first() else {
         return false;
     };
+    let leaf = rustls::pki_types::CertificateDer::from(leaf.as_slice());
+    if certificate_pinned(cert_pins, &leaf) {
+        return true;
+    }
     let name = match rustls::pki_types::ServerName::try_from(server_name.to_owned()) {
         Ok(name) => name,
         Err(_) if !names.is_empty() => {
@@ -324,7 +328,6 @@ pub fn verify_cert_pinned_names(
         }
         Err(_) => return false,
     };
-    let leaf = rustls::pki_types::CertificateDer::from(leaf.as_slice());
     let intermediates: Vec<_> = rest
         .iter()
         .map(|cert| rustls::pki_types::CertificateDer::from(cert.as_slice()))
@@ -5050,6 +5053,10 @@ mod tests {
         assert!(
             verify_cert_pinned_names(&chain, &leaf_pin, "wrong.test", &names(&["wrong.test"])),
             "a leaf pin accepts on the pin alone and ignores verifyPeerCertByName"
+        );
+        assert!(
+            verify_cert_pinned_names(&chain, &leaf_pin, "not a dns name /", &[]),
+            "a leaf pin accepts even when the supplied SNI cannot be parsed"
         );
     }
 

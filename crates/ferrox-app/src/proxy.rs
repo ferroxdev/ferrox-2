@@ -54942,7 +54942,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                     match crate::config::quic_ech_config(outbound, &address) {
                         Ok(ech) => ech,
                         Err(why) => {
-                            eprintln!("vless: {why}; the quic dial will fail");
+                            eprintln!("vmess: {why}; the quic dial will fail");
                             return None;
                         }
                     }

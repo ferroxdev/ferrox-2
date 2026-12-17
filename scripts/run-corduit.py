@@ -83,14 +83,18 @@ def main():
             if not public:
                 fail("the REALITY outbound names no public key")
             options["security"] = "reality"
-            padded = public.replace("-", "+").replace("_", "/")
-            padded += "=" * (-len(padded) % 4)
-            try:
-                options["public-key"] = base64.b64encode(
-                    base64.b64decode(padded, validate=True)
-                ).decode()
-            except (ValueError, binascii.Error):
-                fail("the REALITY outbound names an invalid public key")
+            trimmed = public.strip()
+            if len(trimmed) == 64 and all(c in "0123456789abcdefABCDEF" for c in trimmed):
+                options["public-key"] = trimmed
+            else:
+                padded = trimmed.replace("-", "+").replace("_", "/")
+                padded += "=" * (-len(padded) % 4)
+                try:
+                    options["public-key"] = base64.b64encode(
+                        base64.b64decode(padded, validate=True)
+                    ).decode()
+                except (ValueError, binascii.Error):
+                    fail("the REALITY outbound names an invalid public key")
             options["short-id"] = reality.get("shortId") or ""
             options["server-name"] = reality.get("serverName") or options.get("sni") or address
             if reality.get("fingerprint"):
