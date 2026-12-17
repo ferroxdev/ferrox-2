@@ -4,12 +4,10 @@
     reason = "counters become floats only for the printed rate"
 )]
 
-use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
-use ferrox_core::foxy::hpack;
 use ferrox_core::hysteria as v2;
 use ferrox_core::hysteria_v1 as v1;
 
@@ -30,10 +28,6 @@ fn bytes_checksum(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
-}
-
-fn debug_checksum<T: std::fmt::Debug>(value: &T) -> u64 {
-    bytes_checksum(format!("{value:?}").as_bytes())
 }
 
 fn cpu_ticks() -> u64 {
@@ -109,53 +103,6 @@ fn stateless<R>(iters: u64, mut op: impl FnMut() -> R, hash: impl FnOnce(R) -> u
         time_ns,
         cpu_ticks,
     }
-}
-
-fn qpack_block(count: usize) -> Vec<u8> {
-    let fields: Vec<(String, String)> = (0..count)
-        .map(|index| (format!("h{index:02}"), format!("v{index:02}")))
-        .collect();
-    let names: Vec<(&str, &str)> = fields
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let mut all = vec![
-        (":method", "GET"),
-        (":path", "/index.html"),
-        (":authority", "example.test"),
-    ];
-    all.extend(names);
-    let mut block = Vec::new();
-    hpack::qpack_literal_many(&all, &mut block);
-    block
-}
-
-fn origin_raw(status: &str, generic: usize, extra: &str, body: &[u8]) -> Vec<u8> {
-    let mut text = format!("HTTP/1.1 {status}\r\n");
-    for _ in 0..generic {
-        text.push_str("a:\r\n");
-    }
-    text.push_str(extra);
-    text.push_str("\r\n");
-    let mut raw = text.into_bytes();
-    raw.extend_from_slice(body);
-    raw
-}
-
-fn origin_interim_raw() -> Vec<u8> {
-    let mut text = String::from("HTTP/1.1 100 Continue\r\n");
-    for index in 0..8 {
-        writeln!(&mut text, "i{index:02}: v{index:02}\r").unwrap();
-    }
-    text.push_str("\r\n");
-    let mut raw = text.into_bytes();
-    raw.extend_from_slice(&origin_raw(
-        "200 OK",
-        64,
-        "content-length: 64\r\n",
-        &[0x63u8; 64],
-    ));
-    raw
 }
 
 fn v2_tcp_request() -> Bench {
@@ -278,80 +225,86 @@ fn v2_h3_response_body() -> Bench {
     )
 }
 
-fn v2_parse_h3_12_headers() -> Bench {
-    let block = qpack_block(12);
-    stateless(
-        100_000,
-        || v2::parse_h3_request(&block).unwrap(),
-        |request| debug_checksum(&request),
-    )
-}
-
-fn v2_parse_h3_32_headers() -> Bench {
-    let block = qpack_block(32);
-    stateless(
-        60_000,
-        || v2::parse_h3_request(&block).unwrap(),
-        |request| debug_checksum(&request),
-    )
-}
-
-fn v2_origin_length() -> Bench {
-    let raw = origin_raw("200 OK", 64, "content-length: 256\r\n", &[0x62u8; 256]);
-    stateless(
-        30_000,
-        || v2::parse_origin_response(&raw, "GET").unwrap(),
-        |response| debug_checksum(&response),
-    )
-}
-
-fn v2_origin_chunked() -> Bench {
-    let raw = origin_raw(
-        "200 OK",
-        64,
-        "transfer-encoding: chunked\r\n",
-        b"5\r\nhello\r\n0\r\n\r\n",
-    );
-    stateless(
-        30_000,
-        || v2::parse_origin_response(&raw, "GET").unwrap(),
-        |response| debug_checksum(&response),
-    )
-}
-
-fn v2_origin_eof() -> Bench {
-    let raw = origin_raw("200 OK", 65, "", &[0x62u8; 128]);
-    stateless(
-        30_000,
-        || v2::parse_origin_response(&raw, "GET").unwrap(),
-        |response| debug_checksum(&response),
-    )
-}
-
-fn v2_origin_head() -> Bench {
-    let raw = origin_raw("200 OK", 64, "content-length: 256\r\n", b"");
-    stateless(
-        30_000,
-        || v2::parse_origin_response(&raw, "HEAD").unwrap(),
-        |response| debug_checksum(&response),
-    )
-}
-
-fn v2_origin_204() -> Bench {
-    let raw = origin_raw("204 No Content", 65, "", b"");
-    stateless(
-        30_000,
-        || v2::parse_origin_response(&raw, "GET").unwrap(),
-        |response| debug_checksum(&response),
-    )
-}
-
-fn v2_origin_interim() -> Bench {
-    let raw = origin_interim_raw();
+fn v2_tcp_request_pad() -> Bench {
+    let address = "example.test:443";
+    let padding = vec![0x5au8; 4096];
     stateless(
         20_000,
-        || v2::parse_origin_response(&raw, "GET").unwrap(),
-        |response| debug_checksum(&response),
+        || {
+            let mut out = Vec::new();
+            v2::encode_tcp_request(address, &padding, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v2_tcp_request_body_large() -> Bench {
+    let address = "a".repeat(512) + ":443";
+    let padding = vec![0x5au8; 2048];
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v2::encode_tcp_request_body(&address, &padding, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v2_tcp_response_large() -> Bench {
+    let message = vec![0x41u8; 2048];
+    let padding = vec![0x5au8; 4096];
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v2::encode_tcp_response(true, &message, &padding, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v2_udp_unchecked_large() -> Bench {
+    let payload = vec![0x6du8; 16_384];
+    let message = v2::UdpMessage {
+        session: 0x0102_0304,
+        packet: 7,
+        frag: 0,
+        frags: 1,
+        address: "example.test:443",
+        payload: &payload,
+    };
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v2::encode_udp_unchecked(&message, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v2_h3_response_headers() -> Bench {
+    let headers: Vec<(String, String)> = (0..64)
+        .map(|index| (format!("x-header-{index:02}"), format!("value-{index:02}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let body = vec![0x63u8; 1024];
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v2::encode_h3_response(200, &refs, &body, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
     )
 }
 
@@ -472,6 +425,64 @@ fn v1_udp_unchecked() -> Bench {
     )
 }
 
+fn v1_client_request_large() -> Bench {
+    let payload = vec![0x43u8; 8192];
+    let request = v1::ClientRequest {
+        udp: false,
+        host: "example.test",
+        port: 443,
+    };
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v1::encode_client_request(&request, &payload, &mut out).unwrap();
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v1_server_response_large() -> Bench {
+    let message = vec![0x44u8; 4096];
+    let response = v1::ServerResponse {
+        ok: true,
+        udp_session_id: 0x0102_0304,
+        message: &message,
+    };
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v1::encode_server_response(&response, &mut out).unwrap();
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn v1_udp_unchecked_large() -> Bench {
+    let payload = vec![0x45u8; 8192];
+    let message = v1::UdpMessage {
+        session: 0x0102_0304,
+        host: "example.test",
+        port: 443,
+        packet: 7,
+        frag: 0,
+        frags: 1,
+        payload: &payload,
+    };
+    stateless(
+        20_000,
+        || {
+            let mut out = Vec::new();
+            v1::encode_udp_unchecked(&message, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -494,20 +505,28 @@ fn main() {
             v2_h3_response_bodyless(),
         ),
         "v2_h3_response_body" => ("v2_h3_response_body", 30_000, v2_h3_response_body()),
-        "v2_parse_h3_12_headers" => ("v2_parse_h3_12_headers", 100_000, v2_parse_h3_12_headers()),
-        "v2_parse_h3_32_headers" => ("v2_parse_h3_32_headers", 60_000, v2_parse_h3_32_headers()),
-        "v2_origin_length" => ("v2_origin_length", 30_000, v2_origin_length()),
-        "v2_origin_chunked" => ("v2_origin_chunked", 30_000, v2_origin_chunked()),
-        "v2_origin_eof" => ("v2_origin_eof", 30_000, v2_origin_eof()),
-        "v2_origin_head" => ("v2_origin_head", 30_000, v2_origin_head()),
-        "v2_origin_204" => ("v2_origin_204", 30_000, v2_origin_204()),
-        "v2_origin_interim" => ("v2_origin_interim", 20_000, v2_origin_interim()),
+        "v2_tcp_request_pad" => ("v2_tcp_request_pad", 20_000, v2_tcp_request_pad()),
+        "v2_tcp_request_body_large" => (
+            "v2_tcp_request_body_large",
+            20_000,
+            v2_tcp_request_body_large(),
+        ),
+        "v2_tcp_response_large" => ("v2_tcp_response_large", 20_000, v2_tcp_response_large()),
+        "v2_udp_unchecked_large" => ("v2_udp_unchecked_large", 20_000, v2_udp_unchecked_large()),
+        "v2_h3_response_headers" => ("v2_h3_response_headers", 20_000, v2_h3_response_headers()),
         "v1_client_hello" => ("v1_client_hello", 100_000, v1_client_hello()),
         "v1_server_hello" => ("v1_server_hello", 100_000, v1_server_hello()),
         "v1_client_request" => ("v1_client_request", 100_000, v1_client_request()),
         "v1_server_response" => ("v1_server_response", 100_000, v1_server_response()),
         "v1_udp_checked" => ("v1_udp_checked", 50_000, v1_udp_checked()),
         "v1_udp_unchecked" => ("v1_udp_unchecked", 30_000, v1_udp_unchecked()),
+        "v1_client_request_large" => ("v1_client_request_large", 20_000, v1_client_request_large()),
+        "v1_server_response_large" => (
+            "v1_server_response_large",
+            20_000,
+            v1_server_response_large(),
+        ),
+        "v1_udp_unchecked_large" => ("v1_udp_unchecked_large", 20_000, v1_udp_unchecked_large()),
         other => {
             eprintln!("unknown scenario: {other}");
             std::process::exit(2);
