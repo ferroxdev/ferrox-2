@@ -379,6 +379,7 @@ pub(crate) struct Session {
     ids: Mutex<ferrox_core::mux::Ids>,
     slots: Mutex<HashMap<u16, Slot>>,
     active: AtomicU32,
+    pending: AtomicU32,
     total: AtomicU32,
     done: AtomicBool,
     draining: AtomicBool,
@@ -407,6 +408,7 @@ impl Session {
             ids: Mutex::new(ferrox_core::mux::Ids::new(0)),
             slots: Mutex::new(HashMap::new()),
             active: AtomicU32::new(0),
+            pending: AtomicU32::new(0),
             total: AtomicU32::new(0),
             done: AtomicBool::new(false),
             draining: AtomicBool::new(false),
@@ -818,7 +820,7 @@ impl Session {
     }
 
     pub(crate) fn active_connections(&self) -> u32 {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::Relaxed) + self.pending.load(Ordering::Relaxed)
     }
 }
 
@@ -890,10 +892,10 @@ impl Portal {
     /// reference's own two passes.
     #[cfg(test)]
     pub(crate) fn pick(&self) -> Option<Arc<Session>> {
-        self.pick_excluding(&[])
+        self.pick_excluding(&[], false)
     }
 
-    fn pick_excluding(&self, tried: &[Arc<Session>]) -> Option<Arc<Session>> {
+    fn pick_excluding(&self, tried: &[Arc<Session>], reserve: bool) -> Option<Arc<Session>> {
         let mut list = self.sessions.lock().ok()?;
         list.retain(|session| !session.done());
         let least = |skip_draining: bool| {
@@ -906,7 +908,11 @@ impl Portal {
                 .min_by_key(|session| session.active_connections())
                 .cloned()
         };
-        least(true).or_else(|| least(false))
+        let chosen = least(true).or_else(|| least(false))?;
+        if reserve {
+            chosen.pending.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(chosen)
     }
 
     /// Open a flow on a session that still accepts it, retrying when a picked session begins
@@ -918,8 +924,10 @@ impl Portal {
     ) -> Option<(Arc<Session>, u16, Flow)> {
         let mut tried: Vec<Arc<Session>> = Vec::new();
         loop {
-            let session = self.pick_excluding(&tried)?;
-            if let Some((id, flow)) = session.open(target, cap) {
+            let session = self.pick_excluding(&tried, true)?;
+            let opened = session.open(target, cap);
+            session.pending.fetch_sub(1, Ordering::Relaxed);
+            if let Some((id, flow)) = opened {
                 return Some((session, id, flow));
             }
             tried.push(session);
