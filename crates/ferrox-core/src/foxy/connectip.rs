@@ -1096,7 +1096,7 @@ pub fn icmp_too_large(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
             answer[IPV6_HEADER + 2..IPV6_HEADER + 4].copy_from_slice(&sum.to_be_bytes());
             Some(answer)
         }
-        _ => return None,
+        _ => None,
     }
 }
 
