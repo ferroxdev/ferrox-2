@@ -2591,7 +2591,7 @@ impl Drop for ProbeDeadlineGuard {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FlowDial {
     source: Option<SendThrough>,
     sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
@@ -29408,7 +29408,7 @@ struct WarmTls {
     session: ferrox_core::tls::ClientSession<Connection>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct WarmKey {
     server: SocketAddr,
     config: usize,
@@ -29538,7 +29538,7 @@ fn warm_done(key: &WarmKey) {
 
 /// Dial one session ahead of the next flow. The captured dial context carries `sendThrough`,
 /// socket options and the `dialerProxy` hop, so the idle session reaches the same edge as a flow.
-fn warm_refill(key: WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
+fn warm_refill(key: &WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
     if !TLS_WARM_ON.load(Ordering::Relaxed) {
         return;
     }
@@ -29550,7 +29550,7 @@ fn warm_refill(key: WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
             entries: HashMap::new(),
             warming: HashSet::new(),
         });
-        if state.entries.contains_key(&key) || !state.warming.insert(key.clone()) {
+        if state.entries.contains_key(key) || !state.warming.insert(key.clone()) {
             return;
         }
     }
@@ -29568,7 +29568,7 @@ fn warm_refill(key: WarmKey, config: Arc<ferrox_core::tls::TlsConfig>) {
             }
         });
     if spawned.is_err() {
-        warm_done(&key);
+        warm_done(key);
     }
 }
 
@@ -29588,11 +29588,11 @@ fn dial_tls_session_warm(
     if warm_eligible(mask) {
         let key = warm_key(server, cfg);
         if let Some(session) = warm_take(&key) {
-            warm_refill(key, Arc::clone(cfg));
+            warm_refill(&key, Arc::clone(cfg));
             return Some(session);
         }
         let session = dial_tls_session(server, cfg, mask)?;
-        warm_refill(key, Arc::clone(cfg));
+        warm_refill(&key, Arc::clone(cfg));
         return Some(session);
     }
     dial_tls_session(server, cfg, mask)
@@ -73775,7 +73775,7 @@ mod tests {
         accepted
             .recv_timeout(Duration::from_secs(5))
             .expect("server handshook");
-        warm_put(key, Arc::clone(&config), session);
+        warm_put(key.clone(), Arc::clone(&config), session);
         let session = warm_take(&key).expect("the reserved session is handed out");
         assert_eq!(session.get_ref().peer_addr().ok(), Some(server));
         assert!(warm_take(&key).is_none(), "one reserved session, one flow");
