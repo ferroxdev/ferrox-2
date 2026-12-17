@@ -234,7 +234,7 @@ fn address_assign_encode() -> Bench {
         .map(|index| connectip::Assigned {
             request_id: index + 1,
             version: 4,
-            address: [10, 0, 0, index as u8],
+            address: [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, index as u8],
             prefix: 32,
         })
         .collect();
