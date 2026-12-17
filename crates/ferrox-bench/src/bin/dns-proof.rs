@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
-use ferrox_core::dns::{self, Answer, Edns, Question};
+use ferrox_core::dns::{self, Answer, Edns};
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -168,21 +168,6 @@ fn packed_name(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     push_name(&mut out, name);
     out
-}
-
-fn query(name: &str, qtype: u16) -> Vec<u8> {
-    let mut out = vec![
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    push_name(&mut out, name);
-    out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out
-}
-
-fn question(name: &str, qtype: u16) -> Question {
-    let wire = query(name, qtype);
-    dns::parse_query(&wire).expect("the question parses")
 }
 
 fn response(question: &str, qtype: u16, answers: u16) -> Vec<u8> {
