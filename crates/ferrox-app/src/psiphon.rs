@@ -2368,6 +2368,11 @@ impl Inner {
         // Snapshot tactics parameters for dial-loop overlays, and rebuild the rate limiter from them when raw config names no rate-limit keys.
         if let Some(parameters) = &tactics.parameters {
             *lock(&self.tactics_parameters) = Some(parameters.clone());
+            // Replay knobs overlay from the same snapshot (raw config wins per key inside `replay_settings_with`); entry state is untouched.
+            self.replay.update(replay_settings_with(
+                self.settings.raw.as_ref(),
+                Some(parameters),
+            ));
             let raw = self.settings.raw.as_ref();
             let raw_names_rate = field(raw, "InproxyClientDialRateLimitQuantity").is_some()
                 || field(raw, "InproxyClientDialRateLimitIntervalMilliseconds").is_some()
@@ -5750,14 +5755,45 @@ fn keepalive(settings: Option<&Json>) -> KeepAlive {
 
 /// The reference's `Replay*` settings, with its defaults and clamps.
 fn replay_settings(settings: Option<&Json>) -> crate::psiphon_replay::Settings {
-    let seconds = |key, default| Duration::from_secs(number(settings, key).unwrap_or(default));
-    let probability = |key, default| decimal(settings, key).unwrap_or(default).clamp(0.0, 1.0);
+    replay_settings_with(settings, None)
+}
+
+/// Replay settings with a tactics overlay: every field reads raw config first, then tactics parameters, then the reference default (the env override inside `flag` still wins for `disable`).
+fn replay_settings_with(
+    settings: Option<&Json>,
+    params: Option<&Json>,
+) -> crate::psiphon_replay::Settings {
+    let seconds = |key, default| {
+        Duration::from_secs(
+            number(settings, key)
+                .or_else(|| number(params, key))
+                .unwrap_or(default),
+        )
+    };
+    let probability = |key, default| {
+        decimal(settings, key)
+            .or_else(|| decimal(params, key))
+            .unwrap_or(default)
+            .clamp(0.0, 1.0)
+    };
+    let count = |key, default| {
+        integer(settings, key)
+            .or_else(|| integer(params, key))
+            .unwrap_or(default)
+    };
+    let amount = |key| {
+        number(settings, key)
+            .or_else(|| number(params, key))
+            .unwrap_or(0)
+    };
     crate::psiphon_replay::Settings {
-        disable: flag(settings, "DisableReplay", "AETHER_PSIPHON_DISABLE_REPLAY"),
-        candidate_count: integer(settings, "ReplayCandidateCount").unwrap_or(10),
+        disable: flag(settings, "DisableReplay", "AETHER_PSIPHON_DISABLE_REPLAY")
+            || (field(settings, "DisableReplay").is_none()
+                && bool_setting(params, "DisableReplay")),
+        candidate_count: count("ReplayCandidateCount", 10),
         ttl: seconds("ReplayDialParametersTTLSeconds", 86_400),
-        target_upstream: number(settings, "ReplayTargetUpstreamBytes").unwrap_or(0),
-        target_downstream: number(settings, "ReplayTargetDownstreamBytes").unwrap_or(0),
+        target_upstream: amount("ReplayTargetUpstreamBytes"),
+        target_downstream: amount("ReplayTargetDownstreamBytes"),
         target_duration: seconds("ReplayTargetTunnelDurationSeconds", 1),
         later_round_move_to_front: probability("ReplayLaterRoundMoveToFrontProbability", 0.0),
         retain_failed: probability("ReplayRetainFailedProbability", 0.5),
@@ -7672,14 +7708,22 @@ pub(crate) fn broker_offer(
             .map(|compartment| compartment32(compartment, "configured compartment"))
             .collect::<Result<_, _>>()?
     };
-    let (compartments, personal) = match settings.conduit_mode {
+    // Same Auto-only fail-safe mapping as `conduit_mode()`: tactics naming `public` turns Auto off private pairing here too.
+    let effective_mode = if settings.conduit_mode == ConduitMode::Auto
+        && conduit_mode_from_params(tactics.parameters.as_ref()) == Some(ConduitMode::Public)
+    {
+        ConduitMode::Public
+    } else {
+        settings.conduit_mode
+    };
+    let (compartments, personal) = match effective_mode {
         ConduitMode::Public => (compartments, Vec::new()),
         ConduitMode::Shirokhorshid | ConduitMode::Auto => (Vec::new(), vec![personal]),
     };
     // The offer's own compartment picks the broker order, so the pair the proxy derives is the one this dial used.
     let configured = configured_inproxy_brokers(
         &settings,
-        settings.conduit_mode != ConduitMode::Public,
+        effective_mode != ConduitMode::Public,
         tactics.parameters.as_ref(),
     );
     let mut brokers = if configured.is_empty() {
@@ -13912,6 +13956,31 @@ mod tests {
             -1,
             "absent in both: the -1 default stands"
         );
+    }
+
+    #[test]
+    fn replay_settings_overlay_tactics_only_where_raw_is_silent() {
+        let raw = json::parse(r#"{"ReplayRetainFailedProbability":0.25}"#).expect("raw");
+        let params = json::parse(
+            r#"{"ReplayRetainFailedProbability":0.9,"ReplayCandidateCount":3,"InproxyReplayRetainFailedProbability":0.1}"#,
+        )
+        .expect("params");
+        let overlaid = replay_settings_with(Some(&raw), Some(&params));
+        assert_eq!(overlaid.retain_failed, 0.25, "raw retain probability wins");
+        assert_eq!(
+            overlaid.candidate_count, 3,
+            "tactics fills the unnamed candidate count"
+        );
+        assert_eq!(
+            overlaid.inproxy_retain_failed, 0.1,
+            "tactics fills the unnamed inproxy retain probability"
+        );
+        let plain = replay_settings(Some(&raw));
+        assert_eq!(
+            plain.candidate_count, 10,
+            "no tactics: reference default stands"
+        );
+        assert_eq!(plain.retain_failed, 0.25);
     }
 
     #[test]
