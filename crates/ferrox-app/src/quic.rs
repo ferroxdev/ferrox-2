@@ -1103,6 +1103,55 @@ const SEND_SLOTS: usize = 64;
 #[cfg(target_os = "linux")]
 const GSO_SEGMENTS: usize = 48;
 
+/// One paced egress sweep's allowance, in the millisecond grain of non-Linux timers.
+#[cfg(not(target_os = "linux"))]
+const PACING_SLACK: Duration = Duration::from_millis(1);
+
+/// The most packets one non-Linux pacing sweep releases, matching the reference pacer's burst cap.
+#[cfg(not(target_os = "linux"))]
+const PACED_BURST: usize = 10;
+
+/// Sends queued packets in paced bursts and returns when the next packet is due.
+#[cfg(target_os = "linux")]
+pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Option<Instant> {
+    flush_egress(conn, sock);
+    None
+}
+
+/// Sends queued packets in paced bursts and returns when the next packet is due.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Option<Instant> {
+    sock.retry_held();
+    if sock.held.holding.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut room = Unfilled::<MAX_DATAGRAM>::new();
+    let out = room.as_mut();
+    let deadline = Instant::now() + PACING_SLACK;
+    let mut sent = 0usize;
+    while sent < PACED_BURST {
+        let Ok((written, info)) = conn.send(out) else {
+            break;
+        };
+        sent += 1;
+        let at = info.at;
+        if !sock.send_or_hold(&out[..written], info.to) {
+            break;
+        }
+        if at > deadline {
+            return Some(at);
+        }
+    }
+    if sent == PACED_BURST {
+        return Some(
+            conn.get_next_release_time()
+                .and_then(|decision| decision.time(Instant::now()))
+                .unwrap_or_else(Instant::now),
+        );
+    }
+    None
+}
+
 pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
     sock.retry_held();
     if sock.held.holding.load(Ordering::Relaxed) {
