@@ -10,6 +10,7 @@ SCENARIOS = (
     "pushed_uppercase_option",
     "pushed_routes",
     "pushed_ifconfig",
+    "reliable_ordered_sequence",
     "pushed_route_gateway",
     "pushed_inactive",
     "control_receive_ordered",

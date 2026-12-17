@@ -356,28 +356,31 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 pub fn escape_json(value: &str) -> String {
-    let mut out = String::with_capacity(escaped_len(value));
-    escape_into(value, &mut out);
+    let Some(len) = escaped_len(value) else {
+        return value.to_owned();
+    };
+    let mut out = String::with_capacity(len);
+    escape_chars(value, &mut out);
     out
 }
 
-fn escaped_len(value: &str) -> usize {
-    let bytes = value.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-    {
-        return bytes.len();
-    }
+fn escaped_len(value: &str) -> Option<usize> {
     let mut len = 0usize;
+    let mut escaped = false;
     for ch in value.chars() {
         len += match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' => 2,
-            '\u{00}'..='\u{1f}' => 6,
+            '"' | '\\' | '\n' | '\r' | '\t' => {
+                escaped = true;
+                2
+            }
+            '\u{00}'..='\u{1f}' => {
+                escaped = true;
+                6
+            }
             _ => ch.len_utf8(),
         };
     }
-    len
+    escaped.then_some(len)
 }
 
 /// The escaped value written into an output that is already building JSON.
@@ -394,6 +397,10 @@ fn escape_into(value: &str, out: &mut String) {
         out.push_str(value);
         return;
     }
+    escape_chars(value, out);
+}
+
+fn escape_chars(value: &str, out: &mut String) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
