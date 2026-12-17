@@ -13743,9 +13743,12 @@ mod tests {
     fn tactics_restrict_probability_overlays_when_raw_is_silent() {
         let settings =
             Settings::from_json(Some(&json::parse("{}").expect("settings"))).expect("settings");
-        let server = test_server(false);
-        let params =
-            json::parse(r#"{"RestrictDirectProviderIDsClientProbability":1.0}"#).expect("params");
+        let mut server = test_server(false);
+        server.provider_id = Some("P1".to_owned());
+        let params = json::parse(
+            r#"{"RestrictDirectProviderIDsClientProbability":1.0,"RestrictDirectProviderRegions":{"P1":[""]}}"#,
+        )
+        .expect("params");
         assert!(
             settings.restricted_with(Some(&params), &server, false),
             "tactics probability 1.0 restricts every direct candidate"

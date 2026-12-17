@@ -12660,7 +12660,7 @@ pub(crate) mod loopback {
         let port = sock.local_addr().expect("addr").port();
         let (seen_tx, _seen_rx) = std::sync::mpsc::channel();
         let (udp_tx, udp_rx) = std::sync::mpsc::channel();
-        let edge = quic_ip_edge(sock, server, seen_tx, udp_tx, 1);
+        let edge = quic_ip_edge(sock, server, seen_tx, udp_tx, 2);
         let dial = dial_for(roots, port, Carrier::H3, foxy::pin::Pins::default());
         let quic = crate::quic::direct_stream("localhost", "127.0.0.1", port, &dial.roots)
             .expect("a connection");
