@@ -1589,7 +1589,11 @@ impl ScanState {
         };
         use std::io::Read as _;
         let mut raw = Vec::new();
-        if file.take(SCAN_FILE_CAP + 1).read_to_end(&mut raw).is_err() || raw.len() > SCAN_FILE_CAP
+        if file
+            .take(SCAN_FILE_CAP as u64 + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() > SCAN_FILE_CAP
         {
             return;
         }

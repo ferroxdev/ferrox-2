@@ -157,7 +157,7 @@ fn read_at(path: &std::path::Path) -> (u64, Vec<Candidate>) {
     use std::io::Read as _;
     let mut raw = Vec::new();
     if file
-        .take(CATALOG_FILE_CAP + 1)
+        .take(CATALOG_FILE_CAP as u64 + 1)
         .read_to_end(&mut raw)
         .is_err()
         || raw.len() > CATALOG_FILE_CAP
