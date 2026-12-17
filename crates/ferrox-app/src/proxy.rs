@@ -29907,7 +29907,7 @@ impl CarrierSink for WarmWriter {
         match self {
             Self::Ws(writer) => CarrierSink::wait_for_room(writer, turn),
             Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
-                CarrierSink::wait_for_room(writer, turn)
+                CarrierSink::wait_for_room(writer, turn);
             }
             Self::Grpc(writer) => CarrierSink::wait_for_room(writer, turn),
             Self::Xhttp(writer) => CarrierSink::wait_for_room(writer, turn),
@@ -29927,7 +29927,7 @@ impl CarrierSink for WarmWriter {
         match self {
             Self::Ws(writer) => CarrierSink::upload_done(writer),
             Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
-                CarrierSink::upload_done(writer)
+                CarrierSink::upload_done(writer);
             }
             Self::Grpc(writer) => CarrierSink::upload_done(writer),
             Self::Xhttp(writer) => CarrierSink::upload_done(writer),
@@ -29938,7 +29938,7 @@ impl CarrierSink for WarmWriter {
         match self {
             Self::Ws(writer) => CarrierSink::target_failed(writer, error),
             Self::HttpUpgrade(writer) | Self::HttpHeader(writer) => {
-                CarrierSink::target_failed(writer, error)
+                CarrierSink::target_failed(writer, error);
             }
             Self::Grpc(writer) => CarrierSink::target_failed(writer, error),
             Self::Xhttp(writer) => CarrierSink::target_failed(writer, error),
@@ -30269,7 +30269,7 @@ fn warm_carrier_refill(
         });
         if state
             .entries
-            .get(&key)
+            .get(key)
             .is_some_and(|queue| queue.len() >= CARRIER_WARM_K)
         {
             return;
