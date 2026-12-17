@@ -30126,7 +30126,7 @@ fn warm_carrier_push(
         let oldest = state
             .entries
             .iter()
-            .flat_map(|(key, queue)| queue.iter().map(move |entry| (*key, entry.at)))
+            .flat_map(|(key, queue)| queue.iter().map(move |entry| (key.clone(), entry.at)))
             .min_by_key(|(_, at)| *at)
             .map(|(key, _)| key.clone());
         if let Some(oldest) = oldest
