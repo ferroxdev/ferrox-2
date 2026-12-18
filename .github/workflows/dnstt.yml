@@ -54,7 +54,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./scripts/check-upstream-pins.sh
-      - run: ./scripts/fetch-upstream.sh --only dnstt
+      - run: ./scripts/fetch-upstream.sh --only dnstt,dnstt-anonvector,dnstt-getlantern
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dnstt-upstream
@@ -112,6 +112,25 @@ jobs:
           fi
           go build -o "$SERVER" ./dnstt-server
           go build -o "$CLIENT" ./dnstt-client
+          cd ../dnstt-anonvector
+          ASERVER="$RUNNER_TEMP/dnstt-anonvector-server"
+          ACLIENT="$RUNNER_TEMP/dnstt-anonvector-client"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ASERVER="$ASERVER.exe"
+            ACLIENT="$ACLIENT.exe"
+          fi
+          go build -o "$ASERVER" ./dnstt-server
+          go build -o "$ACLIENT" ./dnstt-client
+      - name: build the getlantern client adapter
+        shell: bash
+        run: |
+          cd scripts/dnstt-parity/getlantern-client
+          go mod tidy
+          OUT="$RUNNER_TEMP/dnstt-getlantern-client"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            OUT="$OUT.exe"
+          fi
+          go build -o "$OUT" .
       - name: build the harness
         shell: bash
         working-directory: scripts/dnstt-parity
@@ -160,8 +179,10 @@ jobs:
             cat target/dnstt-report.md
             echo '```'
             echo
-            echo "The reference server and client are the pinned bamsoftware DNSTT build,"
-            echo "behind a scripted UDP resolver; a digest mismatch means a pairing does not interoperate."
+            echo "The official reference is the pinned bamsoftware DNSTT build; anonvector and"
+            echo "getlantern run from their pinned forks, with getlantern's library-only client"
+            echo "wrapped by scripts/dnstt-parity/getlantern-client. Every pairing crosses a"
+            echo "scripted UDP resolver; a digest mismatch means they do not interoperate."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: upload the raw runs
         if: always()
@@ -213,6 +234,16 @@ jobs:
           cd upstream/dnstt
           go build -o "$RUNNER_TEMP/dnstt-server" ./dnstt-server
           go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+          cd ../dnstt-anonvector
+          go build -o "$RUNNER_TEMP/dnstt-anonvector-server" ./dnstt-server
+          go build -o "$RUNNER_TEMP/dnstt-anonvector-client" ./dnstt-client
+          cd ../dnstt-getlantern
+          go build -o "$RUNNER_TEMP/dnstt-getlantern-server" ./server
+      - name: build the getlantern client adapter
+        run: |
+          cd scripts/dnstt-parity/getlantern-client
+          go mod tidy
+          go build -o "$RUNNER_TEMP/dnstt-getlantern-client" .
       - name: build the harness
         working-directory: scripts/dnstt-parity
         run: go build -o "$RUNNER_TEMP/dnstt-parity" .
@@ -247,7 +278,11 @@ jobs:
           MIN_QUERY=${MIN_QUERY:-1.0}
           ARGS=(-ferrox target/release/ferrox-app -ref-dir "$RUNNER_TEMP" -trials "$TRIALS" -sizes "$SIZES" -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-mem-ratio "$MIN_MEM" -min-query-ratio "$MIN_QUERY" -log target/dnstt-bench)
           if [ -n "$ENGINES" ]; then ARGS+=(-engines "$ENGINES"); fi
-          "$RUNNER_TEMP/dnstt-parity" bench "${ARGS[@]}" | tee target/dnstt-bench-report.md
+          PREFIX=()
+          if [ "$RUNNER_OS" = "Linux" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            PREFIX=(sudo -n env)
+          fi
+          "${PREFIX[@]}" "$RUNNER_TEMP/dnstt-parity" bench "${ARGS[@]}" | tee target/dnstt-bench-report.md
       - name: publish the table
         if: always()
         shell: bash

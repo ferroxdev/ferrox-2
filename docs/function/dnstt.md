@@ -45,7 +45,7 @@ What was not removed: the DNS carrier still copies each tunnel packet into the b
 
 ## Time
 
-No CI benchmark has scaled a DNSTT record to a per-record duration, so `nanoseconds-per-record` is `UNBLESSED` and no local duration is quoted. The loopback test (`ferrox-app-dnstt::server::tests::a_dnstt_client_echoes_over_the_tunnel`) proves the stream echo through KCP, Noise, smux and DNS, and the deterministic DNS/Noise tests cover their byte paths; none of those is a timing gate. `.github/workflows/dnstt.yml` carries the official-binary parity pairings on every platform and the client+server bench with speed, CPU, resident-memory and query-economy ratios on Linux; its numbers are recorded only when the workflow runs in CI.
+No CI benchmark has scaled a DNSTT record to a per-record duration, so `nanoseconds-per-record` is `UNBLESSED` and no local duration is quoted. The loopback test (`ferrox-app-dnstt::server::tests::a_dnstt_client_echoes_over_the_tunnel`) proves the stream echo through KCP, Noise, smux and DNS, and the deterministic DNS/Noise tests cover their byte paths; none of those is a timing gate. `.github/workflows/dnstt.yml` carries the official, anonvector and getlantern binary parity pairings on every platform and the client+server bench with speed, CPU, resident-memory and query-economy ratios on Linux; its numbers are recorded only when the workflow runs in CI.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/dnstt/*.rs

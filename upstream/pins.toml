@@ -334,6 +334,24 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "the official DNSTT client and server, read from the repo.or.cz mirror because bamsoftware's dumb HTTP cannot fetch a pin (KCP-go, Noise NK and smux v2 over DNS TXT queries). Its dnstt-client is a fixed-upstream TCP forwarder rather than a SOCKS proxy; the parity harness scripts/dnstt-parity (dnstt.yml) spawns the built reference binaries beside ferrox-app and gates both directions over a scripted UDP relay."
 
+[sources.dnstt-anonvector]
+repo          = "https://github.com/anonvector/dnstt"
+rev           = "fcb87c37a1b36ef7cde08918deafd13fd5ebe6ff"
+topics        = "dns tunnel, kcp, noise, smux, txt"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "anonvector's DNSTT fork: the same KCP/Noise/smux v2 wire protocol behind a Tor pluggable-transport client whose SOCKS5 RFC1929 arguments select UDP, DoH or DoT, with TXT-only DNS replies, queue backpressure and query/retry hardening. The parity harness runs its dnstt-server and dnstt-client binaries as another symmetric contender."
+
+[sources.dnstt-getlantern]
+repo          = "https://github.com/getlantern/dnstt"
+rev           = "3b860502c0ac5c9af61ce1c47ecdf56d1d420582"
+topics        = "dns tunnel, kcp, noise, smux, doh, dot, utls"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Lantern's DNSTT library and HTTP-proxy server: a KCP/Noise/smux v2 client exposed as an http.RoundTripper over DoH or DoT with uTLS fingerprints, tuned KCP parameters and a server whose CLI requires port 53 or iptables. scripts/dnstt-parity/getlantern-client adapts the library to the harness, and the bench runs its server when Linux root can bind 127.0.0.1:53 without iptables."
+
 [sources.kcp-go]
 repo          = "https://github.com/xtaci/kcp-go.git"
 rev           = "d26364a67c66f0ad4cd0d4e5cfb008e4804c0d9f"

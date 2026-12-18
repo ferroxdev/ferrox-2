@@ -1,13 +1,14 @@
 // The DNSTT comparison for row 161.
 //
 // Every peer is a real process behind one scripted UDP resolver: the pinned
-// bamsoftware DNSTT server and client on one side, ferrox-app on the other.
-// `parity` pairs all four combinations, so both cross pairs prove the wire is
-// interoperable in both directions; `bench` drives the two same-engine pairs
-// and reports the median of the first three flows after session readiness, warm
-// fetches, CPU, resident anonymous memory and query economy.
+// bamsoftware DNSTT server and client plus the anonvector and getlantern
+// implementations. `parity` pairs each available engine with itself and each
+// supported server or client against the reference, so every pairing proves the
+// wire is interoperable in both directions; `bench` reports the median of the
+// first three flows after session readiness, warm fetches, CPU, resident
+// anonymous memory and query economy for each contender.
 //
-// Run: go run . parity -ferrox ../../target/release/ferrox-app -ref-dir ../../upstream/dnstt
+// Run: go run . parity -ferrox ../../target/release/ferrox-app -ref-dir ../../target/dnstt-refs
 package main
 
 import (
@@ -21,6 +22,8 @@ import (
 	"log"
 	"math/bits"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -44,7 +47,7 @@ const (
 	alive     = 45 * time.Second
 )
 
-var contenders = []string{"ferrox"}
+var contenders = []string{"ferrox", "anonvector", "getlantern"}
 
 func isEngine(name string) bool {
 	if name == "ref" {
@@ -56,6 +59,30 @@ func isEngine(name string) bool {
 		}
 	}
 	return false
+}
+
+func supports(engine, role string) bool {
+	switch engine {
+	case "ref", "ferrox", "anonvector":
+		return true
+	case "getlantern":
+		if role == "client" {
+			return true
+		}
+		return runtime.GOOS == "linux" && os.Geteuid() == 0
+	}
+	return false
+}
+
+func pairFor(name string) (string, string) {
+	server, client := name, name
+	if !supports(name, "server") {
+		server = "ref"
+	}
+	if !supports(name, "client") {
+		client = "ref"
+	}
+	return server, client
 }
 
 func selected(p *pairConfig) ([]string, error) {
@@ -186,6 +213,7 @@ type process struct {
 	once sync.Once
 	addr string
 	key  string
+	doh  string
 }
 
 func start(logDir, name, bin string, args ...string) (*process, error) {
@@ -218,9 +246,10 @@ func spawn(logDir, name, bin string, args ...string) (*process, error) {
 			var hello struct {
 				Addr string `json:"addr"`
 				Key  string `json:"publicKey"`
+				Doh  string `json:"doh"`
 			}
 			if json.Unmarshal(scanner.Bytes(), &hello) == nil {
-				p.addr, p.key = hello.Addr, hello.Key
+				p.addr, p.key, p.doh = hello.Addr, hello.Key, hello.Doh
 			}
 		}
 		close(ready)
@@ -235,6 +264,72 @@ func spawn(logDir, name, bin string, args ...string) (*process, error) {
 	case <-time.After(alive):
 		return nil, fmt.Errorf("%s never reported ready", name)
 	}
+}
+
+func spawnPT(logDir, name, bin string, args ...string) (*process, string, error) {
+	cmd := exec.Command(bin, args...)
+	stderr, err := os.Create(filepath.Join(logDir, name+".stderr.log"))
+	if err != nil {
+		return nil, "", err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "", err
+	}
+	cmd.Stderr = stderr
+	cmd.Env = append(os.Environ(),
+		"TOR_PT_MANAGED_TRANSPORT_VER=1",
+		"TOR_PT_CLIENT_TRANSPORTS=dnstt",
+	)
+	if err := cmd.Start(); err != nil {
+		return nil, "", err
+	}
+	p := &process{cmd: cmd, done: make(chan error, 1)}
+	go func() { p.done <- cmd.Wait() }()
+	ready := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		addr := ""
+		sent := false
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) >= 4 && fields[0] == "CMETHOD" && fields[1] == "dnstt" {
+				addr = dialableAddr(fields[3])
+			}
+			if !sent && len(fields) >= 2 && fields[0] == "CMETHODS" && fields[1] == "DONE" {
+				sent = true
+				ready <- addr
+			}
+		}
+	}()
+	select {
+	case addr := <-ready:
+		if addr == "" {
+			p.stop()
+			return nil, "", fmt.Errorf("%s reported no dnstt SOCKS address", name)
+		}
+		return p, addr, nil
+	case err := <-p.done:
+		return nil, "", fmt.Errorf("%s exited before it was ready: %w", name, err)
+	case <-time.After(alive):
+		p.stop()
+		return nil, "", fmt.Errorf("%s never reported ready", name)
+	}
+}
+
+func dialableAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsUnspecified() {
+		return addr
+	}
+	if ip.To4() != nil {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return net.JoinHostPort("::1", port)
 }
 
 func spawnQuiet(logDir, name, bin string, args ...string) (*process, error) {
@@ -307,6 +402,14 @@ func referenceBinary(dir, name string) (string, error) {
 	return "", fmt.Errorf("reference binary %s not found under %s", name, dir)
 }
 
+func binaryFor(dir, engine, role string) (string, error) {
+	name := "dnstt-" + role
+	if engine != "ref" {
+		name = "dnstt-" + engine + "-" + role
+	}
+	return referenceBinary(dir, name)
+}
+
 func runPair(p *pairConfig) (report, error) {
 	if !isEngine(p.server) {
 		return report{}, fmt.Errorf("-server names unknown implementation %q", p.server)
@@ -314,19 +417,17 @@ func runPair(p *pairConfig) (report, error) {
 	if !isEngine(p.client) {
 		return report{}, fmt.Errorf("-client names unknown implementation %q", p.client)
 	}
+	if !supports(p.server, "server") {
+		return report{}, fmt.Errorf("%s server is not available on %s (uid %d)", p.server, runtime.GOOS, os.Geteuid())
+	}
+	if !supports(p.client, "client") {
+		return report{}, fmt.Errorf("%s client is not available on %s", p.client, runtime.GOOS)
+	}
 	if len(p.sizes) == 0 {
 		return report{}, fmt.Errorf("-sizes names no size")
 	}
 	name := p.server + "-server/" + p.client + "-client"
 	ferrox, err := filepath.Abs(p.ferrox)
-	if err != nil {
-		return report{}, err
-	}
-	refServer, err := referenceBinary(p.refDir, "dnstt-server")
-	if err != nil {
-		return report{}, err
-	}
-	refClient, err := referenceBinary(p.refDir, "dnstt-client")
 	if err != nil {
 		return report{}, err
 	}
@@ -346,7 +447,7 @@ func runPair(p *pairConfig) (report, error) {
 	}
 	defer origin.stop()
 
-	serverAddr, serverPeer, err := startServer(p, ferrox, refServer, dir, origin.addr)
+	serverAddr, serverPeer, err := startServer(p, ferrox, dir, origin.addr)
 	if err != nil {
 		return report{}, err
 	}
@@ -363,13 +464,13 @@ func runPair(p *pairConfig) (report, error) {
 	}
 	defer relay.stop()
 
-	clientAddr, clientPeer, socks, err := startClient(p, ferrox, refClient, dir, relay.addr)
+	client, clientPeer, err := startClient(p, ferrox, dir, relay, origin.addr)
 	if err != nil {
 		return report{}, err
 	}
 	defer clientPeer.stop()
 
-	preflight, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
+	preflight, err := fetch(client, origin.addr, p.server, p.sizes[0])
 	if err != nil {
 		return report{}, fmt.Errorf("%s: preflight fetch: %w", name, err)
 	}
@@ -382,7 +483,7 @@ func runPair(p *pairConfig) (report, error) {
 	coldMSs := make([]float64, 0, coldFetches)
 	for i := 0; i < coldFetches; i++ {
 		started := time.Now()
-		got, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
+		got, err := fetch(client, origin.addr, p.server, p.sizes[0])
 		elapsed := float64(time.Since(started).Microseconds()) / 1000
 		if err != nil {
 			return report{}, fmt.Errorf("%s: cold fetch: %w", name, err)
@@ -402,7 +503,7 @@ func runPair(p *pairConfig) (report, error) {
 	trials := max(p.trials-1, 1)
 	for _, size := range p.sizes {
 		for trial := 0; trial < trials; trial++ {
-			got, err := fetch(clientAddr, origin.addr, socks, size)
+			got, err := fetch(client, origin.addr, p.server, size)
 			if err != nil {
 				return report{}, fmt.Errorf("%s: %d-byte fetch: %w", name, size, err)
 			}
@@ -486,74 +587,131 @@ func runPair(p *pairConfig) (report, error) {
 	}, nil
 }
 
-func startServer(p *pairConfig, ferrox, refServer, dir, origin string) (string, *process, error) {
-	port, err := freeUDPPort()
-	if err != nil {
-		return "", nil, err
+type access struct {
+	addr  string
+	socks bool
+	auth  string
+}
+
+func startServer(p *pairConfig, ferrox, dir, origin string) (string, *process, error) {
+	var addr string
+	var port int
+	if p.server == "getlantern" {
+		addr = "127.0.0.1:53"
+	} else {
+		var err error
+		port, err = freeUDPPort()
+		if err != nil {
+			return "", nil, err
+		}
+		addr = fmt.Sprintf("127.0.0.1:%d", port)
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if p.server == "ref" {
-		peer, err := spawnQuiet(p.logDir, "server", refServer,
-			"-udp", addr, "-privkey", seed, zone, origin)
+	if p.server == "ferrox" {
+		config := map[string]any{
+			"inbounds": []any{map[string]any{
+				"listen": "127.0.0.1", "port": port, "protocol": "dnstt",
+				"settings": map[string]any{
+					"domain": zone, "privateKey": seed, "upstream": origin,
+				},
+			}},
+			"outbounds": []any{map[string]any{"protocol": "freedom"}},
+		}
+		path := filepath.Join(dir, "server.json")
+		if err := writeJSON(path, config); err != nil {
+			return "", nil, err
+		}
+		if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
+			return "", nil, fmt.Errorf("ferrox server config refused: %v: %s", err, out)
+		}
+		peer, err := spawnQuiet(p.logDir, "server", ferrox, "run", "-c", path)
 		if err != nil {
 			return "", nil, err
 		}
 		time.Sleep(300 * time.Millisecond)
 		if err := peer.alive(); err != nil {
-			return "", nil, fmt.Errorf("reference server exited: %w", err)
+			return "", nil, fmt.Errorf("ferrox server exited: %w", err)
 		}
 		return addr, peer, nil
 	}
-	config := map[string]any{
-		"inbounds": []any{map[string]any{
-			"listen": "127.0.0.1", "port": port, "protocol": "dnstt",
-			"settings": map[string]any{
-				"domain": zone, "privateKey": seed, "upstream": origin,
-			},
-		}},
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	}
-	path := filepath.Join(dir, "server.json")
-	if err := writeJSON(path, config); err != nil {
+	bin, err := binaryFor(p.refDir, p.server, "server")
+	if err != nil {
 		return "", nil, err
 	}
-	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
-		return "", nil, fmt.Errorf("ferrox server config refused: %v: %s", err, out)
+	args := []string{"-udp", addr, "-privkey", seed, zone}
+	if p.server != "getlantern" {
+		args = append(args, origin)
 	}
-	peer, err := spawnQuiet(p.logDir, "server", ferrox, "run", "-c", path)
+	peer, err := spawnQuiet(p.logDir, "server", bin, args...)
 	if err != nil {
 		return "", nil, err
 	}
 	time.Sleep(300 * time.Millisecond)
 	if err := peer.alive(); err != nil {
-		return "", nil, fmt.Errorf("ferrox server exited: %w", err)
+		return "", nil, fmt.Errorf("%s server exited: %w", p.server, err)
 	}
 	return addr, peer, nil
 }
 
-func startClient(p *pairConfig, ferrox, refClient, dir, relay string) (string, *process, bool, error) {
+func startClient(p *pairConfig, ferrox, dir string, relay *process, origin string) (access, *process, error) {
 	port, err := freeTCPPort()
 	if err != nil {
-		return "", nil, false, err
+		return access{}, nil, err
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if p.client == "ref" {
-		peer, err := spawnQuiet(p.logDir, "client", refClient,
-			"-udp", relay, "-pubkey", publicKey, zone, addr)
+	switch p.client {
+	case "ref", "anonvector", "getlantern":
+		bin, err := binaryFor(p.refDir, p.client, "client")
 		if err != nil {
-			return "", nil, false, err
+			return access{}, nil, err
+		}
+		if p.client == "ref" {
+			peer, err := spawnQuiet(p.logDir, "client", bin,
+				"-udp", relay.addr, "-pubkey", publicKey, zone, addr)
+			if err != nil {
+				return access{}, nil, err
+			}
+			if err := waitTCP(addr, 15*time.Second); err != nil {
+				peer.stop()
+				return access{}, nil, err
+			}
+			if err := peer.alive(); err != nil {
+				return access{}, nil, fmt.Errorf("reference client exited: %w", err)
+			}
+			return access{addr: addr}, peer, nil
+		}
+		if p.client == "anonvector" {
+			peer, ptAddr, err := spawnPT(p.logDir, "client", bin)
+			if err != nil {
+				return access{}, nil, err
+			}
+			if err := waitTCP(ptAddr, 15*time.Second); err != nil {
+				peer.stop()
+				return access{}, nil, err
+			}
+			if err := peer.alive(); err != nil {
+				return access{}, nil, fmt.Errorf("anonvector client exited: %w", err)
+			}
+			args := fmt.Sprintf("udp=%s;pubkey=%s;domain=%s", relay.addr, publicKey, zone)
+			return access{addr: ptAddr, socks: true, auth: args}, peer, nil
+		}
+		peer, err := spawn(p.logDir, "client", bin,
+			"-listen", addr, "-doh", relay.doh, "-domain", zone,
+			"-pubkey", publicKey, "-origin", origin)
+		if err != nil {
+			return access{}, nil, err
 		}
 		if err := waitTCP(addr, 15*time.Second); err != nil {
-			return "", nil, false, err
+			peer.stop()
+			return access{}, nil, err
 		}
 		if err := peer.alive(); err != nil {
-			return "", nil, false, fmt.Errorf("reference client exited: %w", err)
+			return access{}, nil, fmt.Errorf("getlantern client exited: %w", err)
 		}
-		return addr, peer, false, nil
+		return access{addr: addr}, peer, nil
 	}
-	host, portText, err := net.SplitHostPort(relay)
+	host, portText, err := net.SplitHostPort(relay.addr)
 	if err != nil {
-		return "", nil, false, err
+		return access{}, nil, err
 	}
 	relayPort, _ := strconv.Atoi(portText)
 	config := map[string]any{
@@ -565,25 +723,26 @@ func startClient(p *pairConfig, ferrox, refClient, dir, relay string) (string, *
 			"settings": map[string]any{
 				"domain": zone, "publicKey": publicKey,
 				"address": host, "port": relayPort,
-				"resolvers": []any{relay},
+				"resolvers": []any{relay.addr},
 			},
 		}},
 	}
 	path := filepath.Join(dir, "client.json")
 	if err := writeJSON(path, config); err != nil {
-		return "", nil, false, err
+		return access{}, nil, err
 	}
 	if out, err := exec.Command(ferrox, "-test", "-c", path).CombinedOutput(); err != nil {
-		return "", nil, false, fmt.Errorf("ferrox client config refused: %v: %s", err, out)
+		return access{}, nil, fmt.Errorf("ferrox client config refused: %v: %s", err, out)
 	}
 	peer, err := spawnQuiet(p.logDir, "client", ferrox, "run", "-c", path)
 	if err != nil {
-		return "", nil, false, err
+		return access{}, nil, err
 	}
 	if err := waitTCP(addr, 15*time.Second); err != nil {
-		return "", nil, false, err
+		peer.stop()
+		return access{}, nil, err
 	}
-	return addr, peer, true, nil
+	return access{addr: addr, socks: true}, peer, nil
 }
 
 func writeJSON(path string, value any) error {
@@ -630,11 +789,45 @@ func runOrigin(fs *flag.FlagSet) {
 
 func serveOrigin(conn net.Conn) {
 	defer conn.Close()
-	line, err := bufio.NewReader(conn).ReadString('\n')
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadString('\n')
 	if err != nil {
 		return
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(line))
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "GET ") || strings.HasPrefix(trimmed, "HEAD ") {
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			return
+		}
+		for {
+			header, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.TrimSpace(header) == "" {
+				break
+			}
+		}
+		u, err := url.Parse(fields[1])
+		if err != nil {
+			return
+		}
+		n, err := strconv.Atoi(u.Query().Get("size"))
+		if err != nil || n < 0 || n > 1<<24 {
+			return
+		}
+		body := pattern(n)
+		head := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
+		if _, err := conn.Write([]byte(head)); err != nil {
+			return
+		}
+		if fields[0] != "HEAD" {
+			_, _ = conn.Write(body)
+		}
+		return
+	}
+	n, err := strconv.Atoi(trimmed)
 	if err != nil || n < 0 || n > 1<<24 {
 		return
 	}
@@ -654,9 +847,29 @@ func runRelay(to, statsPath string, loss int, verbose bool) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	r := &relay{front: front, back: back, pending: map[uint16]hop{}, verbose: verbose}
-	fmt.Printf("{\"addr\":%q}\n", front.LocalAddr().String())
+	dohBack, err := net.DialUDP("udp", nil, target)
+	if err != nil {
+		log.Fatal(err)
+	}
+	dohListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	r := &relay{
+		front:      front,
+		back:       back,
+		pending:    map[uint16]hop{},
+		verbose:    verbose,
+		doh:        dohBack,
+		dohPending: map[uint16]chan []byte{},
+	}
 	go r.reply()
+	go r.dohReply()
+	dohURL := "http://" + dohListener.Addr().String() + "/dns-query"
+	go func() {
+		_ = http.Serve(dohListener, http.HandlerFunc(r.serveDoH))
+	}()
+	fmt.Printf("{\"addr\":%q,\"doh\":%q}\n", front.LocalAddr().String(), dohURL)
 	if statsPath != "" {
 		go func() {
 			for range time.Tick(time.Second) {
@@ -693,6 +906,90 @@ type relay struct {
 	next                                 uint16
 	verbose                              bool
 	queries, answers, upBytes, downBytes atomic.Int64
+	doh                                  *net.UDPConn
+	dohMu                                sync.Mutex
+	dohPending                           map[uint16]chan []byte
+	dohNext                              uint16
+}
+
+func (r *relay) dohReply() {
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.doh.Read(buf)
+		if err != nil {
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		id := binary.BigEndian.Uint16(buf)
+		r.dohMu.Lock()
+		ch, ok := r.dohPending[id]
+		delete(r.dohPending, id)
+		r.dohMu.Unlock()
+		if ok {
+			msg := append([]byte(nil), buf[:n]...)
+			ch <- msg
+		}
+	}
+}
+
+func (r *relay) dohExchange(query []byte) ([]byte, error) {
+	r.dohMu.Lock()
+	for range 65536 {
+		r.dohNext++
+		if _, used := r.dohPending[r.dohNext]; !used {
+			break
+		}
+	}
+	id := r.dohNext
+	ch := make(chan []byte, 1)
+	r.dohPending[id] = ch
+	r.dohMu.Unlock()
+	msg := append([]byte(nil), query...)
+	original := binary.BigEndian.Uint16(query)
+	binary.BigEndian.PutUint16(msg, id)
+	r.queries.Add(1)
+	r.upBytes.Add(int64(len(query)))
+	if _, err := r.doh.Write(msg); err != nil {
+		r.dohMu.Lock()
+		delete(r.dohPending, id)
+		r.dohMu.Unlock()
+		return nil, err
+	}
+	select {
+	case reply := <-ch:
+		r.answers.Add(1)
+		r.downBytes.Add(int64(len(reply)))
+		out := append([]byte(nil), reply...)
+		binary.BigEndian.PutUint16(out, original)
+		return out, nil
+	case <-time.After(5 * time.Second):
+		r.dohMu.Lock()
+		delete(r.dohPending, id)
+		r.dohMu.Unlock()
+		return nil, errors.New("DoH DNS exchange timed out")
+	}
+}
+
+func (r *relay) serveDoH(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	query, err := io.ReadAll(io.LimitReader(req.Body, 65535))
+	if err != nil || len(query) < 12 {
+		http.Error(w, "bad DNS message", http.StatusBadRequest)
+		return
+	}
+	reply, err := r.dohExchange(query)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/dns-message")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(reply)
 }
 
 func (r *relay) forward(loss int) {
@@ -782,11 +1079,11 @@ type fetched struct {
 
 func (f fetched) digest() string { return digestOf(f.sum) }
 
-func fetch(proxyAddr, originAddr string, socks bool, size int) (fetched, error) {
+func fetch(proxy access, originAddr, server string, size int) (fetched, error) {
 	deadline := time.Now().Add(alive)
 	var last error
 	for time.Now().Before(deadline) {
-		got, err := fetchOnce(proxyAddr, originAddr, socks, size)
+		got, err := fetchOnce(proxy, originAddr, server, size)
 		if err == nil {
 			return got, nil
 		}
@@ -796,25 +1093,53 @@ func fetch(proxyAddr, originAddr string, socks bool, size int) (fetched, error) 
 	return fetched{}, last
 }
 
-func fetchOnce(proxyAddr, originAddr string, socks bool, size int) (fetched, error) {
-	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+func fetchOnce(proxy access, originAddr, server string, size int) (fetched, error) {
+	conn, err := net.DialTimeout("tcp", proxy.addr, 5*time.Second)
 	if err != nil {
 		return fetched{}, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(alive))
-	if socks {
-		if err := socksConnect(conn, originAddr); err != nil {
+	if proxy.socks {
+		if err := socksConnect(conn, originAddr, proxy.auth); err != nil {
 			return fetched{}, err
 		}
 	}
 	started := time.Now()
-	if _, err := fmt.Fprintf(conn, "%d\n", size); err != nil {
-		return fetched{}, err
-	}
-	body := make([]byte, size)
-	if _, err := io.ReadFull(conn, body); err != nil {
-		return fetched{}, err
+	var body []byte
+	if server == "getlantern" {
+		req, err := http.NewRequest("GET", "http://"+originAddr+"/pattern?size="+strconv.Itoa(size), nil)
+		if err != nil {
+			return fetched{}, err
+		}
+		if _, err := fmt.Fprintf(conn,
+			"GET /pattern?size=%d HTTP/1.1\r\nHost: %s\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n",
+			size, originAddr); err != nil {
+			return fetched{}, err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+		if err != nil {
+			return fetched{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fetched{}, fmt.Errorf("origin HTTP %d", resp.StatusCode)
+		}
+		body, err = io.ReadAll(io.LimitReader(resp.Body, int64(size)+1))
+		if err != nil {
+			return fetched{}, err
+		}
+		if len(body) != size {
+			return fetched{}, fmt.Errorf("origin returned %d bytes for %d", len(body), size)
+		}
+	} else {
+		if _, err := fmt.Fprintf(conn, "%d\n", size); err != nil {
+			return fetched{}, err
+		}
+		body = make([]byte, size)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return fetched{}, err
+		}
 	}
 	ms := float64(time.Since(started).Microseconds()) / 1000
 	if digestOf(body) != digestOf(pattern(size)) {
@@ -823,7 +1148,7 @@ func fetchOnce(proxyAddr, originAddr string, socks bool, size int) (fetched, err
 	return fetched{size: size, ms: ms, sum: body}, nil
 }
 
-func socksConnect(conn net.Conn, target string) error {
+func socksConnect(conn net.Conn, target, auth string) error {
 	host, portText, err := net.SplitHostPort(target)
 	if err != nil {
 		return err
@@ -836,15 +1161,41 @@ func socksConnect(conn net.Conn, target string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
-		return err
-	}
 	reply := make([]byte, 2)
-	if _, err := io.ReadFull(conn, reply); err != nil {
-		return err
-	}
-	if reply[0] != 5 || reply[1] != 0 {
-		return fmt.Errorf("socks greeting: %v", reply)
+	if auth != "" {
+		if len(auth) > 255 {
+			return fmt.Errorf("SOCKS auth arguments are %d bytes", len(auth))
+		}
+		if _, err := conn.Write([]byte{5, 1, 2}); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			return err
+		}
+		if reply[0] != 5 || reply[1] != 2 {
+			return fmt.Errorf("socks auth greeting: %v", reply)
+		}
+		request := append([]byte{1, byte(len(auth))}, []byte(auth)...)
+		request = append(request, 1, 0)
+		if _, err := conn.Write(request); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			return err
+		}
+		if reply[0] != 1 || reply[1] != 0 {
+			return fmt.Errorf("socks auth: %v", reply)
+		}
+	} else {
+		if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			return err
+		}
+		if reply[0] != 5 || reply[1] != 0 {
+			return fmt.Errorf("socks greeting: %v", reply)
+		}
 	}
 	request := append([]byte{5, 1, 0, 1}, ip.To4()...)
 	request = binary.BigEndian.AppendUint16(request, uint16(port))
@@ -910,7 +1261,8 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	}
 	emit(ref)
 	for _, name := range engines {
-		ours, err := runPair(withPair(p, name, name))
+		server, client := pairFor(name)
+		ours, err := runPair(withPair(p, server, client))
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -920,7 +1272,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if ours.MemKiB <= 0 {
 			log.Fatalf("no resident anonymous memory measurement for %s", name)
 		}
-		fmt.Printf("\n### %s\n", name)
+		fmt.Printf("\n### %s (%s-server/%s-client)\n", name, server, client)
 		cpu := ratio(ref.CPUTime, ours.CPUTime)
 		mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
 		rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
@@ -980,7 +1332,15 @@ func runParity(p *pairConfig) {
 	}
 	pairs := [][2]string{{"ref", "ref"}}
 	for _, name := range engines {
-		pairs = append(pairs, [2]string{name, name}, [2]string{"ref", name}, [2]string{name, "ref"})
+		if supports(name, "server") && supports(name, "client") {
+			pairs = append(pairs, [2]string{name, name})
+		}
+		if supports(name, "client") {
+			pairs = append(pairs, [2]string{"ref", name})
+		}
+		if supports(name, "server") {
+			pairs = append(pairs, [2]string{name, "ref"})
+		}
 	}
 	want := digestFor(p.sizes[0])
 	bad := 0

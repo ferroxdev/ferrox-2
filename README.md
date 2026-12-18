@@ -336,7 +336,7 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 
 | # | method | state | notes | supported today by |
 | --- | --- | --- | --- | --- |
-| 161 | DNSTT (KCP + Noise DNS tunneling) | implemented | `protocol: dnstt` outbound and server inbound; KCP, Noise NK, smux v2, base32/TXT DNS carrier and official query/response handling; [dnstt](docs/function/dnstt.md) | bamsoftware DNSTT; SlipNet `dnstt` |
+| 161 | DNSTT (KCP + Noise DNS tunneling) | implemented | `protocol: dnstt` outbound and server inbound; KCP, Noise NK, smux v2, base32/TXT DNS carrier and official query/response handling; [dnstt](docs/function/dnstt.md) | bamsoftware DNSTT; anonvector/dnstt; getlantern/dnstt; SlipNet `dnstt` |
 | 162 | NoizDNS (DPI-resistant DNS tunneling) | planned | — | SlipNet `noizdns` |
 | 163 | VayDNS (configurable wire format) | planned | — | SlipNet `vaydns` |
 | 164 | `+ SSH` chaining over any tunnel | planned | — | SlipNet tunnel table. Row 140 standalone SSH |
