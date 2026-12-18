@@ -331,6 +331,14 @@ struct UdpInput {
     buffer: Box<[u8]>,
 }
 
+impl std::fmt::Debug for UdpInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpInput")
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
 impl UdpInput {
     fn new() -> Self {
         Self {
@@ -415,6 +423,10 @@ struct UdpReceiver {
     headers: Vec<libc::mmsghdr>,
     names: Vec<libc::sockaddr_storage>,
 }
+
+// SAFETY: the raw pointers only address buffers owned by this receiver.
+#[cfg(target_os = "linux")]
+unsafe impl Send for UdpReceiver {}
 
 #[cfg(target_os = "linux")]
 impl UdpReceiver {
@@ -2188,7 +2200,9 @@ fn control_protection(
         ProtectionKind::None => Ok(ControlProtection::None),
         ProtectionKind::Auth => {
             let key = key.ok_or_else(|| format!("{label}: tls-auth key is missing"))?;
-            Ok(ControlProtection::from_static(key, direction, digest, false))
+            Ok(ControlProtection::from_static(
+                key, direction, digest, false,
+            ))
         }
         ProtectionKind::Crypt => {
             let key = key.ok_or_else(|| format!("{label}: tls-crypt key is missing"))?;
@@ -2714,12 +2728,11 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("creates");
-        let minted = rcgen::generate_simple_self_signed(vec!["server.test".to_owned()])
-            .expect("mints");
+        let minted =
+            rcgen::generate_simple_self_signed(vec!["server.test".to_owned()]).expect("mints");
         let cert = minted.cert.pem();
         std::fs::write(dir.join("server.pem"), &cert).expect("writes");
-        std::fs::write(dir.join("server.key"), minted.signing_key.serialize_pem())
-            .expect("writes");
+        std::fs::write(dir.join("server.key"), minted.signing_key.serialize_pem()).expect("writes");
         std::fs::write(dir.join("ca.pem"), &cert).expect("writes");
         let key = "a".repeat(256);
 
