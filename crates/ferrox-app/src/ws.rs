@@ -466,7 +466,6 @@ impl<R: Read> WsReader<R> {
                         #[cfg(any(unix, windows))]
                         if let Some(fd) = self.wait {
                             crate::proxy::note_wait_fd(fd);
-                            crate::proxy::note_wait_idle(crate::budgets::RELAY_POLL);
                         }
                         self.have.truncate(base);
                         return Err(error);
