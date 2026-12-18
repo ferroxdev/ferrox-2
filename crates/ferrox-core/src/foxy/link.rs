@@ -170,33 +170,17 @@ impl FoxyLink {
 
 fn percent_decode(text: &str) -> InlineString<32> {
     let bytes = text.as_bytes();
-    let mut decoded_len = 0usize;
-    let mut escaped = false;
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(_), Some(_)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
-        {
-            escaped = true;
-            at += 3;
+    let mut out = InlineWriter::<32>::new();
+    if let Some(escaped) = decode_into(bytes, &mut out) {
+        return if escaped {
+            out.finish().into_string_lossy()
         } else {
-            escaped |= bytes[at] == b'+';
-            at += 1;
-        }
-        decoded_len += 1;
+            out.finish_string()
+        };
     }
-    if !escaped {
-        return InlineString::from_text(text);
-    }
-    if decoded_len <= 32 {
-        let mut out = InlineWriter::<32>::new();
-        decode_into(bytes, &mut out);
-        return out.finish().into_string_lossy();
-    }
-    let mut out = Vec::with_capacity(decoded_len);
-    decode_into(bytes, &mut out);
-    match String::from_utf8(out) {
+    let mut heap = Vec::with_capacity(bytes.len());
+    let _ = decode_into(bytes, &mut heap);
+    match String::from_utf8(heap) {
         Ok(text) => InlineString::from_owned(text),
         Err(error) => {
             let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
@@ -206,40 +190,51 @@ fn percent_decode(text: &str) -> InlineString<32> {
 }
 
 trait ByteSink {
-    fn push(&mut self, byte: u8);
+    fn try_push(&mut self, byte: u8) -> bool;
 }
 
 impl ByteSink for InlineWriter<32> {
-    fn push(&mut self, byte: u8) {
-        InlineWriter::push_byte(self, byte);
+    fn try_push(&mut self, byte: u8) -> bool {
+        self.try_push_byte(byte)
     }
 }
 
 impl ByteSink for Vec<u8> {
-    fn push(&mut self, byte: u8) {
+    fn try_push(&mut self, byte: u8) -> bool {
         Vec::push(self, byte);
+        true
     }
 }
 
-fn decode_into<S: ByteSink>(bytes: &[u8], out: &mut S) {
+fn decode_into<S: ByteSink>(bytes: &[u8], out: &mut S) -> Option<bool> {
+    let mut escaped = false;
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
             && at + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
         {
-            out.push(hi << 4 | lo);
+            escaped = true;
+            if !out.try_push(hi << 4 | lo) {
+                return None;
+            }
             at += 3;
             continue;
         }
         if bytes[at] == b'+' {
-            out.push(b' ');
+            escaped = true;
+            if !out.try_push(b' ') {
+                return None;
+            }
             at += 1;
             continue;
         }
-        out.push(bytes[at]);
+        if !out.try_push(bytes[at]) {
+            return None;
+        }
         at += 1;
     }
+    Some(escaped)
 }
 
 const fn hex(byte: u8) -> Option<u8> {

@@ -322,6 +322,16 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
+    pub(crate) fn try_push_byte(&mut self, byte: u8) -> bool {
+        if self.len == N {
+            return false;
+        }
+        self.data[self.len] = byte;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
     pub(crate) fn push_char(&mut self, ch: char) {
         if ch.is_ascii() {
             self.push_byte(ch as u8);
