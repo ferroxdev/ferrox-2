@@ -195,12 +195,7 @@ fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record)
     true
 }
 
-fn handle_query(
-    bytes: &[u8],
-    addr: SocketAddr,
-    context: &QueryContext<'_>,
-    scratch: &mut Vec<u8>,
-) {
+fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scratch: &mut Vec<u8>) {
     let owned_payload;
     let (mut reply, payload): (Reply, &[u8]) =
         if let Some(query) = dns::parse_query_fast(bytes, context.domain, scratch) {
