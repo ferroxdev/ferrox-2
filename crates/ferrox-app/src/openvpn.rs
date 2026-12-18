@@ -335,7 +335,7 @@ impl std::fmt::Debug for UdpInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UdpInput")
             .field("pending", &self.pending.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -362,20 +362,17 @@ impl UdpInput {
         }
         #[cfg(target_os = "linux")]
         {
-            let flags = match wake {
-                Some(wake) => {
-                    if !readable(socket, wake, timeout)? {
-                        return Ok(None);
-                    }
-                    libc::MSG_DONTWAIT | libc::MSG_WAITFORONE
+            let flags = if let Some(wake) = wake {
+                if !readable(socket, wake, timeout)? {
+                    return Ok(None);
                 }
-                None => {
-                    if *armed != Some(timeout) {
-                        socket.set_read_timeout(Some(timeout))?;
-                        *armed = Some(timeout);
-                    }
-                    libc::MSG_WAITFORONE
+                libc::MSG_DONTWAIT | libc::MSG_WAITFORONE
+            } else {
+                if *armed != Some(timeout) {
+                    socket.set_read_timeout(Some(timeout))?;
+                    *armed = Some(timeout);
                 }
+                libc::MSG_WAITFORONE
             };
             let got = match self.receiver.recv(socket, flags, true) {
                 Ok(got) => got,
@@ -2273,7 +2270,7 @@ fn parse_control_wrap(
             Ok(ControlWrap {
                 kind: ProtectionKind::Crypt,
                 key: Some(key),
-                direction: if server { 0 } else { 1 },
+                direction: i8::from(!server),
                 digest: None,
             })
         }
