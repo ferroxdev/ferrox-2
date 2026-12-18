@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use smallvec::SmallVec;
+
 use crate::foxy::inline::{InlineBytes, InlineString};
 
 pub const SCHEME: &str = "foxy://";
@@ -66,9 +68,13 @@ impl FoxyLink {
             Some((head, tail)) => (head, tail),
             None => ("", rest),
         };
-        let entries = query.split('&').filter(|pair| !pair.is_empty()).count();
-        let mut params: Vec<(InlineString<32>, InlineString<32>)> = Vec::with_capacity(entries);
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let pairs: SmallVec<[&str; 16]> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .collect();
+        let mut params: Vec<(InlineString<32>, InlineString<32>)> =
+            Vec::with_capacity(pairs.len());
+        for pair in pairs {
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
                 None => (pair, ""),
