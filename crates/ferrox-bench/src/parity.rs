@@ -2344,8 +2344,9 @@ fn run_reconnect_flow(plan: &ReconnectPlan, index: usize) -> FlowResult {
                 }
                 let mut ready = [0u8; 1];
                 if let Err(e) = stream.read_exact(&mut ready) {
-                    result.stopped =
-                        Some(format!("flow {index}: reconnect target did not confirm: {e}"));
+                    result.stopped = Some(format!(
+                        "flow {index}: reconnect target did not confirm: {e}"
+                    ));
                     break;
                 }
                 let _ = stream.shutdown(Shutdown::Both);
