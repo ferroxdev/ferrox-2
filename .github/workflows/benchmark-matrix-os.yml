@@ -70,6 +70,7 @@ jobs:
             target/release/ferrox-app*
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
 
   build-engines:
     name: build ${{ matrix.engine }} (${{ inputs.os }})
@@ -123,9 +124,10 @@ jobs:
           ENGINE: ${{ matrix.engine }}
           FERROX_UPSTREAM_HANDOFF: "1"
         run: |
-          if ! ./scripts/run-benchmark-matrix.sh --build-engine "$ENGINE"; then
-            echo "::warning::could not build $ENGINE from its pin on this host"
-          fi
+          ./scripts/run-benchmark-matrix.sh --build-engine "$ENGINE" || {
+            echo "::error::could not build $ENGINE from its pin on this host"
+            exit 1
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -134,11 +136,12 @@ jobs:
           retention-days: 1
           include-hidden-files: true
           if-no-files-found: ignore
+          overwrite: true
 
   build:
     name: merge the engines (${{ inputs.os }})
     needs: [build-ferrox, build-engines]
-    if: always() && needs.build-ferrox.result == 'success'
+    if: always() && needs.build-ferrox.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped')
     runs-on: ${{ inputs.os }}
     timeout-minutes: 10
     steps:
@@ -156,6 +159,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
           if-no-files-found: error
+          overwrite: true
 
   cells:
     name: measure ${{ matrix.cell }} (${{ inputs.os }})
@@ -277,6 +281,7 @@ jobs:
           path: target/benchmark-matrix/
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
 
   collect:
     name: render the bundle (${{ inputs.os }})
@@ -408,6 +413,7 @@ jobs:
             target/benchmark-matrix/manifest.txt
           retention-days: 90
           if-no-files-found: error
+          overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -415,6 +421,7 @@ jobs:
           path: target/benchmark-matrix/
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
   result:
     name: result

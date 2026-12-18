@@ -36,5 +36,6 @@ runs:
       with:
         name: result-${{ github.run_id }}-${{ github.job }}${{ inputs.suffix }}
         path: result/
+        overwrite: true
         retention-days: 30
         if-no-files-found: warn

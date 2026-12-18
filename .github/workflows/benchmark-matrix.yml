@@ -358,6 +358,7 @@ jobs:
             matrix-published/**/distribution.csv
           retention-days: 90
           if-no-files-found: error
+          overwrite: true
       - name: commit the refreshed matrix on a review branch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -382,6 +383,7 @@ jobs:
           path: matrix-published/
           retention-days: 90
           if-no-files-found: error
+          overwrite: true
 
   ab:
     name: base vs head on one runner
@@ -529,6 +531,7 @@ jobs:
           path: target/ab/
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
   result:
     name: result
