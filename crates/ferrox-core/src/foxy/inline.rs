@@ -436,6 +436,12 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: bytes 0..len were initialised as they were written.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    #[inline]
     pub(crate) fn finish(self) -> InlineBytes<N> {
         // SAFETY: len is within N and every byte before it was written.
         unsafe { InlineBytes::from_inline_buf_unchecked(self.data, self.len) }

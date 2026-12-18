@@ -257,16 +257,16 @@ pub fn hawk_normalised(
     hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash[..len])
 }
 
-fn hawk_normalised_with_hash(
+fn hawk_capacity(
     method: &str,
     path: &str,
     host: &str,
     port: u16,
     timestamp: u64,
     nonce: &str,
-    hash: &[u8],
-) -> InlineString<174> {
-    let capacity = "hawk.1.header\n".len()
+    hash_len: usize,
+) -> usize {
+    "hawk.1.header\n".len()
         + decimal_len(timestamp)
         + 1
         + nonce.len()
@@ -279,8 +279,21 @@ fn hawk_normalised_with_hash(
         + 1
         + decimal_len(u64::from(port))
         + 1
-        + hash.len()
-        + 2;
+        + hash_len
+        + 2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hawk_normalised_with_hash(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    timestamp: u64,
+    nonce: &str,
+    hash: &[u8],
+) -> InlineString<174> {
+    let capacity = hawk_capacity(method, path, host, port, timestamp, nonce, hash.len());
     if capacity <= 174 {
         let mut out = InlineWriter::<174>::new();
         write_hawk_normalised(&mut out, method, path, host, port, timestamp, nonce, hash);
@@ -374,25 +387,48 @@ impl Signed<'_> {
         )
     }
 
-    fn normalised_with_hash(&self, hash: &[u8]) -> InlineString<174> {
-        hawk_normalised_with_hash(
-            self.method,
-            self.path,
-            self.host,
-            self.port,
-            self.timestamp,
-            self.nonce,
-            hash,
-        )
-    }
-
     #[must_use]
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<203> {
         let mut hash_buf = [0u8; 44];
         let hash_len = payload_hash_into(self.body, &mut hash_buf);
         let hash = &hash_buf[..hash_len];
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let tag = hmac::sign(&key, self.normalised_with_hash(hash).as_bytes());
+        let capacity = hawk_capacity(
+            self.method,
+            self.path,
+            self.host,
+            self.port,
+            self.timestamp,
+            self.nonce,
+            hash.len(),
+        );
+        let tag = if capacity <= 174 {
+            let mut normalised = InlineWriter::<174>::new();
+            write_hawk_normalised(
+                &mut normalised,
+                self.method,
+                self.path,
+                self.host,
+                self.port,
+                self.timestamp,
+                self.nonce,
+                hash,
+            );
+            hmac::sign(&key, normalised.as_bytes())
+        } else {
+            let mut normalised = String::with_capacity(capacity);
+            write_hawk_normalised(
+                &mut normalised,
+                self.method,
+                self.path,
+                self.host,
+                self.port,
+                self.timestamp,
+                self.nonce,
+                hash,
+            );
+            hmac::sign(&key, normalised.as_bytes())
+        };
         let mut mac_buf = [0u8; 44];
         let mac_len = b64::encode_into(tag.as_ref(), &mut mac_buf)
             .expect("a SHA-256 digest fits 44 base64 bytes");
