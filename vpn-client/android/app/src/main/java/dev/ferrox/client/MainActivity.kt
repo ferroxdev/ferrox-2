@@ -62,8 +62,9 @@ class MainActivity : FragmentActivity() {
         val firstCreate = savedInstanceState == null
         if (!firstCreate) {
             processedIntent = savedInstanceState.getString(STATE_PROCESSED)
-            pendingIntent = savedInstanceState
-                ?.let { BundleCompat.getParcelable(it, STATE_PENDING, Intent::class.java) }
+            pendingIntent = savedInstanceState.let {
+                BundleCompat.getParcelable(it, STATE_PENDING, Intent::class.java)
+            }
         }
         val autoConnect = firstCreate && automaticIntent(intent)
         lifecycleScope.launch {

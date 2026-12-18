@@ -91,7 +91,7 @@ android {
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
@@ -108,7 +108,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.yaml:snakeyaml:2.7")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("androidx.biometric:biometric:1.4.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
 

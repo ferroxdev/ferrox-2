@@ -1389,7 +1389,6 @@ name = "ferrox-client"
 version = "0.0.1"
 dependencies = [
  "base64",
- "windows-sys 0.61.2",
  "ferrox-core",
  "getrandom 0.4.3",
  "libc",
@@ -1402,6 +1401,7 @@ dependencies = [
  "serde_yaml_ng",
  "ureq",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

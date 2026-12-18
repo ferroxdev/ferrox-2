@@ -543,9 +543,9 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
-                    socksPort = front?.socksPort?.takeIf { it > 0 } ?: launch.socksPort,
-                    mixedPort = front?.mixedPort ?: 0,
-                    httpPort = front?.httpPort ?: 0,
+                    socksPort = front.socksPort.takeIf { it > 0 } ?: launch.socksPort,
+                    mixedPort = front.mixedPort,
+                    httpPort = front.httpPort,
                     stats = Stats(startedMs = connectedAt),
                 )
             }
@@ -2459,7 +2459,7 @@ class FerroxClient(context: Context) {
                     return@repeat
                 }
                 if (code !in 200..299) throw IOException("HTTP $code")
-                val body = response.body ?: throw IOException("Empty response")
+                val body = response.body
                 return body.byteStream().use { readLimited(it) }
             }
         }
