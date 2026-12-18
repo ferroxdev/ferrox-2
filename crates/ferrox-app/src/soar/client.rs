@@ -495,9 +495,7 @@ impl SoarClient {
         if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
             return false;
         }
-        let Some((_, fresh, _, age, backlog)) =
-            self.session.receive(&mut answer.txt, pn, 2)
-        else {
+        let Some((_, fresh, _, age, backlog)) = self.session.receive(&mut answer.txt, pn, 2) else {
             return false;
         };
         self.backlog = usize::from(backlog);

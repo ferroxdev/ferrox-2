@@ -622,7 +622,11 @@ impl Session {
     ) -> (u64, Vec<u8>) {
         let pn = self.next_pn;
         self.next_pn += 1;
-        let overhead = if self.client { 4 + super::TAG } else { 2 + super::TAG };
+        let overhead = if self.client {
+            4 + super::TAG
+        } else {
+            2 + super::TAG
+        };
         let mut b = Vec::with_capacity(head.len() + budget.max(MIN_PLAIN) + overhead);
         b.extend_from_slice(head);
         let base = b.len();
