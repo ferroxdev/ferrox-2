@@ -292,7 +292,6 @@ fn packets_seal_and_open_to_the_published_bytes() {
         assert_eq!(opened.0, pn);
         assert_eq!(opened.1.as_ptr(), base.wrapping_add(4));
         assert_eq!(opened.1, plain.as_slice());
-        drop(opened);
         assert_eq!(wire.as_ptr(), base);
         assert_eq!(wire.len(), len);
     }
@@ -334,7 +333,6 @@ fn packets_seal_and_open_to_the_published_bytes() {
         assert_eq!(opened.0, pn);
         assert_eq!(opened.1.as_ptr(), base.wrapping_add(2));
         assert_eq!(opened.1, plain.as_slice());
-        drop(opened);
         assert_eq!(wire.as_ptr(), base);
         assert_eq!(wire.len(), len);
     }
