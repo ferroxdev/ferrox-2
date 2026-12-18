@@ -69,6 +69,74 @@ fn base32_is_lowercase_and_unpadded() {
         base32::encode(&h("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")),
         "6dy7f47u6x3pp6hz7l57z7p674"
     );
+    let data = h("00112233445566778899aabbccddeeff00");
+    let encoded = base32::encode(&data);
+    for max in [1usize, 7, 63, 255] {
+        let mut expected = Vec::new();
+        for chunk in encoded.as_bytes().chunks(max) {
+            expected.push(chunk.len() as u8);
+            expected.extend_from_slice(chunk);
+        }
+        let mut labeled = Vec::new();
+        base32::encode_labeled(&data, &mut labeled, max);
+        assert_eq!(labeled, expected, "labels of {max}");
+    }
+    for bytes in [0usize, 1, 4, 5, 39, 40, 78, 79] {
+        let data: Vec<u8> = (0..bytes).map(|byte| byte as u8).collect();
+        let encoded = base32::encode(&data);
+        for max in [1usize, 7, 63, 64, 255] {
+            let mut expected = Vec::new();
+            for chunk in encoded.as_bytes().chunks(max) {
+                expected.push(chunk.len() as u8);
+                expected.extend_from_slice(chunk);
+            }
+            let mut labeled = Vec::new();
+            base32::encode_labeled(&data, &mut labeled, max);
+            assert_eq!(labeled, expected, "labels of {max} at {bytes} bytes");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "base32 label length")]
+fn base32_label_encoding_rejects_an_unrepresentable_length() {
+    let mut out = Vec::new();
+    base32::encode_labeled(&[0], &mut out, 256);
+}
+
+#[test]
+fn base32_decodes_in_place_without_reallocating() {
+    for bytes in 0..=17 {
+        let data: Vec<u8> = (0..bytes).map(|byte| byte as u8).collect();
+        let encoded = base32::encode(&data);
+        let text = encoded.into_bytes();
+        let base = text.as_ptr();
+        let capacity = text.capacity();
+        let decoded = base32::decode_in_place(text).expect("decodes");
+        assert_eq!(decoded, data, "in-place decode at {bytes} bytes");
+        assert_eq!(decoded.as_ptr(), base);
+        assert_eq!(decoded.capacity(), capacity);
+    }
+    assert!(base32::decode_in_place(b"!!!!".to_vec()).is_none());
+}
+
+#[test]
+fn a_query_with_more_than_sixteen_labels_decodes_in_place() {
+    let zone = dns::Zone::parse("h.example.com").expect("zone");
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for _ in 0..17 {
+        msg.push(1);
+        msg.push(b'a');
+    }
+    msg.extend_from_slice(zone.wire());
+    msg.push(0);
+    msg.extend_from_slice(&dns::TYPE_TXT.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    let query = dns::parse_query(&msg, &zone).expect("query");
+    assert!(query.in_zone);
+    assert_eq!(query.payload, base32::decode(&"a".repeat(17)));
 }
 
 #[test]
@@ -117,6 +185,7 @@ fn frames_encode_exactly() {
     let mut out = Vec::new();
     frames::append_ack(&mut out, &[(1, 3), (5, 6), (9, 20)]);
     assert_eq!(out, h("0203130a02000101"));
+    assert_eq!(frames::ack_len(&[(1, 3), (5, 6), (9, 20)]), out.len());
 
     let mut out = Vec::new();
     frames::append_lost(&mut out, &[40, 7, 6, 0]);
@@ -139,14 +208,107 @@ fn frames_encode_exactly() {
     assert_eq!(out, h("090772657374"));
 
     assert_eq!(frames::parse(&h("0100000055")).expect("frames").len(), 1);
+    let encoded = h("090772657374");
+    let parsed = frames::parse(&encoded).expect("frames");
     assert!(matches!(
-        frames::parse(&h("090772657374")).expect("frames")[0],
+        parsed[0],
         frames::Frame::Stream {
             id: 7,
             fin: true,
             ..
         }
     ));
+    match &parsed[0] {
+        frames::Frame::Stream { data, .. } => {
+            let data: &[u8] = data;
+            assert_eq!(data.as_ptr(), encoded.as_ptr().wrapping_add(2));
+            assert_eq!(data, b"rest".as_slice());
+        }
+        _ => panic!("stream frame"),
+    }
+}
+
+#[test]
+fn ack_len_matches_the_encoder_at_every_varint_width() {
+    let mut cases = vec![
+        vec![],
+        vec![(0, 1)],
+        vec![(0, 1), (2, 3)],
+        vec![(1, 3), (5, 6), (9, 20)],
+        vec![
+            (0, 1),
+            (63, 64),
+            (16383, 16384),
+            (1u64 << 30, (1u64 << 30) + 1),
+        ],
+        vec![(0, 1), ((1u64 << 62) - 2, (1u64 << 62) - 1)],
+    ];
+    cases.push(
+        (0..frames::MAX_ACK_RANGES + 8)
+            .map(|index| (index as u64 * 2, index as u64 * 2 + 1))
+            .collect(),
+    );
+    for ranges in cases {
+        let mut encoded = Vec::new();
+        frames::append_ack(&mut encoded, &ranges);
+        assert_eq!(frames::ack_len(&ranges), encoded.len(), "{ranges:?}");
+    }
+}
+
+#[test]
+fn ranges_remove_in_place() {
+    let mut ranges = Vec::with_capacity(4);
+    ranges.extend_from_slice(&[(0, 10), (20, 30)]);
+    let base = ranges.as_ptr();
+    let capacity = ranges.capacity();
+    frames::remove(&mut ranges, 100, 200);
+    assert_eq!(ranges, vec![(0, 10), (20, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 2, 4);
+    assert_eq!(ranges, vec![(0, 2), (4, 10), (20, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 5, 25);
+    assert_eq!(ranges, vec![(0, 2), (4, 5), (25, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 0, 30);
+    assert!(ranges.is_empty());
+}
+
+#[test]
+fn ranges_remove_matches_the_append_only_form() {
+    fn reference(rs: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(rs.len() + 1);
+        for &(rlo, rhi) in rs {
+            if rhi <= lo || rlo >= hi {
+                out.push((rlo, rhi));
+                continue;
+            }
+            if rlo < lo {
+                out.push((rlo, lo));
+            }
+            if rhi > hi {
+                out.push((hi, rhi));
+            }
+        }
+        out
+    }
+    let ranges = [(0, 5), (10, 20), (30, 40), (50, 60)];
+    let points = [
+        0, 2, 5, 7, 10, 12, 18, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65,
+    ];
+    for lo in points {
+        for hi in points {
+            if lo >= hi {
+                continue;
+            }
+            let mut got = ranges.to_vec();
+            frames::remove(&mut got, lo, hi);
+            assert_eq!(got, reference(&ranges, lo, hi), "remove {lo}..{hi}");
+        }
+    }
 }
 
 #[test]
@@ -234,11 +396,21 @@ fn packets_seal_and_open_to_the_published_bytes() {
     ];
     for (pn, largest, plain, payload) in up_cases {
         let plain = h(plain);
-        let wire = packet::seal_up(&up, 10844, pn, &plain);
+        let mut wire = Vec::with_capacity(plain.len() + 4 + super::TAG);
+        wire.extend_from_slice(&plain);
+        let base = wire.as_ptr();
+        let capacity = wire.capacity();
+        packet::seal_up(&up, 10844, pn, &mut wire);
         assert_eq!(wire, h(payload), "up pn {pn}");
-        let opened = packet::open_up(&up, &wire, largest).expect("open up");
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.capacity(), capacity);
+        let len = wire.len();
+        let opened = packet::open_up(&up, &mut wire, largest).expect("open up");
         assert_eq!(opened.0, pn);
-        assert_eq!(opened.1, plain);
+        assert_eq!(opened.1.as_ptr(), base.wrapping_add(4));
+        assert_eq!(opened.1, plain.as_slice());
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.len(), len);
     }
     let down_cases = [
         (
@@ -265,11 +437,21 @@ fn packets_seal_and_open_to_the_published_bytes() {
     ];
     for (pn, up_pn, largest, plain, payload) in down_cases {
         let plain = h(plain);
-        let wire = packet::seal_down(&down, pn, up_pn, &plain);
+        let mut wire = Vec::with_capacity(plain.len() + 2 + super::TAG);
+        wire.extend_from_slice(&plain);
+        let base = wire.as_ptr();
+        let capacity = wire.capacity();
+        packet::seal_down(&down, pn, up_pn, &mut wire);
         assert_eq!(wire, h(payload), "down pn {pn}");
-        let opened = packet::open_down(&down, &wire, up_pn, largest).expect("open down");
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.capacity(), capacity);
+        let len = wire.len();
+        let opened = packet::open_down(&down, &mut wire, up_pn, largest).expect("open down");
         assert_eq!(opened.0, pn);
-        assert_eq!(opened.1, plain);
+        assert_eq!(opened.1.as_ptr(), base.wrapping_add(2));
+        assert_eq!(opened.1, plain.as_slice());
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.len(), len);
     }
 }
 
@@ -286,10 +468,15 @@ fn altered_packets_do_not_open() {
         "2a5d7be29fcb44cfc3cb8493f82859a892",
         "2a5c7be29fcb44cfc3cb8493f82859",
     ] {
+        let original = h(payload);
+        let mut wire = original.clone();
+        let base = wire.as_ptr();
         assert!(
-            packet::open_up(&up, &h(payload), Some(2)).is_none(),
+            packet::open_up(&up, &mut wire, Some(2)).is_none(),
             "opened {payload}"
         );
+        assert_eq!(wire, original, "forged packet changed its bytes");
+        assert_eq!(wire.as_ptr(), base);
     }
 }
 

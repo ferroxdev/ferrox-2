@@ -49,20 +49,26 @@ pub(super) fn remove(rs: &mut Ranges, lo: u64, hi: u64) {
     if lo >= hi {
         return;
     }
-    let mut out = Vec::with_capacity(rs.len() + 1);
-    for &(rlo, rhi) in rs.iter() {
+    let mut i = rs.len();
+    while i > 0 {
+        i -= 1;
+        let (rlo, rhi) = rs[i];
         if rhi <= lo || rlo >= hi {
-            out.push((rlo, rhi));
             continue;
         }
         if rlo < lo {
-            out.push((rlo, lo));
-        }
-        if rhi > hi {
-            out.push((hi, rhi));
+            if rhi > hi {
+                rs[i] = (hi, rhi);
+                rs.insert(i, (rlo, lo));
+            } else {
+                rs[i] = (rlo, lo);
+            }
+        } else if rhi > hi {
+            rs[i] = (hi, rhi);
+        } else {
+            rs.remove(i);
         }
     }
-    *rs = out;
 }
 
 pub(super) fn contains(rs: &[(u64, u64)], v: u64) -> bool {
@@ -92,7 +98,7 @@ pub(super) fn trim_below(rs: &mut Ranges, v: u64) {
     }
 }
 
-pub(super) enum Frame {
+pub(super) enum Frame<'a> {
     Ping,
     Ack(Ranges),
     Reset {
@@ -114,12 +120,12 @@ pub(super) enum Frame {
     Stream {
         id: u64,
         offset: u64,
-        data: Vec<u8>,
+        data: &'a [u8],
         fin: bool,
     },
 }
 
-pub(super) fn parse(buf: &[u8]) -> Res<Vec<Frame>> {
+pub(super) fn parse(buf: &[u8]) -> Res<Vec<Frame<'_>>> {
     let mut frames = Vec::new();
     let mut pos = 0;
     while pos < buf.len() {
@@ -209,7 +215,7 @@ pub(super) fn parse(buf: &[u8]) -> Res<Vec<Frame>> {
                 if pos + len > buf.len() {
                     return Err(bad());
                 }
-                let data = buf[pos..pos + len].to_vec();
+                let data = &buf[pos..pos + len];
                 pos += len;
                 Frame::Stream {
                     id,
@@ -247,9 +253,20 @@ pub(super) fn append_ack(b: &mut Vec<u8>, rs: &[(u64, u64)]) {
 }
 
 pub(super) fn ack_len(rs: &[(u64, u64)]) -> usize {
-    let mut b = Vec::with_capacity(64);
-    append_ack(&mut b, rs);
-    b.len()
+    let n = rs.len().min(MAX_ACK_RANGES);
+    let mut len = 1 + varint::len(n as u64);
+    let mut prev_lo = 0;
+    for i in 0..n {
+        let (lo, hi) = rs[rs.len() - 1 - i];
+        if i == 0 {
+            len += varint::len(hi - 1);
+        } else {
+            len += varint::len(prev_lo - hi - 1);
+        }
+        len += varint::len(hi - lo - 1);
+        prev_lo = lo;
+    }
+    len
 }
 
 pub(super) fn append_lost(b: &mut Vec<u8>, pns: &[u64]) {

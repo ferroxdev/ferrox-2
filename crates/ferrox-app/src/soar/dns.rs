@@ -77,14 +77,12 @@ pub(super) fn append_query(
     qtype: u16,
     edns: u16,
 ) -> Vec<u8> {
-    let mut b = Vec::new();
+    let encoded = (payload.len() * 8).div_ceil(5);
+    let labels = encoded.div_ceil(MAX_LABEL);
+    let mut b = Vec::with_capacity(12 + labels + encoded + zone.wire().len() + 16);
     b.extend_from_slice(&txn.to_be_bytes());
     b.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
-    let encoded = base32::encode(payload);
-    for chunk in encoded.as_bytes().chunks(MAX_LABEL) {
-        b.push(chunk.len() as u8);
-        b.extend_from_slice(chunk);
-    }
+    base32::encode_labeled(payload, &mut b, MAX_LABEL);
     b.extend_from_slice(zone.wire());
     b.push(0);
     b.extend_from_slice(&qtype.to_be_bytes());
@@ -144,7 +142,9 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
         in_zone: false,
         apex: false,
     };
-    let mut labels: Vec<&[u8]> = Vec::new();
+    let mut labels_small: [&[u8]; 16] = [&[]; 16];
+    let mut labels_large: Vec<&[u8]> = Vec::new();
+    let mut nlabels = 0usize;
     let mut i = HDR;
     loop {
         let n = *msg
@@ -157,9 +157,23 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
         if n > MAX_LABEL || i + 1 + n > msg.len() {
             return Err("soar: malformed DNS message".to_owned());
         }
-        labels.push(&msg[i + 1..i + 1 + n]);
+        let label = &msg[i + 1..i + 1 + n];
+        if labels_large.is_empty() && nlabels < labels_small.len() {
+            labels_small[nlabels] = label;
+        } else {
+            if labels_large.is_empty() {
+                labels_large.extend_from_slice(&labels_small);
+            }
+            labels_large.push(label);
+        }
+        nlabels += 1;
         i += 1 + n;
     }
+    let labels: &[&[u8]] = if labels_large.is_empty() {
+        &labels_small[..nlabels]
+    } else {
+        &labels_large
+    };
     if i + 4 > msg.len() {
         return Err("soar: malformed DNS message".to_owned());
     }
@@ -191,11 +205,13 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
     if q.apex {
         return Ok(q);
     }
-    let mut enc = Vec::new();
-    for label in &labels[..labels.len() - zl] {
+    let prefix = &labels[..labels.len() - zl];
+    let encoded_len: usize = prefix.iter().map(|label| label.len()).sum();
+    let mut enc = Vec::with_capacity(encoded_len);
+    for label in prefix {
         enc.extend_from_slice(label);
     }
-    q.payload = base32::decode(&String::from_utf8_lossy(&enc));
+    q.payload = base32::decode_in_place(enc);
     Ok(q)
 }
 
@@ -372,6 +388,7 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
         }
         if typ == TYPE_TXT {
             a.has_txt = true;
+            a.txt.reserve(rdlen);
             let mut rd = &msg[i..i + rdlen];
             while !rd.is_empty() {
                 let n = rd[0] as usize;

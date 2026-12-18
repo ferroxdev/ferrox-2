@@ -199,7 +199,14 @@ impl Wire {
     }
 
     fn reply(&self, q: &Query, addr: SocketAddr, rcode: u8, payload: Option<&[u8]>) {
-        let mut message = Vec::with_capacity(512);
+        let cap = 256
+            + q.question.len()
+            + match payload {
+                Some(payload) if q.qtype == dns::TYPE_AAAA => payload.len() * 2 + 32,
+                Some(payload) => payload.len() + 16,
+                None => 0,
+            };
+        let mut message = Vec::with_capacity(cap);
         dns::append_answer(&mut message, q, rcode, payload);
         if message.len() > q.size
             && !self
@@ -353,7 +360,7 @@ impl SoarServer {
             self.sender.no_data(&q, &self.zone, addr);
             return;
         }
-        let Some(payload) = q.payload.take() else {
+        let Some(mut payload) = q.payload.take() else {
             self.sender.no_data(&q, &self.zone, addr);
             return;
         };
@@ -388,7 +395,7 @@ impl SoarServer {
             &mut self.streams,
             q,
             addr,
-            &payload,
+            &mut payload,
             entry,
             self.wake.as_ref(),
         );
@@ -501,7 +508,7 @@ impl SoarServer {
         active: &mut usize,
         q: Query,
         addr: SocketAddr,
-        payload: &[u8],
+        payload: &mut [u8],
         entry: &mut Entry,
         wake: Option<&WakeHandle>,
     ) -> Reply {

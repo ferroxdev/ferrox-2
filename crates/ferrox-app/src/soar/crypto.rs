@@ -42,33 +42,28 @@ impl Cipher {
         out
     }
 
-    pub(super) fn seal(&self, pn: u64, ad: &[u8], plain: &[u8]) -> Vec<u8> {
+    pub(super) fn seal_in_place(&self, pn: u64, ad: &[u8], data: &mut [u8]) -> [u8; 16] {
         let nonce = self.nonce(pn);
-        let mut sealed = plain.to_vec();
-        let tag =
-            ferrox_core::aead::chacha20_poly1305_seal_in_place(&self.key, &nonce, ad, &mut sealed);
-        sealed.extend_from_slice(&tag[..TAG]);
-        sealed
+        ferrox_core::aead::chacha20_poly1305_seal_in_place(&self.key, &nonce, ad, data)
     }
 
-    pub(super) fn open(&self, pn: u64, ad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn open_in_place(&self, pn: u64, ad: &[u8], sealed: &mut [u8]) -> Option<usize> {
         if sealed.len() < TAG {
             return None;
         }
         let split = sealed.len() - TAG;
-        let (ciphertext, wire_tag) = sealed.split_at(split);
+        let (ciphertext, wire_tag) = sealed.split_at_mut(split);
         let nonce = self.nonce(pn);
         let tag = ferrox_core::aead::chacha20_poly1305_tag(&self.key, &nonce, ad, ciphertext);
         let mut diff = 0u8;
-        for (a, b) in tag[..TAG].iter().zip(wire_tag) {
+        for (a, b) in tag[..TAG].iter().zip(wire_tag.iter()) {
             diff |= a ^ b;
         }
         if diff != 0 {
             return None;
         }
-        let mut plain = ciphertext.to_vec();
-        ferrox_core::record::fill_exact(&self.key, &nonce, 1, &mut plain);
-        Some(plain)
+        ferrox_core::record::fill_exact(&self.key, &nonce, 1, ciphertext);
+        Some(ciphertext.len())
     }
 }
 
