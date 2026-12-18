@@ -69,6 +69,18 @@ fn base32_is_lowercase_and_unpadded() {
         base32::encode(&h("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")),
         "6dy7f47u6x3pp6hz7l57z7p674"
     );
+    let data = h("00112233445566778899aabbccddeeff00");
+    let encoded = base32::encode(&data);
+    for max in [1usize, 7, 63, 256] {
+        let mut expected = Vec::new();
+        for chunk in encoded.as_bytes().chunks(max) {
+            expected.push(chunk.len() as u8);
+            expected.extend_from_slice(chunk);
+        }
+        let mut labeled = Vec::new();
+        base32::encode_labeled(&data, &mut labeled, max);
+        assert_eq!(labeled, expected, "labels of {max}");
+    }
 }
 
 #[test]
@@ -117,6 +129,7 @@ fn frames_encode_exactly() {
     let mut out = Vec::new();
     frames::append_ack(&mut out, &[(1, 3), (5, 6), (9, 20)]);
     assert_eq!(out, h("0203130a02000101"));
+    assert_eq!(frames::ack_len(&[(1, 3), (5, 6), (9, 20)]), out.len());
 
     let mut out = Vec::new();
     frames::append_lost(&mut out, &[40, 7, 6, 0]);
@@ -139,14 +152,46 @@ fn frames_encode_exactly() {
     assert_eq!(out, h("090772657374"));
 
     assert_eq!(frames::parse(&h("0100000055")).expect("frames").len(), 1);
+    let encoded = h("090772657374");
+    let parsed = frames::parse(&encoded).expect("frames");
     assert!(matches!(
-        frames::parse(&h("090772657374")).expect("frames")[0],
+        parsed[0],
         frames::Frame::Stream {
             id: 7,
             fin: true,
             ..
         }
     ));
+    match &parsed[0] {
+        frames::Frame::Stream { data, .. } => {
+            let data: &[u8] = data;
+            assert_eq!(data.as_ptr(), encoded.as_ptr().wrapping_add(2));
+            assert_eq!(data, b"rest".as_slice());
+        }
+        _ => panic!("stream frame"),
+    }
+}
+
+#[test]
+fn ranges_remove_in_place() {
+    let mut ranges = Vec::with_capacity(4);
+    ranges.extend_from_slice(&[(0, 10), (20, 30)]);
+    let base = ranges.as_ptr();
+    let capacity = ranges.capacity();
+    frames::remove(&mut ranges, 100, 200);
+    assert_eq!(ranges, vec![(0, 10), (20, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 2, 4);
+    assert_eq!(ranges, vec![(0, 2), (20, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 5, 25);
+    assert_eq!(ranges, vec![(0, 2), (25, 30)]);
+    assert_eq!(ranges.as_ptr(), base);
+    assert_eq!(ranges.capacity(), capacity);
+    frames::remove(&mut ranges, 0, 30);
+    assert!(ranges.is_empty());
 }
 
 #[test]
@@ -234,11 +279,22 @@ fn packets_seal_and_open_to_the_published_bytes() {
     ];
     for (pn, largest, plain, payload) in up_cases {
         let plain = h(plain);
-        let wire = packet::seal_up(&up, 10844, pn, &plain);
+        let mut wire = Vec::with_capacity(plain.len() + 4 + super::TAG);
+        wire.extend_from_slice(&plain);
+        let base = wire.as_ptr();
+        let capacity = wire.capacity();
+        packet::seal_up(&up, 10844, pn, &mut wire);
         assert_eq!(wire, h(payload), "up pn {pn}");
-        let opened = packet::open_up(&up, &wire, largest).expect("open up");
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.capacity(), capacity);
+        let len = wire.len();
+        let opened = packet::open_up(&up, &mut wire, largest).expect("open up");
         assert_eq!(opened.0, pn);
-        assert_eq!(opened.1, plain);
+        assert_eq!(opened.1.as_ptr(), base.wrapping_add(4));
+        assert_eq!(opened.1, plain.as_slice());
+        drop(opened);
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.len(), len);
     }
     let down_cases = [
         (
@@ -265,11 +321,22 @@ fn packets_seal_and_open_to_the_published_bytes() {
     ];
     for (pn, up_pn, largest, plain, payload) in down_cases {
         let plain = h(plain);
-        let wire = packet::seal_down(&down, pn, up_pn, &plain);
+        let mut wire = Vec::with_capacity(plain.len() + 2 + super::TAG);
+        wire.extend_from_slice(&plain);
+        let base = wire.as_ptr();
+        let capacity = wire.capacity();
+        packet::seal_down(&down, pn, up_pn, &mut wire);
         assert_eq!(wire, h(payload), "down pn {pn}");
-        let opened = packet::open_down(&down, &wire, up_pn, largest).expect("open down");
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.capacity(), capacity);
+        let len = wire.len();
+        let opened = packet::open_down(&down, &mut wire, up_pn, largest).expect("open down");
         assert_eq!(opened.0, pn);
-        assert_eq!(opened.1, plain);
+        assert_eq!(opened.1.as_ptr(), base.wrapping_add(2));
+        assert_eq!(opened.1, plain.as_slice());
+        drop(opened);
+        assert_eq!(wire.as_ptr(), base);
+        assert_eq!(wire.len(), len);
     }
 }
 
@@ -286,10 +353,15 @@ fn altered_packets_do_not_open() {
         "2a5d7be29fcb44cfc3cb8493f82859a892",
         "2a5c7be29fcb44cfc3cb8493f82859",
     ] {
+        let original = h(payload);
+        let mut wire = original.clone();
+        let base = wire.as_ptr();
         assert!(
-            packet::open_up(&up, &h(payload), Some(2)).is_none(),
+            packet::open_up(&up, &mut wire, Some(2)).is_none(),
             "opened {payload}"
         );
+        assert_eq!(wire, original, "forged packet changed its bytes");
+        assert_eq!(wire.as_ptr(), base);
     }
 }
 

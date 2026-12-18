@@ -77,14 +77,12 @@ pub(super) fn append_query(
     qtype: u16,
     edns: u16,
 ) -> Vec<u8> {
-    let mut b = Vec::new();
+    let encoded = (payload.len() * 8).div_ceil(5);
+    let labels = encoded.div_ceil(MAX_LABEL);
+    let mut b = Vec::with_capacity(12 + labels + encoded + zone.wire().len() + 16);
     b.extend_from_slice(&txn.to_be_bytes());
     b.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
-    let encoded = base32::encode(payload);
-    for chunk in encoded.as_bytes().chunks(MAX_LABEL) {
-        b.push(chunk.len() as u8);
-        b.extend_from_slice(chunk);
-    }
+    base32::encode_labeled(payload, &mut b, MAX_LABEL);
     b.extend_from_slice(zone.wire());
     b.push(0);
     b.extend_from_slice(&qtype.to_be_bytes());
@@ -195,7 +193,7 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
     for label in &labels[..labels.len() - zl] {
         enc.extend_from_slice(label);
     }
-    q.payload = base32::decode(&String::from_utf8_lossy(&enc));
+    q.payload = std::str::from_utf8(&enc).ok().and_then(base32::decode);
     Ok(q)
 }
 

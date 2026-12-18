@@ -353,7 +353,7 @@ impl SoarServer {
             self.sender.no_data(&q, &self.zone, addr);
             return;
         }
-        let Some(payload) = q.payload.take() else {
+        let Some(mut payload) = q.payload.take() else {
             self.sender.no_data(&q, &self.zone, addr);
             return;
         };
@@ -388,7 +388,7 @@ impl SoarServer {
             &mut self.streams,
             q,
             addr,
-            &payload,
+            &mut payload,
             entry,
             self.wake.as_ref(),
         );
@@ -501,7 +501,7 @@ impl SoarServer {
         active: &mut usize,
         q: Query,
         addr: SocketAddr,
-        payload: &[u8],
+        payload: &mut [u8],
         entry: &mut Entry,
         wake: Option<&WakeHandle>,
     ) -> Reply {

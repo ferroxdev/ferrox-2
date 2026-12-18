@@ -449,22 +449,18 @@ impl SoarClient {
         if self.dead {
             return false;
         }
-        let Ok(answer) = dns::parse_answer(bytes) else {
+        let Ok(mut answer) = dns::parse_answer(bytes) else {
             return false;
         };
         let known = self
             .inflight
             .get(&answer.txn)
-            .map(|(pn, sent, _, question)| (*pn, *sent, question.clone()))
-            .or_else(|| {
-                self.late
-                    .get(&answer.txn)
-                    .map(|(pn, sent, _, question)| (*pn, *sent, question.clone()))
-            });
-        let Some((pn, sent, expected)) = known else {
+            .or_else(|| self.late.get(&answer.txn));
+        let Some((pn, sent, _, expected)) = known else {
             return false;
         };
-        if !answer.question.eq_ignore_ascii_case(&expected) {
+        let (pn, sent) = (*pn, *sent);
+        if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
             return false;
         }
         if answer.rcode == 3 {
@@ -499,7 +495,9 @@ impl SoarClient {
         if !answer.has_txt || answer.txt.len() <= 2 + super::TAG {
             return false;
         }
-        let Some((_, fresh, _, age, backlog)) = self.session.receive(&answer.txt, pn, 2) else {
+        let Some((_, fresh, _, age, backlog)) =
+            self.session.receive(&mut answer.txt, pn, 2)
+        else {
             return false;
         };
         self.backlog = usize::from(backlog);
@@ -802,11 +800,11 @@ mod tests {
             .unwrap();
         let mut buf = [0u8; 4096];
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
-        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let mut query = dns::parse_query(&buf[..n], &zone).unwrap();
         let mut observer = Session::server(sid, server_keys);
         assert!(
             observer
-                .receive(query.payload.as_deref().unwrap(), 0, 1)
+                .receive(query.payload.as_mut().unwrap(), 0, 1)
                 .is_some()
         );
         assert!(observer.abandoned(41));
@@ -904,9 +902,9 @@ mod tests {
             .pump(Instant::now() + Duration::from_millis(50))
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
-        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let mut query = dns::parse_query(&buf[..n], &zone).unwrap();
         let (up, _, _, _, _) = observer
-            .receive(query.payload.as_deref().unwrap(), 0, 1)
+            .receive(query.payload.as_mut().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[255, 0], 1200, Instant::now(), up);
         let mut out = Vec::new();
@@ -925,9 +923,9 @@ mod tests {
             .pump(Instant::now() + Duration::from_millis(50))
             .unwrap();
         let (n, _) = resolver.recv_from(&mut buf).unwrap();
-        let query = dns::parse_query(&buf[..n], &zone).unwrap();
+        let mut query = dns::parse_query(&buf[..n], &zone).unwrap();
         let (up, _, _, _, _) = observer
-            .receive(query.payload.as_deref().unwrap(), 0, 1)
+            .receive(query.payload.as_mut().unwrap(), 0, 1)
             .unwrap();
         let (_, down) = observer.build(&[0, 0], 1200, Instant::now(), up);
         let mut out = Vec::new();

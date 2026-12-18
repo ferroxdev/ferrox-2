@@ -38,6 +38,7 @@ struct Sent {
 struct Stream {
     sbuf: Vec<u8>,
     sbase: u64,
+    shead: usize,
     spending: Ranges,
     sacked: Ranges,
     smax: u64,
@@ -65,6 +66,7 @@ impl Stream {
         Stream {
             sbuf: Vec::new(),
             sbase: 0,
+            shead: 0,
             spending: Ranges::new(),
             sacked: Ranges::new(),
             smax: INITIAL_WINDOW,
@@ -89,7 +91,7 @@ impl Stream {
     }
 
     fn send_pos(&self) -> u64 {
-        self.sbase + self.sbuf.len() as u64
+        self.sbase + (self.sbuf.len() - self.shead) as u64
     }
 
     fn rcontig(&self) -> u64 {
@@ -103,7 +105,7 @@ impl Stream {
     }
 
     fn pending_data(&self) -> bool {
-        !self.sbuf.is_empty() || (self.sfin && !self.sfin_acked)
+        self.sbuf.len() > self.shead || (self.sfin && !self.sfin_acked)
     }
 
     fn eof(&self) -> bool {
@@ -138,8 +140,15 @@ impl Stream {
         frames::remove(&mut self.spending, lo, hi);
         let base = frames::covered_from(&self.sacked, self.sbase);
         if base > self.sbase {
-            self.sbuf.drain(..(base - self.sbase) as usize);
+            self.shead += (base - self.sbase) as usize;
             self.sbase = base;
+            if self.shead == self.sbuf.len() {
+                self.sbuf.clear();
+                self.shead = 0;
+            } else if self.shead >= 4096 && self.shead * 2 >= self.sbuf.len() {
+                self.sbuf.drain(..self.shead);
+                self.shead = 0;
+            }
             frames::trim_below(&mut self.sacked, base);
         }
         if fin {
@@ -495,7 +504,9 @@ impl Session {
     }
 
     pub(super) fn buffered(&self, id: u64) -> usize {
-        self.streams.get(&id).map_or(0, |stream| stream.sbuf.len())
+        self.streams
+            .get(&id)
+            .map_or(0, |stream| stream.sbuf.len() - stream.shead)
     }
 
     pub(super) fn expire(&mut self, now: Instant, timeout: Duration) {
@@ -591,10 +602,9 @@ impl Session {
         }
         hi = hi.min(lo + room as u64);
         let fin = stream.sfin && !stream.sfin_acked && hi == stream.send_pos();
-        let start = (lo - stream.sbase) as usize;
-        let end = (hi - stream.sbase) as usize;
-        let chunk = stream.sbuf[start..end].to_vec();
-        frames::append_stream(b, id, lo, &chunk, fin, false);
+        let start = stream.shead + (lo - stream.sbase) as usize;
+        let end = stream.shead + (hi - stream.sbase) as usize;
+        frames::append_stream(b, id, lo, &stream.sbuf[start..end], fin, false);
         frames::remove(&mut stream.spending, lo, hi);
         if fin {
             stream.sfin_sent = true;
@@ -612,7 +622,11 @@ impl Session {
     ) -> (u64, Vec<u8>) {
         let pn = self.next_pn;
         self.next_pn += 1;
-        let mut b = Vec::new();
+        let overhead = if self.client { 4 + super::TAG } else { 2 + super::TAG };
+        let mut b = Vec::with_capacity(head.len() + budget.max(MIN_PLAIN) + overhead);
+        b.extend_from_slice(head);
+        let base = b.len();
+        let limit = budget + base;
         let mut packet = Sent {
             at: now,
             reply_to: up_pn,
@@ -622,13 +636,13 @@ impl Session {
             lost: Vec::new(),
         };
         while let Some(frame) = self.ctrl_q.first() {
-            if b.len() + frame.len() > budget {
+            if b.len() + frame.len() > limit {
                 break;
             }
             b.extend_from_slice(frame);
             packet.ctrls.push(self.ctrl_q.remove(0));
         }
-        if self.client && !self.lost_q.is_empty() && budget > b.len() + 4 {
+        if self.client && !self.lost_q.is_empty() && limit > b.len() + 4 {
             self.lost_q.sort_unstable();
             self.lost_q.dedup();
             self.lost_q.reverse();
@@ -637,7 +651,7 @@ impl Session {
             while take > 0 {
                 encoded.clear();
                 frames::append_lost(&mut encoded, &self.lost_q[..take]);
-                if encoded.len() <= budget - b.len() {
+                if encoded.len() <= limit - b.len() {
                     break;
                 }
                 take -= 1;
@@ -650,7 +664,7 @@ impl Session {
         }
         if self.client && !self.to_ack.is_empty() {
             let mut ranges = self.to_ack.clone();
-            while !ranges.is_empty() && frames::ack_len(&ranges) > budget - b.len() {
+            while !ranges.is_empty() && frames::ack_len(&ranges) > limit - b.len() {
                 ranges.remove(0);
             }
             if !ranges.is_empty() {
@@ -658,19 +672,26 @@ impl Session {
                 packet.ack = ranges;
             }
         }
-        let ids = self.ids();
-        if !ids.is_empty() {
+        let count = self.streams.len();
+        if count == 1 {
+            let id = *self.streams.keys().next().expect("one stream");
+            if b.len() < limit {
+                self.append_stream(&mut b, &mut packet, id, limit);
+            }
+            self.rotate = self.rotate.wrapping_add(1);
+        } else if count > 1 {
+            let ids = self.ids();
             let start = self.rotate % ids.len();
             for step in 0..ids.len() {
-                if b.len() >= budget {
+                if b.len() >= limit {
                     break;
                 }
                 let id = ids[(start + step) % ids.len()];
-                self.append_stream(&mut b, &mut packet, id, budget);
+                self.append_stream(&mut b, &mut packet, id, limit);
             }
             self.rotate = self.rotate.wrapping_add(1);
         }
-        while b.len() < MIN_PLAIN {
+        while b.len() < base + MIN_PLAIN {
             b.push(frames::PADDING);
         }
         if !packet.ranges.is_empty()
@@ -683,15 +704,12 @@ impl Session {
                 self.reply_of.insert(up_pn, pn);
             }
         }
-        let mut plain = Vec::with_capacity(head.len() + b.len());
-        plain.extend_from_slice(head);
-        plain.extend_from_slice(&b);
-        let wire = if self.client {
-            packet::seal_up(&self.send, self.sid, pn, &plain)
+        if self.client {
+            packet::seal_up(&self.send, self.sid, pn, &mut b);
         } else {
-            packet::seal_down(&self.send, pn, up_pn, &plain)
-        };
-        (pn, wire)
+            packet::seal_down(&self.send, pn, up_pn, &mut b);
+        }
+        (pn, b)
     }
 
     fn stream_frame(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) {
@@ -707,7 +725,7 @@ impl Session {
 
     pub(super) fn receive(
         &mut self,
-        wire: &[u8],
+        wire: &mut [u8],
         up_pn: u64,
         head: usize,
     ) -> Option<(u64, bool, bool, u8, u8)> {
@@ -720,6 +738,7 @@ impl Session {
         if plain.len() < head {
             return None;
         }
+        let head_bytes = (plain[0], if head >= 2 { plain[1] } else { 0 });
         if frames::contains(&self.peer_seen, pn)
             || self
                 .peer_largest
@@ -731,13 +750,7 @@ impl Session {
                     .any(|frame| !matches!(frame, Frame::Ack(_) | Frame::Lost(_) | Frame::Ping)),
                 Err(_) => true,
             };
-            return Some((
-                pn,
-                false,
-                data,
-                plain[0],
-                if head >= 2 { plain[1] } else { 0 },
-            ));
+            return Some((pn, false, data, head_bytes.0, head_bytes.1));
         }
         frames::add(&mut self.peer_seen, pn, pn + 1);
         if self.peer_largest.is_none_or(|largest| pn > largest) {
@@ -758,8 +771,12 @@ impl Session {
                 Frame::Ping => {}
                 Frame::Ack(ranges) => {
                     for (lo, hi) in ranges {
-                        let pns: Vec<u64> = self.sent.range(lo..hi).map(|(&pn, _)| pn).collect();
-                        for pn in pns {
+                        let mut cursor = lo;
+                        while cursor < hi {
+                            let Some((&pn, _)) = self.sent.range(cursor..hi).next() else {
+                                break;
+                            };
+                            cursor = pn.saturating_add(1);
                             if let Some(packet) = self.sent.remove(&pn) {
                                 if self.reply_of.get(&packet.reply_to) == Some(&pn) {
                                     self.reply_of.remove(&packet.reply_to);
@@ -811,7 +828,7 @@ impl Session {
                     offset,
                     data,
                     fin,
-                } => self.stream_frame(id, offset, &data, fin),
+                } => self.stream_frame(id, offset, data, fin),
             }
         }
         if self.client && eliciting {
@@ -820,13 +837,7 @@ impl Session {
                 self.to_ack.drain(..self.to_ack.len() - MAX_ACK);
             }
         }
-        Some((
-            pn,
-            true,
-            data,
-            plain[0],
-            if head >= 2 { plain[1] } else { 0 },
-        ))
+        Some((pn, true, data, head_bytes.0, head_bytes.1))
     }
 
     pub(super) fn abandoned(&self, pn: u64) -> bool {
@@ -837,8 +848,10 @@ impl Session {
         debug_assert!(!self.client);
         let pn = self.next_pn;
         self.next_pn += 1;
-        let plain = vec![0u8; 2 + MIN_PLAIN];
-        (pn, packet::seal_down(&self.send, pn, up_pn, &plain))
+        let mut plain = Vec::with_capacity(2 + MIN_PLAIN + 2 + super::TAG);
+        plain.resize(2 + MIN_PLAIN, 0);
+        packet::seal_down(&self.send, pn, up_pn, &mut plain);
+        (pn, plain)
     }
 
     pub(super) fn has_data(&self) -> bool {
