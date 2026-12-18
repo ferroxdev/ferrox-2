@@ -152,8 +152,10 @@ pub(crate) fn request_path(candidate: &Endpoint, target: &str) -> String {
 
 /// The category a host and origin-form path belong to, as a route bit.
 fn route_of(host: &str, path: &str) -> u8 {
-    let hostname = if let Some(end) = host.strip_prefix('[').and_then(|h| h.find(']')) {
-        &host[1..1 + end]
+    let hostname = if let Some(stripped) = host.strip_prefix('[')
+        && let Some(end) = stripped.find(']')
+    {
+        &stripped[..end]
     } else {
         host.rsplit_once(':')
             .filter(|(_, port)| port.parse::<u16>().is_ok())
@@ -163,7 +165,7 @@ fn route_of(host: &str, path: &str) -> u8 {
     let is_suffix = |suffix: &str| {
         hostname.eq_ignore_ascii_case(suffix)
             || (hostname.len() > suffix.len() + 1
-                && hostname[..hostname.len() - suffix.len() - 1].ends_with('.')
+                && hostname.as_bytes()[hostname.len() - suffix.len() - 1] == b'.'
                 && hostname[hostname.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
     };
     let has_label = |label: &str| {
