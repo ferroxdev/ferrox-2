@@ -5660,7 +5660,7 @@ mod tests {
                 )
                 .build()
                 .expect("verifier")
-                as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+                    as Arc<dyn rustls::client::danger::ServerCertVerifier>;
             let mut anchor_roots = RootStore::empty();
             anchor_roots
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
@@ -5705,8 +5705,7 @@ mod tests {
                 provider(),
             )
             .build()
-            .expect("verifier")
-            as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+            .expect("verifier") as Arc<dyn rustls::client::danger::ServerCertVerifier>;
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
