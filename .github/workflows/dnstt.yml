@@ -241,7 +241,7 @@ jobs:
           MIN_QUERY: ${{ inputs.min_query_ratio }}
           ENGINES: ${{ inputs.engines }}
         run: |
-          TRIALS=${TRIALS:-6}
+          TRIALS=${TRIALS:-8}
           SIZES=${SIZES:-4096,102400}
           MIN_SPEED=${MIN_SPEED:-1.0}
           MIN_CPU=${MIN_CPU:-1.0}

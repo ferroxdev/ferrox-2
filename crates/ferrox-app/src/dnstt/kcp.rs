@@ -405,7 +405,7 @@ impl Kcp {
         regular: bool,
         ack_no_delay: bool,
         now: u32,
-        output: &mut dyn FnMut(&[u8]),
+        output: &mut dyn FnMut(Vec<u8>),
     ) -> i32 {
         let snd_una = self.snd_una;
         if data.len() < OVERHEAD {
@@ -502,14 +502,14 @@ impl Kcp {
         0
     }
 
-    pub(crate) fn flush(&mut self, ack_only: bool, now: u32, output: &mut dyn FnMut(&[u8])) -> u32 {
+    pub(crate) fn flush(&mut self, ack_only: bool, now: u32, output: &mut dyn FnMut(Vec<u8>)) -> u32 {
         let mut out = Vec::with_capacity(self.mtu as usize);
         macro_rules! make_space {
             ($space:expr) => {
                 if out.len() + $space > self.mtu as usize {
                     if !out.is_empty() {
-                        output(&out);
-                        out.clear();
+                        output(std::mem::take(&mut out));
+                        out = Vec::with_capacity(self.mtu as usize);
                     }
                 }
             };
@@ -517,8 +517,8 @@ impl Kcp {
         macro_rules! flush_buffer {
             () => {
                 if !out.is_empty() {
-                    output(&out);
-                    out.clear();
+                    output(std::mem::take(&mut out));
+                    out = Vec::with_capacity(self.mtu as usize);
                 }
             };
         }
@@ -716,8 +716,8 @@ impl KcpConn {
         self.start.elapsed().as_millis() as u32
     }
 
-    fn emit(&self, data: &[u8]) {
-        (self.sink)(data.to_vec());
+    fn emit(&self, data: Vec<u8>) {
+        (self.sink)(data);
     }
 
     fn schedule(&self) {

@@ -4,7 +4,7 @@
 // bamsoftware DNSTT server and client on one side, ferrox-app on the other.
 // `parity` pairs all four combinations, so both cross pairs prove the wire is
 // interoperable in both directions; `bench` drives the two same-engine pairs
-// and reports cold start, warm fetches, CPU, resident anonymous memory and
+// and reports the first flow after session readiness, warm fetches, CPU, resident anonymous memory and
 // query economy.
 //
 // Run: go run . parity -ferrox ../../target/release/ferrox-app -ref-dir ../../upstream/dnstt
@@ -132,7 +132,7 @@ func pairFlags(fs *flag.FlagSet) func() *pairConfig {
 	client := fs.String("client", "ref", "ref or a registered implementation")
 	engines := fs.String("engines", "", "comma-separated contenders; empty means every registered one")
 	sizes := fs.String("sizes", "4096,102400", "fetch sizes in bytes")
-	trials := fs.Int("trials", 4, "fetches per size; the first is the cold start")
+	trials := fs.Int("trials", 4, "fetches per size; the first timed flow follows a preflight")
 	logDir := fs.String("log", "target/dnstt-parity", "child logs")
 	return func() *pairConfig {
 		p := &pairConfig{
@@ -368,6 +368,14 @@ func runPair(p *pairConfig) (report, error) {
 		return report{}, err
 	}
 	defer clientPeer.stop()
+
+	preflight, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
+	if err != nil {
+		return report{}, fmt.Errorf("%s: preflight fetch: %w", name, err)
+	}
+	if preflight.digest() != digestFor(p.sizes[0]) {
+		return report{}, fmt.Errorf("%s: preflight payload mismatch", name)
+	}
 
 	started := time.Now()
 	cold, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
@@ -910,7 +918,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		fmt.Println("| metric | reference | " + name + " | ratio | floor | verdict |")
 		fmt.Println("| --- | --- | --- | --- | --- | --- |")
 		cold := ratio(ref.ColdMS, ours.ColdMS)
-		fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, cold, 1))
+		fmt.Print(table("cold flow (ms)", ref.ColdMS, ours.ColdMS, cold, 1))
 		for _, size := range ours.Sizes {
 			var reference *sizeResult
 			for i := range ref.Sizes {
@@ -935,7 +943,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		fmt.Print(table("queries per KiB", ref.KB, ours.KB, queries, minQuery))
 		emit(ours)
 		if cold < 1 {
-			log.Fatalf("%s started slower than the reference: %.2fx", name, cold)
+			log.Fatalf("%s first flow was slower than the reference: %.2fx", name, cold)
 		}
 		if cpu < minCPU {
 			log.Fatalf("more CPU than the reference: %.2fx, floor %.2fx", cpu, minCPU)
@@ -963,7 +971,7 @@ func runParity(p *pairConfig) {
 	}
 	want := digestFor(p.sizes[0])
 	bad := 0
-	fmt.Println("| pairing | cold start (ms) | warm fetch (ms) | queries | digest | verdict |")
+	fmt.Println("| pairing | cold flow (ms) | warm fetch (ms) | queries | digest | verdict |")
 	fmt.Println("| --- | --- | --- | --- | --- | --- |")
 	for _, engine := range pairs {
 		got, err := runPair(withPair(p, engine[0], engine[1]))

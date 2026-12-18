@@ -19,7 +19,11 @@ configured server address, counting queries and bytes in both directions.
 reference/ferrox and ferrox/reference — and requires every pairing to return the
 same payload digest. `bench` pairs each contender with itself, compares its warm
 think time, client+server CPU, resident anonymous memory and queries per KiB
-against the reference, and prints the per-size cold and warm numbers.
+against the reference, and prints the per-size cold-flow and warm numbers. The
+cold flow is the first timed request after one untimed preflight request has
+brought both clients' sessions up: the official client opens its tunnel at
+process start while Ferrox opens it on first use, so timing the preflight would
+compare session setup with request latency.
 
 The reference binaries are the official `dnstt-server` and `dnstt-client`
 built from `upstream/dnstt`:
@@ -33,7 +37,7 @@ go build -o /tmp/dnstt-parity .
 cd ../..
 /tmp/dnstt-parity parity -ferrox target/release/ferrox-app -ref-dir upstream/dnstt
 /tmp/dnstt-parity bench -ferrox target/release/ferrox-app -ref-dir upstream/dnstt \
-  -trials 6 -sizes 4096,102400 \
+  -trials 8 -sizes 4096,102400 \
   -min-speed 1.0 -min-cpu-ratio 1.0 -min-mem-ratio 1.0 -min-query-ratio 1.0
 ```
 
