@@ -920,4 +920,37 @@ mod tests {
         });
         assert_eq!(session.to_ack, vec![(7, 8)]);
     }
+
+    #[test]
+    fn acked_prefixes_stay_in_place_until_the_buffer_compacts() {
+        let mut stream = Stream::new(1 << 20);
+        stream.sbuf.reserve(8193 + 64);
+        stream.sbuf.resize(8193, 7);
+        let base = stream.sbuf.as_ptr();
+        let capacity = stream.sbuf.capacity();
+        stream.spending.push((0, 8193));
+        stream.on_acked(0, 4096, false);
+        assert_eq!(stream.sbase, 4096);
+        assert_eq!(stream.shead, 4096);
+        assert_eq!(stream.send_pos(), 8193);
+        assert_eq!(stream.sbuf.len(), 8193);
+        assert_eq!(stream.sbuf.as_ptr(), base);
+        assert_eq!(stream.sbuf.capacity(), capacity);
+        stream.sbuf.extend_from_slice(&[9u8; 4]);
+        assert_eq!(stream.send_pos(), 8197);
+        assert_eq!(stream.sbuf.as_ptr(), base);
+        assert_eq!(stream.sbuf.capacity(), capacity);
+        stream.on_acked(4096, 8193, false);
+        assert_eq!(stream.sbase, 8193);
+        assert_eq!(stream.shead, 0);
+        assert_eq!(stream.sbuf, vec![9u8; 4]);
+        assert_eq!(stream.send_pos(), 8197);
+        assert_eq!(stream.sbuf.as_ptr(), base);
+        assert_eq!(stream.sbuf.capacity(), capacity);
+        stream.on_acked(8193, 8197, false);
+        assert_eq!(stream.sbase, 8197);
+        assert!(stream.sbuf.is_empty());
+        assert_eq!(stream.shead, 0);
+        assert_eq!(stream.send_pos(), 8197);
+    }
 }

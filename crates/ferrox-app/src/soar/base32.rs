@@ -9,6 +9,10 @@ pub(super) fn encode(data: &[u8]) -> String {
 }
 
 pub(super) fn encode_labeled(data: &[u8], out: &mut Vec<u8>, max_label: usize) {
+    assert!(
+        (1..=(u8::MAX as usize)).contains(&max_label),
+        "base32 label length must be 1..=255"
+    );
     let mut label_start = 0;
     let mut label_len = 0;
     encode_each(data, |byte| {
