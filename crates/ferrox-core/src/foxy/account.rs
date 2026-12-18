@@ -1,6 +1,6 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
-use std::fmt::Write as _;
+use std::borrow::Cow;
 
 use crate::b64;
 use ring::{digest, hmac, pbkdf2};
@@ -21,19 +21,33 @@ pub const HAWK_KEY_LEN: usize = 32;
 #[must_use]
 pub fn auth_pw(email: &str, password: &str) -> String {
     let mut quick = [0u8; STRETCH_LEN];
-    let mut salt = Vec::with_capacity(PROTOCOL.len() + 14 + email.len());
-    salt.extend_from_slice(PROTOCOL.as_bytes());
-    salt.extend_from_slice(b"quickStretch:");
-    salt.extend_from_slice(email.as_bytes());
+    const PREFIX: &[u8] = b"quickStretch:";
+    let needed = PROTOCOL.len() + PREFIX.len() + email.len();
+    let mut stack = [0u8; 256];
+    let salt: Cow<'_, [u8]> = if needed <= stack.len() {
+        let mut at = 0usize;
+        stack[at..at + PROTOCOL.len()].copy_from_slice(PROTOCOL.as_bytes());
+        at += PROTOCOL.len();
+        stack[at..at + PREFIX.len()].copy_from_slice(PREFIX);
+        at += PREFIX.len();
+        stack[at..at + email.len()].copy_from_slice(email.as_bytes());
+        Cow::Borrowed(&stack[..needed])
+    } else {
+        let mut salt = Vec::with_capacity(needed);
+        salt.extend_from_slice(PROTOCOL.as_bytes());
+        salt.extend_from_slice(PREFIX);
+        salt.extend_from_slice(email.as_bytes());
+        Cow::Owned(salt)
+    };
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
         core::num::NonZeroU32::new(STRETCH_ROUNDS).unwrap_or(core::num::NonZeroU32::MIN),
-        &salt,
+        salt.as_ref(),
         password.as_bytes(),
         &mut quick,
     );
     let prk = hkdf_extract(&quick, &NO_SALT);
-    hex_encode(&hkdf_expand(&prk, AUTH_PW, 32))
+    hex_encode(&hkdf_expand_array::<32>(&prk, AUTH_PW))
 }
 
 const NO_SALT: [u8; 32] = [0u8; 32];
@@ -53,15 +67,32 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
 /// Hawk credentials from a session token: the id is the expansion's first half in hex, the MAC key its second half.
 #[must_use]
 pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LEN])> {
-    let raw = hex_to_bytes(session_token);
+    let bytes = session_token.as_bytes();
+    let mut raw = [0u8; 64];
+    if bytes.len() / 2 > raw.len() {
+        let owned = hex_to_bytes(session_token);
+        return hawk_credentials_from(&owned);
+    }
+    let mut len = 0usize;
+    for pair in bytes.as_chunks::<2>().0 {
+        let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) else {
+            continue;
+        };
+        raw[len] = (hi << 4) | lo;
+        len += 1;
+    }
+    hawk_credentials_from(&raw[..len])
+}
+
+fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     if raw.len() < 32 {
         return None;
     }
-    let prk = hkdf_extract(&raw, &NO_SALT);
-    let expanded = hkdf_expand(&prk, SESSION_TOKEN, 64);
+    let prk = hkdf_extract(raw, &NO_SALT);
+    let expanded = hkdf_expand_array::<64>(&prk, SESSION_TOKEN);
     Some((
         hex_encode(&expanded[..32]),
-        <[u8; 32]>::try_from(&expanded[32..64]).ok()?,
+        <[u8; HAWK_KEY_LEN]>::try_from(&expanded[32..]).ok()?,
     ))
 }
 
@@ -85,26 +116,41 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// HKDF-SHA256 expand: one HMAC per output block, chained.
 #[must_use]
 pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
     let mut out = Vec::with_capacity(want);
-    // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
-    let mut previous: [u8; 32] = [0; 32];
-    let mut chained = false;
-    let mut block = Vec::with_capacity(32 + info.len() + 1);
-    while out.len() < want {
-        block.clear();
-        if chained {
-            block.extend_from_slice(&previous);
-        }
-        block.extend_from_slice(info);
-        block.push(u8::try_from(out.len() / 32 + 1).unwrap_or(255));
-        let tag = hmac::sign(&key, &block);
-        previous.copy_from_slice(tag.as_ref());
-        chained = true;
-        out.extend_from_slice(&previous);
-    }
-    out.truncate(want);
+    hkdf_expand_blocks(prk, info, want.div_ceil(32), |block| {
+        let take = (want - out.len()).min(block.len());
+        out.extend_from_slice(&block[..take]);
+    });
     out
+}
+
+fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut at = 0usize;
+    hkdf_expand_blocks(prk, info, N.div_ceil(32), |block| {
+        let take = (N - at).min(block.len());
+        out[at..at + take].copy_from_slice(&block[..take]);
+        at += take;
+    });
+    out
+}
+
+fn hkdf_expand_blocks(prk: &[u8], info: &[u8], blocks: usize, mut write: impl FnMut(&[u8; 32])) {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
+    // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
+    let mut previous = [0u8; 32];
+    let mut chained = false;
+    for index in 1..=blocks {
+        let mut ctx = hmac::Context::with_key(&key);
+        if chained {
+            ctx.update(&previous);
+        }
+        ctx.update(info);
+        ctx.update(&[u8::try_from(index).unwrap_or(255)]);
+        previous.copy_from_slice(ctx.sign().as_ref());
+        chained = true;
+        write(&previous);
+    }
 }
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
@@ -113,11 +159,23 @@ pub fn hawk_payload_hash(body: &[u8]) -> String {
     if body.is_empty() {
         return String::new();
     }
+    let mut encoded = [0u8; 44];
+    hawk_payload_hash_into(body, &mut encoded).to_owned()
+}
+
+fn hawk_payload_hash_into<'a>(body: &[u8], out: &'a mut [u8; 44]) -> &'a str {
+    if body.is_empty() {
+        return "";
+    }
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"hawk.1.payload\napplication/json\n");
     ctx.update(body);
     ctx.update(b"\n");
-    b64::encode(ctx.finish().as_ref())
+    let digest = ctx.finish();
+    let bytes: &[u8] = digest.as_ref();
+    let length = b64::encode_parts_into(&[bytes], &mut out[..])
+        .expect("44 bytes hold a 32-byte SHA-256 digest");
+    std::str::from_utf8(&out[..length]).expect("base64 output is ASCII")
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -131,8 +189,9 @@ pub fn hawk_normalised(
     timestamp: u64,
     nonce: &str,
 ) -> String {
-    let hash = hawk_payload_hash(body);
-    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash)
+    let mut encoded = [0u8; 44];
+    let hash = hawk_payload_hash_into(body, &mut encoded);
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash)
 }
 
 fn hawk_normalised_with_hash(
@@ -166,15 +225,11 @@ fn hawk_normalised_with_hash(
     out.push('\n');
     out.push_str(nonce);
     out.push('\n');
-    for ch in method.chars() {
-        out.push(ch.to_ascii_uppercase());
-    }
+    push_ascii_upper(&mut out, method);
     out.push('\n');
     out.push_str(path);
     out.push('\n');
-    for ch in host.chars() {
-        out.push(ch.to_ascii_lowercase());
-    }
+    push_ascii_lower(&mut out, host);
     out.push('\n');
     push_u64(&mut out, u64::from(port));
     out.push('\n');
@@ -192,20 +247,102 @@ const fn decimal_len(mut value: u64) -> usize {
     digits
 }
 
-fn push_u64(out: &mut String, value: u64) {
-    let mut digits = [0u8; 20];
+fn decimal_digits(mut value: u64, digits: &mut [u8; 20]) -> &[u8] {
     let mut at = digits.len();
-    let mut left = value;
     loop {
         at -= 1;
-        digits[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
-        left /= 10;
-        if left == 0 {
+        digits[at] = b'0' + u8::try_from(value % 10).unwrap_or(0);
+        value /= 10;
+        if value == 0 {
             break;
         }
     }
-    for byte in &digits[at..] {
-        out.push(char::from(*byte));
+    &digits[at..]
+}
+
+fn push_u64(out: &mut String, value: u64) {
+    let mut digits = [0u8; 20];
+    out.push_str(
+        std::str::from_utf8(decimal_digits(value, &mut digits)).expect("decimal digits are ASCII"),
+    );
+}
+
+fn update_u64(ctx: &mut hmac::Context, value: u64) {
+    let mut digits = [0u8; 20];
+    ctx.update(decimal_digits(value, &mut digits));
+}
+
+fn push_ascii_upper(out: &mut String, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        out.push(ch.to_ascii_uppercase());
+    }
+}
+
+fn push_ascii_lower(out: &mut String, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
+}
+
+fn update_ascii_upper(ctx: &mut hmac::Context, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        ctx.update(value.as_bytes());
+        return;
+    }
+    update_ascii_case(ctx, value, true);
+}
+
+fn update_ascii_lower(ctx: &mut hmac::Context, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        ctx.update(value.as_bytes());
+        return;
+    }
+    update_ascii_case(ctx, value, false);
+}
+
+fn update_ascii_case(ctx: &mut hmac::Context, value: &str, upper: bool) {
+    let mut buf = [0u8; 64];
+    let mut at = 0usize;
+    if value.is_ascii() {
+        for &byte in value.as_bytes() {
+            buf[at] = if upper {
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            };
+            at += 1;
+            if at == buf.len() {
+                ctx.update(&buf);
+                at = 0;
+            }
+        }
+    } else {
+        for ch in value.chars() {
+            let mapped = if upper {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            let mut encoded = [0u8; 4];
+            let bytes = mapped.encode_utf8(&mut encoded).as_bytes();
+            if at + bytes.len() > buf.len() {
+                ctx.update(&buf[..at]);
+                at = 0;
+            }
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+    }
+    if at > 0 {
+        ctx.update(&buf[..at]);
     }
 }
 
@@ -235,24 +372,32 @@ impl Signed<'_> {
         )
     }
 
-    fn normalised_with_hash(&self, hash: &str) -> String {
-        hawk_normalised_with_hash(
-            self.method,
-            self.path,
-            self.host,
-            self.port,
-            self.timestamp,
-            self.nonce,
-            hash,
-        )
+    fn hawk_mac(&self, hash: &str, key: &hmac::Key) -> hmac::Tag {
+        let mut ctx = hmac::Context::with_key(key);
+        ctx.update(b"hawk.1.header\n");
+        update_u64(&mut ctx, self.timestamp);
+        ctx.update(b"\n");
+        ctx.update(self.nonce.as_bytes());
+        ctx.update(b"\n");
+        update_ascii_upper(&mut ctx, self.method);
+        ctx.update(b"\n");
+        ctx.update(self.path.as_bytes());
+        ctx.update(b"\n");
+        update_ascii_lower(&mut ctx, self.host);
+        ctx.update(b"\n");
+        update_u64(&mut ctx, u64::from(self.port));
+        ctx.update(b"\n");
+        ctx.update(hash.as_bytes());
+        ctx.update(b"\n\n");
+        ctx.sign()
     }
 
     #[must_use]
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> String {
-        let hash = hawk_payload_hash(self.body);
+        let mut encoded = [0u8; 44];
+        let hash = hawk_payload_hash_into(self.body, &mut encoded);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let mac =
-            b64::encode(hmac::sign(&key, self.normalised_with_hash(&hash).as_bytes()).as_ref());
+        let mac = b64::encode(self.hawk_mac(hash, &key).as_ref());
         let mut header = String::with_capacity(
             "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
                 + token_id.len()
@@ -265,14 +410,18 @@ impl Signed<'_> {
                     ", hash=\"\"".len() + hash.len()
                 },
         );
-        let _ = write!(
-            header,
-            "Hawk id=\"{token_id}\", ts=\"{}\", nonce=\"{}\", mac=\"{mac}\"",
-            self.timestamp, self.nonce
-        );
+        header.push_str("Hawk id=\"");
+        header.push_str(token_id);
+        header.push_str("\", ts=\"");
+        push_u64(&mut header, self.timestamp);
+        header.push_str("\", nonce=\"");
+        header.push_str(self.nonce);
+        header.push_str("\", mac=\"");
+        header.push_str(&mac);
+        header.push('"');
         if !hash.is_empty() {
             header.push_str(", hash=\"");
-            header.push_str(&hash);
+            header.push_str(hash);
             header.push('"');
         }
         header
@@ -356,18 +505,19 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 pub fn escape_json(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    escape_into(value, &mut out);
-    out
+    if let Some(len) = escaped_len(value) {
+        let mut out = String::with_capacity(len);
+        escape_chars(value, &mut out);
+        out
+    } else {
+        value.to_owned()
+    }
 }
 
 fn escaped_len(value: &str) -> Option<usize> {
     let mut len = 0usize;
     let mut escaped = false;
     for &byte in value.as_bytes() {
-        if byte >= 0x80 {
-            return escaped_len_unicode(value);
-        }
         len += match byte {
             b'"' | b'\\' | b'\n' | b'\r' | b'\t' => {
                 escaped = true;
@@ -383,28 +533,14 @@ fn escaped_len(value: &str) -> Option<usize> {
     escaped.then_some(len)
 }
 
-fn escaped_len_unicode(value: &str) -> Option<usize> {
-    let mut len = 0usize;
-    let mut escaped = false;
-    for ch in value.chars() {
-        len += match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' => {
-                escaped = true;
-                2
-            }
-            '\u{00}'..='\u{1f}' => {
-                escaped = true;
-                6
-            }
-            _ => ch.len_utf8(),
-        };
-    }
-    escaped.then_some(len)
-}
-
 /// The escaped value written into an output that is already building JSON.
 pub fn escape_json_into(value: &str, out: &mut String) {
-    escape_into(value, out);
+    if let Some(len) = escaped_len(value) {
+        out.reserve(len);
+        escape_chars(value, out);
+    } else {
+        out.push_str(value);
+    }
 }
 
 fn escape_into(value: &str, out: &mut String) {
@@ -420,20 +556,35 @@ fn escape_into(value: &str, out: &mut String) {
 }
 
 fn escape_chars(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut start = 0usize;
+    for (at, &byte) in value.as_bytes().iter().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => {
+                if start < at {
+                    out.push_str(&value[start..at]);
+                }
                 out.push_str("\\u00");
-                out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
-                out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                start = at + 1;
+                continue;
             }
-            _ => out.push(ch),
+            _ => continue,
+        };
+        if start < at {
+            out.push_str(&value[start..at]);
         }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
     }
 }
 
@@ -867,6 +1018,14 @@ mod tests {
         let expanded = hkdf_expand(&prk, b"identity.mozilla.com/picl/v1/sessionToken", 64);
         assert_eq!(id, hex_encode(&expanded[..32]));
         assert_eq!(mac.to_vec(), expanded[32..]);
+        for repeat in [8usize, 12] {
+            let token = "0123456789abcdef".repeat(repeat);
+            let (id, mac) = hawk_credentials(&token).expect("long token expands");
+            let prk = hkdf_extract(&hex_to_bytes(&token), &[0u8; 32]);
+            let expanded = hkdf_expand(&prk, b"identity.mozilla.com/picl/v1/sessionToken", 64);
+            assert_eq!(id, hex_encode(&expanded[..32]));
+            assert_eq!(mac.to_vec(), expanded[32..]);
+        }
         assert!(hawk_credentials("zzzz").is_none());
         assert!(hawk_credentials("00").is_none(), "too short to be a token");
     }
@@ -1119,6 +1278,45 @@ mod tests {
         assert_ne!(short, "pw");
         assert_ne!(short, auth_pw("a@b.c", "pw2"));
         assert_ne!(short, auth_pw("d@e.f", "pw"), "the account is in the salt");
+    }
+
+    #[test]
+    fn the_stretched_password_uses_the_account_and_protocol_as_its_salt() {
+        let password = "pw";
+        let long = format!("{}@example.com", "a".repeat(300));
+        for email in ["a@b.c", long.as_str()] {
+            let (fast, fast_counts) = crate::alloc_count::measure(|| auth_pw(email, password));
+            let (old, old_counts) = crate::alloc_count::measure(|| {
+                let mut salt = Vec::with_capacity(PROTOCOL.len() + 14 + email.len());
+                salt.extend_from_slice(PROTOCOL.as_bytes());
+                salt.extend_from_slice(b"quickStretch:");
+                salt.extend_from_slice(email.as_bytes());
+                let mut quick = [0u8; STRETCH_LEN];
+                pbkdf2::derive(
+                    pbkdf2::PBKDF2_HMAC_SHA256,
+                    core::num::NonZeroU32::new(STRETCH_ROUNDS)
+                        .unwrap_or(core::num::NonZeroU32::MIN),
+                    &salt,
+                    password.as_bytes(),
+                    &mut quick,
+                );
+                let prk = hkdf_extract(&quick, &NO_SALT);
+                hex_encode(&hkdf_expand(&prk, AUTH_PW, 32))
+            });
+            assert_eq!(fast, old);
+            assert!(
+                fast_counts.allocs < old_counts.allocs,
+                "{email}: {} allocations against {}",
+                fast_counts.allocs,
+                old_counts.allocs
+            );
+            assert!(
+                fast_counts.bytes < old_counts.bytes,
+                "{email}: {} bytes against {}",
+                fast_counts.bytes,
+                old_counts.bytes
+            );
+        }
     }
 
     #[test]

@@ -6,14 +6,30 @@ import statistics
 import sys
 
 SCENARIOS = (
+    "escape_json_ascii",
+    "escape_json_control",
+    "escape_json_unicode",
+    "escape_json_long",
+    "escape_json_sparse",
+    "escape_json_into_ascii",
+    "escape_json_into_control",
+    "escape_json_into_unicode",
+    "escape_json_into_long",
+    "escape_json_into_sparse",
+    "hkdf_expand_32",
+    "hkdf_expand_64",
+    "hkdf_expand_96",
+    "hkdf_expand_42",
+    "hkdf_expand_256",
     "hawk_normalised",
     "signed_header",
-    "login_body",
-    "token_body",
-    "catalog_country",
-    "catalog_tier",
-    "link_percent_decode",
-    "spki_pin",
+    "hawk_credentials_64",
+    "hawk_credentials_128",
+    "hawk_credentials_256",
+    "allowance_line_limit",
+    "allowance_line_reset",
+    "allowance_line_limit_reset",
+    "health_timeout_repeat",
 )
 
 

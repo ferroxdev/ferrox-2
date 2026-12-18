@@ -8,7 +8,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
-use ferrox_core::foxy::{Candidate, account, catalog, connectip, hpack, link, masque, pin};
+use ferrox_core::foxy::{
+    Candidate, Health, Pass, Verdict, account, catalog, connectip, hpack, link, masque, pin,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -578,11 +580,22 @@ fn token_body_case() -> Bench {
     )
 }
 
-fn escape_json_case() -> Bench {
-    let value = "\"line\\n\\t\u{1f}\\\"".repeat(32);
+fn escape_json_case(value: &str, iters: u64) -> Bench {
     stateless(
-        100_000,
-        || account::escape_json(&value),
+        iters,
+        || account::escape_json(value),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn escape_json_into_case(value: &str, iters: u64) -> Bench {
+    stateless(
+        iters,
+        || {
+            let mut out = String::new();
+            account::escape_json_into(value, &mut out);
+            out
+        },
         |text| bytes_checksum(text.as_bytes()),
     )
 }
@@ -665,6 +678,145 @@ fn spki_pin_case() -> Bench {
     )
 }
 
+fn escape_json_ascii_case() -> Bench {
+    let value = "a\"b\\c\nd\te\r".repeat(16);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_control_case() -> Bench {
+    let value = "\u{0}\u{1}\u{1f}\t\n".repeat(32);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_unicode_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(24);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_long_case() -> Bench {
+    let value = "a\"b\\c\nd\te\r".repeat(128);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_sparse_case() -> Bench {
+    let value = format!("{}\"{}", "a".repeat(240), "b".repeat(240));
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_into_ascii_case() -> Bench {
+    let value = "a\"b\\c\nd\te\r".repeat(16);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_control_case() -> Bench {
+    let value = "\u{0}\u{1}\u{1f}\t\n".repeat(32);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_unicode_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(24);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_long_case() -> Bench {
+    let value = "a\"b\\c\nd\te\r".repeat(128);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_sparse_case() -> Bench {
+    let value = format!("{}\"{}", "a".repeat(240), "b".repeat(240));
+    escape_json_into_case(&value, 100_000)
+}
+
+fn hkdf_expand_case(info: &str, want: usize, iters: u64) -> Bench {
+    let prk = account::hkdf_extract(b"foxy hkdf proof ikm", b"foxy hkdf proof salt");
+    stateless(
+        iters,
+        || account::hkdf_expand(&prk, info.as_bytes(), want),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn hkdf_expand_32_case() -> Bench {
+    hkdf_expand_case("authPW", 32, 100_000)
+}
+
+fn hkdf_expand_64_case() -> Bench {
+    hkdf_expand_case("sessionToken", 64, 100_000)
+}
+
+fn hkdf_expand_96_case() -> Bench {
+    hkdf_expand_case("foxy-proof-info", 96, 100_000)
+}
+
+fn hkdf_expand_42_case() -> Bench {
+    hkdf_expand_case("f0f1f2f3f4f5f6f7f8f9", 42, 100_000)
+}
+
+fn hkdf_expand_256_case() -> Bench {
+    hkdf_expand_case("foxy-proof-info-for-a-wider-expansion", 256, 50_000)
+}
+
+fn hawk_credentials_case(token: &str, iters: u64) -> Bench {
+    stateless(
+        iters,
+        || account::hawk_credentials(token),
+        |result| debug_checksum(&result),
+    )
+}
+
+fn hawk_credentials_64_case() -> Bench {
+    let token = "0123456789abcdef".repeat(4);
+    hawk_credentials_case(&token, 100_000)
+}
+
+fn hawk_credentials_128_case() -> Bench {
+    let token = "0123456789abcdef".repeat(8);
+    hawk_credentials_case(&token, 100_000)
+}
+
+fn hawk_credentials_256_case() -> Bench {
+    let token = "0123456789abcdef".repeat(16);
+    hawk_credentials_case(&token, 100_000)
+}
+
+fn allowance_line_case(left: u64, limit: Option<u64>, reset: Option<u64>, iters: u64) -> Bench {
+    let pass = Pass {
+        token: std::sync::Arc::from(""),
+        expires_at: None,
+        quota_remaining: Some(left),
+        quota_reset: reset,
+        quota_limit: limit,
+    };
+    stateless(
+        iters,
+        || pass.allowance_line(),
+        |line| bytes_checksum(line.as_deref().unwrap_or("").as_bytes()),
+    )
+}
+
+fn allowance_line_limit_case() -> Bench {
+    allowance_line_case(4_294_967_296, Some(5_368_709_120), None, 100_000)
+}
+
+fn allowance_line_reset_case() -> Bench {
+    allowance_line_case(1_610_612_736, None, Some(3_600), 100_000)
+}
+
+fn allowance_line_limit_reset_case() -> Bench {
+    allowance_line_case((1 << 30) - 1, Some(5_368_709_120), Some(90), 100_000)
+}
+
+fn health_timeout_repeat_case() -> Bench {
+    let mut health = Health::default();
+    assert_eq!(health.timed_out("edge.example.com"), Verdict::Target);
+    stateless(
+        100_000,
+        || health.timed_out("edge.example.com"),
+        |verdict| matches!(verdict, Verdict::Target) as u64,
+    )
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -680,7 +832,56 @@ fn main() {
         "signed_header" => ("signed_header", 100_000, signed_header_case()),
         "login_body" => ("login_body", 100_000, login_body_case()),
         "token_body" => ("token_body", 100_000, token_body_case()),
-        "escape_json" => ("escape_json", 100_000, escape_json_case()),
+        "escape_json_ascii" => ("escape_json_ascii", 100_000, escape_json_ascii_case()),
+        "escape_json_control" => ("escape_json_control", 100_000, escape_json_control_case()),
+        "escape_json_unicode" => ("escape_json_unicode", 100_000, escape_json_unicode_case()),
+        "escape_json_long" => ("escape_json_long", 100_000, escape_json_long_case()),
+        "escape_json_sparse" => ("escape_json_sparse", 100_000, escape_json_sparse_case()),
+        "escape_json_into_ascii" => (
+            "escape_json_into_ascii",
+            100_000,
+            escape_json_into_ascii_case(),
+        ),
+        "escape_json_into_control" => (
+            "escape_json_into_control",
+            100_000,
+            escape_json_into_control_case(),
+        ),
+        "escape_json_into_unicode" => (
+            "escape_json_into_unicode",
+            100_000,
+            escape_json_into_unicode_case(),
+        ),
+        "escape_json_into_long" => (
+            "escape_json_into_long",
+            100_000,
+            escape_json_into_long_case(),
+        ),
+        "escape_json_into_sparse" => (
+            "escape_json_into_sparse",
+            100_000,
+            escape_json_into_sparse_case(),
+        ),
+        "hkdf_expand_32" => ("hkdf_expand_32", 100_000, hkdf_expand_32_case()),
+        "hkdf_expand_64" => ("hkdf_expand_64", 100_000, hkdf_expand_64_case()),
+        "hkdf_expand_96" => ("hkdf_expand_96", 100_000, hkdf_expand_96_case()),
+        "hkdf_expand_42" => ("hkdf_expand_42", 100_000, hkdf_expand_42_case()),
+        "hkdf_expand_256" => ("hkdf_expand_256", 50_000, hkdf_expand_256_case()),
+        "hawk_credentials_64" => ("hawk_credentials_64", 100_000, hawk_credentials_64_case()),
+        "hawk_credentials_128" => ("hawk_credentials_128", 100_000, hawk_credentials_128_case()),
+        "hawk_credentials_256" => ("hawk_credentials_256", 100_000, hawk_credentials_256_case()),
+        "allowance_line_limit" => ("allowance_line_limit", 100_000, allowance_line_limit_case()),
+        "allowance_line_reset" => ("allowance_line_reset", 100_000, allowance_line_reset_case()),
+        "allowance_line_limit_reset" => (
+            "allowance_line_limit_reset",
+            100_000,
+            allowance_line_limit_reset_case(),
+        ),
+        "health_timeout_repeat" => (
+            "health_timeout_repeat",
+            100_000,
+            health_timeout_repeat_case(),
+        ),
         "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
         "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
         "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),

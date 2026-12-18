@@ -414,49 +414,122 @@ impl Pass {
     #[must_use]
     pub fn allowance_line(&self) -> Option<String> {
         let left = self.quota_remaining?;
-        let mut line = allowance_bytes(left);
+        let mut capacity = allowance_bytes_len(left);
+        if let Some(limit) = self.quota_limit {
+            capacity += " of ".len() + allowance_bytes_len(limit);
+        }
+        if let Some(reset) = self.quota_reset {
+            capacity += ", resets in ".len() + allowance_clock_len(reset);
+        }
+        let mut line = String::with_capacity(capacity);
+        push_allowance_bytes(&mut line, left);
         if let Some(limit) = self.quota_limit {
             line.push_str(" of ");
-            line.push_str(&allowance_bytes(limit));
+            push_allowance_bytes(&mut line, limit);
         }
         if let Some(reset) = self.quota_reset {
             line.push_str(", resets in ");
-            line.push_str(&allowance_clock(reset));
+            push_allowance_clock(&mut line, reset);
         }
         Some(line)
     }
 }
 
+fn decimal_len(mut value: u64) -> usize {
+    let mut digits = 1usize;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn push_decimal(out: &mut String, value: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut left = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits are ASCII"));
+}
+
 /// Bytes in the largest unit that keeps a digit: integer arithmetic throughout, because a quota is a
 /// count of bytes and a float here is a rounding bug waiting for an account at 1023 MiB.
-fn allowance_bytes(bytes: u64) -> String {
+fn allowance_bytes_len(bytes: u64) -> usize {
+    const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    const KIB: u64 = 1 << 10;
     if bytes < KIB {
-        return format!("{bytes} B");
+        decimal_len(bytes) + 2
+    } else if bytes < MIB {
+        decimal_len(bytes / KIB) + 4
+    } else if bytes < GIB {
+        decimal_len(bytes / MIB) + 4
+    } else {
+        decimal_len(bytes / (GIB / 10) / 10) + 6
+    }
+}
+
+fn push_allowance_bytes(out: &mut String, bytes: u64) {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes < KIB {
+        push_decimal(out, bytes);
+        out.push_str(" B");
+        return;
     }
     if bytes < MIB {
-        return format!("{} KiB", bytes / KIB);
+        push_decimal(out, bytes / KIB);
+        out.push_str(" KiB");
+        return;
     }
     if bytes < GIB {
-        return format!("{} MiB", bytes / MIB);
+        push_decimal(out, bytes / MIB);
+        out.push_str(" MiB");
+        return;
     }
     let tenths = bytes / (GIB / 10);
-    format!("{}.{} GiB", tenths / 10, tenths % 10)
+    push_decimal(out, tenths / 10);
+    out.push('.');
+    push_decimal(out, tenths % 10);
+    out.push_str(" GiB");
 }
 
 /// A wait in the two units a person reads it in, and never a decimal: an hour and a minute is what a
 /// reset clock means, and the seconds under it are noise a caller cannot act on.
-fn allowance_clock(seconds: u64) -> String {
+fn allowance_clock_len(seconds: u64) -> usize {
     let hours = seconds / 3_600;
     let minutes = (seconds % 3_600) / 60;
     if hours > 0 {
-        format!("{hours}h {minutes}m")
+        decimal_len(hours) + 2 + decimal_len(minutes) + 1
     } else if minutes > 0 {
-        format!("{minutes}m")
+        decimal_len(minutes) + 1
     } else {
-        format!("{seconds}s")
+        decimal_len(seconds) + 1
+    }
+}
+
+fn push_allowance_clock(out: &mut String, seconds: u64) {
+    let hours = seconds / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if hours > 0 {
+        push_decimal(out, hours);
+        out.push_str("h ");
+        push_decimal(out, minutes);
+        out.push('m');
+    } else if minutes > 0 {
+        push_decimal(out, minutes);
+        out.push('m');
+    } else {
+        push_decimal(out, seconds);
+        out.push('s');
     }
 }
 
@@ -835,7 +908,9 @@ pub struct Health {
 impl Health {
     /// Ten distinct targets that went silent with no success between them is the tunnel; one target that keeps failing is the target.
     pub fn timed_out(&mut self, target: &str) -> Verdict {
-        self.timeouts.insert(target.to_owned());
+        if !self.timeouts.contains(target) {
+            self.timeouts.insert(target.to_owned());
+        }
         if self.timeouts.len() >= 10 {
             Verdict::Session
         } else {
