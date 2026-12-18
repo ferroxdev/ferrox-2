@@ -326,6 +326,13 @@ impl DnsttClient {
         self.open(dest)
     }
 
+    pub(crate) fn stream(&self, id: u32) -> Res<Arc<Stream>> {
+        self.streams
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("dnstt: unknown stream {id}"))
+    }
+
     pub(crate) fn flush(&mut self, id: u32, data: &[u8]) -> Res<()> {
         let stream = self
             .streams

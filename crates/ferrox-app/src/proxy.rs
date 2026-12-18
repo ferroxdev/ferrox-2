@@ -36509,6 +36509,11 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
 }
 
 fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destination) {
+    enum Pump {
+        In(Vec<u8>),
+        Done,
+    }
+
     let dest = match target {
         Destination::Address(address) => address.to_string(),
         Destination::Name(host, port) => format!("{host}:{port}"),
@@ -36525,80 +36530,74 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+    let stream = match lock().stream(id) {
+        Ok(stream) => stream,
+        Err(reason) => {
+            eprintln!("dnstt: {reason}");
+            lock().reset(id);
+            return;
+        }
+    };
     let Ok(mut reader) = client.try_clone() else {
+        lock().reset(id);
         return;
     };
     let Ok(mut writer) = client.try_clone() else {
+        lock().reset(id);
         return;
     };
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 16384];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(None);
-                    return;
-                }
-                Ok(n) => {
-                    if tx.send(Some(buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-    let mut pending = Vec::new();
-    let mut half_closed = false;
-    let mut aborted = false;
-    let mut buf = [0u8; 16384];
-    'bridge: {
-        loop {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Pump>(32);
+    let outbound = {
+        let stream = std::sync::Arc::clone(&stream);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
             loop {
-                match rx.try_recv() {
-                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        if !half_closed {
-                            let _ = lock().close_write(id);
-                            half_closed = true;
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all_stream(&buf[..n]).is_err() {
+                            break;
                         }
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            if !pending.is_empty() {
-                let failed = lock().flush(id, &pending).is_err();
-                pending.clear();
-                if failed {
-                    aborted = true;
-                    break 'bridge;
-                }
-            }
-            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
-                Ok(0) => {}
-                Ok(n) => {
-                    if writer.write_all(&buf[..n]).is_err() {
-                        aborted = true;
-                        break 'bridge;
                     }
                 }
-                Err(_) => {
-                    aborted = true;
-                    break 'bridge;
+            }
+            let _ = stream.close();
+            let _ = tx.send(Pump::Done);
+        })
+    };
+    let inbound = {
+        let stream = std::sync::Arc::clone(&stream);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            loop {
+                match stream.read_some(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(Pump::In(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-            if lock().eof(id) {
-                break 'bridge;
+            let _ = tx.send(Pump::Done);
+        })
+    };
+    while let Ok(event) = rx.recv() {
+        match event {
+            Pump::In(chunk) => {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
             }
+            Pump::Done => break,
         }
-    }
-    if aborted {
-        lock().reset(id);
-    } else {
-        let _ = lock().close_write(id);
     }
     let _ = client.shutdown(std::net::Shutdown::Both);
+    let _ = stream.close();
+    let _ = outbound.join();
+    let _ = inbound.join();
+    lock().reset(id);
 }
 
 fn dial_socks_outbound(
