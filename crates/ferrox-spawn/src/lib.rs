@@ -560,6 +560,10 @@ pub(crate) mod android {
             }
         }
         unsafe { libc::close(err_read) };
+        // Exec verdict is in: the child either exec'd (its own fd table now) or is being reaped below, so the inherited duplicate can close in the parent on every path.
+        if inherit_fd >= 0 {
+            unsafe { libc::close(inherit_fd) };
+        }
         if exec_failed || got > 0 {
             let _ = wait_pid(pid, true);
             if capture {
