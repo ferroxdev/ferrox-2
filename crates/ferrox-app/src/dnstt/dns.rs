@@ -219,10 +219,16 @@ fn be16(bytes: &[u8], pos: usize) -> Result<u16, String> {
     Ok(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
-fn read_name(bytes: &[u8], pos: &mut usize) -> Result<Name, String> {
-    let mut labels = Vec::new();
+fn read_name_parts<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    labels: &mut [&'a [u8]; 128],
+) -> Result<(usize, bool), String> {
+    let mut count = 0usize;
     let mut pointers = 0usize;
     let mut seek_to = 0usize;
+    let mut used_pointer = false;
+    let mut name_len = 0usize;
     loop {
         let label_type = *bytes.get(*pos).ok_or("unexpected EOF")?;
         *pos += 1;
@@ -234,7 +240,15 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<Name, String> {
                 }
                 let end = pos.checked_add(length).ok_or("unexpected EOF")?;
                 let label = bytes.get(*pos..end).ok_or("unexpected EOF")?;
-                labels.push(label.to_vec());
+                if count == labels.len() {
+                    return Err("name is longer than 255 octets".to_owned());
+                }
+                labels[count] = label;
+                count += 1;
+                name_len += length + 1;
+                if name_len + 1 > 255 {
+                    return Err("name is longer than 255 octets".to_owned());
+                }
                 *pos = end;
             }
             0xc0 => {
@@ -244,6 +258,7 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<Name, String> {
                 if pointers == 0 {
                     seek_to = *pos;
                 }
+                used_pointer = true;
                 pointers += 1;
                 if pointers > POINTER_LIMIT {
                     return Err("too many compression pointers".to_owned());
@@ -256,6 +271,13 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<Name, String> {
     if pointers > 0 {
         *pos = seek_to;
     }
+    Ok((count, used_pointer))
+}
+
+fn read_name(bytes: &[u8], pos: &mut usize) -> Result<Name, String> {
+    let mut parts = [&[][..]; 128];
+    let (count, _) = read_name_parts(bytes, pos, &mut parts)?;
+    let labels = parts[..count].iter().map(|label| label.to_vec()).collect();
     Name::new(labels)
 }
 
@@ -295,8 +317,10 @@ fn read_rr(bytes: &[u8], pos: &mut usize) -> Result<Rr, String> {
     })
 }
 
-pub(crate) fn decode_rdata_txt(mut data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+pub(crate) fn decode_rdata_txt_into(
+    mut data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     loop {
         let (&length, rest) = data.split_first().ok_or("unexpected EOF")?;
         let length = usize::from(length);
@@ -307,7 +331,7 @@ pub(crate) fn decode_rdata_txt(mut data: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn encode_rdata_txt(mut data: &[u8]) -> Vec<u8> {
@@ -382,6 +406,182 @@ fn decode_base32(
         push_base32_quantum(&mut out, &quantum, filled);
     }
     Some(out)
+}
+
+fn decode_base32_parts(labels: &[&[u8]]) -> Option<Vec<u8>> {
+    let len = labels.iter().map(|label| label.len()).sum::<usize>();
+    decode_base32(
+        labels.iter().flat_map(|label| label.iter().copied()),
+        len * 5 / 8,
+        true,
+    )
+}
+
+pub(crate) struct FastQuery<'a> {
+    pub(crate) id: u16,
+    pub(crate) question: &'a [u8],
+    pub(crate) payload: Vec<u8>,
+}
+
+pub(crate) fn parse_query_fast<'a>(bytes: &'a [u8], domain: &Name) -> Option<FastQuery<'a>> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let id = be16(bytes, 0).ok()?;
+    let flags = be16(bytes, 2).ok()?;
+    if flags & 0x8000 != 0 || (flags >> 11) & 0xf != 0 {
+        return None;
+    }
+    if be16(bytes, 4).ok()? != 1
+        || be16(bytes, 6).ok()? != 0
+        || be16(bytes, 8).ok()? != 0
+        || be16(bytes, 10).ok()? != 1
+    {
+        return None;
+    }
+    let mut pos = 12usize;
+    let name_start = pos;
+    let mut parts = [&[][..]; 128];
+    let (count, used_pointer) = read_name_parts(bytes, &mut pos, &mut parts).ok()?;
+    if used_pointer || count < domain.0.len() {
+        return None;
+    }
+    let split = count - domain.0.len();
+    for (label, suffix) in parts[split..count].iter().zip(&domain.0) {
+        if !label.eq_ignore_ascii_case(suffix) {
+            return None;
+        }
+    }
+    let payload = decode_base32_parts(&parts[..split])?;
+    if payload.len() < 8 {
+        return None;
+    }
+    let question_end = pos.checked_add(4)?;
+    if question_end > bytes.len()
+        || be16(bytes, pos).ok()? != TYPE_TXT
+        || be16(bytes, pos + 2).ok()? != CLASS_IN
+    {
+        return None;
+    }
+    let question = &bytes[name_start..question_end];
+    pos = question_end;
+    if bytes.get(pos) != Some(&0) {
+        return None;
+    }
+    pos += 1;
+    if pos.checked_add(10)? != bytes.len() || be16(bytes, pos).ok()? != TYPE_OPT {
+        return None;
+    }
+    let class = be16(bytes, pos + 2).ok()?;
+    let ttl = u32::from_be_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?);
+    if class < 1232
+        || (ttl >> 16) & 0xff != 0
+        || bytes[pos + 8] != 0
+        || bytes[pos + 9] != 0
+    {
+        return None;
+    }
+    Some(FastQuery {
+        id,
+        question,
+        payload,
+    })
+}
+
+pub(crate) fn response_wire(id: u16, question: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let prefixes = payload.len().div_ceil(255).max(1);
+    let txt_len = payload.len() + prefixes;
+    let txt_len = u16::try_from(txt_len).ok()?;
+    let mut wire = Vec::with_capacity(12 + question.len() + 12 + usize::from(txt_len) + 11);
+    wire.extend_from_slice(&id.to_be_bytes());
+    wire.extend_from_slice(&[0x84, 0x00, 0, 1, 0, 1, 0, 0, 0, 1]);
+    wire.extend_from_slice(question);
+    wire.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 60]);
+    wire.extend_from_slice(&txt_len.to_be_bytes());
+    let mut data = payload;
+    while data.len() > 255 {
+        wire.push(255);
+        wire.extend_from_slice(&data[..255]);
+        data = &data[255..];
+    }
+    wire.push(data.len() as u8);
+    wire.extend_from_slice(data);
+    wire.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+    Some(wire)
+}
+
+pub(crate) fn parse_response_fast(bytes: &[u8], zone: &Name, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if bytes.len() < 12 {
+        return false;
+    }
+    let Ok(flags) = be16(bytes, 2) else {
+        return false;
+    };
+    if flags & 0x8000 == 0 || flags & 0x000f != 0 {
+        return false;
+    }
+    if be16(bytes, 4).ok() != Some(1)
+        || be16(bytes, 6).ok() != Some(1)
+        || be16(bytes, 8).ok() != Some(0)
+        || be16(bytes, 10).ok() != Some(1)
+    {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut parts = [&[][..]; 128];
+    let Ok((_, used_pointer)) = read_name_parts(bytes, &mut pos, &mut parts) else {
+        return false;
+    };
+    if used_pointer {
+        return false;
+    }
+    let Some(question_end) = pos.checked_add(4) else {
+        return false;
+    };
+    if question_end > bytes.len() {
+        return false;
+    }
+    pos = question_end;
+    let mut answer = [&[][..]; 128];
+    let Ok((count, _)) = read_name_parts(bytes, &mut pos, &mut answer) else {
+        return false;
+    };
+    if count < zone.0.len() {
+        return false;
+    }
+    let split = count - zone.0.len();
+    for (label, suffix) in answer[split..count].iter().zip(&zone.0) {
+        if !label.eq_ignore_ascii_case(suffix) {
+            return false;
+        }
+    }
+    let Some(fields_end) = pos.checked_add(10) else {
+        return false;
+    };
+    let Some(fields) = bytes.get(pos..fields_end) else {
+        return false;
+    };
+    if u16::from_be_bytes([fields[0], fields[1]]) != TYPE_TXT {
+        return false;
+    }
+    let data_start = pos + 10;
+    let Some(data_end) = data_start.checked_add(usize::from(u16::from_be_bytes([
+        fields[8], fields[9],
+    ]))) else {
+        return false;
+    };
+    if data_end.checked_add(11) != Some(bytes.len()) || bytes[data_end] != 0 {
+        return false;
+    }
+    if bytes[data_end + 9] != 0 || bytes[data_end + 10] != 0 {
+        return false;
+    }
+    if decode_rdata_txt_into(&bytes[data_start..data_end], out).is_err() {
+        out.clear();
+        return false;
+    }
+    true
 }
 
 pub(crate) fn query_wire(id: u16, zone: &Name, decoded: &[u8]) -> Result<Vec<u8>, String> {
@@ -576,7 +776,9 @@ mod tests {
         for len in [0, 1, 255, 256, 510, 511, 1024] {
             let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
             let wire = encode_rdata_txt(&data);
-            assert_eq!(decode_rdata_txt(&wire).unwrap(), data);
+            let mut decoded = Vec::new();
+            decode_rdata_txt_into(&wire, &mut decoded).unwrap();
+            assert_eq!(decoded, data);
         }
         assert_eq!(encode_rdata_txt(&[]), vec![0]);
     }
@@ -594,6 +796,67 @@ mod tests {
                 .canonical(),
             "a\\x00.b"
         );
+    }
+
+    #[test]
+    fn fast_query_and_response_match_wire() {
+        let zone = Name::parse("t.example.com").unwrap();
+        for len in [8usize, 9, 17, 33, 100, 134] {
+            let decoded: Vec<u8> = (0..len).map(|i| (i * 29 + 7) as u8).collect();
+            let Ok(wire) = query_wire(0x1234, &zone, &decoded) else {
+                continue;
+            };
+            let fast = parse_query_fast(&wire, &zone).unwrap();
+            assert_eq!(fast.id, 0x1234);
+            assert_eq!(fast.payload, decoded);
+            assert_eq!(fast.question, &wire[12..12 + fast.question.len()]);
+            let payload: Vec<u8> = (0..len * 3).map(|i| (i * 31 + 3) as u8).collect();
+            let response = response_wire(fast.id, fast.question, &payload).unwrap();
+            let mut out = vec![1, 2, 3];
+            assert!(parse_response_fast(&response, &zone, &mut out));
+            assert_eq!(out, payload);
+        }
+        let mut wire = query_wire(7, &zone, &[0u8; 8]).unwrap();
+        wire[2] |= 0x80;
+        assert!(parse_query_fast(&wire, &zone).is_none());
+    }
+
+    #[test]
+    fn response_wire_matches_message_builder() {
+        let zone = Name::parse("t.example.com").unwrap();
+        let query = query_wire(0x4321, &zone, &[0u8; 8]).unwrap();
+        let fast = parse_query_fast(&query, &zone).unwrap();
+        let name = Message::from_wire(&query).unwrap().question[0].name.clone();
+        for len in [0usize, 1, 254, 255, 256, 512, 944] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 17 + 1) as u8).collect();
+            let legacy = Message {
+                id: 0x4321,
+                flags: 0x8400,
+                question: vec![Question {
+                    name: name.clone(),
+                    rtype: TYPE_TXT,
+                    class: CLASS_IN,
+                }],
+                answer: vec![Rr {
+                    name: name.clone(),
+                    rtype: TYPE_TXT,
+                    class: CLASS_IN,
+                    ttl: 60,
+                    data: encode_rdata_txt(&payload),
+                }],
+                additional: vec![Rr {
+                    name: Name::default(),
+                    rtype: TYPE_OPT,
+                    class: 4096,
+                    ttl: 0,
+                    data: Vec::new(),
+                }],
+                ..Message::default()
+            }
+            .to_wire()
+            .unwrap();
+            assert_eq!(response_wire(0x4321, fast.question, &payload).unwrap(), legacy);
+        }
     }
 
     #[test]

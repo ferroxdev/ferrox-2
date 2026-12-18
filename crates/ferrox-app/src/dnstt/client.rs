@@ -96,6 +96,7 @@ fn recv_loop(
     wake: Sender<()>,
 ) {
     let mut buf = [0u8; 4096];
+    let mut payload = Vec::with_capacity(1024);
     while !stop.load(Ordering::Acquire) {
         let n = match socket.recv_from(&mut buf) {
             Ok((n, _)) => n,
@@ -111,22 +112,25 @@ fn recv_loop(
             }
             Err(_) => break,
         };
-        let Ok(message) = Message::from_wire(&buf[..n]) else {
-            continue;
-        };
-        if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
-            continue;
+        if !dns::parse_response_fast(&buf[..n], &zone, &mut payload) {
+            let Ok(message) = Message::from_wire(&buf[..n]) else {
+                continue;
+            };
+            if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
+                continue;
+            }
+            if message.answer.len() != 1 {
+                continue;
+            }
+            let answer = &message.answer[0];
+            if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
+                continue;
+            }
+            payload.clear();
+            if dns::decode_rdata_txt_into(&answer.data, &mut payload).is_err() {
+                continue;
+            }
         }
-        if message.answer.len() != 1 {
-            continue;
-        }
-        let answer = &message.answer[0];
-        if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
-            continue;
-        }
-        let Ok(payload) = dns::decode_rdata_txt(&answer.data) else {
-            continue;
-        };
         let mut offset = 0usize;
         let mut any = false;
         while offset + 2 <= payload.len() {

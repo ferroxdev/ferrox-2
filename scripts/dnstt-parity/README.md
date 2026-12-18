@@ -24,7 +24,9 @@ digest. `bench` pairs each contender with itself when its server is available
 (falling back to the reference server otherwise), compares its cold flow, warm
 fetch, client+server CPU, resident anonymous memory and queries per KiB
 against the reference, and prints the per-size numbers. The `min-*` floors gate
-`ferrox`; the other contenders are reported as informational comparators. The
+`ferrox` against the reference, and the same run gates `ferrox` against every
+other contender it measured: ferrox must not lose any cold-flow, warm-fetch,
+CPU, resident anonymous memory or query-economy cell. The
 cold flow is the median of the first three timed requests after one untimed
 preflight request has brought both clients' sessions up: the official client
 opens its tunnel at process start while some contenders open it on first use,

@@ -1260,6 +1260,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		log.Fatal("no resident anonymous memory measurement for the reference")
 	}
 	emit(ref)
+	reports := make(map[string]report, len(engines))
 	for _, name := range engines {
 		server, client := pairFor(name)
 		ours, err := runPair(withPair(p, server, client))
@@ -1272,6 +1273,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if ours.MemKiB <= 0 {
 			log.Fatalf("no resident anonymous memory measurement for %s", name)
 		}
+		reports[name] = ours
 		gated := name == "ferrox"
 		floorLabel := func(floor float64) string {
 			if !gated {
@@ -1331,6 +1333,49 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		}
 		if gated && queries < minQuery {
 			log.Fatalf("more queries per KiB than the reference: %.2fx, floor %.2fx", queries, minQuery)
+		}
+	}
+	ferrox, ok := reports["ferrox"]
+	if !ok {
+		return
+	}
+	for _, name := range engines {
+		if name == "ferrox" {
+			continue
+		}
+		other := reports[name]
+		failed := false
+		fmt.Printf("\n### ferrox versus %s\n", name)
+		fmt.Println("| metric | " + name + " | ferrox | ferrox ratio | verdict |")
+		fmt.Println("| --- | --- | --- | --- | --- |")
+		gate := func(label string, otherValue, ferroxValue float64) {
+			r := ratio(otherValue, ferroxValue)
+			verdict := "pass"
+			if r < 1 {
+				verdict = "FAIL"
+				failed = true
+			}
+			fmt.Printf("| %s | %.2f | %.2f | %.2fx | %s |\n",
+				label, otherValue, ferroxValue, r, verdict)
+		}
+		gate("cold flow (ms)", other.ColdMS, ferrox.ColdMS)
+		for _, size := range ferrox.Sizes {
+			var match *sizeResult
+			for i := range other.Sizes {
+				if other.Sizes[i].Size == size.Size {
+					match = &other.Sizes[i]
+					break
+				}
+			}
+			if match != nil {
+				gate(fmt.Sprintf("warm fetch %d B (ms)", size.Size), match.WarmMS, size.WarmMS)
+			}
+		}
+		gate("CPU, client+server (ms)", other.CPUTime, ferrox.CPUTime)
+		gate("memory, resident anonymous (KiB, client+server)", float64(other.MemKiB), float64(ferrox.MemKiB))
+		gate("queries per KiB", other.KB, ferrox.KB)
+		if failed {
+			log.Fatalf("ferrox is slower or heavier than %s", name)
 		}
 	}
 }

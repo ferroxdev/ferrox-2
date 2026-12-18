@@ -24,13 +24,23 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(240);
 const RESPONSE_TTL: u32 = 60;
 const RECORD_BACKLOG: usize = 100;
+const MAX_QUESTION_WIRE: usize = 259;
 
 fn io_string(error: io::Error) -> String {
     error.to_string()
 }
 
+enum Reply {
+    Fast {
+        id: u16,
+        question: [u8; MAX_QUESTION_WIRE],
+        question_len: usize,
+    },
+    Full(Message),
+}
+
 struct Record {
-    resp: Message,
+    reply: Reply,
     addr: SocketAddr,
     client_id: ClientId,
 }
@@ -189,12 +199,27 @@ fn handle_query(
     events: &Sender<Event>,
     pending: &AtomicUsize,
 ) {
-    let Ok(query) = Message::from_wire(bytes) else {
-        return;
-    };
-    let (resp, payload) = response_for(&query, domain);
-    let Some(mut resp) = resp else {
-        return;
+    let (mut reply, payload) = if let Some(query) = dns::parse_query_fast(bytes, domain) {
+        let mut question = [0u8; MAX_QUESTION_WIRE];
+        let question_len = query.question.len();
+        question[..question_len].copy_from_slice(query.question);
+        (
+            Reply::Fast {
+                id: query.id,
+                question,
+                question_len,
+            },
+            query.payload,
+        )
+    } else {
+        let Ok(query) = Message::from_wire(bytes) else {
+            return;
+        };
+        let (resp, payload) = response_for(&query, domain);
+        let Some(resp) = resp else {
+            return;
+        };
+        (Reply::Full(resp), payload)
     };
     let mut client_id = ClientId::default();
     let copied = payload.len().min(8);
@@ -227,14 +252,16 @@ fn handle_query(
                 });
             }
         }
-    } else if resp.rcode() == RCODE_NOERROR {
+    } else if let Reply::Full(resp) = &mut reply
+        && resp.rcode() == RCODE_NOERROR
+    {
         resp.flags |= RCODE_NAME;
     }
     enqueue_record(
         events,
         pending,
         Record {
-            resp,
+            reply,
             addr,
             client_id,
         },
@@ -263,9 +290,12 @@ fn send_loop(
                 }
             },
         };
-        if record.resp.rcode() == RCODE_NOERROR && record.resp.question.len() == 1 {
-            let question = record.resp.question[0].clone();
-            let mut payload = Vec::new();
+        let wants_answer = match &record.reply {
+            Reply::Fast { .. } => true,
+            Reply::Full(resp) => resp.rcode() == RCODE_NOERROR && resp.question.len() == 1,
+        };
+        let mut payload = Vec::new();
+        if wants_answer {
             let mut limit = max_encoded as i64;
             let mut got_packet = false;
             let deadline = Instant::now() + MAX_RESPONSE_DELAY;
@@ -304,16 +334,27 @@ fn send_loop(
                 payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
                 payload.extend_from_slice(&packet);
             }
-            let answer = Rr {
-                name: question.name,
-                rtype: question.rtype,
-                class: question.class,
-                ttl: RESPONSE_TTL,
-                data: dns::encode_rdata_txt(&payload),
-            };
-            record.resp.answer = vec![answer];
         }
-        let Ok(mut wire) = record.resp.to_wire() else {
+        let Some(mut wire) = (match record.reply {
+            Reply::Fast {
+                id,
+                question,
+                question_len,
+            } => dns::response_wire(id, &question[..question_len], &payload),
+            Reply::Full(mut resp) => {
+                if resp.rcode() == RCODE_NOERROR && resp.question.len() == 1 {
+                    let question = resp.question[0].clone();
+                    resp.answer = vec![Rr {
+                        name: question.name,
+                        rtype: question.rtype,
+                        class: question.class,
+                        ttl: RESPONSE_TTL,
+                        data: dns::encode_rdata_txt(&payload),
+                    }];
+                }
+                resp.to_wire().ok()
+            }
+        }) else {
             continue;
         };
         if wire.len() > MAX_UDP_PAYLOAD {
