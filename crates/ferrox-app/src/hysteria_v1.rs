@@ -77,7 +77,15 @@ fn client_config(dial: &Dial) -> Option<quiche::Config> {
     let tls = dial.roots.as_ref();
     let pinned = tls.is_some_and(|tls| !tls.cert_pins.is_empty());
     let roots = tls.and_then(|tls| tls.roots.as_deref()).unwrap_or(&[]);
-    let mut config = if dial.config.insecure || pinned {
+    let mut config = if pinned {
+        let tls = tls?;
+        crate::quic::quiche_config_pinned(
+            Arc::clone(&tls.cert_pins),
+            dial.host.clone(),
+            Arc::clone(&dial.verify_names),
+            &[wire::ALPN],
+        )?
+    } else if dial.config.insecure {
         crate::quic::quiche_config_insecure_alpn(None, &[wire::ALPN])
     } else {
         crate::quic::quiche_config_alpn(roots, None, &[wire::ALPN])
@@ -155,7 +163,7 @@ fn connect(dial: &Dial) -> Option<Session> {
     .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
-    // Configured pins or names are checked before the auth frame leaves, exactly as on v2.
+    // Pins checked in the handshake; a name-only lane checks here before the auth frame leaves.
     if !crate::hysteria::verify_peer(dial, &conn) {
         return None;
     }

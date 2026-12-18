@@ -88655,7 +88655,7 @@ mod tests {
         };
         assert!(
             crate::hysteria::connect(&dial([0u8; 32])).is_none(),
-            "a mismatched pin refuses after the handshake"
+            "a mismatched pin refuses the handshake"
         );
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();

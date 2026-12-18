@@ -970,6 +970,40 @@ pub(crate) fn quiche_config_insecure(cc: Option<&str>) -> Option<quiche::Config>
     quiche_config_insecure_alpn(cc, &[ALPN])
 }
 
+/// A pinned dial checks the chain inside the handshake, where the peer certificates are always present, rather than reading them back after a no-verify handshake.
+pub(crate) fn quiche_config_pinned(
+    pins: std::sync::Arc<[[u8; 32]]>,
+    host: String,
+    names: std::sync::Arc<[String]>,
+    alpn: &[&[u8]],
+) -> Option<quiche::Config> {
+    use boring::ssl::{SslAlert, SslMethod, SslVerifyError, SslVerifyMode};
+    let mut builder = boring::ssl::SslContextBuilder::new(SslMethod::tls()).ok()?;
+    builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+        let Some(chain) = ssl.peer_cert_chain() else {
+            return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+        };
+        let mut chain_der = Vec::with_capacity(chain.len());
+        for cert in chain {
+            let Ok(der) = cert.to_der() else {
+                return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+            };
+            chain_der.push(der);
+        }
+        if ferrox_core::tls::verify_cert_pinned_names(&chain_der, &pins, &host, &names) {
+            Ok(())
+        } else {
+            Err(SslVerifyError::Invalid(SslAlert::UNKNOWN_CA))
+        }
+    });
+    let mut config =
+        quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, builder).ok()?;
+    config.set_application_protos(alpn).ok()?;
+    tune_transport_without_early_data(&mut config);
+    config.enable_early_data();
+    Some(config)
+}
+
 /// The unverified dial under another ALPN: v1's `allowInsecure` presents its own protocol, not this tree's carrier.
 pub(crate) fn quiche_config_insecure_alpn(
     cc: Option<&str>,

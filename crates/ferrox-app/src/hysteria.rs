@@ -704,7 +704,15 @@ fn client_config(dial: &Dial) -> Option<quiche::Config> {
     let tls = dial.roots.as_ref();
     let pinned = tls.is_some_and(|tls| !tls.cert_pins.is_empty());
     let roots = tls.and_then(|tls| tls.roots.as_deref()).unwrap_or(&[]);
-    let mut config = if dial.config.insecure || pinned {
+    let mut config = if pinned {
+        let tls = tls?;
+        crate::quic::quiche_config_pinned(
+            Arc::clone(&tls.cert_pins),
+            dial.host.clone(),
+            Arc::clone(&dial.verify_names),
+            &[crate::quic::ALPN],
+        )?
+    } else if dial.config.insecure {
         crate::quic::quiche_config_insecure(None)
     } else {
         crate::quic::quiche_config(roots, None)
@@ -715,19 +723,14 @@ fn client_config(dial: &Dial) -> Option<quiche::Config> {
     Some(config)
 }
 
-/// Check the configured leaf pins, or otherwise the configured names, against the peer chain before any auth frame leaves.
+/// A pinned handshake already checked its chain, so only a name-only lane reads the peer certificate here before any auth frame leaves.
 pub(crate) fn verify_peer(dial: &Dial, conn: &QuicheConnection) -> bool {
-    if let Some(tls) = dial.roots.as_ref().filter(|tls| !tls.cert_pins.is_empty()) {
-        let chain: Vec<Vec<u8>> = match conn.peer_cert_chain() {
-            Some(chain) => chain.iter().map(|cert| cert.to_vec()).collect(),
-            None => conn.peer_cert().map_or_default(|cert| vec![cert.to_vec()]),
-        };
-        return ferrox_core::tls::verify_cert_pinned_names(
-            &chain,
-            &tls.cert_pins,
-            &dial.host,
-            &dial.verify_names,
-        );
+    if dial
+        .roots
+        .as_ref()
+        .is_some_and(|tls| !tls.cert_pins.is_empty())
+    {
+        return true;
     }
     dial.verify_names.is_empty()
         || conn
@@ -827,7 +830,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
-    // Configured pins or names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
+    // Pins checked in the handshake; a name-only lane checks here before `post_auth` sends any credential.
     if !verify_peer(dial, &conn) {
         return None;
     }
