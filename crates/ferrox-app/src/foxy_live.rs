@@ -633,8 +633,7 @@ fn the_quic_lane_reaches_the_edge_over_udp_or_says_why_not() {
         default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
         quic_v2: true,
     };
-    // The same authority over TCP, so a failure names the protocol, not the address.
-    // Installed-first like every other edge dial in-tree: a diagnostic must not disclose the edge hostname to the LAN stub when a resolver is configured.
+    // The same authority over TCP (installed-first resolve, so a diagnostic never discloses the edge hostname to the LAN stub).
     let peer = crate::dnsapp::installed()
         .and_then(|resolver| resolver.lookup_local(&edge.host))
         .and_then(|(ips, _)| ips.first().copied())
