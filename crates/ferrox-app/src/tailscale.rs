@@ -443,7 +443,10 @@ impl TailscaleOut {
     }
 
     pub(crate) fn serve_tcp(&self, _client: Connection, asked: &Destination, _prefix: &[u8]) {
-        eprintln!("tailscale: the endpoint is not ready ({})", asked.authority());
+        eprintln!(
+            "tailscale: the endpoint is not ready ({})",
+            asked.authority()
+        );
     }
 
     pub(crate) fn serve_udp(
@@ -543,7 +546,6 @@ pub(crate) fn normalize_endpoints(root: &mut Json) -> Result<(), String> {
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tailscale_config_tests {
