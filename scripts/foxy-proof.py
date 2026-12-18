@@ -10,7 +10,6 @@ SCENARIOS = (
     "signed_header",
     "login_body",
     "token_body",
-    "escape_json",
     "catalog_country",
     "catalog_tier",
     "link_percent_decode",

@@ -177,6 +177,7 @@ const TIMEOUT_ACTION_RESTART: u8 = 1;
 const TIMEOUT_ACTION_EXIT: u8 = 2;
 const PEER_ID_MAX: u32 = (1 << 24) - 1;
 const OPTION_LINE_MAX_PARAMETERS: usize = 16;
+const OPTION_NAME_MAX: usize = 20;
 
 #[allow(clippy::large_enum_variant)]
 enum OptionLine<'a> {
@@ -256,10 +257,11 @@ impl PushedOptions {
                 continue;
             };
             let raw_name = parameters.get(0).unwrap_or("");
-            let mut lowered = [0u8; 32];
+            let lowered;
             let owned_lower;
             let name: &str = if raw_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                if raw_name.is_ascii() && raw_name.len() <= lowered.len() {
+                if raw_name.is_ascii() && raw_name.len() <= OPTION_NAME_MAX {
+                    lowered = [0u8; OPTION_NAME_MAX];
                     for (slot, byte) in lowered.iter_mut().zip(raw_name.bytes()) {
                         *slot = byte.to_ascii_lowercase();
                     }

@@ -356,11 +356,8 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 pub fn escape_json(value: &str) -> String {
-    let Some(len) = escaped_len(value) else {
-        return value.to_owned();
-    };
-    let mut out = String::with_capacity(len);
-    escape_chars(value, &mut out);
+    let mut out = String::with_capacity(value.len());
+    escape_into(value, &mut out);
     out
 }
 
