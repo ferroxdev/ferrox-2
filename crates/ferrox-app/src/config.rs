@@ -6736,9 +6736,11 @@ mod tests {
             "the shaped hello draws a share for the ML-KEM hybrid it can carry"
         );
         assert_eq!(
-            dial(r#""fingerprint": "unsafe", "curvePreferences": ["x25519mlkem768", "x25519"]"#),
-            vec![0x11ec, 0x001d],
-            "the stock client offers the ML-KEM hybrid aws-lc-rs carries"
+            dial(
+                r#""fingerprint": "unsafe", "curvePreferences": ["x25519mlkem768", "secp256r1mlkem768", "mlkem1024", "mlkem768", "x25519"]"#,
+            ),
+            vec![0x11ec, 0x11eb, 0x0202, 0x0201, 0x001d],
+            "the stock client offers the ML-KEM groups aws-lc-rs carries"
         );
         assert_eq!(
             dial(

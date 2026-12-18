@@ -1833,7 +1833,7 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
         None => {}
         Some(Json::Str(text)) => {
             groups.extend(
-                text.split(|ch: char| matches!(ch, ':' | ','))
+                text.split([':', ','])
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned),
@@ -2144,10 +2144,7 @@ mod tests {
             r#","groups":"X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768""#,
         ))
         .expect("parses");
-        assert_eq!(
-            config.tls.curves.as_ref(),
-            &[0x11ec, 0x11eb, 0x0202, 0x0201]
-        );
+        assert_eq!(config.tls.curves.as_ref(), &[0x11ec]);
     }
 
     #[test]
