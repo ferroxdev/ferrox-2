@@ -36509,11 +36509,6 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
 }
 
 fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destination) {
-    enum Pump {
-        In(Vec<u8>),
-        Done,
-    }
-
     let dest = match target {
         Destination::Address(address) => address.to_string(),
         Destination::Name(host, port) => format!("{host}:{port}"),
@@ -36546,57 +36541,35 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
         lock().reset(id);
         return;
     };
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Pump>(32);
-    let outbound = {
-        let stream = std::sync::Arc::clone(&stream);
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16384];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stream.write_all_stream(&buf[..n]).is_err() {
-                            break;
-                        }
+    let from_stream = std::sync::Arc::clone(&stream);
+    let to_client = std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match from_stream.read_some(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        break;
                     }
                 }
             }
-            let _ = stream.close();
-            let _ = tx.send(Pump::Done);
-        })
-    };
-    let inbound = {
-        let stream = std::sync::Arc::clone(&stream);
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16384];
-            loop {
-                match stream.read_some(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx.send(Pump::In(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(Pump::Done);
-        })
-    };
-    while let Ok(event) = rx.recv() {
-        match event {
-            Pump::In(chunk) => {
-                if writer.write_all(&chunk).is_err() {
+        }
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    });
+    let mut buf = [0u8; 16384];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stream.write_all_stream(&buf[..n]).is_err() {
                     break;
                 }
             }
-            Pump::Done => break,
         }
     }
-    let _ = client.shutdown(std::net::Shutdown::Both);
     let _ = stream.close();
-    let _ = outbound.join();
-    let _ = inbound.join();
+    let _ = client.shutdown(std::net::Shutdown::Both);
+    let _ = to_client.join();
     lock().reset(id);
 }
 

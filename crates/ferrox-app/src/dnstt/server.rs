@@ -345,20 +345,6 @@ fn handle_stream(stream: Arc<Stream>, upstream: &str, dial: &DnsttDial) {
         return;
     };
     let up = Arc::clone(&stream);
-    let to_upstream = thread::spawn(move || {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match up.read_some(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if stream_writer.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = stream_writer.shutdown(Shutdown::Write);
-    });
     let to_stream = thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -374,7 +360,18 @@ fn handle_stream(stream: Arc<Stream>, upstream: &str, dial: &DnsttDial) {
         let _ = stream.close();
         let _ = stream_reader.shutdown(Shutdown::Read);
     });
-    let _ = to_upstream.join();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match up.read_some(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stream_writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream_writer.shutdown(Shutdown::Write);
     let _ = to_stream.join();
     let _ = connection.shutdown(Shutdown::Both);
 }
