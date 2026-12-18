@@ -326,13 +326,13 @@ ferrox_binary = ""
 note          = "a mobile-first Rust engine (VLESS Vision/XUDP, REALITY, XHTTP, Hysteria2, Trojan, Shadowsocks) with a SOCKS/mixed inbound, exposed only through a C/JNI FFI (`sc_engine_invoke`, apiVersion 3) rather than a CLI binary. Read as the low-memory reference; a matrix client needs a small FFI driver, not a config flag."
 
 [sources.dnstt]
-repo          = "https://bamsoftware.com/git/dnstt.git"
+repo          = "https://repo.or.cz/dnstt.git"
 rev           = "0c5c52a57d899c05428c116898941761a2ed83c2"
 topics        = "dns tunnel, kcp, noise, smux, txt"
 default_branch = "master"
 test_enabled  = false
 ferrox_binary = ""
-note          = "the official DNSTT client and server (KCP-go, Noise NK and smux v2 over DNS TXT queries). Its dnstt-client is a fixed-upstream TCP forwarder rather than a SOCKS proxy; the parity harness scripts/dnstt-parity (dnstt.yml) spawns the built reference binaries beside ferrox-app and gates both directions over a scripted UDP relay."
+note          = "the official DNSTT client and server, read from the repo.or.cz mirror because bamsoftware's dumb HTTP cannot fetch a pin (KCP-go, Noise NK and smux v2 over DNS TXT queries). Its dnstt-client is a fixed-upstream TCP forwarder rather than a SOCKS proxy; the parity harness scripts/dnstt-parity (dnstt.yml) spawns the built reference binaries beside ferrox-app and gates both directions over a scripted UDP relay."
 
 [sources.kcp-go]
 repo          = "https://github.com/xtaci/kcp-go.git"
