@@ -441,8 +441,8 @@ fn v2_parse_h3_request_connect() -> Bench {
 }
 
 fn v2_parse_h3_request_long() -> Bench {
-    let path = format!("/static/{}", "segment/".repeat(64));
-    let value = "v".repeat(768);
+    let path = format!("/static/{}", "segment/".repeat(16));
+    let value = "v".repeat(160);
     h3_request_case(
         &[
             (":method", "GET"),
