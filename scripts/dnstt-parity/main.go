@@ -1272,13 +1272,26 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if ours.MemKiB <= 0 {
 			log.Fatalf("no resident anonymous memory measurement for %s", name)
 		}
+		gated := name == "ferrox"
+		floorLabel := func(floor float64) string {
+			if !gated {
+				return "-"
+			}
+			return fmt.Sprintf("%.2fx", floor)
+		}
+		tableVerdict := func(value, floor float64) string {
+			if !gated {
+				return "info"
+			}
+			return verdict(value, floor)
+		}
 		fmt.Printf("\n### %s (%s-server/%s-client)\n", name, server, client)
 		cpu := ratio(ref.CPUTime, ours.CPUTime)
 		mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
 		rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
 		table := func(label string, ref, ours float64, ratio, floor float64) string {
-			return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
-				label, ref, ours, ratio, floor, verdict(ratio, floor))
+			return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %s | %s |\n",
+				label, ref, ours, ratio, floorLabel(floor), tableVerdict(ratio, floor))
 		}
 		fmt.Println("| metric | reference | " + name + " | ratio | floor | verdict |")
 		fmt.Println("| --- | --- | --- | --- | --- | --- |")
@@ -1297,7 +1310,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 			}
 			speed := ratio(reference.WarmMS, size.WarmMS)
 			fmt.Print(table(fmt.Sprintf("warm fetch %d B (ms)", size.Size), reference.WarmMS, size.WarmMS, speed, minSpeed))
-			if speed < minSpeed {
+			if gated && speed < minSpeed {
 				log.Fatalf("%s is slower than the reference at %d bytes: %.2fx, floor %.2fx", name, size.Size, speed, minSpeed)
 			}
 		}
@@ -1307,16 +1320,16 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		queries := ratio(ref.KB, ours.KB)
 		fmt.Print(table("queries per KiB", ref.KB, ours.KB, queries, minQuery))
 		emit(ours)
-		if cold < 1 {
+		if gated && cold < 1 {
 			log.Fatalf("%s first flow was slower than the reference: %.2fx", name, cold)
 		}
-		if cpu < minCPU {
+		if gated && cpu < minCPU {
 			log.Fatalf("more CPU than the reference: %.2fx, floor %.2fx", cpu, minCPU)
 		}
-		if mem < minMem {
+		if gated && mem < minMem {
 			log.Fatalf("more resident anonymous memory than the reference: %.2fx, floor %.2fx", mem, minMem)
 		}
-		if queries < minQuery {
+		if gated && queries < minQuery {
 			log.Fatalf("more queries per KiB than the reference: %.2fx, floor %.2fx", queries, minQuery)
 		}
 	}

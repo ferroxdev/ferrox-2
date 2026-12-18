@@ -23,11 +23,12 @@ the official reference, requiring each pairing to return the same payload
 digest. `bench` pairs each contender with itself when its server is available
 (falling back to the reference server otherwise), compares its cold flow, warm
 fetch, client+server CPU, resident anonymous memory and queries per KiB
-against the reference, and prints the per-size numbers. The cold flow is the
-median of the first three timed requests after one untimed preflight request
-has brought both clients' sessions up: the official client opens its tunnel at
-process start while some contenders open it on first use, so timing the
-preflight would compare session setup with request latency.
+against the reference, and prints the per-size numbers. The `min-*` floors gate
+`ferrox`; the other contenders are reported as informational comparators. The
+cold flow is the median of the first three timed requests after one untimed
+preflight request has brought both clients' sessions up: the official client
+opens its tunnel at process start while some contenders open it on first use,
+so timing the preflight would compare session setup with request latency.
 
 ## Contenders
 
