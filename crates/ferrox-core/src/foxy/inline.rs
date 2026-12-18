@@ -66,10 +66,7 @@ impl<const N: usize> InlineBytes<N> {
     /// # Safety
     /// Bytes in `0..len` must be initialised.
     #[inline]
-    pub(crate) unsafe fn from_inline_buf_unchecked(
-        data: MaybeUninit<[u8; N]>,
-        len: usize,
-    ) -> Self {
+    pub(crate) unsafe fn from_inline_buf_unchecked(data: MaybeUninit<[u8; N]>, len: usize) -> Self {
         debug_assert!(len <= N);
         // SAFETY: the caller guarantees bytes 0..len are initialised.
         let bytes = unsafe { SmallVec::from_buf_and_len_unchecked(data, len) };
