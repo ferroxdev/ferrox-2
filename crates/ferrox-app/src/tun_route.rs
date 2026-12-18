@@ -698,11 +698,13 @@ fn pf_rules_text(state: &PfState) -> String {
 #[cfg(target_os = "macos")]
 fn pf_write_temp(tag: &str, text: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |age| age.as_millis());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "ferrox-pf-{tag}-{}-{stamp}.rules",
+        "ferrox-pf-{tag}-{}-{stamp}-{seq}.rules",
         std::process::id()
     ));
     let mut options = std::fs::OpenOptions::new();
