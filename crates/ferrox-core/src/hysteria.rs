@@ -1392,7 +1392,6 @@ struct H3Draft {
     path: Option<String>,
     authority: Option<String>,
     headers: Vec<(String, String)>,
-    bad: bool,
 }
 
 impl H3Draft {
@@ -1402,7 +1401,6 @@ impl H3Draft {
             path: None,
             authority: None,
             headers: Vec::new(),
-            bad: false,
         }
     }
 
@@ -1412,41 +1410,54 @@ impl H3Draft {
             path: None,
             authority: None,
             headers: Vec::with_capacity(header_count),
-            bad: false,
         }
     }
 
-    fn field(&mut self, name: &[u8], value: &[u8]) {
+    fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
+        if !field_name_ok(name) {
+            return false;
+        }
         if name == &b":method"[..] {
             if self.method.is_none() {
-                match std::str::from_utf8(value) {
-                    Ok(text) => self.method = Some(text.to_owned()),
-                    Err(_) => self.bad = true,
-                }
+                let Some(text) = strict_text(value) else {
+                    return false;
+                };
+                self.method = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
             }
         } else if name == &b":path"[..] {
             if self.path.is_none() {
-                match std::str::from_utf8(value) {
-                    Ok(text) => self.path = Some(text.to_owned()),
-                    Err(_) => self.bad = true,
-                }
+                let Some(text) = strict_text(value) else {
+                    return false;
+                };
+                self.path = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
             }
         } else if name == &b":authority"[..] {
             if self.authority.is_none() {
-                self.authority = Some(match std::str::from_utf8(value) {
-                    Ok(text) => text.to_owned(),
-                    Err(_) => String::new(),
-                });
+                let Some(text) = authority_text(value) else {
+                    return false;
+                };
+                self.authority = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
             }
-        } else if !name.starts_with(b":") {
-            self.headers.push((text_lossy(name), text_lossy(value)));
+        } else if name.starts_with(b":") {
+            if !field_value_ok(value) {
+                return false;
+            }
+        } else {
+            let Some(value) = lossy_text(value) else {
+                return false;
+            };
+            self.headers.push((ascii_text(name), value));
         }
+        true
     }
 
     fn finish(self) -> Option<H3Request> {
-        if self.bad {
-            return None;
-        }
         let method = self.method?;
         if method.is_empty() || !method.bytes().all(is_tchar) {
             return None;
@@ -1475,11 +1486,10 @@ pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
     let mut draft = H3Draft::empty();
     let mut shaped = true;
     if visit_plain_qpack(block, &mut |name, value| {
-        if !field_name_ok(name) || !field_value_ok(value) {
+        if !draft.field(name, value) {
             shaped = false;
             return false;
         }
-        draft.field(name, value);
         true
     })
     .is_some()
@@ -1507,7 +1517,9 @@ pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
     }
     let mut draft = H3Draft::with_capacity(header_count);
     for (name, value) in &fields {
-        draft.field(name, value);
+        if !draft.field(name, value) {
+            return None;
+        }
     }
     draft.finish()
 }
@@ -1544,6 +1556,46 @@ fn text_lossy(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
         Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn control_ascii(bytes: &[u8]) -> Option<bool> {
+    let mut ascii = true;
+    for &byte in bytes {
+        if byte != b'\t' && (byte < b' ' || byte == 0x7f) {
+            return None;
+        }
+        ascii &= byte < 0x80;
+    }
+    Some(ascii)
+}
+
+fn ascii_text(bytes: &[u8]) -> String {
+    // Safety: callers validated every byte as ASCII.
+    unsafe { String::from_utf8_unchecked(bytes.to_vec()) }
+}
+
+fn lossy_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        Some(text_lossy(bytes))
+    }
+}
+
+fn strict_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+}
+
+fn authority_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        Some(std::str::from_utf8(bytes).map_or_else(|_| String::new(), |text| text.to_owned()))
     }
 }
 
