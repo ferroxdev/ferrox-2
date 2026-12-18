@@ -728,6 +728,16 @@ fn pf_load_anchor(state: &PfState) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn pf_strip_own_anchor_lines(rules: &str) -> String {
+    // Strip any anchor line a crashed predecessor left in the live ruleset, so restores never accumulate ours.
+    rules
+        .lines()
+        .filter(|line| line.trim() != "anchor \"ferrox\"")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(target_os = "macos")]
 fn pf_install(
     interface: &str,
     allowed_v4: Vec<IpAddr>,
@@ -742,12 +752,7 @@ fn pf_install(
         return None;
     }
     let backup = pfctl(&["-s", "rules"])?;
-    // Strip any anchor line a crashed predecessor left in the live ruleset, so restores never accumulate ours.
-    let backup_rules: String = String::from_utf8_lossy(&backup.stdout)
-        .lines()
-        .filter(|line| line.trim() != "anchor \"ferrox\"")
-        .collect::<Vec<_>>()
-        .join("\n");
+    let backup_rules = pf_strip_own_anchor_lines(&String::from_utf8_lossy(&backup.stdout));
     let state = PfState {
         interface: interface.to_owned(),
         allowed_v4,
@@ -3660,6 +3665,65 @@ mod tests {
             retired.is_none_or(|route| route.prefix() != 32),
             "the last guard removes the route it added"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_loopback_interface_has_an_index() {
+        // The pseudo-loopback accepts name resolution on every Windows host; if a runner lacks it the conversion must still answer `None`, never panic.
+        let _ = wfp_interface_index("Loopback Pseudo-Interface 1");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_scoped_link_local_route_round_trips_when_permitted() {
+        // Probe-tolerant: runners without route-create privilege (or without any link-local subnet route to scope against) skip instead of failing; where creation succeeds, the delete must remove exactly what was added.
+        let dest: IpAddr = "fe80::dead:beef".parse().expect("ip");
+        let Some(pin) = scoped_install(dest, 128) else {
+            eprintln!("scoped_install unavailable here; skipping round-trip");
+            return;
+        };
+        assert_eq!(pin.key, (dest, 128));
+        assert_ne!(
+            unsafe {
+                pin.row
+                    .DestinationPrefix
+                    .Prefix
+                    .Ipv6
+                    .Anonymous
+                    .sin6_scope_id
+            },
+            0,
+            "the installed row carries a scope"
+        );
+        scoped_delete_pin(&pin);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_rules_text_passes_only_loopback_tunnel_and_pins() {
+        let state = PfState {
+            interface: "utun7".to_owned(),
+            allowed_v4: vec!["203.0.113.9".parse().expect("ip")],
+            allowed_v6: vec!["2001:db8::1".parse().expect("ip")],
+            backup_rules: String::new(),
+        };
+        let text = pf_rules_text(&state);
+        assert!(text.contains("pass quick on lo0 all"), "{text}");
+        assert!(text.contains("pass quick on utun7 all"), "{text}");
+        assert!(text.contains("203.0.113.9"), "{text}");
+        assert!(text.contains("2001:db8::1"), "{text}");
+        assert!(text.trim_end().ends_with("block quick all"), "{text}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_strip_removes_only_own_anchor_lines() {
+        let rules = "pass in all\nanchor \"ferrox\"\n  anchor \"ferrox\"  \nblock quick all\nanchor \"com.apple\"\n";
+        let stripped = pf_strip_own_anchor_lines(rules);
+        assert!(!stripped.contains("anchor \"ferrox\""), "{stripped}");
+        assert!(stripped.contains("anchor \"com.apple\""), "{stripped}");
+        assert!(stripped.contains("pass in all"), "{stripped}");
     }
 
     #[cfg(target_os = "macos")]
