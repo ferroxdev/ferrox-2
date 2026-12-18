@@ -183,7 +183,7 @@ const OPTION_NAME_MAX: usize = 20;
 #[allow(clippy::large_enum_variant)]
 enum OptionLine<'a> {
     Borrowed {
-        values: [&'a str; OPTION_LINE_MAX_PARAMETERS],
+        values: [&'a str; OPTION_LINE_BORROWED_PARAMETERS],
         len: usize,
     },
     Owned(Vec<Cow<'a, str>>),
