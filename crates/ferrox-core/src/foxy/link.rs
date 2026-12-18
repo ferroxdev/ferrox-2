@@ -179,20 +179,41 @@ fn percent_decode(text: &str) -> InlineString<32> {
     }
     if bytes.len() <= 64 {
         let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+        let ptr = buf.as_mut_ptr().cast::<u8>();
         let mut len = 0;
-        let mut high = 0u8;
         let mut at = 0;
         while at < bytes.len() {
-            let (byte, step) = decode_next(bytes, at);
-            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-            unsafe { buf.get_unchecked_mut(len).write(byte) };
-            len += 1;
-            high |= byte;
-            at += step;
+            let byte = bytes[at];
+            if byte == b'%'
+                && at + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+            {
+                // SAFETY: each output consumes at least one input, so len < bytes.len() <= 64.
+                unsafe { ptr.add(len).write(hi << 4 | lo) };
+                len += 1;
+                at += 3;
+                continue;
+            }
+            if byte == b'+' {
+                // SAFETY: each output consumes at least one input, so len < bytes.len() <= 64.
+                unsafe { ptr.add(len).write(b' ') };
+                len += 1;
+                at += 1;
+                continue;
+            }
+            let start = at;
+            at += 1;
+            while at < bytes.len() && bytes[at] != b'%' && bytes[at] != b'+' {
+                at += 1;
+            }
+            let run = &bytes[start..at];
+            // SAFETY: the decoded length never exceeds the consumed input, which stays within the 64-byte buffer.
+            unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), ptr.add(len), run.len()) };
+            len += run.len();
         }
         // SAFETY: the loop initialised bytes 0..len.
-        let decoded = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
+        let decoded = unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) };
+        if !decoded.is_ascii() && std::str::from_utf8(decoded).is_err() {
             return InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
         }
         return InlineString::from_inline_bytes(InlineBytes::from_slice(decoded));
