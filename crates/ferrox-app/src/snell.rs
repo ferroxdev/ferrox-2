@@ -56,6 +56,9 @@ const WAITING_DISCARD_LIMIT: usize = 0x80001;
 const MAX_CONNECTIONS: usize = 256;
 const PUMP_BUFFER: usize = 16 * 1024;
 const PUMP_HEADROOM: usize = HEADER_CIPHER;
+/// The most records one 16 KiB v4 upload read can need at the minimum grown limit; three segments each.
+const V4_DIRECT_RECORDS: usize = 12;
+const V4_DIRECT_PARTS: usize = V4_DIRECT_RECORDS * 3;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
@@ -2391,11 +2394,62 @@ impl RecordWriter {
         Ok(payload.len())
     }
 
+    fn write_v4_direct_batch(&mut self, payload: &mut [u8], limit: usize) -> io::Result<()> {
+        let records = payload.len().div_ceil(limit);
+        let Self {
+            inner, out, kind, ..
+        } = self;
+        let WriterKind::V4 { cipher, nonce, .. } = kind else {
+            unreachable!()
+        };
+        out.clear();
+        out.reserve(records * (HEADER_CIPHER + TAG_LEN));
+        let mut heads = [0usize; V4_DIRECT_RECORDS];
+        let mut tags = [0usize; V4_DIRECT_RECORDS];
+        let mut lens = [0usize; V4_DIRECT_RECORDS];
+        let mut at = 0usize;
+        for i in 0..records {
+            let take = limit.min(payload.len() - at);
+            let hdr_at = out.len();
+            out.extend_from_slice(&header_plain(0, take));
+            out.resize(hdr_at + HEADER_CIPHER, 0);
+            let tag = Self::seal_into(cipher, nonce, &[], &mut out[hdr_at..hdr_at + HEADER_PLAIN]);
+            out[hdr_at + HEADER_PLAIN..hdr_at + HEADER_CIPHER].copy_from_slice(&tag);
+            let tag = Self::seal_into(cipher, nonce, &[], &mut payload[at..at + take]);
+            let tag_at = out.len();
+            out.extend_from_slice(&tag);
+            heads[i] = hdr_at;
+            tags[i] = tag_at;
+            lens[i] = take;
+            at += take;
+        }
+        let mut parts: [&[u8]; V4_DIRECT_PARTS] = [&[]; V4_DIRECT_PARTS];
+        let mut count = 0usize;
+        let mut at = 0usize;
+        for i in 0..records {
+            parts[count] = &out[heads[i]..heads[i] + HEADER_CIPHER];
+            count += 1;
+            let end = at + lens[i];
+            parts[count] = &payload[at..end];
+            count += 1;
+            parts[count] = &out[tags[i]..tags[i] + TAG_LEN];
+            count += 1;
+            at = end;
+        }
+        crate::proxy::write_all_parts::<V4_DIRECT_PARTS>(inner.as_mut(), &parts[..count])
+    }
+
     /// Frame one v4 record in place: the header goes into the caller's front headroom and the payload is
     /// sealed where it was read, so the pump's bytes reach the socket without a staging copy. Falls back to
     /// [`Self::write_v4_batched`] on the first record (salt + initial padding) or while a read outgrows the
     /// still-growing frame limit, where the record does not fit the reserved headroom.
-    fn write_in_place(&mut self, buf: &mut [u8], head: usize, n: usize) -> io::Result<()> {
+    fn write_in_place(
+        &mut self,
+        buf: &mut [u8],
+        head: usize,
+        n: usize,
+        direct: bool,
+    ) -> io::Result<()> {
         if !matches!(&self.kind, WriterKind::V4 { .. }) {
             self.write(&buf[head..head + n])?;
             return Ok(());
@@ -2410,6 +2464,14 @@ impl RecordWriter {
             }
         );
         if !salt_sent || n > limit {
+            let records = if limit == 0 {
+                usize::MAX
+            } else {
+                n.div_ceil(limit)
+            };
+            if direct && salt_sent && records <= V4_DIRECT_RECORDS {
+                return self.write_v4_direct_batch(&mut buf[head..head + n], limit);
+            }
             self.write_v4_batched(&buf[head..head + n], limit)?;
             return Ok(());
         }
@@ -2842,6 +2904,16 @@ impl Write for ObfsWriter {
                 self.client_hello_exact(buf)?;
                 Ok(buf.len())
             }
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.mode == ObfsMode::None {
+            return self.inner.write_vectored(bufs);
+        }
+        match bufs.iter().find(|buf| !buf.is_empty()) {
+            Some(buf) => self.write(buf),
+            None => Ok(0),
         }
     }
 
@@ -4100,7 +4172,7 @@ impl SnellOut {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(writer) = slot.as_mut() {
-            return writer.write_in_place(buf, head, n);
+            return writer.write_in_place(buf, head, n, out.obfs.mode == ObfsMode::None);
         }
         let half = session
             .writer_half
@@ -5447,6 +5519,33 @@ mod tests {
         }
     }
 
+    struct ProbeVectoredWriter {
+        bytes: std::sync::Arc<Mutex<Vec<u8>>>,
+        segments: std::sync::Arc<Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl Write for ProbeVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[std::io::IoSlice::new(buf)])
+        }
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> io::Result<usize> {
+            let mut bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut segments = self.segments.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut total = 0usize;
+            for buf in bufs {
+                if !buf.is_empty() {
+                    segments.push((buf.as_ptr() as usize, buf.len()));
+                    bytes.extend_from_slice(buf);
+                    total += buf.len();
+                }
+            }
+            Ok(total)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn blake2b_variable_matches_independent_vectors() {
         assert_eq!(
@@ -5852,7 +5951,7 @@ mod tests {
         pump[PUMP_HEADROOM..PUMP_HEADROOM + n].copy_from_slice(&payload);
         let base = pump.as_ptr() as usize;
         in_place
-            .write_in_place(&mut pump, PUMP_HEADROOM, n)
+            .write_in_place(&mut pump, PUMP_HEADROOM, n, false)
             .unwrap();
 
         let (sink_writer, batched) = vec_writer();
@@ -5873,6 +5972,68 @@ mod tests {
             "the sink reads the record straight out of the caller's buffer"
         );
         assert!(ptr >= base && ptr + probe_bytes.len() <= base + pump.len());
+    }
+
+    #[test]
+    fn in_place_v4_batch_writes_caller_segments_without_a_stage() {
+        let payload = vec![0x6b_u8; 10_000];
+        let n = payload.len();
+        let limit = 1024usize;
+
+        let probe_bytes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let probe_segments = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut direct = sent_v4_writer(Box::new(ProbeVectoredWriter {
+            bytes: std::sync::Arc::clone(&probe_bytes),
+            segments: std::sync::Arc::clone(&probe_segments),
+        }));
+        if let WriterKind::V4 {
+            payload_limit,
+            last_write,
+            ..
+        } = &mut direct.kind
+        {
+            *payload_limit = limit as i64;
+            *last_write = now_unix();
+        }
+        let mut pump = vec![0u8; PUMP_HEADROOM + MAX_PAYLOAD_V45 + TAG_LEN];
+        pump[PUMP_HEADROOM..PUMP_HEADROOM + n].copy_from_slice(&payload);
+        let base = pump.as_ptr() as usize;
+        let body = base + PUMP_HEADROOM;
+        direct
+            .write_in_place(&mut pump, PUMP_HEADROOM, n, true)
+            .unwrap();
+
+        let (sink_writer, batched) = vec_writer();
+        let mut out_of_place = sent_v4_writer(sink_writer);
+        if let WriterKind::V4 {
+            payload_limit,
+            last_write,
+            ..
+        } = &mut out_of_place.kind
+        {
+            *payload_limit = limit as i64;
+            *last_write = now_unix();
+        }
+        out_of_place.write(&payload).unwrap();
+
+        let records = n.div_ceil(limit);
+        assert_eq!(direct.out.len(), records * (HEADER_CIPHER + TAG_LEN));
+        assert_eq!(
+            *probe_bytes.lock().unwrap(),
+            batched.lock().unwrap().clone(),
+            "the direct batch is byte-identical to the staged batch"
+        );
+        let segments = probe_segments.lock().unwrap().clone();
+        let caller_payload: usize = segments
+            .iter()
+            .filter(|&&(ptr, len)| ptr >= body && ptr + len <= body + n)
+            .map(|&(_, len)| len)
+            .sum();
+        assert_eq!(
+            caller_payload, n,
+            "every payload byte was sealed in and written from the caller's buffer"
+        );
+        assert!(segments.iter().any(|&(ptr, _)| ptr == body));
     }
 
     #[test]

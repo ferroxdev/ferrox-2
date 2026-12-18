@@ -18371,6 +18371,19 @@ impl FrameSource for Half<crate::anytls::AnyTlsStream> {
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
         }
     }
+
+    fn wait_frame(&self, turn: Duration) -> FrameWait<Self::Frame> {
+        match self {
+            Self::Split { read, .. } => match read.lock() {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(_) => FrameWait::Lost,
+            },
+            Self::Shared { inner, .. } => match Self::spin_lock(inner) {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(()) => FrameWait::Lost,
+            },
+        }
+    }
 }
 
 impl FrameSource for Half<crate::ssh::SshChannel> {
