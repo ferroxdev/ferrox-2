@@ -48,6 +48,8 @@ vmess-raw-udp-8|server-threads|1.36|
 # threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
 # client reactor does not serve this leg.
 vless-raw-mixed-8|server-threads|1.90|
+vless-raw-mixed-8|best|0.70|
+vless-raw-mixed-8|best-splice|0.69|
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
 # one thread over xray-core, whose server reads 9 or 10 (CI runs read 11/10 and 11/9).
 vless-raw-mux-mixed-8|server-threads|1.22|
