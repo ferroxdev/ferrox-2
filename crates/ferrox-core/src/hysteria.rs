@@ -1157,6 +1157,67 @@ pub fn verify_auth_request_any(block: &[u8], expected_auths: &[&str]) -> bool {
     verify_auth_request_full(block, expected_auths).is_some()
 }
 
+/// A plain literal QPACK block, names and values uncompressed, can be walked without building the field list; anything else falls back to `hpack::qpack_fields`.
+fn visit_plain_qpack(block: &[u8], visit: &mut impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
+    if block.len() < 2 || block[0] != 0 || block[1] != 0 {
+        return None;
+    }
+    let mut at = 2usize;
+    while at < block.len() {
+        if block[at] & 0xE0 != 0x20 || block[at] & 0x08 != 0 {
+            return None;
+        }
+        let name_len = read_qpack_int(block, &mut at, 3)?;
+        let name_end = at.checked_add(name_len)?;
+        let name = block.get(at..name_end)?;
+        at = name_end;
+        if *block.get(at)? & 0x80 != 0 {
+            return None;
+        }
+        let value_len = read_qpack_int(block, &mut at, 7)?;
+        let value_end = at.checked_add(value_len)?;
+        let value = block.get(at..value_end)?;
+        at = value_end;
+        if !visit(name, value) {
+            return Some(());
+        }
+    }
+    Some(())
+}
+
+fn read_qpack_int(block: &[u8], at: &mut usize, prefix: u8) -> Option<usize> {
+    let max = (1usize << prefix) - 1;
+    let first = *block.get(*at)?;
+    *at += 1;
+    let mut value = usize::from(first & max as u8);
+    if value < max {
+        return Some(value);
+    }
+    let mut shift = 0u32;
+    loop {
+        let byte = *block.get(*at)?;
+        *at += 1;
+        value = value.checked_add(usize::from(byte & 0x7f).checked_shl(shift)?)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift = shift.checked_add(7)?;
+    }
+}
+
+fn visit_qpack(block: &[u8], mut visit: impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
+    if visit_plain_qpack(block, &mut visit).is_some() {
+        return Some(());
+    }
+    let fields = hpack::qpack_fields(block)?;
+    for (name, value) in &fields {
+        if !visit(name, value) {
+            break;
+        }
+    }
+    Some(())
+}
+
 /// Verified auth plus the client's advertised receive rate (`hysteria-cc-rx`, 0 when absent or malformed): the rate the server paces this client's downlink at.
 #[must_use]
 pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option<u64> {
@@ -1170,41 +1231,31 @@ pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option
     let mut auth_seen = false;
     let mut cc_rx = 0u64;
     let mut cc_rx_seen = false;
-    hpack::qpack_visit(block, |name, value| {
+    visit_qpack(block, |name, value| {
         match name {
-            b":method" => {
-                if !method_seen {
-                    method_seen = true;
-                    method = value == b"POST";
-                }
+            b":method" if !method_seen => {
+                method_seen = true;
+                method = value == b"POST";
             }
-            b":authority" => {
-                if !authority_seen {
-                    authority_seen = true;
-                    authority = value == AUTH_AUTHORITY.as_bytes();
-                }
+            b":authority" if !authority_seen => {
+                authority_seen = true;
+                authority = value == AUTH_AUTHORITY.as_bytes();
             }
-            b":path" => {
-                if !path_seen {
-                    path_seen = true;
-                    path = value == AUTH_PATH.as_bytes();
-                }
+            b":path" if !path_seen => {
+                path_seen = true;
+                path = value == AUTH_PATH.as_bytes();
             }
-            key if key == AUTH_HEADER.as_bytes() => {
-                if !auth_seen {
-                    auth_seen = true;
-                    for expected in expected_auths {
-                        if !expected.is_empty() {
-                            auth |= constant_time_eq(value, expected.as_bytes());
-                        }
+            key if key == AUTH_HEADER.as_bytes() && !auth_seen => {
+                auth_seen = true;
+                for expected in expected_auths {
+                    if !expected.is_empty() {
+                        auth |= constant_time_eq(value, expected.as_bytes());
                     }
                 }
             }
-            key if key == CC_RX_HEADER.as_bytes() => {
-                if !cc_rx_seen {
-                    cc_rx_seen = true;
-                    cc_rx = rate_of(value);
-                }
+            key if key == CC_RX_HEADER.as_bytes() && !cc_rx_seen => {
+                cc_rx_seen = true;
+                cc_rx = rate_of(value);
             }
             _ => {}
         }
@@ -1225,25 +1276,19 @@ pub fn is_hysteria_auth_shape(block: &[u8]) -> bool {
     let mut method_seen = false;
     let mut authority_seen = false;
     let mut path_seen = false;
-    hpack::qpack_visit(block, |name, value| {
+    visit_qpack(block, |name, value| {
         match name {
-            b":method" => {
-                if !method_seen {
-                    method_seen = true;
-                    method = value == b"POST";
-                }
+            b":method" if !method_seen => {
+                method_seen = true;
+                method = value == b"POST";
             }
-            b":authority" => {
-                if !authority_seen {
-                    authority_seen = true;
-                    authority = value == AUTH_AUTHORITY.as_bytes();
-                }
+            b":authority" if !authority_seen => {
+                authority_seen = true;
+                authority = value == AUTH_AUTHORITY.as_bytes();
             }
-            b":path" => {
-                if !path_seen {
-                    path_seen = true;
-                    path = value == AUTH_PATH.as_bytes();
-                }
+            b":path" if !path_seen => {
+                path_seen = true;
+                path = value == AUTH_PATH.as_bytes();
             }
             _ => {}
         }
@@ -1275,25 +1320,19 @@ pub fn read_auth_response_full(block: &[u8]) -> Option<(bool, u64)> {
     let mut cc_rx = 0u64;
     let mut udp_seen = false;
     let mut cc_rx_seen = false;
-    hpack::qpack_visit(block, |name, value| {
+    visit_qpack(block, |name, value| {
         match name {
-            b":status" => {
-                if !status_seen {
-                    status_seen = true;
-                    status = value == b"233";
-                }
+            b":status" if !status_seen => {
+                status_seen = true;
+                status = value == b"233";
             }
-            key if key == UDP_HEADER.as_bytes() => {
-                if !udp_seen {
-                    udp_seen = true;
-                    udp = value == b"true";
-                }
+            key if key == UDP_HEADER.as_bytes() && !udp_seen => {
+                udp_seen = true;
+                udp = value == b"true";
             }
-            key if key == CC_RX_HEADER.as_bytes() => {
-                if !cc_rx_seen {
-                    cc_rx_seen = true;
-                    cc_rx = rate_of(value);
-                }
+            key if key == CC_RX_HEADER.as_bytes() && !cc_rx_seen => {
+                cc_rx_seen = true;
+                cc_rx = rate_of(value);
             }
             _ => {}
         }
