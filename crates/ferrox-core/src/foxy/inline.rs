@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 
 use smallvec::SmallVec;
@@ -333,7 +334,7 @@ impl<const N: usize> PartialOrd for InlineString<N> {
 }
 
 pub(crate) struct InlineWriter<const N: usize> {
-    data: [u8; N],
+    data: [MaybeUninit<u8>; N],
     len: usize,
 }
 
@@ -341,14 +342,14 @@ impl<const N: usize> InlineWriter<N> {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            data: [0u8; N],
+            data: [MaybeUninit::uninit(); N],
             len: 0,
         }
     }
 
     #[inline]
     pub(crate) fn push_byte(&mut self, byte: u8) {
-        self.data[self.len] = byte;
+        self.data[self.len].write(byte);
         self.len += 1;
     }
 
@@ -383,7 +384,7 @@ impl<const N: usize> InlineWriter<N> {
         if self.len == N {
             return false;
         }
-        self.data[self.len] = byte;
+        self.data[self.len].write(byte);
         self.len += 1;
         true
     }
@@ -406,17 +407,28 @@ impl<const N: usize> InlineWriter<N> {
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, add: &[u8]) {
         let end = self.len + add.len();
-        self.data[self.len..end].copy_from_slice(add);
+        assert!(end <= N);
+        // SAFETY: assert proved the destination fits and add initialises every written byte.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                add.as_ptr(),
+                self.data.as_mut_ptr().add(self.len).cast::<u8>(),
+                add.len(),
+            );
+        }
         self.len = end;
     }
 
     #[inline]
     pub(crate) fn finish(self) -> InlineBytes<N> {
-        InlineBytes::from_slice(&self.data[..self.len])
+        // SAFETY: writes are contiguous from zero, so the first len bytes are initialised.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), self.len) };
+        InlineBytes::from_slice(bytes)
     }
 
     #[inline]
     pub(crate) fn finish_string(self) -> InlineString<N> {
-        InlineString::from_inline_bytes(InlineBytes::from_slice(&self.data[..self.len]))
+        InlineString::from_inline_bytes(self.finish())
     }
 }

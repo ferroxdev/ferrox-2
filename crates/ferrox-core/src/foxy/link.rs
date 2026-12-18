@@ -177,44 +177,37 @@ fn percent_decode(text: &str) -> InlineString<32> {
     if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
         return InlineString::from_text(text);
     }
-    let mut buf = [MaybeUninit::<u8>::uninit(); 32];
-    let mut len = 0;
-    let mut high = 0u8;
+    if bytes.len() <= 64 {
+        let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+        let mut len = 0;
+        let mut high = 0u8;
+        let mut at = 0;
+        while at < bytes.len() {
+            let (byte, step) = decode_next(bytes, at);
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            unsafe { buf.get_unchecked_mut(len).write(byte) };
+            len += 1;
+            high |= byte;
+            at += step;
+        }
+        // SAFETY: the loop initialised bytes 0..len.
+        let decoded = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
+            return InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+        }
+        return InlineString::from_inline_bytes(InlineBytes::from_slice(decoded));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         let (byte, step) = decode_next(bytes, at);
-        if len == 32 {
-            let mut out = Vec::with_capacity(bytes.len());
-            // SAFETY: all 32 bytes were written before len reached 32.
-            let initialized =
-                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 32) };
-            out.extend_from_slice(initialized);
-            out.push(byte);
-            at += step;
-            while at < bytes.len() {
-                let (byte, step) = decode_next(bytes, at);
-                out.push(byte);
-                at += step;
-            }
-            return match String::from_utf8(out) {
-                Ok(text) => InlineString::from_owned(text),
-                Err(err) => {
-                    InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned())
-                }
-            };
-        }
-        // SAFETY: len is strictly less than 32.
-        unsafe { buf.get_unchecked_mut(len).write(byte) };
-        len += 1;
-        high |= byte;
+        out.push(byte);
         at += step;
     }
-    // SAFETY: the first len bytes were written in the loop.
-    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-    if high & 0x80 != 0 && std::str::from_utf8(bytes).is_err() {
-        return InlineString::from_owned(String::from_utf8_lossy(bytes).into_owned());
+    match String::from_utf8(out) {
+        Ok(text) => InlineString::from_owned(text),
+        Err(err) => InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
     }
-    InlineString::from_inline_bytes(InlineBytes::from_slice(bytes))
 }
 
 #[inline(always)]
