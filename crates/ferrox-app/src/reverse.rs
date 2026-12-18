@@ -617,7 +617,7 @@ impl Session {
         } else {
             return None;
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::SeqCst);
         self.total.fetch_add(1, Ordering::Relaxed);
         let new = ferrox_core::mux::Outgoing {
             id,
@@ -686,7 +686,7 @@ impl Session {
             .and_then(|mut slots| slots.remove(&id));
         if let Some(slot) = removed {
             slot.cancelled.store(true, Ordering::Relaxed);
-            self.active.fetch_sub(1, Ordering::Relaxed);
+            self.active.fetch_sub(1, Ordering::SeqCst);
             if let Ok(mut ids) = self.ids.lock() {
                 ids.give_back();
             }
@@ -713,14 +713,14 @@ impl Session {
         if slot.half_closed {
             // The End frame already went out at half-close; just retire the slot.
             cancelled.store(true, Ordering::Relaxed);
-            self.active.fetch_sub(1, Ordering::Relaxed);
+            self.active.fetch_sub(1, Ordering::SeqCst);
             if let Ok(mut ids) = self.ids.lock() {
                 ids.give_back();
             }
             return;
         }
         cancelled.store(true, Ordering::Relaxed);
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        self.active.fetch_sub(1, Ordering::SeqCst);
         let Ok(mut ends) = self.ends.lock() else {
             return;
         };
@@ -820,7 +820,8 @@ impl Session {
     }
 
     pub(crate) fn active_connections(&self) -> u32 {
-        self.active.load(Ordering::Relaxed) + self.pending.load(Ordering::Relaxed)
+        let pending = self.pending.load(Ordering::SeqCst);
+        pending + self.active.load(Ordering::SeqCst)
     }
 }
 
@@ -910,7 +911,7 @@ impl Portal {
         };
         let chosen = least(true).or_else(|| least(false))?;
         if reserve {
-            chosen.pending.fetch_add(1, Ordering::Relaxed);
+            chosen.pending.fetch_add(1, Ordering::SeqCst);
         }
         Some(chosen)
     }
@@ -926,7 +927,7 @@ impl Portal {
         loop {
             let session = self.pick_excluding(&tried, true)?;
             let opened = session.open(target, cap);
-            session.pending.fetch_sub(1, Ordering::Relaxed);
+            session.pending.fetch_sub(1, Ordering::SeqCst);
             if let Some((id, flow)) = opened {
                 return Some((session, id, flow));
             }
