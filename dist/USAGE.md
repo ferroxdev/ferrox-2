@@ -93,7 +93,7 @@ The foxy list prints one line per country and one per city with the number of pu
 ./dist/ferrox-cli.sh up --warp --warp-mode mim          # MASQUE in MASQUE
 ./dist/ferrox-cli.sh up --warp --vpn           # whole-device capture through WARP
 ./dist/ferrox-cli.sh up --foxy --warp          # sign in and egress through WARP
-./dist/ferrox-cli.sh up --psiphon --warp       # the native Psiphon lane through WARP
+./dist/ferrox-cli.sh up --psiphon-cdn --warp   # the CDN-fronted Psiphon lane through WARP
 ./dist/ferrox-cli.sh up --veepn --warp         # the VeePN plane and edges through WARP
 ./dist/ferrox-cli.sh up --foxy --warp --warp-mode masque
 ./dist/ferrox-cli.sh up --foxy --udp-via warp  # TCP on foxy, datagrams on WARP
@@ -186,11 +186,11 @@ ferrox-cli up --vmess host:443 --uuid ID --network tcp
 ferrox-cli up --trojan host:443 --password PW
 ferrox-cli up --ss host:8388 --method aes-256-gcm --password PW
 ferrox-cli up --link 'snell://psk@host:8388?version=5'   # any supported scheme
-ferrox-cli up --psiphon                   # native OSSH/SSH, no client binary
+ferrox-cli up --psiphon-cdn               # CDN-fronted OSSH/SSH, no client binary
 ferrox-cli up --config mine.json          # served verbatim, any inbound/outbound
 ```
 
-The Psiphon lane needs no account and no client binary: it fetches the signed server list and speaks OSSH/SSH itself. `--psiphon` is the normal path; `--psiphon-cdn` asks for CDN fronting and beast mode in one flag, while `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the two settings directly. Fronted-meek entries are dialled through their CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH, and conduits still need volunteer relays. The public private-compartment id is the default, and `--psiphon-compartment ID` overrides it.
+The Psiphon lane needs no account and no client binary: it fetches the signed server list and speaks OSSH/SSH itself. Use `--psiphon-cdn` in restricted networks: it requests CDN fronting and beast mode, while plain `--psiphon` dials Psiphon servers directly and commonly fails where those servers are blocked. `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the same two settings directly. Fronted-meek entries are dialled through their CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH, and conduits still need volunteer relays. The public private-compartment id is the default, and `--psiphon-compartment ID` overrides it.
 
 The vless converter writes `tcp`, `ws`, `grpc`, `httpupgrade` and `xhttp`, with `security=none|tls|reality`. Anything else (kcp, quic, hysteria, httpheader, masque, xdrive) goes through `--config`: those are config shapes this binary already serves, and the converter does not guess at them. A share-link lane with no link, a missing `--uuid`, or a missing password is refused before the lane starts, with the example to run.
 

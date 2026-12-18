@@ -91,7 +91,7 @@ Pick an exit before connecting — the catalogue is public, so this needs no acc
 ./ferrox-cli.sh up --warp --vpn                 # whole-device capture through WARP
 ./ferrox-cli.sh up --foxy --udp-via warp        # TCP on foxy, UDP on the WARP outbound
 ./ferrox-cli.sh up --foxy --vpn --warp          # TUN capture pinned to the WARP edge
-./ferrox-cli.sh up --psiphon --warp             # the native Psiphon lane through WARP
+./ferrox-cli.sh up --psiphon-cdn --warp         # the CDN-fronted Psiphon lane through WARP
 ./ferrox-cli.sh up --veepn --warp               # the VeePN plane and edges through WARP
 ```
 
@@ -135,7 +135,7 @@ Add `--vpn` on any platform to capture the whole host (it needs root/Administrat
 
 Here the server is in the link or the `HOST:PORT` — unlike Foxy, these lanes dial the server you name. `--link` takes any scheme the apps accept: `vless`, `vmess`, `trojan`, `ss`/`ss2022`, `hysteria`/`hysteria2`, `tuic`, `anytls`, `shadowtls`, `snell`, `naive`, `wireguard`, `socks` and `http`. An invocation that cannot start the lane it names is refused before anything runs: `up --vless` with no link prints the example, `up --vmess` without `--uuid` names the missing id, and a rejected `up` leaves a lane that is already carrying traffic untouched.
 
-The Psiphon lane is native: `./ferrox-cli.sh up --psiphon --vpn` (or `./ferrox-cli.sh up --psiphon` with apps pointed at the fronts) fetches the signed server list and speaks OSSH/SSH itself, with no `psiphon-tunnel-core` and no account. `--psiphon-cdn` asks for CDN fronting and beast mode in one flag; `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the two settings directly. A fronted entry is dialled through its CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH with one line, and conduit still needs volunteer relays. The public private-compartment id is the default; `--psiphon-compartment ID` overrides it.
+The Psiphon lane is native: `./ferrox-cli.sh up --psiphon-cdn --vpn` (or without `--vpn` for the fronts) fetches the signed server list and speaks OSSH/SSH itself, with no `psiphon-tunnel-core` and no account. Use `--psiphon-cdn` in restricted networks: it requests CDN fronting and beast mode, while plain `--psiphon` dials Psiphon servers directly and commonly fails where those servers are blocked. `--psiphon-conduit-mode private` and `--psiphon-cdn-profile fronted` name the same two settings directly. A fronted entry is dialled through its CDN front with the version-4 meek cookie; a list with no fronted entry falls back to SSH/OSSH with one line, and conduit still needs volunteer relays. The public private-compartment id is the default; `--psiphon-compartment ID` overrides it.
 
 ## Ports, on every platform
 
