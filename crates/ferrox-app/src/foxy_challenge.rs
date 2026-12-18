@@ -203,10 +203,9 @@ impl Jar {
             }
             if !self.by_name.contains_key(&(name.clone(), domain.clone()))
                 && self.by_name.len() >= MAX_COOKIES
+                && let Some(oldest) = self.by_name.keys().next().cloned()
             {
-                if let Some(oldest) = self.by_name.keys().next().cloned() {
-                    self.by_name.remove(&oldest);
-                }
+                self.by_name.remove(&oldest);
             }
             self.by_name
                 .insert((name, domain), (value.to_owned(), host_only));
@@ -1602,7 +1601,7 @@ mod header_host_cost {
         jar.absorb("edge.example.com", &reply);
         let header = jar.header("edge.example.com").expect("small cookie kept");
         assert_eq!(header, "small=1", "the oversized cookie is skipped whole");
-        for index in 0..(MAX_COOKIES + 64) {
+        for index in 0..(super::MAX_COOKIES + 64) {
             let reply = crate::foxy_account::Reply {
                 status: 200,
                 headers: vec![("Set-Cookie".to_owned(), format!("c{index}=v{index}"))],
@@ -1612,7 +1611,7 @@ mod header_host_cost {
         }
         assert_eq!(
             jar.by_name.len(),
-            MAX_COOKIES,
+            super::MAX_COOKIES,
             "the jar never grows past its bound"
         );
     }
