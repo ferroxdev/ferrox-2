@@ -62,8 +62,7 @@ impl ByteIo for NoiseStream {
                 if available > 0 {
                     let take = available.min(buf.len() - filled);
                     let start = state.pending_offset;
-                    buf[filled..filled + take]
-                        .copy_from_slice(&state.pending[start..start + take]);
+                    buf[filled..filled + take].copy_from_slice(&state.pending[start..start + take]);
                     filled += take;
                     state.pending_offset += take;
                     if state.pending_offset == state.pending.len() {

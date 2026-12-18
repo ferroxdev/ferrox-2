@@ -317,10 +317,7 @@ fn read_rr(bytes: &[u8], pos: &mut usize) -> Result<Rr, String> {
     })
 }
 
-pub(crate) fn decode_rdata_txt_into(
-    mut data: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
+pub(crate) fn decode_rdata_txt_into(mut data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     loop {
         let (&length, rest) = data.split_first().ok_or("unexpected EOF")?;
         let length = usize::from(length);
@@ -474,11 +471,7 @@ pub(crate) fn parse_query_fast<'a>(bytes: &'a [u8], domain: &Name) -> Option<Fas
     }
     let class = be16(bytes, pos + 2).ok()?;
     let ttl = u32::from_be_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?);
-    if class < 1232
-        || (ttl >> 16) & 0xff != 0
-        || bytes[pos + 8] != 0
-        || bytes[pos + 9] != 0
-    {
+    if class < 1232 || (ttl >> 16) & 0xff != 0 || bytes[pos + 8] != 0 || bytes[pos + 9] != 0 {
         return None;
     }
     Some(FastQuery {
@@ -566,9 +559,9 @@ pub(crate) fn parse_response_fast(bytes: &[u8], zone: &Name, out: &mut Vec<u8>) 
         return false;
     }
     let data_start = pos + 10;
-    let Some(data_end) = data_start.checked_add(usize::from(u16::from_be_bytes([
-        fields[8], fields[9],
-    ]))) else {
+    let Some(data_end) =
+        data_start.checked_add(usize::from(u16::from_be_bytes([fields[8], fields[9]])))
+    else {
         return false;
     };
     if data_end.checked_add(11) != Some(bytes.len()) || bytes[data_end] != 0 {
@@ -855,7 +848,10 @@ mod tests {
             }
             .to_wire()
             .unwrap();
-            assert_eq!(response_wire(0x4321, fast.question, &payload).unwrap(), legacy);
+            assert_eq!(
+                response_wire(0x4321, fast.question, &payload).unwrap(),
+                legacy
+            );
         }
     }
 
