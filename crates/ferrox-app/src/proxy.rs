@@ -1334,6 +1334,79 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("soar inbound {address}: {reason}"),
                         }
                     }
+                    "dnstt" => {
+                        let settings = inbound.get("settings");
+                        let domain = settings
+                            .and_then(|s| s.get("domain").or_else(|| s.get("zone")))
+                            .and_then(Json::as_str)
+                            .unwrap_or("");
+                        let key = settings
+                            .and_then(|s| s.get("privateKey").or_else(|| s.get("privkey")))
+                            .and_then(Json::as_str)
+                            .and_then(decode_hex32);
+                        let upstream = settings
+                            .and_then(|s| s.get("upstream"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("");
+                        let (Some(domain), Some(key), Some(upstream)) = (
+                            Some(domain).filter(|d| !d.trim().is_empty()),
+                            key,
+                            Some(upstream).filter(|u| !u.trim().is_empty()),
+                        ) else {
+                            eprintln!(
+                                "dnstt inbound {address}: settings need a domain, a 64-hex privateKey and an upstream"
+                            );
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let dial: crate::dnstt::DnsttDial =
+                            std::sync::Arc::new(move |dest: &str| {
+                                let target = soar_destination(dest)?;
+                                let (lane, tag) = out.resolved_lane_with_protocol(
+                                    &target,
+                                    crate::router::Network::Tcp,
+                                    None,
+                                    FlowFacts::default(),
+                                );
+                                if let Some(stream) =
+                                    direct_freedom_stream(&lane, tag.as_ref(), &target)
+                                {
+                                    return Some(stream);
+                                }
+                                bridge_tunnel(
+                                    lane.into_owned(),
+                                    target,
+                                    tag.map(std::borrow::Cow::into_owned),
+                                )
+                            });
+                        match crate::dnstt::DnsttServer::bind(
+                            domain,
+                            key,
+                            address.as_str(),
+                            upstream,
+                            dial,
+                        ) {
+                            Ok(mut server) => {
+                                thread::spawn(move || {
+                                    let _ = server.run();
+                                });
+                                inbounds += 1;
+                            }
+                            Err(reason) => eprintln!("dnstt inbound {address}: {reason}"),
+                        }
+                    }
                     _ => eprintln!("unsupported inbound protocol `{protocol}` in {label}"),
                 }
                 if inbounds > was && wake_stream {
@@ -1480,7 +1553,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "wireguard" | "soar" => (false, true),
+        "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -1701,7 +1774,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 22] = [
+const SERVED_INBOUNDS: [&str; 23] = [
     "vless",
     "trojan",
     "vmess",
@@ -1719,6 +1792,7 @@ const SERVED_INBOUNDS: [&str; 22] = [
     "wireguard",
     "masque",
     "soar",
+    "dnstt",
     "dokodemo-door",
     "redirect",
     "tproxy",
@@ -2995,6 +3069,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Route(_)
         | Outbound::Block(_)
         | Outbound::Soar(_)
+        | Outbound::Dnstt(_)
         | Outbound::Metrics { .. }
         | Outbound::Api(_) => false,
     }
@@ -4154,6 +4229,8 @@ pub(crate) enum Outbound {
     Masque(Arc<crate::masque::MasqueOut>),
     /// The flow rides a Soar DNS tunnel: the queries carry one stream through the zone.
     Soar(Arc<crate::soar::SoarOut>),
+    /// The flow rides a DNSTT DNS tunnel: KCP, Noise NK and smux in DNS queries.
+    Dnstt(Arc<crate::dnstt::DnsttOut>),
     /// WARP's two halves: `WireGuard` and MASQUE, with the first data-plane answer
     /// in auto mode deciding which one carries the flows.
     Warp(Arc<crate::warp::WarpOut>),
@@ -4198,6 +4275,7 @@ impl Outbound {
             }
             Self::Masque(masque) => masque.edge(),
             Self::Soar(soar) => resolve_outbound(&soar.address, soar.port),
+            Self::Dnstt(dnstt) => resolve_outbound(&dnstt.address, dnstt.port),
             Self::Warp(warp) => warp.edge(),
             Self::Psiphon(lane) => Some(lane.endpoint()),
             Self::Metrics { address } => Some(*address),
@@ -4258,6 +4336,13 @@ impl Outbound {
             }
             Self::Soar(soar) => {
                 for edge in soar.link.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            Self::Dnstt(dnstt) => {
+                for edge in dnstt.link.edges() {
                     if !edges.contains(&edge) {
                         edges.push(edge);
                     }
@@ -6227,6 +6312,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::OpenConnect(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
+        | Outbound::Dnstt(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::Naive(_)
@@ -36422,6 +36508,99 @@ fn dial_soar(client: &Connection, out: &crate::soar::SoarOut, target: &Destinati
     let _ = client.shutdown(std::net::Shutdown::Both);
 }
 
+fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destination) {
+    let dest = match target {
+        Destination::Address(address) => address.to_string(),
+        Destination::Name(host, port) => format!("{host}:{port}"),
+    };
+    let (tunnel, id) = match out.link.open_queued(&dest) {
+        Ok(opened) => opened,
+        Err(reason) => {
+            eprintln!("dnstt: {reason}");
+            return;
+        }
+    };
+    let lock = || {
+        tunnel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let Ok(mut reader) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut writer) = client.try_clone() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut half_closed = false;
+    let mut aborted = false;
+    let mut buf = [0u8; 16384];
+    'bridge: {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if !half_closed {
+                            let _ = lock().close_write(id);
+                            half_closed = true;
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if !pending.is_empty() {
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
+                Ok(0) => {}
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if lock().eof(id) {
+                break 'bridge;
+            }
+        }
+    }
+    if aborted {
+        lock().reset(id);
+    } else {
+        let _ = lock().close_write(id);
+    }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 fn dial_socks_outbound(
     client: &Connection,
     out: &Outbound,
@@ -36496,6 +36675,9 @@ fn dial_socks_outbound(
         }
         Outbound::Soar(soar) => {
             dial_soar(client, soar, target);
+        }
+        Outbound::Dnstt(dnstt) => {
+            dial_dnstt(client, dnstt, target);
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -51138,7 +51320,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         }
         // The chain's refusals carry their one line already; groups resolve before this.
         "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
-        | "urltest" => None,
+        | "urltest" | "dnstt" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "openvpn" => crate::openvpn::refusal(settings),
@@ -51312,6 +51494,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(soar) = find_soar_outbound(root)? {
         return Ok(Some(Outbound::Soar(Arc::new(soar))));
+    }
+    if let Some(dnstt) = find_dnstt_outbound(root)? {
+        return Ok(Some(Outbound::Dnstt(Arc::new(dnstt))));
     }
     if let Some(warp) = find_warp_outbound(root, test)? {
         return Ok(Some(Outbound::Warp(Arc::new(warp))));
@@ -51548,6 +51733,119 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     let zone = zone.to_owned();
     let link = std::sync::Arc::new(crate::soar::SoarLink::new(&zone, key, candidates));
     Ok(Some(crate::soar::SoarOut {
+        zone,
+        key,
+        address,
+        port,
+        link,
+    }))
+}
+
+/// The DNSTT outbound's zone, key and resolver candidates, read once so a bad key refuses the config.
+#[allow(clippy::too_many_lines)]
+fn find_dnstt_outbound(root: &Json) -> Result<Option<crate::dnstt::DnsttOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "dnstt"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("dnstt outbound has no settings")?;
+    let zone = settings
+        .get("domain")
+        .or_else(|| settings.get("zone"))
+        .and_then(Json::as_str)
+        .ok_or("dnstt outbound names no domain")?
+        .trim();
+    if zone.is_empty() {
+        return Err("dnstt outbound names no domain".to_owned());
+    }
+    crate::dnstt::dns::Name::parse(zone)
+        .map_err(|reason| format!("dnstt outbound domain: {reason}"))?;
+    let key = settings
+        .get("publicKey")
+        .or_else(|| settings.get("pubkey"))
+        .and_then(Json::as_str)
+        .ok_or("dnstt outbound names no publicKey")
+        .and_then(|key| {
+            decode_hex32(key).ok_or("dnstt outbound publicKey is not 64 hex characters")
+        })?;
+    let address = settings
+        .get("address")
+        .and_then(Json::as_str)
+        .ok_or("dnstt outbound names no address")?
+        .trim()
+        .to_owned();
+    if address.is_empty() {
+        return Err("dnstt outbound names no address".to_owned());
+    }
+    let port = match settings.get("port") {
+        None | Some(Json::Null) => 53,
+        Some(value) => {
+            let port = value
+                .as_u32()
+                .ok_or("dnstt outbound port must be an integer in 0..=65535")?;
+            u16::try_from(port)
+                .map_err(|_| format!("dnstt outbound port {port} is outside 0..=65535"))?
+        }
+    };
+    let endpoint = |host: &str, port: u16| -> String {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{host}:{port}"),
+        }
+    };
+    let candidate = |resolver: &str| -> String {
+        if let Ok(address) = resolver.parse::<SocketAddr>() {
+            return address.to_string();
+        }
+        if let Ok(ip) = resolver.parse::<IpAddr>() {
+            return SocketAddr::new(ip, 53).to_string();
+        }
+        let ported = resolver
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+        if ported {
+            resolver.to_owned()
+        } else {
+            endpoint(resolver, 53)
+        }
+    };
+    let mut candidates = vec![endpoint(&address, port)];
+    if let Some(resolvers) = settings.get("resolvers") {
+        let resolvers = resolvers
+            .as_arr()
+            .ok_or("dnstt outbound resolvers must be an array")?;
+        for resolver in resolvers {
+            let resolver = resolver
+                .as_str()
+                .ok_or("dnstt outbound resolver must be a string")?
+                .trim();
+            if resolver.is_empty() {
+                continue;
+            }
+            candidates.push(candidate(resolver));
+        }
+    }
+    let zone = zone.to_owned();
+    let link = std::sync::Arc::new(crate::dnstt::client::DnsttLink::new(&zone, key, candidates));
+    Ok(Some(crate::dnstt::DnsttOut {
         zone,
         key,
         address,

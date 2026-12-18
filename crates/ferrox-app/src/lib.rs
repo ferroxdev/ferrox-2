@@ -24,6 +24,7 @@ mod config;
 mod conn;
 mod dnsapp;
 mod dnsnet;
+mod dnstt;
 mod ech_dns;
 mod entropy;
 mod fastopen;

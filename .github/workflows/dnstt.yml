@@ -1,0 +1,291 @@
+name: dnstt
+
+on:
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: "fetches per size; the first is the cold start"
+        required: false
+        type: string
+      sizes:
+        description: "comma-separated fetch sizes in bytes"
+        required: false
+        type: string
+      min_speed:
+        description: "fail when the reference's warm median over ours falls below this"
+        required: false
+        type: string
+      min_cpu_ratio:
+        description: "fail when the reference's CPU over ours falls below this"
+        required: false
+        type: string
+      min_mem_ratio:
+        description: "fail when the reference's resident anonymous memory over ours falls below this"
+        required: false
+        type: string
+      min_query_ratio:
+        description: "fail when the reference's queries per KiB over ours falls below this"
+        required: false
+        type: string
+      engines:
+        description: "comma-separated implementations to measure; empty means every registered one"
+        required: false
+        type: string
+
+concurrency:
+  group: dnstt-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8
+
+jobs:
+  fetch:
+    name: check the pins and fetch the reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: ./scripts/check-upstream-pins.sh
+      - run: ./scripts/fetch-upstream.sh --only dnstt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dnstt-upstream
+          path: upstream/
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: error
+
+  parity:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    needs: fetch
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x86_64
+            os: ubuntu-latest
+          - name: linux aarch64
+            os: ubuntu-24.04-arm
+          - name: macos aarch64
+            os: macos-latest
+          - name: windows x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: dnstt
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "stable"
+          cache-dependency-path: scripts/dnstt-parity/go.mod
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dnstt-upstream
+          path: upstream
+      - name: build the engine under test
+        run: cargo build --locked --release -p ferrox-app
+      - name: build the reference binaries
+        shell: bash
+        run: |
+          cd upstream/dnstt
+          SERVER="$RUNNER_TEMP/dnstt-server"
+          CLIENT="$RUNNER_TEMP/dnstt-client"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            SERVER="$SERVER.exe"
+            CLIENT="$CLIENT.exe"
+          fi
+          go build -o "$SERVER" ./dnstt-server
+          go build -o "$CLIENT" ./dnstt-client
+      - name: build the harness
+        shell: bash
+        working-directory: scripts/dnstt-parity
+        run: |
+          OUT="$RUNNER_TEMP/dnstt-parity"
+          [ "$RUNNER_OS" = "Windows" ] && OUT="$OUT.exe"
+          go build -o "$OUT" .
+      - name: record the machine
+        shell: bash
+        run: |
+          echo "### machine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            uname -a || ver
+            rustc -vV
+            go version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: every pairing against the received bytes
+        shell: bash
+        env:
+          TRIALS: ${{ inputs.trials }}
+          SIZES: ${{ inputs.sizes }}
+        run: |
+          BIN=target/release/ferrox-app
+          HARNESS="$RUNNER_TEMP/dnstt-parity"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="$BIN.exe"
+            HARNESS="$(cygpath -u "$RUNNER_TEMP")/dnstt-parity.exe"
+          fi
+          TRIALS=${TRIALS:-2}
+          SIZES=${SIZES:-4096,102400}
+          "$HARNESS" parity -ferrox "$BIN" -ref-dir "$RUNNER_TEMP" -trials "$TRIALS" -sizes "$SIZES" -log target/dnstt-parity | tee target/dnstt-report.md
+      - name: publish the table
+        if: always()
+        shell: bash
+        run: |
+          if [ ! -s target/dnstt-report.md ]; then
+            echo "::error::no report at target/dnstt-report.md, so this run measured nothing"
+            exit 1
+          fi
+          {
+            echo
+            echo '```'
+            cat target/dnstt-report.md
+            echo '```'
+            echo
+            echo "The reference server and client are the pinned bamsoftware DNSTT build,"
+            echo "behind a scripted UDP resolver; a digest mismatch means a pairing does not interoperate."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: upload the raw runs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dnstt-parity-${{ matrix.name }}-${{ github.run_id }}
+          path: |
+            target/dnstt-parity/**/stderr.log
+            target/dnstt-parity/**/stdout.log
+            target/dnstt-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  bench:
+    name: bench ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    needs: fetch
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x86_64
+            os: ubuntu-latest
+          - name: linux aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: dnstt
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "stable"
+          cache-dependency-path: scripts/dnstt-parity/go.mod
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dnstt-upstream
+          path: upstream
+      - name: build the engine under test
+        run: cargo build --locked --release -p ferrox-app
+      - name: build the reference binaries
+        run: |
+          cd upstream/dnstt
+          go build -o "$RUNNER_TEMP/dnstt-server" ./dnstt-server
+          go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+      - name: build the harness
+        working-directory: scripts/dnstt-parity
+        run: go build -o "$RUNNER_TEMP/dnstt-parity" .
+      - name: record the machine
+        shell: bash
+        run: |
+          echo "### machine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            uname -a
+            rustc -vV
+            go version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: speed, memory and query economy against the reference
+        shell: bash
+        env:
+          TRIALS: ${{ inputs.trials }}
+          SIZES: ${{ inputs.sizes }}
+          MIN_SPEED: ${{ inputs.min_speed }}
+          MIN_CPU: ${{ inputs.min_cpu_ratio }}
+          MIN_MEM: ${{ inputs.min_mem_ratio }}
+          MIN_QUERY: ${{ inputs.min_query_ratio }}
+          ENGINES: ${{ inputs.engines }}
+        run: |
+          TRIALS=${TRIALS:-6}
+          SIZES=${SIZES:-4096,102400}
+          MIN_SPEED=${MIN_SPEED:-1.0}
+          MIN_CPU=${MIN_CPU:-1.0}
+          MIN_MEM=${MIN_MEM:-1.0}
+          MIN_QUERY=${MIN_QUERY:-1.0}
+          ARGS=(-ferrox target/release/ferrox-app -ref-dir "$RUNNER_TEMP" -trials "$TRIALS" -sizes "$SIZES" -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU" -min-mem-ratio "$MIN_MEM" -min-query-ratio "$MIN_QUERY" -log target/dnstt-bench)
+          if [ -n "$ENGINES" ]; then ARGS+=(-engines "$ENGINES"); fi
+          "$RUNNER_TEMP/dnstt-parity" bench "${ARGS[@]}" | tee target/dnstt-bench-report.md
+      - name: publish the table
+        if: always()
+        shell: bash
+        run: |
+          if [ -s target/dnstt-bench-report.md ]; then
+            {
+              echo
+              echo '```'
+              cat target/dnstt-bench-report.md
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::no report at target/dnstt-bench-report.md, so this run measured nothing"
+          fi
+      - name: upload the raw runs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dnstt-bench-${{ matrix.name }}-${{ github.run_id }}
+          path: |
+            target/dnstt-bench/**/stderr.log
+            target/dnstt-bench/**/stdout.log
+            target/dnstt-bench-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  result:
+    name: result
+    needs: [fetch, parity, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/result
+        with:
+          title: dnstt
+          needs: ${{ toJSON(needs) }}
+          artifacts: dnstt-*
