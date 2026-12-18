@@ -47,6 +47,14 @@ struct Record {
 
 type Event = Option<Record>;
 
+struct QueryContext<'a> {
+    domain: &'a Name,
+    listener: &'a Arc<KcpListener>,
+    queue: &'a Arc<QueuePacketConn>,
+    events: &'a Sender<Event>,
+    pending: &'a AtomicUsize,
+}
+
 pub(crate) struct DnsttServer {
     socket: UdpSocket,
     domain: Name,
@@ -190,16 +198,12 @@ fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record)
 fn handle_query(
     bytes: &[u8],
     addr: SocketAddr,
-    domain: &Name,
-    listener: &Arc<KcpListener>,
-    queue: &Arc<QueuePacketConn>,
-    events: &Sender<Event>,
-    pending: &AtomicUsize,
+    context: &QueryContext<'_>,
     scratch: &mut Vec<u8>,
 ) {
     let owned_payload;
     let (mut reply, payload): (Reply, &[u8]) =
-        if let Some(query) = dns::parse_query_fast(bytes, domain, scratch) {
+        if let Some(query) = dns::parse_query_fast(bytes, context.domain, scratch) {
             let mut question = [0u8; MAX_QUESTION_WIRE];
             let question_len = query.question.len();
             question[..question_len].copy_from_slice(query.question);
@@ -215,7 +219,7 @@ fn handle_query(
             let Ok(query) = Message::from_wire(bytes) else {
                 return;
             };
-            let (resp, payload) = response_for(&query, domain);
+            let (resp, payload) = response_for(&query, context.domain);
             let Some(resp) = resp else {
                 return;
             };
@@ -243,8 +247,8 @@ fn handle_query(
                 }
                 let packet = &rest[..len];
                 rest = &rest[len..];
-                let queue_sink = Arc::clone(queue);
-                listener.input(packet, client_id.0, move |_conv| {
+                let queue_sink = Arc::clone(context.queue);
+                context.listener.input(packet, client_id.0, move |_conv| {
                     let queue = Arc::clone(&queue_sink);
                     let sink: KcpSink = Arc::new(move |data| {
                         queue.push_outgoing(client_id, data);
@@ -259,8 +263,8 @@ fn handle_query(
         resp.flags |= RCODE_NAME;
     }
     enqueue_record(
-        events,
-        pending,
+        context.events,
+        context.pending,
         Record {
             reply,
             addr,
@@ -519,21 +523,19 @@ impl DnsttServer {
         let upstream = self.upstream.clone();
         let dial = Arc::clone(&self.dial);
         thread::spawn(move || accept_loop(listener_accept, key, upstream, dial));
+        let context = QueryContext {
+            domain: &self.domain,
+            listener: &listener,
+            queue: &queue,
+            events: &events_tx,
+            pending: &pending,
+        };
         let mut buf = [0u8; 4096];
         let mut scratch = Vec::with_capacity(MAX_UDP_PAYLOAD);
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, addr)) => {
-                    handle_query(
-                        &buf[..n],
-                        addr,
-                        &self.domain,
-                        &listener,
-                        &queue,
-                        &events_tx,
-                        &pending,
-                        &mut scratch,
-                    );
+                    handle_query(&buf[..n], addr, &context, &mut scratch);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     continue;
