@@ -2953,7 +2953,7 @@ fn dial_through_pipe(
     };
     if codec
         && let Some(Outbound::ShadowTls(shadowtls)) = shared.outbound_ref(tag)
-        && shadowtls.can_stream()
+        && ShadowTlsOut::can_stream()
     {
         let _deadline = ProbeDeadlineGuard::enter(deadline);
         let _source = SendThroughGuard::enter(source);

@@ -537,9 +537,9 @@ impl CodecStream {
 
     /// Relay a record straight from the frame where one can decode in place; v1 and v2 take the
     /// generic pump over their own decoded stream.
-    pub(crate) fn pump_to(&self, mut to: &Connection) -> Option<usize> {
+    pub(crate) fn pump_to(&self, mut to: &Connection) -> usize {
         let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(reader.pump_to(&mut to))
+        reader.pump_to(&mut to)
     }
 
     /// Report the decoded bytes a following read would return, so an inbound sniffing its first
@@ -780,18 +780,18 @@ impl Reader {
     fn verify_record(&mut self) -> Verified {
         self.at = 0;
         self.pending_end = 0;
-        match verify_fields(&mut self.ignore, &mut self.read, &self.frame) {
-            Ok(verified) => verified,
-            Err(()) => {
-                send_alert(&mut self.io);
-                Verified::End
-            }
+        if let Ok(verified) = verify_fields(&mut self.ignore, &mut self.read, &self.frame) {
+            verified
+        } else {
+            send_alert(&mut self.io);
+            Verified::End
         }
     }
 
     /// One decode lane step: read ahead a socket block, verify every record it holds, and offer
     /// those payloads straight from the read buffer to `to`, so one read feeds several records.
     #[cfg(any(unix, windows))]
+    #[allow(clippy::too_many_lines)]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
         const READ_AHEAD: usize = crate::proxy::RELAY_BUFFER + 5;
@@ -1092,7 +1092,6 @@ impl WriteBatch {
             let hleft = hlen - self.head_at;
             if written < hleft {
                 self.head_at += written;
-                written = 0;
                 break;
             }
             written -= hleft;
@@ -1894,7 +1893,7 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
-    pub(crate) fn can_stream(&self) -> bool {
+    pub(crate) fn can_stream() -> bool {
         true
     }
 
@@ -3515,7 +3514,8 @@ mod tests {
             let sum = tag(&hmac);
             wire.extend_from_slice(&[23, 3, 3, 0, 0]);
             let len = u16::try_from(TAG + chunk.len()).unwrap().to_be_bytes();
-            wire[wire.len() - 2..].copy_from_slice(&len);
+            let end = wire.len();
+            wire[end - 2..].copy_from_slice(&len);
             wire.extend_from_slice(&sum[..TAG]);
             wire.extend_from_slice(chunk);
             hmac.update(&sum[..TAG]);
