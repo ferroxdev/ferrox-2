@@ -169,6 +169,30 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: cargo build --locked -p ferrox-app
+      - name: Preserve the trusted binary and cargo target
+        if: steps.secrets.outputs.present == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ferrox-mint"
+          for built in target/debug/ferrox-app target/debug/ferrox-app.exe; do
+            if [ -f "$built" ]; then cp "$built" "$RUNNER_TEMP/ferrox-mint/"; fi
+          done
+          rm -rf "$RUNNER_TEMP/ferrox-relay-target"
+          if [ -d target ]; then mv target "$RUNNER_TEMP/ferrox-relay-target"; fi
+      # What the runner itself can move, with no lane anywhere in the path:
+      # the leg below cannot tell a refused tunnel from a runner that cannot
+      # carry a megabyte, and the macos leg has been red for both reasons
+      # across this workflow's history. This control names which one it is.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+          clean: false
+      - name: Restore the cargo target
+        if: steps.secrets.outputs.present == 'true'
+        run: if [ -d "$RUNNER_TEMP/ferrox-relay-target" ]; then mv "$RUNNER_TEMP/ferrox-relay-target" target; fi
+      - name: Build ferrox-app from the requested ref
+        if: steps.secrets.outputs.present == 'true'
+        run: cargo build --locked -p ferrox-app
       # One login per job, not one per leg: the account plane rate-limits
       # rapid sign-ins (429), and every leg after the first would fail with a
       # pass that was never minted. Legs below dial with this pass and never
@@ -181,25 +205,13 @@ jobs:
           FOXY_CODE: ${{ secrets.FOXY_CODE }}
           FOXY_COUNTRY: ${{ inputs.country || vars.FOXY_COUNTRY || 'US' }}
         run: |
-          BIN=target/debug/ferrox-app
+          BIN="$RUNNER_TEMP/ferrox-mint/ferrox-app"
           if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
           python3 -c 'import json,os; doc={"inbounds":[],"outbounds":[{"protocol":"foxy","settings":{"email":os.environ["FOXY_EMAIL"],"password":os.environ["FOXY_PASS"],"code":os.environ.get("FOXY_CODE",""),"country":os.environ["FOXY_COUNTRY"],"carrier":"h2"}}]}; json.dump(doc, open("foxy-mint.json","w"))'
           chmod 600 foxy-mint.json
           "$BIN" mint-foxy-pass -c foxy-mint.json -o foxy-pass.json
           chmod 600 foxy-pass.json
           rm -f foxy-mint.json
-      # What the runner itself can move, with no lane anywhere in the path:
-      # the leg below cannot tell a refused tunnel from a runner that cannot
-      # carry a megabyte, and the macos leg has been red for both reasons
-      # across this workflow's history. This control names which one it is.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.ref || github.sha }}
-          clean: false
-      - name: Build ferrox-app from the requested ref
-        if: steps.secrets.outputs.present == 'true'
-        run: cargo build --locked -p ferrox-app
       - name: Egress control - 1 MB with no lane
         if: steps.secrets.outputs.present == 'true'
         run: |
