@@ -475,6 +475,7 @@ impl Plan {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[allow(dead_code)]
     pub(crate) fn strict(&self) -> bool {
         self.strict
     }
