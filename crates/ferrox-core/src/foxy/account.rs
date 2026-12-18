@@ -1,5 +1,7 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
+use std::fmt::Write as _;
+
 use crate::b64;
 use ring::{digest, hmac, pbkdf2};
 
@@ -130,25 +132,64 @@ pub fn hawk_normalised(
     nonce: &str,
 ) -> String {
     let hash = hawk_payload_hash(body);
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash)
+}
+
+fn hawk_normalised_with_hash(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    timestamp: u64,
+    nonce: &str,
+    hash: &str,
+) -> String {
     let mut out = String::with_capacity(
-        13 + 20 + nonce.len() + method.len() + path.len() + host.len() + hash.len() + 8,
+        "hawk.1.header\n".len()
+            + decimal_len(timestamp)
+            + 1
+            + nonce.len()
+            + 1
+            + method.len()
+            + 1
+            + path.len()
+            + 1
+            + host.len()
+            + 1
+            + decimal_len(u64::from(port))
+            + 1
+            + hash.len()
+            + 2,
     );
     out.push_str("hawk.1.header\n");
     push_u64(&mut out, timestamp);
     out.push('\n');
     out.push_str(nonce);
     out.push('\n');
-    out.push_str(&method.to_ascii_uppercase());
+    for ch in method.chars() {
+        out.push(ch.to_ascii_uppercase());
+    }
     out.push('\n');
     out.push_str(path);
     out.push('\n');
-    out.extend(host.chars().map(|c| c.to_ascii_lowercase()));
+    for ch in host.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
     out.push('\n');
     push_u64(&mut out, u64::from(port));
     out.push('\n');
-    out.push_str(&hash);
+    out.push_str(hash);
     out.push_str("\n\n");
     out
+}
+
+const fn decimal_len(mut value: u64) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn push_u64(out: &mut String, value: u64) {
@@ -194,12 +235,38 @@ impl Signed<'_> {
         )
     }
 
+    fn normalised_with_hash(&self, hash: &str) -> String {
+        hawk_normalised_with_hash(
+            self.method,
+            self.path,
+            self.host,
+            self.port,
+            self.timestamp,
+            self.nonce,
+            hash,
+        )
+    }
+
     #[must_use]
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> String {
         let hash = hawk_payload_hash(self.body);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let mac = b64::encode(hmac::sign(&key, self.normalised().as_bytes()).as_ref());
-        let mut header = format!(
+        let mac =
+            b64::encode(hmac::sign(&key, self.normalised_with_hash(&hash).as_bytes()).as_ref());
+        let mut header = String::with_capacity(
+            "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
+                + token_id.len()
+                + decimal_len(self.timestamp)
+                + self.nonce.len()
+                + mac.len()
+                + if hash.is_empty() {
+                    0
+                } else {
+                    ", hash=\"\"".len() + hash.len()
+                },
+        );
+        let _ = write!(
+            header,
             "Hawk id=\"{token_id}\", ts=\"{}\", nonce=\"{}\", mac=\"{mac}\"",
             self.timestamp, self.nonce
         );
@@ -231,24 +298,42 @@ pub fn code_body(code: &str) -> Vec<u8> {
 /// The token-exchange body, whose grant distinguishes a first login from a refresh: one is signed with Hawk, the other is not.
 #[must_use]
 pub fn token_body(grant: &str, refresh_token: Option<&str>) -> Vec<u8> {
-    let mut fields = vec![
-        ("client_id", FXA_CLIENT_ID),
-        ("grant_type", grant),
-        ("scope", OAUTH_SCOPE),
-    ];
+    let mut fields = [("", ""); 5];
+    let mut len = 0;
+    fields[len] = ("client_id", FXA_CLIENT_ID);
+    len += 1;
+    fields[len] = ("grant_type", grant);
+    len += 1;
+    fields[len] = ("scope", OAUTH_SCOPE);
+    len += 1;
     if let Some(refresh) = refresh_token {
-        fields.push(("refresh_token", refresh));
+        fields[len] = ("refresh_token", refresh);
+        len += 1;
     }
     if grant == "fxa-credentials" {
-        fields.push(("access_type", "offline"));
+        fields[len] = ("access_type", "offline");
+        len += 1;
     }
-    body(&fields)
+    body(&fields[..len])
 }
 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
 #[must_use]
 pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
-    let mut out = String::from("{");
+    let mut included = 0usize;
+    let mut capacity = 2usize;
+    for (key, value) in fields {
+        if value.is_empty() {
+            continue;
+        }
+        capacity += key.len() + 5 + escaped_len(value).unwrap_or(value.len());
+        included += 1;
+    }
+    if included > 1 {
+        capacity += included - 1;
+    }
+    let mut out = String::with_capacity(capacity);
+    out.push('{');
     let mut first = true;
     for (key, value) in fields {
         if value.is_empty() {
@@ -276,6 +361,47 @@ pub fn escape_json(value: &str) -> String {
     out
 }
 
+fn escaped_len(value: &str) -> Option<usize> {
+    let mut len = 0usize;
+    let mut escaped = false;
+    for &byte in value.as_bytes() {
+        if byte >= 0x80 {
+            return escaped_len_unicode(value);
+        }
+        len += match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => {
+                escaped = true;
+                2
+            }
+            0..=0x1f => {
+                escaped = true;
+                6
+            }
+            _ => 1,
+        };
+    }
+    escaped.then_some(len)
+}
+
+fn escaped_len_unicode(value: &str) -> Option<usize> {
+    let mut len = 0usize;
+    let mut escaped = false;
+    for ch in value.chars() {
+        len += match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' => {
+                escaped = true;
+                2
+            }
+            '\u{00}'..='\u{1f}' => {
+                escaped = true;
+                6
+            }
+            _ => ch.len_utf8(),
+        };
+    }
+    escaped.then_some(len)
+}
+
 /// The escaped value written into an output that is already building JSON.
 pub fn escape_json_into(value: &str, out: &mut String) {
     escape_into(value, out);
@@ -290,6 +416,10 @@ fn escape_into(value: &str, out: &mut String) {
         out.push_str(value);
         return;
     }
+    escape_chars(value, out);
+}
+
+fn escape_chars(value: &str, out: &mut String) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),

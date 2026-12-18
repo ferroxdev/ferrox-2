@@ -2,7 +2,10 @@
 
 use std::io::{Read, Write};
 
-use super::{KeyMethod2Message, KeySource, PushedOptions, SessionId, derive_key_material};
+use super::{
+    KEY_METHOD_2, KeyMethod2Message, KeySource, PushedOptions, SessionId, derive_key_material,
+    write_length_prefixed,
+};
 
 /// The most a pushed reply may occupy before it is refused.
 const PUSH_REPLY_MAX: usize = 64 * 1024;
@@ -68,28 +71,19 @@ pub fn exchange(
     config: &ClientHandshakeConfig<'_>,
 ) -> Result<ClientHandshake, ClientHandshakeError> {
     let key_source = KeySource::generate(true).map_err(ClientHandshakeError::Entropy)?;
-    let client_message = KeyMethod2Message {
-        options_string: config.options_string.to_owned(),
-        username: config.username.to_owned(),
-        password: config.password.to_owned(),
-        peer_info: config.peer_info.to_owned(),
-        key_source: key_source.clone(),
-    };
-    stream.write_all(
-        &client_message
-            .encode(false)
-            .map_err(ClientHandshakeError::KeyMethod)?,
-    )?;
+    let client_message =
+        encode_client_message(config, &key_source).map_err(ClientHandshakeError::KeyMethod)?;
+    stream.write_all(&client_message)?;
     stream.flush()?;
     let response = read_key_method2(stream)?;
-    let server =
-        KeyMethod2Message::decode(&response, true).map_err(ClientHandshakeError::KeyMethod)?;
+    let server = KeyMethod2Message::decode_server_key_source(&response)
+        .map_err(ClientHandshakeError::KeyMethod)?;
     let key_material = derive_key_material(
         &key_source.pre_master,
         &key_source.random1,
-        &server.key_source.random1,
+        &server.random1,
         &key_source.random2,
-        &server.key_source.random2,
+        &server.random2,
         config.client_session_id,
         config.server_session_id,
     );
@@ -116,38 +110,63 @@ pub fn exchange(
     };
     Ok(ClientHandshake {
         key_source,
-        server_random1: server.key_source.random1,
-        server_random2: server.key_source.random2,
+        server_random1: server.random1,
+        server_random2: server.random2,
         key_material,
         pushed,
     })
 }
 
-fn read_key_method2(stream: &mut impl Read) -> Result<Vec<u8>, ClientHandshakeError> {
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&read_exact(stream, 5)?);
-    let method = out[4];
-    if method & 0x0f != 2 {
-        return Err(ClientHandshakeError::KeyMethod("unsupported key-method"));
+fn encode_client_message(
+    config: &ClientHandshakeConfig<'_>,
+    key_source: &KeySource,
+) -> Result<Vec<u8>, &'static str> {
+    let length_prefixed = |value: &str| 2 + value.len() + 1;
+    let capacity = 4
+        + 1
+        + 48
+        + 64
+        + length_prefixed(config.options_string)
+        + length_prefixed(config.username)
+        + length_prefixed(config.password)
+        + length_prefixed(config.peer_info);
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.push(KEY_METHOD_2);
+    if key_source.pre_master.len() != 48 {
+        return Err("client key source pre-master must be 48 bytes");
     }
-    out.extend_from_slice(&read_exact(stream, 64)?);
-    for _ in 0..4 {
-        let length = u16::from_be_bytes(
-            read_exact(stream, 2)?
-                .as_slice()
-                .try_into()
-                .expect("two bytes"),
-        ) as usize;
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&read_exact(stream, length)?);
-    }
+    out.extend_from_slice(&key_source.pre_master);
+    out.extend_from_slice(&key_source.random1);
+    out.extend_from_slice(&key_source.random2);
+    write_length_prefixed(&mut out, config.options_string)?;
+    write_length_prefixed(&mut out, config.username)?;
+    write_length_prefixed(&mut out, config.password)?;
+    write_length_prefixed(&mut out, config.peer_info)?;
     Ok(out)
 }
 
-fn read_exact(stream: &mut impl Read, length: usize) -> Result<Vec<u8>, ClientHandshakeError> {
-    let mut buffer = vec![0u8; length];
-    stream.read_exact(&mut buffer)?;
-    Ok(buffer)
+fn read_key_method2(stream: &mut impl Read) -> Result<Vec<u8>, ClientHandshakeError> {
+    let mut prefix = [0u8; 5];
+    stream.read_exact(&mut prefix)?;
+    if prefix[4] & 0x0f != 2 {
+        return Err(ClientHandshakeError::KeyMethod("unsupported key-method"));
+    }
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&prefix);
+    let mut block = [0u8; 64];
+    stream.read_exact(&mut block)?;
+    out.extend_from_slice(&block);
+    for _ in 0..4 {
+        let mut length_bytes = [0u8; 2];
+        stream.read_exact(&mut length_bytes)?;
+        let length = usize::from(u16::from_be_bytes(length_bytes));
+        out.extend_from_slice(&length_bytes);
+        let start = out.len();
+        out.resize(start + length, 0);
+        stream.read_exact(&mut out[start..])?;
+    }
+    Ok(out)
 }
 
 fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeError> {
@@ -172,7 +191,10 @@ fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeErro
             return Err(ClientHandshakeError::PushReply);
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    match String::from_utf8(out) {
+        Ok(text) => Ok(text),
+        Err(error) => Ok(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    }
 }
 
 #[cfg(test)]

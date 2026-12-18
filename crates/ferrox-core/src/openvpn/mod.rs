@@ -1852,6 +1852,16 @@ impl<'a> Cursor<'a> {
         }
         String::from_utf8(bytes).ok()
     }
+
+    fn skip_length_prefixed(&mut self) -> Option<()> {
+        let length = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as usize;
+        if length == 0 {
+            return Some(());
+        }
+        let bytes = self.take(length)?;
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        std::str::from_utf8(bytes).ok().map(|_| ())
+    }
 }
 
 impl KeyMethod2Message {
@@ -1935,6 +1945,46 @@ impl KeyMethod2Message {
                 .ok_or("key-method peer-info is truncated")?;
         }
         Ok(message)
+    }
+
+    pub(crate) fn decode_server_key_source(payload: &[u8]) -> Result<KeySource, &'static str> {
+        let mut cursor = Cursor::new(payload);
+        let _reserved = cursor.take(4).ok_or("key-method payload is too short")?;
+        let method = *cursor
+            .take(1)
+            .ok_or("key-method payload is too short")?
+            .first()
+            .unwrap();
+        if method & 0x0f != KEY_METHOD_2 {
+            return Err("unsupported key-method");
+        }
+        let mut random1 = [0u8; 32];
+        random1.copy_from_slice(cursor.take(32).ok_or("key-method payload has no random1")?);
+        let mut random2 = [0u8; 32];
+        random2.copy_from_slice(cursor.take(32).ok_or("key-method payload has no random2")?);
+        cursor
+            .skip_length_prefixed()
+            .ok_or("key-method payload has no option string")?;
+        if cursor.remaining() > 0 {
+            cursor
+                .skip_length_prefixed()
+                .ok_or("key-method username is truncated")?;
+        }
+        if cursor.remaining() > 0 {
+            cursor
+                .skip_length_prefixed()
+                .ok_or("key-method password is truncated")?;
+        }
+        if cursor.remaining() > 0 {
+            cursor
+                .skip_length_prefixed()
+                .ok_or("key-method peer-info is truncated")?;
+        }
+        Ok(KeySource {
+            pre_master: Vec::new(),
+            random1,
+            random2,
+        })
     }
 }
 

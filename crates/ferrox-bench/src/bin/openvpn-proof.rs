@@ -6,16 +6,17 @@
 
 use std::fmt::Write as _;
 use std::hint::black_box;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
 use ferrox_core::openvpn::{
-    AllowCompression, AuthDigest, CBC_BLOCK_SIZE, CbcCipher, CbcDataCodec, CompressionSettings,
-    ControlAuth, ControlChannel, ControlCrypt, ControlProtection, DEFAULT_REPLAY_WINDOW,
-    IncomingReliableState, KeyMethod2Message, KeySource, Opcode, OutgoingReliableState, Packet,
-    PushedOptions, SessionId, StaticKey, StreamCipher, StreamDataCodec, TlsProtocol,
-    client_peer_info, fragment_payload, openvpn_prf, push_reply_options, push_reply_value,
-    server_peer_info, tls_options_string,
+    AllowCompression, AuthDigest, CBC_BLOCK_SIZE, CbcCipher, CbcDataCodec, ClientHandshake,
+    ClientHandshakeConfig, CompressionSettings, ControlAuth, ControlChannel, ControlCrypt,
+    ControlProtection, DEFAULT_REPLAY_WINDOW, IncomingReliableState, KeyMethod2Message, KeySource,
+    Opcode, OutgoingReliableState, Packet, PushedOptions, SessionId, StaticKey, StreamCipher,
+    StreamDataCodec, TlsProtocol, client_peer_info, exchange, fragment_payload, openvpn_prf,
+    push_reply_options, push_reply_value, server_peer_info, tls_options_string,
 };
 
 #[global_allocator]
@@ -622,6 +623,271 @@ fn server_peer_info_bench() -> Bench {
     )
 }
 
+fn pushed_uppercase_options_bench() -> Bench {
+    let payload = concat!(
+        "PUSH_REPLY,Topology net30,Ifconfig 10.8.0.6 10.8.0.5,",
+        "Route 10.0.0.0 0.0.0.0,Route 10.8.0.0 0.0.0.0,",
+        "Route-IPv6 2001:db8:1::/48,Route-Gateway 10.8.0.1,",
+        "Dns 10.8.0.1,Redirect-Gateway def1,Ping 10,Ping-Restart 60,",
+        "Inactive 3600"
+    );
+    stateless(
+        50_000,
+        || PushedOptions::parse(payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn pushed_routes_bench() -> Bench {
+    let payload = format!(
+        "PUSH_REPLY,{}",
+        (0..24)
+            .map(|index| {
+                if index % 2 == 0 {
+                    format!("route 10.{index}.0.0/16 10.8.0.1 {index}")
+                } else {
+                    format!("route-ipv6 2001:db8:{index}::/48 2001:db8::1 {index}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    stateless(
+        50_000,
+        || PushedOptions::parse(&payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn pushed_ifconfig_bench() -> Bench {
+    let payload = "PUSH_REPLY,topology p2p,ifconfig 10.8.0.6 10.8.0.5";
+    stateless(
+        100_000,
+        || PushedOptions::parse(payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn pushed_ifconfig_ipv6_bench() -> Bench {
+    let payload =
+        "PUSH_REPLY,topology subnet,ifconfig 10.8.0.6/24,ifconfig-ipv6 2001:db8::6/64 2001:db8::1";
+    stateless(
+        100_000,
+        || PushedOptions::parse(payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn pushed_route_gateway_bench() -> Bench {
+    let payload = "PUSH_REPLY,route-gateway 10.8.0.1";
+    stateless(
+        100_000,
+        || PushedOptions::parse(payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn pushed_inactive_bench() -> Bench {
+    let payload = "PUSH_REPLY,inactive 3600 1000,inactive 3000 500,inactive 2400,inactive 1800";
+    stateless(
+        100_000,
+        || PushedOptions::parse(payload, None).unwrap(),
+        |options| debug_checksum(&options),
+    )
+}
+
+fn control_receive_ordered_bench() -> Bench {
+    let local = SessionId([7; 8]);
+    let remote = SessionId([9; 8]);
+    let order = [6u32, 3, 10, 1, 12, 2, 8, 5, 4, 11, 7, 9];
+    stateless(
+        100_000,
+        || {
+            let mut channel = ControlChannel::new(local, ControlProtection::None);
+            channel.session_mut().set_remote_session_id(remote);
+            let mut accepted = 0u32;
+            for id in order {
+                let mut packet = Packet::new(Opcode::CONTROL_V1, 0, Vec::new());
+                packet.id = id;
+                packet.local_session_id = remote;
+                if channel.receive_control(packet) {
+                    accepted += 1;
+                }
+            }
+            accepted
+        },
+        u64::from,
+    )
+}
+
+struct ReadyState {
+    channel: ControlChannel,
+    now: Duration,
+}
+
+fn ready_state() -> ReadyState {
+    let remote = SessionId([9; 8]);
+    let mut channel = ControlChannel::new(SessionId([7; 8]), ControlProtection::None);
+    channel.session_mut().set_remote_session_id(remote);
+    let payload = [0x6bu8; 384];
+    for _ in 0..6 {
+        let _ = channel
+            .send_control(Opcode::CONTROL_V1, &payload, 0)
+            .unwrap()
+            .unwrap();
+    }
+    ReadyState {
+        channel,
+        now: Duration::ZERO,
+    }
+}
+
+fn control_ready_to_send_bench() -> Bench {
+    persisted(
+        20_000,
+        ready_state,
+        |state| {
+            let wires = state.channel.packets_ready_to_send(state.now, 100);
+            state.now += Duration::from_secs(61);
+            wires
+        },
+        |wires| frames_checksum(&wires),
+    )
+}
+
+fn control_receive_and_ack_bench() -> Bench {
+    let local = SessionId([7; 8]);
+    let remote = SessionId([9; 8]);
+    persisted(
+        100_000,
+        || {
+            let mut channel = ControlChannel::new(local, ControlProtection::None);
+            channel.session_mut().set_remote_session_id(remote);
+            channel
+        },
+        |channel| {
+            for id in 100..108u32 {
+                let mut packet = Packet::new(Opcode::CONTROL_V1, 0, Vec::new());
+                packet.id = id;
+                packet.local_session_id = remote;
+                let _ = channel.receive_control(packet);
+            }
+            let first = channel.send_ack(1_000).unwrap().unwrap();
+            let second = channel.send_ack(1_000).unwrap().unwrap();
+            (first, second)
+        },
+        |(first, second)| {
+            let mut hash = bytes_checksum(&first);
+            hash_bytes(&mut hash, &second);
+            hash
+        },
+    )
+}
+
+struct MockStream {
+    input: Vec<u8>,
+    position: usize,
+    written: Vec<u8>,
+}
+
+impl Read for MockStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.input.len().saturating_sub(self.position);
+        let count = remaining.min(buf.len());
+        let start = self.position;
+        buf[..count].copy_from_slice(&self.input[start..start + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+impl Write for MockStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn handshake_projection(result: &ClientHandshake, written: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_bytes(&mut hash, &result.server_random1);
+    hash_bytes(&mut hash, &result.server_random2);
+    if let Some(pushed) = &result.pushed {
+        hash_bytes(&mut hash, format!("{pushed:?}").as_bytes());
+    }
+    hash_bytes(&mut hash, written.get(117..).expect("client key bytes"));
+    hash
+}
+
+fn client_handshake_bench(request_push: bool) -> Bench {
+    let client_session_id = SessionId([0x11; 8]);
+    let server_session_id = SessionId([0x22; 8]);
+    let options_string = "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth SHA256,keysize 256,key-method 2,tls-client,".repeat(4);
+    let username = "a-rather-long-test-username-for-key-method".repeat(2);
+    let password = "a-long-test-password".repeat(3);
+    let peer_info = "IV_VER=2.6.14\nIV_PLAT=linux\nIV_PROTO=34\nIV_MTU=1400\n".repeat(4);
+    let server_message = KeyMethod2Message {
+        options_string: "V4,dev-type tun,key-method 2".to_owned(),
+        username: "server".to_owned(),
+        password: String::new(),
+        peer_info: "IV_VER=2.6".to_owned(),
+        key_source: KeySource {
+            pre_master: Vec::new(),
+            random1: [0x21; 32],
+            random2: [0x22; 32],
+        },
+    };
+    let mut input = server_message.encode(true).unwrap();
+    if request_push {
+        input.extend_from_slice(
+            b"PUSH_REPLY,topology net30,ifconfig 10.8.0.6 10.8.0.5,route 10.0.0.0 0.0.0.0,Route 10.8.0.0 0.0.0.0,route-gateway 10.8.0.1,ping 10,ping-restart 60\0",
+        );
+    }
+    let config = ClientHandshakeConfig {
+        client_session_id: &client_session_id,
+        server_session_id: &server_session_id,
+        options_string: &options_string,
+        username: &username,
+        password: &password,
+        peer_info: &peer_info,
+        request_push,
+        pushed_remote_host: None,
+    };
+    let prepare = || MockStream {
+        input: input.clone(),
+        position: 0,
+        written: Vec::with_capacity(2048),
+    };
+    let mut stream = prepare();
+    let (result, counts) = measure(|| {
+        stream.position = 0;
+        stream.written.clear();
+        exchange(&mut stream, &config).expect("handshake completes")
+    });
+    let checksum = handshake_projection(&result, &stream.written);
+    let mut stream = prepare();
+    let cpu0 = cpu_ticks();
+    let started = Instant::now();
+    let iters = 50_000u64;
+    for _ in 0..iters {
+        stream.position = 0;
+        stream.written.clear();
+        let _ = black_box(exchange(&mut stream, &config));
+    }
+    let time_ns = started.elapsed().as_nanos();
+    let cpu_ticks = cpu_ticks().saturating_sub(cpu0);
+    Bench {
+        checksum,
+        counts,
+        time_ns,
+        cpu_ticks,
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -633,11 +899,59 @@ fn main() {
         std::process::exit(2);
     }
     let (name, iters, bench) = match scenario.as_str() {
+        "pushed_uppercase_option" => (
+            "pushed_uppercase_option",
+            300_000,
+            pushed_uppercase_options_bench(),
+        ),
+        "pushed_routes" => ("pushed_routes", 500_000, pushed_routes_bench()),
+        "pushed_ifconfig" => ("pushed_ifconfig", 300_000, pushed_ifconfig_bench()),
+        "pushed_ifconfig_ipv6" => (
+            "pushed_ifconfig_ipv6",
+            500_000,
+            pushed_ifconfig_ipv6_bench(),
+        ),
+        "pushed_route_gateway" => (
+            "pushed_route_gateway",
+            300_000,
+            pushed_route_gateway_bench(),
+        ),
+        "pushed_inactive" => ("pushed_inactive", 300_000, pushed_inactive_bench()),
+        "reliable_ordered_sequence" => (
+            "reliable_ordered_sequence",
+            1_000_000,
+            incoming_reliable_bench(),
+        ),
+        "control_receive_ordered" => (
+            "control_receive_ordered",
+            200_000,
+            control_receive_ordered_bench(),
+        ),
+        "control_ready_to_send" => (
+            "control_ready_to_send",
+            100_000,
+            control_ready_to_send_bench(),
+        ),
+        "control_receive_and_ack" => (
+            "control_receive_and_ack",
+            300_000,
+            control_receive_and_ack_bench(),
+        ),
+        "client_handshake_no_push" => (
+            "client_handshake_no_push",
+            50_000,
+            client_handshake_bench(false),
+        ),
+        "client_handshake_with_push" => (
+            "client_handshake_with_push",
+            50_000,
+            client_handshake_bench(true),
+        ),
         "packet_parse" => ("packet_parse", 200_000, packet_parse()),
         "packet_serialize" => ("packet_serialize", 200_000, packet_serialize()),
         "static_key_parse" => ("static_key_parse", 100_000, static_key_parse()),
         "fragment_payload" => ("fragment_payload", 5_000, fragment_payload_bench()),
-        "pushed_options_parse" => ("pushed_options_parse", 20_000, pushed_options_parse()),
+        "pushed_options_parse" => ("pushed_options_parse", 300_000, pushed_options_parse()),
         "openvpn_prf" => ("openvpn_prf", 10_000, openvpn_prf_bench()),
         "control_channel_decode_none" => (
             "control_channel_decode_none",

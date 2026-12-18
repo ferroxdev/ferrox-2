@@ -135,24 +135,21 @@ graph TD
 
 The `.github/workflows/ci.yml` `openvpn-proof` job builds the base and head
 release binaries, and `scripts/openvpn-proof.py` compares six alternating
-repeats per scenario. In CI run `49933446134` all **21** rows were
+repeats per scenario. In CI run `50197772918` all **12** rows were
 bit-identical, allocated no more and ran faster, with at least one allocation
-saved on every row: `packet_parse` 2.06x (4 → 2 allocations, 212 → 164 bytes),
-`packet_serialize` 2.16x (2 → 1, 351 → 186), `static_key_parse` 1.08x (1 → 0,
-529 → 0), `fragment_payload` 1.08x (36 → 33, 34 336 → 33 664),
-`pushed_options_parse` 1.47x (154 → 59, 5 695 → 4 372), `openvpn_prf` 1.26x
-(114 → 1, 12 649 → 256), `control_channel_decode_none` 1.41x (2 → 1,
-1 038 → 512), `control_auth_encode` 1.75x (2 → 1, 94 → 74),
-`control_crypt_encode` 1.37x (2 → 1, 187 → 118), `control_crypt_decode` 1.30x
-(2 → 1, 147 → 78), `push_reply_value` 3.81x (3 → 0, 448 → 0),
-`push_reply_options` 1.45x (3 → 1, 448 → 288), `tls_options_string` 1.50x
-(3 → 1, 249 → 192), `client_peer_info` 3.41x (9 → 1, 552 → 256),
-`server_peer_info` 4.44x (7 → 1, 329 → 128), `cbc_encode` 1.47x (4 → 1,
-316 → 120), `cbc_decode` 1.54x (3 → 1, 164 → 80), `stream_encode` 1.50x
-(4 → 1, 264 → 100), `key_method2_encode` 1.56x (3 → 1, 3 757 → 1 845),
-`incoming_reliable` 1.47x (10 → 6, 5 704 → 4 480), and `outgoing_reliable`
-1.23x (6 → 5, 1 408 → 1 336). Those figures price the operations in memory,
-not a network data record, so the four rows above stay `UNBLESSED`.
+saved on every row: `pushed_options_parse` 1.01x (59 -> 27 allocations,
+4 372 -> 1 322 bytes), `pushed_uppercase_option` 1.07x (45 -> 15,
+2 699 -> 938), `pushed_routes` 1.00x (83 -> 34, 9 584 -> 4 864),
+`pushed_ifconfig` 1.08x (9 -> 4, 616 -> 293), `pushed_ifconfig_ipv6` 1.01x
+(11 -> 6, 784 -> 336), `pushed_route_gateway` 1.19x (4 -> 1, 216 -> 8),
+`pushed_inactive` 1.12x (11 -> 2, 737 -> 17),
+`control_receive_ordered` 1.79x (8 -> 3, 2 616 -> 1 016),
+`control_ready_to_send` 2.31x (16 -> 7, 5 508 -> 2 532),
+`control_receive_and_ack` 1.24x (7 -> 5, 188 -> 156),
+`client_handshake_no_push` 1.01x (21 -> 5, 2 619 -> 1 577) and
+`client_handshake_with_push` 1.01x (46 -> 15, 4 997 -> 2 712). Those figures
+price the operations in memory, not a network data record, so the four rows
+above stay `UNBLESSED`.
 
 ## What was removed
 
@@ -166,6 +163,14 @@ one client exchange owns key-method 2 and the pushed reply, and the two static-k
 rather than through the reference's per-codec key material views. AES-GCM and
 ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library; AES-CBC rides the same `aes` block cipher.
+
+The current slice keeps borrowed option fields in a stack buffer and
+lowercases only uppercase names, joins common multi-parameter values without
+a temporary vector, reads and writes the control-channel reliable sequences
+through the ordered prefix, serializes ready retransmits from the index mask,
+and reuses the client handshake's stack reads and key-source slice. What was
+not removed: the option strings and parsed values themselves, the reliable
+queue, and the TLS/client key material copies the handshake necessarily owns.
 
 What was not removed, and is not carried: the server role, generating a
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers
