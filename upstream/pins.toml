@@ -324,3 +324,48 @@ path          = "crates"
 test_enabled  = false
 ferrox_binary = ""
 note          = "a mobile-first Rust engine (VLESS Vision/XUDP, REALITY, XHTTP, Hysteria2, Trojan, Shadowsocks) with a SOCKS/mixed inbound, exposed only through a C/JNI FFI (`sc_engine_invoke`, apiVersion 3) rather than a CLI binary. Read as the low-memory reference; a matrix client needs a small FFI driver, not a config flag."
+
+[sources.dnstt]
+repo          = "https://repo.or.cz/dnstt.git"
+rev           = "0c5c52a57d899c05428c116898941761a2ed83c2"
+topics        = "dns tunnel, kcp, noise, smux, txt"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the official DNSTT client and server, read from the repo.or.cz mirror because bamsoftware's dumb HTTP cannot fetch a pin (KCP-go, Noise NK and smux v2 over DNS TXT queries). Its dnstt-client is a fixed-upstream TCP forwarder rather than a SOCKS proxy; the parity harness scripts/dnstt-parity (dnstt.yml) spawns the built reference binaries beside ferrox-app and gates both directions over a scripted UDP relay."
+
+[sources.dnstt-anonvector]
+repo          = "https://github.com/anonvector/dnstt"
+rev           = "fcb87c37a1b36ef7cde08918deafd13fd5ebe6ff"
+topics        = "dns tunnel, kcp, noise, smux, txt"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "anonvector's DNSTT fork: the same KCP/Noise/smux v2 wire protocol behind a Tor pluggable-transport client whose SOCKS5 RFC1929 arguments select UDP, DoH or DoT, with TXT-only DNS replies, queue backpressure and query/retry hardening. The parity harness runs its dnstt-server and dnstt-client binaries as another symmetric contender."
+
+[sources.dnstt-getlantern]
+repo          = "https://github.com/getlantern/dnstt"
+rev           = "3b860502c0ac5c9af61ce1c47ecdf56d1d420582"
+topics        = "dns tunnel, kcp, noise, smux, doh, dot, utls"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Lantern's DNSTT library and HTTP-proxy server: a KCP/Noise/smux v2 client exposed as an http.RoundTripper over DoH or DoT with uTLS fingerprints, tuned KCP parameters and a server whose CLI requires port 53 or iptables. scripts/dnstt-parity/getlantern-client adapts the library to the harness, and the bench runs its server when Linux root can bind 127.0.0.1:53 without iptables."
+
+[sources.kcp-go]
+repo          = "https://github.com/xtaci/kcp-go.git"
+rev           = "d26364a67c66f0ad4cd0d4e5cfb008e4804c0d9f"
+topics        = "kcp, arq, reliable udp"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the KCP v5 reliable-UDP implementation DNSTT pins at v5.6.8; read for the segment header, window, retransmission and flush rules rewritten in crates/ferrox-app/src/dnstt/kcp.rs."
+
+[sources.smux]
+repo          = "https://github.com/xtaci/smux.git"
+rev           = "79ed6364e64973ccf475b1e14f7378f008c8a5af"
+topics        = "smux, stream multiplexing"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the smux v2 stream multiplexer DNSTT pins at v1.5.24; read for the frame layout, per-stream flow-control windows and keepalive rules rewritten in crates/ferrox-app/src/dnstt/smux.rs."

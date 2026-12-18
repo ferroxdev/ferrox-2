@@ -1,0 +1,988 @@
+//! KCP-go v5.6.8 ARQ stream and listener.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const RTO_NDL: u32 = 30;
+const RTO_MIN: u32 = 100;
+const RTO_DEF: u32 = 200;
+const RTO_MAX: u32 = 60000;
+const CMD_PUSH: u8 = 81;
+const CMD_ACK: u8 = 82;
+const CMD_WASK: u8 = 83;
+const CMD_WINS: u8 = 84;
+const ASK_SEND: u32 = 1;
+const ASK_TELL: u32 = 2;
+const WND_SND: u32 = 32;
+const WND_RCV: u32 = 32;
+const MTU_DEF: u32 = 1400;
+const ASK_FAST: u32 = 3;
+const INTERVAL: u32 = 100;
+pub(crate) const OVERHEAD: usize = 24;
+const DEADLINK: u32 = 20;
+const THRESH_INIT: u32 = 2;
+const THRESH_MIN: u32 = 2;
+const PROBE_INIT: u32 = 7000;
+const PROBE_LIMIT: u32 = 120000;
+pub(crate) const SN_OFFSET: usize = 12;
+const ACCEPT_BACKLOG: usize = 128;
+const SESSION_IDLE: Duration = Duration::from_secs(240);
+
+#[derive(Clone, Debug, Default)]
+struct Segment {
+    conv: u32,
+    cmd: u8,
+    frg: u8,
+    wnd: u16,
+    ts: u32,
+    sn: u32,
+    una: u32,
+    rto: u32,
+    xmit: u32,
+    resendts: u32,
+    fastack: u32,
+    acked: u32,
+    data: Vec<u8>,
+}
+
+impl Segment {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.conv.to_le_bytes());
+        out.push(self.cmd);
+        out.push(self.frg);
+        out.extend_from_slice(&self.wnd.to_le_bytes());
+        out.extend_from_slice(&self.ts.to_le_bytes());
+        out.extend_from_slice(&self.sn.to_le_bytes());
+        out.extend_from_slice(&self.una.to_le_bytes());
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AckItem {
+    sn: u32,
+    ts: u32,
+}
+
+fn timediff(later: u32, earlier: u32) -> i32 {
+    later.wrapping_sub(earlier) as i32
+}
+
+pub(crate) struct Kcp {
+    conv: u32,
+    mtu: u32,
+    mss: u32,
+    state: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    ssthresh: u32,
+    rx_rttvar: i32,
+    rx_srtt: i32,
+    rx_rto: u32,
+    rx_minrto: u32,
+    snd_wnd: u32,
+    rcv_wnd: u32,
+    rmt_wnd: u32,
+    cwnd: u32,
+    probe: u32,
+    interval: u32,
+    ts_flush: u32,
+    nodelay: u32,
+    updated: u32,
+    ts_probe: u32,
+    probe_wait: u32,
+    dead_link: u32,
+    incr: u32,
+    fastresend: i32,
+    nocwnd: i32,
+    stream: i32,
+    snd_queue: Vec<Segment>,
+    rcv_queue: Vec<Segment>,
+    snd_buf: Vec<Segment>,
+    rcv_buf: Vec<Segment>,
+    acklist: Vec<AckItem>,
+}
+
+impl Kcp {
+    pub(crate) fn new(conv: u32) -> Self {
+        Self {
+            conv,
+            mtu: MTU_DEF,
+            mss: MTU_DEF - OVERHEAD as u32,
+            state: 0,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            ssthresh: THRESH_INIT,
+            rx_rttvar: 0,
+            rx_srtt: 0,
+            rx_rto: RTO_DEF,
+            rx_minrto: RTO_MIN,
+            snd_wnd: WND_SND,
+            rcv_wnd: WND_RCV,
+            rmt_wnd: WND_RCV,
+            cwnd: 0,
+            probe: 0,
+            interval: INTERVAL,
+            ts_flush: INTERVAL,
+            nodelay: 0,
+            updated: 0,
+            ts_probe: 0,
+            probe_wait: 0,
+            dead_link: DEADLINK,
+            incr: 0,
+            fastresend: 0,
+            nocwnd: 0,
+            stream: 0,
+            snd_queue: Vec::new(),
+            rcv_queue: Vec::new(),
+            snd_buf: Vec::new(),
+            rcv_buf: Vec::new(),
+            acklist: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_mtu(&mut self, mtu: usize) -> i32 {
+        if mtu < 50 || mtu < OVERHEAD {
+            return -1;
+        }
+        self.mtu = mtu as u32;
+        self.mss = self.mtu - OVERHEAD as u32;
+        0
+    }
+
+    pub(crate) fn no_delay(&mut self, nodelay: i32, interval: i32, resend: i32, nc: i32) -> i32 {
+        if nodelay >= 0 {
+            self.nodelay = nodelay as u32;
+            self.rx_minrto = if nodelay == 0 { RTO_MIN } else { RTO_NDL };
+        }
+        if interval >= 0 {
+            let interval = interval.clamp(10, 5000);
+            self.interval = interval as u32;
+        }
+        if resend >= 0 {
+            self.fastresend = resend;
+        }
+        if nc >= 0 {
+            self.nocwnd = nc;
+        }
+        0
+    }
+
+    pub(crate) fn wnd_size(&mut self, sndwnd: i32, rcvwnd: i32) -> i32 {
+        if sndwnd > 0 {
+            self.snd_wnd = sndwnd as u32;
+        }
+        if rcvwnd > 0 {
+            self.rcv_wnd = rcvwnd as u32;
+        }
+        0
+    }
+
+    fn wait_snd(&self) -> usize {
+        self.snd_buf.len() + self.snd_queue.len()
+    }
+
+    fn wnd_unused(&self) -> u16 {
+        let used = self.rcv_queue.len();
+        if used < self.rcv_wnd as usize {
+            (self.rcv_wnd as usize - used) as u16
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn peek_size(&self) -> i32 {
+        let Some(first) = self.rcv_queue.first() else {
+            return -1;
+        };
+        if first.frg == 0 {
+            return first.data.len() as i32;
+        }
+        if self.rcv_queue.len() < usize::from(first.frg) + 1 {
+            return -1;
+        }
+        let mut length = 0usize;
+        for seg in &self.rcv_queue {
+            length += seg.data.len();
+            if seg.frg == 0 {
+                break;
+            }
+        }
+        length as i32
+    }
+
+    pub(crate) fn recv(&mut self, buffer: &mut [u8]) -> i32 {
+        let peek = self.peek_size();
+        if peek < 0 {
+            return -1;
+        }
+        if peek as usize > buffer.len() {
+            return -2;
+        }
+        let fast_recover = self.rcv_queue.len() >= self.rcv_wnd as usize;
+        let mut count = 0usize;
+        let mut offset = 0usize;
+        for seg in &self.rcv_queue {
+            buffer[offset..offset + seg.data.len()].copy_from_slice(&seg.data);
+            offset += seg.data.len();
+            count += 1;
+            if seg.frg == 0 {
+                break;
+            }
+        }
+        self.rcv_queue.drain(..count);
+        let mut moved = 0usize;
+        for seg in &self.rcv_buf {
+            if seg.sn == self.rcv_nxt && self.rcv_queue.len() + moved < self.rcv_wnd as usize {
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                moved += 1;
+            } else {
+                break;
+            }
+        }
+        if moved > 0 {
+            let segments: Vec<_> = self.rcv_buf.drain(..moved).collect();
+            self.rcv_queue.extend(segments);
+        }
+        if self.rcv_queue.len() < self.rcv_wnd as usize && fast_recover {
+            self.probe |= ASK_TELL;
+        }
+        offset as i32
+    }
+
+    pub(crate) fn send(&mut self, mut buffer: &[u8]) -> i32 {
+        if buffer.is_empty() {
+            return -1;
+        }
+        let mss = self.mss as usize;
+        if self.stream != 0 {
+            if let Some(seg) = self.snd_queue.last_mut()
+                && seg.data.len() < mss
+            {
+                let extend = (mss - seg.data.len()).min(buffer.len());
+                seg.data.extend_from_slice(&buffer[..extend]);
+                buffer = &buffer[extend..];
+            }
+            if buffer.is_empty() {
+                return 0;
+            }
+        }
+        let count = if buffer.len() <= mss {
+            1
+        } else {
+            buffer.len().div_ceil(mss)
+        };
+        if count > 255 {
+            return -2;
+        }
+        for i in 0..count {
+            let size = buffer.len().min(mss);
+            let seg = Segment {
+                data: buffer[..size].to_vec(),
+                frg: if self.stream == 0 {
+                    (count - i - 1) as u8
+                } else {
+                    0
+                },
+                ..Segment::default()
+            };
+            self.snd_queue.push(seg);
+            buffer = &buffer[size..];
+        }
+        0
+    }
+
+    fn update_ack(&mut self, rtt: i32) {
+        if self.rx_srtt == 0 {
+            self.rx_srtt = rtt;
+            self.rx_rttvar = rtt >> 1;
+        } else {
+            let mut delta = rtt - self.rx_srtt;
+            self.rx_srtt += delta >> 3;
+            if delta < 0 {
+                delta = -delta;
+            }
+            if rtt < self.rx_srtt - self.rx_rttvar {
+                self.rx_rttvar += (delta - self.rx_rttvar) >> 5;
+            } else {
+                self.rx_rttvar += (delta - self.rx_rttvar) >> 2;
+            }
+        }
+        let rto = self.rx_srtt as u32 + self.interval.max((self.rx_rttvar as u32) << 2);
+        self.rx_rto = self.rx_minrto.max(rto).min(RTO_MAX);
+    }
+
+    fn shrink_buf(&mut self) {
+        self.snd_una = self.snd_buf.first().map_or(self.snd_nxt, |seg| seg.sn);
+    }
+
+    fn parse_ack(&mut self, sn: u32) {
+        if timediff(sn, self.snd_una) < 0 || timediff(sn, self.snd_nxt) >= 0 {
+            return;
+        }
+        for seg in &mut self.snd_buf {
+            if sn == seg.sn {
+                seg.acked = 1;
+                break;
+            }
+            if timediff(sn, seg.sn) < 0 {
+                break;
+            }
+        }
+    }
+
+    fn parse_fastack(&mut self, sn: u32, ts: u32) {
+        if timediff(sn, self.snd_una) < 0 || timediff(sn, self.snd_nxt) >= 0 {
+            return;
+        }
+        for seg in &mut self.snd_buf {
+            if timediff(sn, seg.sn) < 0 {
+                break;
+            }
+            if sn != seg.sn && timediff(seg.ts, ts) <= 0 {
+                seg.fastack += 1;
+            }
+        }
+    }
+
+    fn parse_una(&mut self, una: u32) -> usize {
+        let count = self
+            .snd_buf
+            .iter()
+            .take_while(|seg| timediff(una, seg.sn) > 0)
+            .count();
+        if count > 0 {
+            self.snd_buf.drain(..count);
+        }
+        count
+    }
+
+    fn parse_data(&mut self, newseg: Segment) -> bool {
+        let sn = newseg.sn;
+        if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) >= 0
+            || timediff(sn, self.rcv_nxt) < 0
+        {
+            return true;
+        }
+        let mut insert_idx = 0usize;
+        let mut repeat = false;
+        for (i, seg) in self.rcv_buf.iter().enumerate().rev() {
+            if seg.sn == sn {
+                repeat = true;
+                break;
+            }
+            if timediff(sn, seg.sn) > 0 {
+                insert_idx = i + 1;
+                break;
+            }
+        }
+        if !repeat {
+            self.rcv_buf.insert(insert_idx, newseg);
+        }
+        let mut count = 0usize;
+        for seg in &self.rcv_buf {
+            if seg.sn == self.rcv_nxt && self.rcv_queue.len() + count < self.rcv_wnd as usize {
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count > 0 {
+            let segments: Vec<_> = self.rcv_buf.drain(..count).collect();
+            self.rcv_queue.extend(segments);
+        }
+        repeat
+    }
+
+    pub(crate) fn input(
+        &mut self,
+        data: &[u8],
+        regular: bool,
+        ack_no_delay: bool,
+        now: u32,
+        output: &mut dyn FnMut(Vec<u8>),
+    ) -> i32 {
+        let snd_una = self.snd_una;
+        if data.len() < OVERHEAD {
+            return -1;
+        }
+        let mut pos = 0usize;
+        let mut latest = 0u32;
+        let mut flag = 0i32;
+        let mut window_slides = false;
+        while data.len() - pos >= OVERHEAD {
+            let head = &data[pos..pos + OVERHEAD];
+            let conv = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+            let cmd = head[4];
+            let frg = head[5];
+            let wnd = u16::from_le_bytes([head[6], head[7]]);
+            let ts = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+            let sn = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+            let una = u32::from_le_bytes([head[16], head[17], head[18], head[19]]);
+            let length = u32::from_le_bytes([head[20], head[21], head[22], head[23]]);
+            if conv != self.conv {
+                return -1;
+            }
+            let length = length as usize;
+            if data.len() - pos - OVERHEAD < length {
+                return -2;
+            }
+            if !matches!(cmd, CMD_PUSH | CMD_ACK | CMD_WASK | CMD_WINS) {
+                return -3;
+            }
+            if regular {
+                self.rmt_wnd = u32::from(wnd);
+            }
+            if self.parse_una(una) > 0 {
+                window_slides = true;
+            }
+            self.shrink_buf();
+            if cmd == CMD_ACK {
+                self.parse_ack(sn);
+                self.parse_fastack(sn, ts);
+                flag |= 1;
+                latest = ts;
+            } else if cmd == CMD_PUSH {
+                if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) < 0 {
+                    self.acklist.push(AckItem { sn, ts });
+                    if timediff(sn, self.rcv_nxt) >= 0 {
+                        let newseg = Segment {
+                            conv,
+                            cmd,
+                            frg,
+                            wnd,
+                            ts,
+                            sn,
+                            una,
+                            data: data[pos + OVERHEAD..pos + OVERHEAD + length].to_vec(),
+                            ..Segment::default()
+                        };
+                        self.parse_data(newseg);
+                    }
+                }
+            } else if cmd == CMD_WASK {
+                self.probe |= ASK_TELL;
+            }
+            pos += OVERHEAD + length;
+        }
+        if flag != 0 && regular && timediff(now, latest) >= 0 {
+            self.update_ack(timediff(now, latest));
+        }
+        if self.nocwnd == 0 && timediff(self.snd_una, snd_una) > 0 && self.cwnd < self.rmt_wnd {
+            let mss = self.mss;
+            if self.cwnd < self.ssthresh {
+                self.cwnd += 1;
+                self.incr += mss;
+            } else {
+                if self.incr < mss {
+                    self.incr = mss;
+                }
+                self.incr += mss * mss / self.incr + mss / 16;
+                if (self.cwnd + 1) * mss <= self.incr {
+                    self.cwnd = (self.incr + mss - 1)
+                        .checked_div(mss)
+                        .unwrap_or(self.incr + mss - 1);
+                }
+            }
+            if self.cwnd > self.rmt_wnd {
+                self.cwnd = self.rmt_wnd;
+                self.incr = self.rmt_wnd * mss;
+            }
+        }
+        if window_slides {
+            self.flush(false, now, output);
+        } else if ack_no_delay && !self.acklist.is_empty() {
+            self.flush(true, now, output);
+        }
+        0
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        ack_only: bool,
+        now: u32,
+        output: &mut dyn FnMut(Vec<u8>),
+    ) -> u32 {
+        let mut out = Vec::with_capacity(self.mtu as usize);
+        macro_rules! make_space {
+            ($space:expr) => {
+                if out.len() + $space > self.mtu as usize {
+                    if !out.is_empty() {
+                        output(std::mem::take(&mut out));
+                        out = Vec::with_capacity(self.mtu as usize);
+                    }
+                }
+            };
+        }
+        macro_rules! flush_buffer {
+            () => {
+                if !out.is_empty() {
+                    output(std::mem::take(&mut out));
+                }
+            };
+        }
+        let mut ack_seg = Segment {
+            conv: self.conv,
+            cmd: CMD_ACK,
+            wnd: self.wnd_unused(),
+            una: self.rcv_nxt,
+            ..Segment::default()
+        };
+        let ack_len = self.acklist.len();
+        for (i, ack) in self.acklist.drain(..).enumerate() {
+            make_space!(OVERHEAD);
+            if timediff(ack.sn, self.rcv_nxt) >= 0 || i + 1 == ack_len {
+                ack_seg.sn = ack.sn;
+                ack_seg.ts = ack.ts;
+                ack_seg.encode(&mut out);
+            }
+        }
+        if ack_only {
+            flush_buffer!();
+            return self.interval;
+        }
+        if self.rmt_wnd == 0 {
+            if self.probe_wait == 0 {
+                self.probe_wait = PROBE_INIT;
+                self.ts_probe = now.wrapping_add(self.probe_wait);
+            } else if timediff(now, self.ts_probe) >= 0 {
+                if self.probe_wait < PROBE_INIT {
+                    self.probe_wait = PROBE_INIT;
+                }
+                self.probe_wait += self.probe_wait / 2;
+                if self.probe_wait > PROBE_LIMIT {
+                    self.probe_wait = PROBE_LIMIT;
+                }
+                self.ts_probe = now.wrapping_add(self.probe_wait);
+                self.probe |= ASK_SEND;
+            }
+        } else {
+            self.ts_probe = 0;
+            self.probe_wait = 0;
+        }
+        if self.probe & ASK_SEND != 0 {
+            ack_seg.cmd = CMD_WASK;
+            make_space!(OVERHEAD);
+            ack_seg.encode(&mut out);
+        }
+        if self.probe & ASK_TELL != 0 {
+            ack_seg.cmd = CMD_WINS;
+            make_space!(OVERHEAD);
+            ack_seg.encode(&mut out);
+        }
+        self.probe = 0;
+        let mut cwnd = self.snd_wnd.min(self.rmt_wnd);
+        if self.nocwnd == 0 {
+            cwnd = self.cwnd.min(cwnd);
+        }
+        let mut next = self.snd_nxt;
+        let mut new_count = 0usize;
+        let limit = self.snd_una.wrapping_add(cwnd);
+        while new_count < self.snd_queue.len() && timediff(next, limit) < 0 {
+            next = next.wrapping_add(1);
+            new_count += 1;
+        }
+        if new_count > 0 {
+            let mut moved: Vec<_> = self.snd_queue.drain(..new_count).collect();
+            for (i, seg) in moved.iter_mut().enumerate() {
+                seg.conv = self.conv;
+                seg.cmd = CMD_PUSH;
+                seg.sn = self.snd_nxt.wrapping_add(i as u32);
+                self.snd_buf.push(seg.clone());
+            }
+            self.snd_nxt = next;
+        }
+        let resent = if self.fastresend <= 0 {
+            u32::MAX
+        } else {
+            self.fastresend as u32
+        };
+        let mut change = 0u64;
+        let mut lost = 0u64;
+        let mut minrto = self.interval as i32;
+        let dead_link = self.dead_link;
+        let nodelay = self.nodelay;
+        let rx_rto = self.rx_rto;
+        let wnd = ack_seg.wnd;
+        let una = ack_seg.una;
+        for segment in &mut self.snd_buf {
+            if segment.acked == 1 {
+                continue;
+            }
+            let mut needsend = false;
+            if segment.xmit == 0 {
+                needsend = true;
+                segment.rto = rx_rto;
+                segment.resendts = now.wrapping_add(segment.rto);
+            } else if segment.fastack >= resent || (segment.fastack > 0 && new_count == 0) {
+                needsend = true;
+                segment.fastack = 0;
+                segment.rto = rx_rto;
+                segment.resendts = now.wrapping_add(segment.rto);
+                change += 1;
+            } else if timediff(now, segment.resendts) >= 0 {
+                needsend = true;
+                if nodelay == 0 {
+                    segment.rto = segment.rto.wrapping_add(rx_rto);
+                } else {
+                    segment.rto = segment.rto.wrapping_add(rx_rto / 2);
+                }
+                segment.fastack = 0;
+                segment.resendts = now.wrapping_add(segment.rto);
+                lost += 1;
+            }
+            if needsend {
+                segment.xmit += 1;
+                segment.ts = now;
+                segment.wnd = wnd;
+                segment.una = una;
+                make_space!(OVERHEAD + segment.data.len());
+                segment.encode(&mut out);
+                out.extend_from_slice(&segment.data);
+                if segment.xmit >= dead_link {
+                    self.state = 0xffff_ffff;
+                }
+            }
+            let rto = timediff(segment.resendts, now);
+            if rto > 0 && rto < minrto {
+                minrto = rto;
+            }
+        }
+        flush_buffer!();
+        if self.nocwnd == 0 {
+            if change > 0 {
+                let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
+                self.ssthresh = (inflight / 2).max(THRESH_MIN);
+                self.cwnd = self.ssthresh.wrapping_add(resent);
+                self.incr = self.cwnd * self.mss;
+            }
+            if lost > 0 {
+                self.ssthresh = (cwnd / 2).max(THRESH_MIN);
+                self.cwnd = 1;
+                self.incr = self.mss;
+            }
+            if self.cwnd < 1 {
+                self.cwnd = 1;
+                self.incr = self.mss;
+            }
+        }
+        minrto as u32
+    }
+}
+
+pub(crate) type KcpSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+struct KcpState {
+    kcp: Kcp,
+    buffer: Vec<u8>,
+    offset: usize,
+    closed: bool,
+}
+
+pub(crate) struct KcpConn {
+    state: Mutex<KcpState>,
+    cv: Condvar,
+    closed: AtomicBool,
+    start: Instant,
+    sink: KcpSink,
+}
+
+impl KcpConn {
+    pub(crate) fn new(conv: u32, mtu: usize, sink: KcpSink) -> Arc<Self> {
+        let mut kcp = Kcp::new(conv);
+        kcp.stream = 1;
+        kcp.no_delay(0, 0, 0, 1);
+        kcp.wnd_size(64, 64);
+        kcp.set_mtu(mtu);
+        let conn = Arc::new(Self {
+            state: Mutex::new(KcpState {
+                kcp,
+                buffer: Vec::new(),
+                offset: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+            start: Instant::now(),
+            sink,
+        });
+        let scheduler = Arc::clone(&conn);
+        std::thread::spawn(move || scheduler.schedule());
+        conn
+    }
+
+    fn now_ms(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn emit(&self, data: Vec<u8>) {
+        (self.sink)(data);
+    }
+
+    fn schedule(&self) {
+        while !self.closed.load(Ordering::Acquire) {
+            let wait = {
+                let mut state = self.state.lock().unwrap();
+                if state.closed {
+                    break;
+                }
+                let now = self.now_ms();
+                let mut output = |buf: Vec<u8>| self.emit(buf);
+                let interval = state.kcp.flush(false, now, &mut output);
+                if state.kcp.wait_snd() < state.kcp.snd_wnd.min(state.kcp.rmt_wnd) as usize {
+                    self.cv.notify_all();
+                }
+                interval
+            };
+            std::thread::sleep(Duration::from_millis(u64::from(wait.max(1))));
+        }
+    }
+
+    pub(crate) fn input(&self, data: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        let now = self.now_ms();
+        let mut output = |buf: Vec<u8>| self.emit(buf);
+        state.kcp.input(data, true, false, now, &mut output);
+        if state.kcp.acklist.len() >= 16 {
+            state.kcp.flush(false, now, &mut output);
+        }
+        if state.kcp.peek_size() > 0
+            || state.kcp.wait_snd() < state.kcp.snd_wnd.min(state.kcp.rmt_wnd) as usize
+        {
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            let now = self.now_ms();
+            let mut output = |buf: Vec<u8>| self.emit(buf);
+            state.kcp.flush(false, now, &mut output);
+            state.closed = true;
+        }
+        drop(state);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn get_conv(&self) -> u32 {
+        self.state.lock().unwrap().kcp.conv
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+impl KcpConn {
+    pub(crate) fn read_some(&self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kcp closed"));
+            }
+            if state.offset < state.buffer.len() {
+                let n = out.len().min(state.buffer.len() - state.offset);
+                out[..n].copy_from_slice(&state.buffer[state.offset..state.offset + n]);
+                state.offset += n;
+                if state.offset == state.buffer.len() {
+                    state.buffer.clear();
+                    state.offset = 0;
+                }
+                return Ok(n);
+            }
+            let size = state.kcp.peek_size();
+            if size > 0 {
+                let size = size as usize;
+                if out.len() >= size {
+                    let n = state.kcp.recv(out);
+                    return Ok(n.max(0) as usize);
+                }
+                let mut buffer = vec![0u8; size];
+                let n = state.kcp.recv(&mut buffer);
+                if n > 0 {
+                    let n = n as usize;
+                    let copy = out.len().min(n);
+                    out[..copy].copy_from_slice(&buffer[..copy]);
+                    state.buffer = buffer;
+                    state.offset = copy;
+                    return Ok(copy);
+                }
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn write_all_data(&self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let n = self.write_some(data)?;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_some(&self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kcp closed"));
+            }
+            let waitsnd = state.kcp.wait_snd();
+            if waitsnd < state.kcp.snd_wnd as usize && waitsnd < state.kcp.rmt_wnd as usize {
+                let mss = state.kcp.mss as usize;
+                let mut chunk = data;
+                while !chunk.is_empty() {
+                    let size = chunk.len().min(mss);
+                    state.kcp.send(&chunk[..size]);
+                    chunk = &chunk[size..];
+                }
+                let now = self.now_ms();
+                let mut output = |buf: Vec<u8>| self.emit(buf);
+                state.kcp.flush(false, now, &mut output);
+                self.cv.notify_all();
+                return Ok(data.len());
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ListenerSession {
+    conn: Arc<KcpConn>,
+    last_seen: Instant,
+}
+
+struct ListenerState {
+    sessions: HashMap<[u8; 8], ListenerSession>,
+    accepts: VecDeque<Arc<KcpConn>>,
+}
+
+pub(crate) struct KcpListener {
+    state: Mutex<ListenerState>,
+    cv: Condvar,
+    mtu: usize,
+    closed: AtomicBool,
+}
+
+impl KcpListener {
+    pub(crate) fn new(mtu: usize) -> Self {
+        Self {
+            state: Mutex::new(ListenerState {
+                sessions: HashMap::new(),
+                accepts: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+            mtu,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn input(
+        &self,
+        data: &[u8],
+        remote: [u8; 8],
+        sink: impl Fn(u32) -> KcpSink + Send + Sync,
+    ) {
+        if data.len() < OVERHEAD || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let cmd_flag = u16::from_le_bytes([data[4], data[5]]);
+        if cmd_flag == 0x00f1 || cmd_flag == 0x00f2 {
+            return;
+        }
+        let conv = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let sn = u32::from_le_bytes([
+            data[SN_OFFSET],
+            data[SN_OFFSET + 1],
+            data[SN_OFFSET + 2],
+            data[SN_OFFSET + 3],
+        ]);
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let stale: Vec<_> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.conn.is_closed()
+                    || now.saturating_duration_since(session.last_seen) >= SESSION_IDLE
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        for key in stale {
+            if let Some(session) = state.sessions.remove(&key) {
+                session.conn.close();
+            }
+        }
+        if let Some(session) = state.sessions.get(&remote).cloned() {
+            if conv == session.conn.get_conv() {
+                if let Some(session) = state.sessions.get_mut(&remote) {
+                    session.last_seen = now;
+                }
+                session.conn.input(data);
+                return;
+            }
+            if sn != 0 {
+                return;
+            }
+            session.conn.close();
+            state.sessions.remove(&remote);
+        }
+        if state.accepts.len() >= ACCEPT_BACKLOG {
+            return;
+        }
+        let conn = KcpConn::new(conv, self.mtu, sink(conv));
+        conn.input(data);
+        state.sessions.insert(
+            remote,
+            ListenerSession {
+                conn: Arc::clone(&conn),
+                last_seen: now,
+            },
+        );
+        state.accepts.push_back(conn);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn accept(&self) -> io::Result<Arc<KcpConn>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(conn) = state.accepts.pop_front() {
+                return Ok(conn);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "listener closed"));
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap();
+        for session in state.sessions.values() {
+            session.conn.close();
+        }
+        state.sessions.clear();
+        drop(state);
+        self.cv.notify_all();
+    }
+}
