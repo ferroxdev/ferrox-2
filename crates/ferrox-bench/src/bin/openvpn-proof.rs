@@ -901,14 +901,14 @@ fn main() {
     let (name, iters, bench) = match scenario.as_str() {
         "pushed_uppercase_option" => (
             "pushed_uppercase_option",
-            200_000,
+            300_000,
             pushed_uppercase_options_bench(),
         ),
-        "pushed_routes" => ("pushed_routes", 200_000, pushed_routes_bench()),
+        "pushed_routes" => ("pushed_routes", 500_000, pushed_routes_bench()),
         "pushed_ifconfig" => ("pushed_ifconfig", 300_000, pushed_ifconfig_bench()),
         "pushed_ifconfig_ipv6" => (
             "pushed_ifconfig_ipv6",
-            100_000,
+            500_000,
             pushed_ifconfig_ipv6_bench(),
         ),
         "pushed_route_gateway" => (
@@ -919,7 +919,7 @@ fn main() {
         "pushed_inactive" => ("pushed_inactive", 300_000, pushed_inactive_bench()),
         "reliable_ordered_sequence" => (
             "reliable_ordered_sequence",
-            500_000,
+            1_000_000,
             incoming_reliable_bench(),
         ),
         "control_receive_ordered" => (
@@ -951,7 +951,7 @@ fn main() {
         "packet_serialize" => ("packet_serialize", 200_000, packet_serialize()),
         "static_key_parse" => ("static_key_parse", 100_000, static_key_parse()),
         "fragment_payload" => ("fragment_payload", 5_000, fragment_payload_bench()),
-        "pushed_options_parse" => ("pushed_options_parse", 200_000, pushed_options_parse()),
+        "pushed_options_parse" => ("pushed_options_parse", 300_000, pushed_options_parse()),
         "openvpn_prf" => ("openvpn_prf", 10_000, openvpn_prf_bench()),
         "control_channel_decode_none" => (
             "control_channel_decode_none",

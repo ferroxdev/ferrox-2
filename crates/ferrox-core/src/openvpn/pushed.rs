@@ -177,6 +177,7 @@ const TIMEOUT_ACTION_RESTART: u8 = 1;
 const TIMEOUT_ACTION_EXIT: u8 = 2;
 const PEER_ID_MAX: u32 = (1 << 24) - 1;
 const OPTION_LINE_MAX_PARAMETERS: usize = 16;
+const OPTION_LINE_BORROWED_PARAMETERS: usize = 8;
 const OPTION_NAME_MAX: usize = 20;
 
 #[allow(clippy::large_enum_variant)]
@@ -265,7 +266,7 @@ impl PushedOptions {
                     for (slot, byte) in lowered.iter_mut().zip(raw_name.bytes()) {
                         *slot = byte.to_ascii_lowercase();
                     }
-                    std::str::from_utf8(&lowered[..raw_name.len()]).unwrap_or(raw_name)
+                    unsafe { std::str::from_utf8_unchecked(&lowered[..raw_name.len()]) }
                 } else {
                     owned_lower = raw_name.to_ascii_lowercase();
                     &owned_lower
@@ -909,10 +910,10 @@ fn parse_option_line(line: &str) -> Option<OptionLine<'_>> {
             .iter()
             .any(|byte| matches!(*byte, b'"' | b'\'' | b'\\'))
     {
-        let mut values = [""; OPTION_LINE_MAX_PARAMETERS];
+        let mut values = [""; OPTION_LINE_BORROWED_PARAMETERS];
         let mut len = 0usize;
         let mut index = 0usize;
-        while index < bytes.len() && len < OPTION_LINE_MAX_PARAMETERS {
+        while index < bytes.len() && len < OPTION_LINE_BORROWED_PARAMETERS {
             while index < bytes.len() && is_option_space(bytes[index]) {
                 index += 1;
             }
@@ -925,6 +926,15 @@ fn parse_option_line(line: &str) -> Option<OptionLine<'_>> {
             }
             values[len] = &line[start..index];
             len += 1;
+        }
+        if len == OPTION_LINE_BORROWED_PARAMETERS {
+            let mut rest = index;
+            while rest < bytes.len() && is_option_space(bytes[rest]) {
+                rest += 1;
+            }
+            if rest < bytes.len() && bytes[rest] != b';' && bytes[rest] != b'#' {
+                return parse_option_line_escaped(line).map(OptionLine::Owned);
+            }
         }
         return (len != 0).then_some(OptionLine::Borrowed { values, len });
     }

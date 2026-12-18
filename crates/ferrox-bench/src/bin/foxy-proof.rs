@@ -676,7 +676,7 @@ fn main() {
         std::process::exit(2);
     }
     let (name, iters, bench) = match scenario.as_str() {
-        "hawk_normalised" => ("hawk_normalised", 100_000, hawk_normalised_case()),
+        "hawk_normalised" => ("hawk_normalised", 500_000, hawk_normalised_case()),
         "signed_header" => ("signed_header", 100_000, signed_header_case()),
         "login_body" => ("login_body", 100_000, login_body_case()),
         "token_body" => ("token_body", 100_000, token_body_case()),
