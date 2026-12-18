@@ -785,6 +785,34 @@ fn pending_pf() -> &'static Mutex<Vec<PfState>> {
     PENDING_PF.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[cfg(target_os = "windows")]
+fn pending_wfp() -> &'static Mutex<Vec<WfpState>> {
+    static PENDING_WFP: std::sync::OnceLock<Mutex<Vec<WfpState>>> = std::sync::OnceLock::new();
+    PENDING_WFP.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_drain_pending() {
+    let drained: Vec<WfpState> = std::mem::take(
+        &mut *pending_wfp()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if !drained.is_empty() {
+        wfp_delete();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn another_wfp_armed(except: &Guard) -> bool {
+    capture().lock().map_or(false, |slot| {
+        slot.iter().filter_map(Weak::upgrade).any(|guard| {
+            !std::ptr::eq(Arc::as_ptr(&guard), except)
+                && guard.firewall_wfp.lock().is_ok_and(|state| state.is_some())
+        })
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn pf_drain_pending() {
     let drained: Vec<PfState> = std::mem::take(
@@ -816,6 +844,390 @@ fn pf_delete_state(state: &PfState) {
     }
 }
 
+/// Windows `strict_route` WFP state: persistent-session filters permit this exe, loopback, the tunnel interface, and pinned destinations; everything else blocks. A crashed predecessor's filters are swept at install (the sweep is the crash bound, like the Linux nft table).
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct WfpState {
+    interface: String,
+    allowed_v4: Vec<IpAddr>,
+    allowed_v6: Vec<IpAddr>,
+}
+
+#[cfg(target_os = "windows")]
+const WFP_SUBLAYER: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x9f3a_1c4e_7b2d_4a51_8f0e_1c2d_3a4b5e6f1);
+#[cfg(target_os = "windows")]
+const WFP_SESSION: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x5a17_0e2c_9d44_4b6a_a1c0_7d3e_5f6071829);
+#[cfg(target_os = "windows")]
+static WFP_FILTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+fn wfp_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_open() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWPM_DISPLAY_DATA0, FWPM_SESSION0, FwpmEngineOpen0,
+    };
+    let name = wfp_wide("Ferrox strict_route");
+    let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
+    session.sessionKey = WFP_SESSION;
+    session.displayData = FWPM_DISPLAY_DATA0 {
+        name: name.as_ptr() as *mut _,
+        description: std::ptr::null_mut(),
+    };
+    let mut engine: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: RPC_C_AUTHN_WINNT (10), local engine, caller-token identity; session/name outlive the call (engine copies them).
+    let rc = unsafe {
+        FwpmEngineOpen0(
+            std::ptr::null(),
+            10,
+            std::ptr::null(),
+            &session,
+            &mut engine,
+        )
+    };
+    (rc == 0 && !engine.is_null()).then_some(engine)
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_close(engine: windows_sys::Win32::Foundation::HANDLE) {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineClose0;
+    // SAFETY: engine came from `wfp_open` and is closed exactly once by callers.
+    let _ = unsafe { FwpmEngineClose0(engine) };
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_transact(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    body: impl FnOnce() -> bool,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    };
+    // SAFETY: begin/commit/abort on a live engine handle; body errors abort.
+    if unsafe { FwpmTransactionBegin0(engine, 0) } != 0 {
+        return false;
+    }
+    if body() && unsafe { FwpmTransactionCommit0(engine) } == 0 {
+        return true;
+    }
+    let _ = unsafe { FwpmTransactionAbort0(engine) };
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_sweep(engine: windows_sys::Win32::Foundation::HANDLE) {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSublayerDeleteByKey0;
+    wfp_transact(engine, || {
+        // SAFETY: engine is live; deleting an absent sublayer errors harmlessly inside the transaction.
+        let _ = unsafe { FwpmSublayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        true
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_add_filter(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    layer: windows_sys::core::GUID,
+    action: u32,
+    weight: u16,
+    mut conditions: Vec<
+        windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0,
+    >,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_UINT16, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
+        FwpmFilterAdd0,
+    };
+    let seq = WFP_FILTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
+    filter.filterKey = windows_sys::core::GUID::from_u128(
+        0xfe57_0000_0000_0000_0000_0000_0000_0000u128 + seq as u128,
+    );
+    let name = wfp_wide("Ferrox strict_route filter");
+    filter.displayData = FWPM_DISPLAY_DATA0 {
+        name: name.as_ptr() as *mut _,
+        description: std::ptr::null_mut(),
+    };
+    filter.layerKey = layer;
+    filter.subLayerKey = WFP_SUBLAYER;
+    filter.weight = FWP_VALUE0 {
+        r#type: FWP_UINT16,
+        Anonymous: FWP_VALUE0_0 { uint16: weight },
+    };
+    filter.numFilterConditions = conditions.len() as u32;
+    filter.filterCondition = if conditions.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        conditions.as_mut_ptr()
+    };
+    filter.action = FWPM_ACTION0 {
+        r#type: action,
+        Anonymous: unsafe { std::mem::zeroed() },
+    };
+    // SAFETY: filter/conditions/name outlive the call (the engine copies them); sd null, id discarded.
+    let rc = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null(), std::ptr::null_mut()) };
+    rc == 0
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_condition(
+    field: windows_sys::core::GUID,
+    value: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0,
+) -> windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0 {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_MATCH_EQUAL, FWPM_FILTER_CONDITION0,
+    };
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: value,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_permit_addr_mask(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    v6: bool,
+    addr: &[u8],
+    prefix: u8,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_V4_ADDR_AND_MASK,
+        FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS_V4, FWPM_CONDITION_IP_REMOTE_ADDRESS_V6,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    };
+    if v6 {
+        let boxed = Box::new(FWP_V6_ADDR_AND_MASK {
+            addr: addr.try_into().unwrap_or([0; 16]),
+            prefixLength: prefix,
+        });
+        let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+        value.r#type = FWP_V6_ADDR_MASK;
+        value.Anonymous.v6AddrMask = Box::into_raw(boxed);
+        let condition = wfp_condition(FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, value);
+        let ok = wfp_add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWP_ACTION_PERMIT,
+            15,
+            vec![condition],
+        );
+        // SAFETY: ownership returned by wfp_add_filter's engine copy; reclaim the box the engine no longer needs us to keep after the call.
+        unsafe {
+            let _ = Box::from_raw(value.Anonymous.v6AddrMask);
+        }
+        ok
+    } else {
+        let be = u32::from_be_bytes(addr.try_into().unwrap_or([0; 4]));
+        let mask = if prefix >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        // FWP masks are host-order u32 with the address in network order's integer form.
+        let boxed = Box::new(FWP_V4_ADDR_AND_MASK {
+            addr: be,
+            mask: u32::from_be_bytes(mask.to_be_bytes()),
+        });
+        let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+        value.r#type = FWP_V4_ADDR_MASK;
+        value.Anonymous.v4AddrMask = Box::into_raw(boxed);
+        let condition = wfp_condition(FWPM_CONDITION_IP_REMOTE_ADDRESS_V4, value);
+        let ok = wfp_add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWP_ACTION_PERMIT,
+            15,
+            vec![condition],
+        );
+        // SAFETY: see the v6 arm.
+        unsafe {
+            let _ = Box::from_raw(value.Anonymous.v4AddrMask);
+        }
+        ok
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_nt_exe_path() -> Option<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: buf is writable; the call is bounded by its length.
+    let len =
+        unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let dos = String::from_utf16_lossy(&buf);
+    let drive = dos.get(..2)?;
+    let drive_w: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut target = vec![0u16; 1024];
+    // SAFETY: both buffers are writable and length-bounded.
+    let tlen =
+        unsafe { QueryDosDeviceW(drive_w.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    if tlen == 0 {
+        return None;
+    }
+    target.truncate(tlen as usize);
+    let mut nt = String::from_utf16_lossy(&target);
+    nt.push_str(dos.get(2..)?);
+    Some(nt.encode_utf16().flat_map(u16::to_le_bytes).collect())
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_interface_index(interface: &str) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToIndex, ConvertInterfaceNameToLuidW,
+    };
+    let wide = wfp_wide(interface);
+    let mut luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: name is NUL-terminated wide text owned by this call; luid is a valid out-param.
+    if unsafe { ConvertInterfaceNameToLuidW(wide.as_ptr(), &mut luid) } != 0 {
+        return None;
+    }
+    let mut index: u32 = 0;
+    // SAFETY: luid came from the conversion above; index is a valid out-param.
+    (unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } == 0).then_some(index)
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) -> Option<WfpState> {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0, FWP_UINT32,
+        FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_INDEX, FWPM_DISPLAY_DATA0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SUBLAYER0,
+        FwpmSublayerAdd0,
+    };
+    let engine = wfp_open()?;
+    wfp_sweep(engine);
+    let app_blob = wfp_nt_exe_path();
+    let iface_index = wfp_interface_index(interface);
+    let installed = wfp_transact(engine, || {
+        let name = wfp_wide("Ferrox strict_route");
+        let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
+        sublayer.subLayerKey = WFP_SUBLAYER;
+        sublayer.displayData = FWPM_DISPLAY_DATA0 {
+            name: name.as_ptr() as *mut _,
+            description: std::ptr::null_mut(),
+        };
+        sublayer.weight = 0xFFFF;
+        // SAFETY: sublayer/name outlive the call.
+        if unsafe { FwpmSublayerAdd0(engine, &sublayer, std::ptr::null()) } != 0 {
+            return false;
+        }
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        ] {
+            if let Some(blob) = &app_blob {
+                let boxed = Box::new(FWP_BYTE_BLOB {
+                    size: blob.len() as u32,
+                    data: blob.as_ptr() as *mut u8,
+                });
+                let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+                value.r#type = windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_BYTE_BLOB_TYPE;
+                value.Anonymous.byteBlob = Box::into_raw(boxed);
+                let condition = wfp_condition(FWPM_CONDITION_ALE_APP_ID, value);
+                let ok = wfp_add_filter(engine, layer, FWP_ACTION_PERMIT, 15, vec![condition]);
+                // SAFETY: reclaim after the engine copied the blob.
+                unsafe {
+                    let _ = Box::from_raw(value.Anonymous.byteBlob);
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            if let Some(index) = iface_index {
+                let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+                value.r#type = FWP_UINT32;
+                value.Anonymous.uint32 = index;
+                let condition = wfp_condition(FWPM_CONDITION_INTERFACE_INDEX, value);
+                if !wfp_add_filter(engine, layer, FWP_ACTION_PERMIT, 15, vec![condition]) {
+                    return false;
+                }
+            }
+        }
+        if !wfp_permit_addr_mask(engine, false, &[127, 0, 0, 0], 8) {
+            return false;
+        }
+        if !wfp_permit_addr_mask(
+            engine,
+            true,
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            128,
+        ) {
+            return false;
+        }
+        for ip in allowed_v4 {
+            if let IpAddr::V4(v4) = ip
+                && !wfp_permit_addr_mask(engine, false, &v4.octets(), 32)
+            {
+                return false;
+            }
+        }
+        for ip in allowed_v6 {
+            if let IpAddr::V6(v6) = ip
+                && !wfp_permit_addr_mask(engine, true, &v6.octets(), 128)
+            {
+                return false;
+            }
+        }
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        ] {
+            if !wfp_add_filter(engine, layer, FWP_ACTION_BLOCK, 0, Vec::new()) {
+                return false;
+            }
+        }
+        true
+    });
+    wfp_close(engine);
+    if !installed {
+        eprintln!(
+            "tun inbound: strict_route WFP install failed; falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    Some(WfpState {
+        interface: interface.to_owned(),
+        allowed_v4: allowed_v4.to_vec(),
+        allowed_v6: allowed_v6.to_vec(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_allow(state: &WfpState, address: IpAddr) {
+    let Some(engine) = wfp_open() else { return };
+    let _ = state;
+    wfp_transact(engine, || match address {
+        IpAddr::V4(v4) => wfp_permit_addr_mask(engine, false, &v4.octets(), 32),
+        IpAddr::V6(v6) => wfp_permit_addr_mask(engine, true, &v6.octets(), 128),
+    });
+    wfp_close(engine);
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_delete() {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSublayerDeleteByKey0;
+    let Some(engine) = wfp_open() else { return };
+    wfp_transact(engine, || {
+        // SAFETY: engine is live; absent sublayer errors harmlessly.
+        let _ = unsafe { FwpmSublayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        true
+    });
+    wfp_close(engine);
+}
+
 /// The routes one device holds; dropping the guard puts the table back.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) struct Guard {
@@ -833,6 +1245,9 @@ pub(crate) struct Guard {
     /// macOS `strict_route` pf state; `None` when pf was unusable (park semantics then apply instead).
     #[cfg(target_os = "macos")]
     firewall_pf: Mutex<Option<PfState>>,
+    /// Windows `strict_route` WFP state; `None` when the engine/filters could not install (park semantics then apply instead).
+    #[cfg(target_os = "windows")]
+    firewall_wfp: Mutex<Option<WfpState>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
     pinning: Mutex<()>,
     plan: Plan,
@@ -1210,6 +1625,21 @@ impl Guard {
         } else {
             None
         };
+        #[cfg(target_os = "windows")]
+        let wfp_state: Option<WfpState> = if plan.strict() {
+            let mut allowed_v4: Vec<IpAddr> = Vec::new();
+            let mut allowed_v6: Vec<IpAddr> = Vec::new();
+            for (address, _) in pinned.keys().chain(kept.iter()) {
+                if address.is_ipv4() {
+                    allowed_v4.push(*address);
+                } else {
+                    allowed_v6.push(*address);
+                }
+            }
+            wfp_install(interface, &allowed_v4, &allowed_v6)
+        } else {
+            None
+        };
         let guard = Arc::new(Self {
             manager: Mutex::new(manager),
             added: Mutex::new(added),
@@ -1221,6 +1651,8 @@ impl Guard {
             scoped: Mutex::new(scoped_local),
             #[cfg(target_os = "macos")]
             firewall_pf: Mutex::new(pf_state),
+            #[cfg(target_os = "windows")]
+            firewall_wfp: Mutex::new(wfp_state),
             kept: Mutex::new(kept),
             pinning: Mutex::new(()),
             plan: plan.clone(),
@@ -1583,7 +2015,11 @@ impl Guard {
         {
             self.firewall_pf.lock().is_ok_and(|state| state.is_some())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.firewall_wfp.lock().is_ok_and(|state| state.is_some())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -1599,6 +2035,27 @@ impl Guard {
             let armed = self.firewall.lock().is_ok_and(|state| state.is_some());
             if newly && armed {
                 nft_allow(address);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let newly = self
+                .pinned
+                .lock()
+                .is_ok_and(|held| !held.contains_key(&key));
+            if newly
+                && let Ok(state) = self.firewall_wfp.lock()
+                && let Some(state) = state.as_ref()
+            {
+                let mut state = state.clone();
+                if address.is_ipv4() {
+                    if !state.allowed_v4.contains(&address) {
+                        state.allowed_v4.push(address);
+                    }
+                } else if !state.allowed_v6.contains(&address) {
+                    state.allowed_v6.push(address);
+                }
+                wfp_allow(&state, address);
             }
         }
         #[cfg(target_os = "macos")]
@@ -1672,6 +2129,12 @@ impl Guard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        #[cfg(target_os = "windows")]
+        let wfp_taken: Option<WfpState> = self
+            .firewall_wfp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let queue_pending = |routes: Vec<Route>,
                              pinned: Vec<((IpAddr, u8), Route)>,
                              replaced: Vec<((IpAddr, u8), Route)>,
@@ -1679,6 +2142,13 @@ impl Guard {
             #[cfg(target_os = "macos")]
             if let Some(state) = &pf_taken {
                 pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = &wfp_taken {
+                pending_wfp()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(state.clone());
@@ -1738,6 +2208,18 @@ impl Guard {
             } else {
                 pf_delete_state(state);
                 pf_drain_pending();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(state) = &wfp_taken {
+            if another_wfp_armed(self) {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            } else {
+                wfp_delete();
+                wfp_drain_pending();
             }
         }
         // Firewall last: deleting it first would open a direct-leak window while capture routes still stand.
@@ -2478,6 +2960,10 @@ fn cleanup_routes(
     if others.is_empty() {
         pf_drain_pending();
     }
+    #[cfg(target_os = "windows")]
+    if others.is_empty() {
+        wfp_drain_pending();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2613,6 +3099,30 @@ impl Drop for Guard {
                 .take()
             {
                 pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = self
+                .firewall_wfp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = self
+                .firewall_wfp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_wfp()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(state);
@@ -2775,6 +3285,23 @@ impl Drop for Guard {
             } else {
                 pf_delete_state(&state);
                 pf_drain_pending();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(state) = self
+            .firewall_wfp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if another_wfp_armed(self) {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            } else {
+                wfp_delete();
+                wfp_drain_pending();
             }
         }
         #[cfg(target_os = "linux")]
