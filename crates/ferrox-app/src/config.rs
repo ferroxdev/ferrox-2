@@ -1183,10 +1183,8 @@ fn hysteria_cert_pins(outbound: &Json) -> Result<Arc<[[u8; 32]]>, String> {
     }
 }
 
-fn hysteria_tls_parts(
-    outbound: &Json,
-    insecure: bool,
-) -> Result<(Option<ferrox_core::tls::Anchors>, Arc<[[u8; 32]]>), String> {
+/// The roots and pins a hysteria outbound dials with: named anchors plus the system store unless `disableSystemRoot` says otherwise or the outbound pins its leaf. A named file that cannot be read refuses the dial instead of silently widening trust to every public root.
+pub(crate) fn hysteria_tls(outbound: &Json, insecure: bool) -> Result<HysteriaTls, String> {
     let tls = outbound
         .get("streamSettings")
         .and_then(|settings| settings.get("tlsSettings"));
@@ -1199,13 +1197,10 @@ fn hysteria_tls_parts(
     if !insecure && system_only && cert_pins.is_empty() {
         roots.extend(crate::quic::system_roots().iter().cloned());
     }
-    Ok((Some(ferrox_core::tls::Anchors::from(roots)), cert_pins))
-}
-
-/// The roots and pins a hysteria outbound dials with: named anchors plus the system store unless `disableSystemRoot` says otherwise or the outbound pins its leaf. A named file that cannot be read refuses the dial instead of silently widening trust to every public root.
-pub(crate) fn hysteria_tls(outbound: &Json, insecure: bool) -> Result<HysteriaTls, String> {
-    let (roots, cert_pins) = hysteria_tls_parts(outbound, insecure)?;
-    Ok(HysteriaTls { roots, cert_pins })
+    Ok(HysteriaTls {
+        roots: Some(ferrox_core::tls::Anchors::from(roots)),
+        cert_pins,
+    })
 }
 
 /// The roots a QUIC carrier dials with: a `pinnedPeerCertSha256` cannot apply there because carrier verification is roots-based, so a pinned carrier outbound yields no roots — which every carrier config builder treats as a failed dial — instead of silently widening trust to the named CA bundle or system roots.
