@@ -262,15 +262,15 @@ jobs:
             sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
           fi
           missing=0
-          for path in platforms/android-37.2 build-tools/37.0.0 platform-tools ndk/31.0.16996043; do
+          for path in platforms/android-37.2 build-tools/37.0.0 platform-tools ndk/30.0.16248370; do
             [ -d "$ANDROID_HOME/$path" ] || missing=1
           done
           if [ "$missing" = 1 ]; then
             yes | "$sdkmanager" --licenses >/dev/null || true
-            "$sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools" "ndk;31.0.16996043" >/dev/null
+            "$sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools" "ndk;30.0.16248370" >/dev/null
           fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/31.0.16996043" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
