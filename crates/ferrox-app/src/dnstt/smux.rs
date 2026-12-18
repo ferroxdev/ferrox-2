@@ -84,19 +84,9 @@ struct Shared {
     io: Arc<dyn ByteIo>,
     state: Mutex<SessionState>,
     cv: Condvar,
-    write_lock: Mutex<()>,
+    write_lock: Mutex<Vec<u8>>,
     closed: AtomicBool,
     data_ready: AtomicBool,
-}
-
-fn frame_bytes(ver: u8, cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER + data.len());
-    out.push(ver);
-    out.push(cmd);
-    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
-    out.extend_from_slice(&sid.to_le_bytes());
-    out.extend_from_slice(data);
-    out
 }
 
 impl Shared {
@@ -107,12 +97,18 @@ impl Shared {
         if let Some(err) = self.state.lock().unwrap().write_error.clone() {
             return Err(io::Error::other(err));
         }
-        let _guard = self.write_lock.lock().unwrap();
+        let mut frame = self.write_lock.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err(closed_pipe());
         }
-        let frame = frame_bytes(VERSION, cmd, sid, data);
-        if let Err(error) = self.io.write_all(&frame) {
+        frame.clear();
+        frame.reserve(HEADER + data.len());
+        frame.push(VERSION);
+        frame.push(cmd);
+        frame.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&sid.to_le_bytes());
+        frame.extend_from_slice(data);
+        if let Err(error) = self.io.write_all(frame.as_slice()) {
             self.fail_write(&error.to_string());
             return Err(error);
         }
@@ -529,7 +525,7 @@ impl SmuxSession {
                 write_error: None,
             }),
             cv: Condvar::new(),
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             data_ready: AtomicBool::new(false),
         });
@@ -598,5 +594,75 @@ impl SmuxSession {
 impl Drop for SmuxSession {
     fn drop(&mut self) {
         self.shared.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Sink {
+        bytes: Mutex<Vec<u8>>,
+    }
+
+    impl ByteIo for Sink {
+        fn read_exact(&self, _buf: &mut [u8]) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sink"))
+        }
+
+        fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(())
+        }
+
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn a_frame_reuses_the_write_buffer() {
+        let sink = Arc::new(Sink {
+            bytes: Mutex::new(Vec::new()),
+        });
+        let shared = Arc::new(Shared {
+            io: Arc::clone(&sink) as Arc<dyn ByteIo>,
+            state: Mutex::new(SessionState {
+                streams: HashMap::new(),
+                accepts: VecDeque::new(),
+                bucket: 0,
+                next_stream_id: 0,
+                go_away: false,
+                closed: false,
+                read_error: None,
+                proto_error: None,
+                write_error: None,
+            }),
+            cv: Condvar::new(),
+            write_lock: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            data_ready: AtomicBool::new(false),
+        });
+        shared.write_frame(CMD_PSH, 7, b"abc").unwrap();
+        let pointer = shared.write_lock.lock().unwrap().as_ptr();
+        let capacity = shared.write_lock.lock().unwrap().capacity();
+        for _ in 0..3 {
+            shared.write_frame(CMD_PSH, 7, b"xyz").unwrap();
+        }
+        assert!(std::ptr::eq(
+            shared.write_lock.lock().unwrap().as_ptr(),
+            pointer
+        ));
+        assert_eq!(shared.write_lock.lock().unwrap().capacity(), capacity);
+        let expected = [
+            &[VERSION, CMD_PSH, 3, 0, 7, 0, 0, 0][..],
+            b"abc",
+            &[VERSION, CMD_PSH, 3, 0, 7, 0, 0, 0][..],
+            b"xyz",
+            &[VERSION, CMD_PSH, 3, 0, 7, 0, 0, 0][..],
+            b"xyz",
+            &[VERSION, CMD_PSH, 3, 0, 7, 0, 0, 0][..],
+            b"xyz",
+        ]
+        .concat();
+        assert_eq!(*sink.bytes.lock().unwrap(), expected);
     }
 }

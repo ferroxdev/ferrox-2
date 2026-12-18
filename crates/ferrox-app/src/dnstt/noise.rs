@@ -18,13 +18,15 @@ const MAX_MESSAGE: usize = 65535;
 struct NoiseState {
     transport: TransportState,
     pending: Vec<u8>,
-    pending_offset: usize,
+    pending_start: usize,
+    pending_end: usize,
 }
 
 pub(crate) struct NoiseStream {
     io: Arc<dyn ByteIo>,
     state: Mutex<NoiseState>,
-    write_lock: Mutex<()>,
+    read_buf: Mutex<Vec<u8>>,
+    write_buf: Mutex<Vec<u8>>,
 }
 
 impl ByteIo for KcpConn {
@@ -58,37 +60,32 @@ impl ByteIo for NoiseStream {
         while filled < buf.len() {
             {
                 let mut state = self.state.lock().unwrap();
-                let available = state.pending.len() - state.pending_offset;
+                let available = state.pending_end - state.pending_start;
                 if available > 0 {
                     let take = available.min(buf.len() - filled);
-                    let start = state.pending_offset;
+                    let start = state.pending_start;
                     buf[filled..filled + take].copy_from_slice(&state.pending[start..start + take]);
                     filled += take;
-                    state.pending_offset += take;
-                    if state.pending_offset == state.pending.len() {
-                        state.pending.clear();
-                        state.pending_offset = 0;
+                    state.pending_start += take;
+                    if state.pending_start == state.pending_end {
+                        state.pending_start = 0;
+                        state.pending_end = 0;
                     }
                     continue;
                 }
             }
-            let plain = self.read_message()?;
-            let take = plain.len().min(buf.len() - filled);
-            buf[filled..filled + take].copy_from_slice(&plain[..take]);
-            filled += take;
-            if take < plain.len() {
-                let mut state = self.state.lock().unwrap();
-                state.pending = plain;
-                state.pending_offset = take;
-            }
+            self.fill_pending()?;
         }
         Ok(())
     }
 
     fn write_all(&self, buf: &[u8]) -> io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
+        let mut frame = self.write_buf.lock().unwrap();
+        let needed = 2 + MAX_CHUNK + 16;
+        if frame.len() < needed {
+            frame.resize(needed, 0);
+        }
         for chunk in buf.chunks(MAX_CHUNK) {
-            let mut frame = [0u8; 2 + MAX_CHUNK + 16];
             let n = {
                 let mut state = self.state.lock().unwrap();
                 state
@@ -111,7 +108,8 @@ impl ByteIo for NoiseStream {
 }
 
 impl NoiseStream {
-    fn read_message(&self) -> io::Result<Vec<u8>> {
+    fn fill_pending(&self) -> io::Result<()> {
+        let mut cipher = self.read_buf.lock().unwrap();
         let mut len = [0u8; 2];
         self.io.read_exact(&mut len)?;
         let length = usize::from(u16::from_be_bytes(len));
@@ -121,16 +119,23 @@ impl NoiseStream {
                 "noise message too long",
             ));
         }
-        let mut msg = vec![0u8; length];
-        self.io.read_exact(&mut msg)?;
-        let mut plain = vec![0u8; length];
+        if cipher.len() < length {
+            cipher.resize(length, 0);
+        }
+        self.io.read_exact(&mut cipher[..length])?;
         let mut state = self.state.lock().unwrap();
-        let n = state
-            .transport
-            .read_message(&msg, &mut plain)
+        if state.pending.len() < length {
+            state.pending.resize(length, 0);
+        }
+        let NoiseState {
+            transport, pending, ..
+        } = &mut *state;
+        let n = transport
+            .read_message(&cipher[..length], &mut pending[..length])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        plain.truncate(n);
-        Ok(plain)
+        state.pending_start = 0;
+        state.pending_end = n;
+        Ok(())
     }
 }
 
@@ -204,9 +209,11 @@ fn client_handshake_io(
         state: Mutex::new(NoiseState {
             transport,
             pending: Vec::new(),
-            pending_offset: 0,
+            pending_start: 0,
+            pending_end: 0,
         }),
-        write_lock: Mutex::new(()),
+        read_buf: Mutex::new(Vec::new()),
+        write_buf: Mutex::new(Vec::new()),
     }))
 }
 
@@ -253,9 +260,11 @@ fn server_handshake_io(
         state: Mutex::new(NoiseState {
             transport,
             pending: Vec::new(),
-            pending_offset: 0,
+            pending_start: 0,
+            pending_end: 0,
         }),
-        write_lock: Mutex::new(()),
+        read_buf: Mutex::new(Vec::new()),
+        write_buf: Mutex::new(Vec::new()),
     }))
 }
 
@@ -401,6 +410,47 @@ mod tests {
         let mut got = vec![0u8; 22];
         client.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"dnstt server transport");
+    }
+
+    #[test]
+    fn the_transport_reuses_its_message_and_frame_buffers() {
+        let privkey = [0x11u8; 32];
+        let mut client_ephemeral = [0u8; 32];
+        let mut server_ephemeral = [0u8; 32];
+        for i in 0..32 {
+            client_ephemeral[i] = 0x40 + i as u8;
+            server_ephemeral[i] = 0x60 + i as u8;
+        }
+        let (client, server) = test_handshake_pair(&privkey, &client_ephemeral, &server_ephemeral);
+        client.write_all(b"first").unwrap();
+        let mut got = [0u8; 5];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"first");
+        let write_ptr = client.write_buf.lock().unwrap().as_ptr();
+        let write_cap = client.write_buf.lock().unwrap().capacity();
+        let read_ptr = server.read_buf.lock().unwrap().as_ptr();
+        let read_cap = server.read_buf.lock().unwrap().capacity();
+        let pending_ptr = server.state.lock().unwrap().pending.as_ptr();
+        let pending_cap = server.state.lock().unwrap().pending.capacity();
+        client.write_all(b"second").unwrap();
+        let mut got = [0u8; 6];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"second");
+        assert!(std::ptr::eq(
+            client.write_buf.lock().unwrap().as_ptr(),
+            write_ptr
+        ));
+        assert_eq!(client.write_buf.lock().unwrap().capacity(), write_cap);
+        assert!(std::ptr::eq(
+            server.read_buf.lock().unwrap().as_ptr(),
+            read_ptr
+        ));
+        assert_eq!(server.read_buf.lock().unwrap().capacity(), read_cap);
+        assert!(std::ptr::eq(
+            server.state.lock().unwrap().pending.as_ptr(),
+            pending_ptr
+        ));
+        assert_eq!(server.state.lock().unwrap().pending.capacity(), pending_cap);
     }
 
     fn hex(data: &[u8]) -> String {

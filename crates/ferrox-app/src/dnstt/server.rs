@@ -195,29 +195,33 @@ fn handle_query(
     queue: &Arc<QueuePacketConn>,
     events: &Sender<Event>,
     pending: &AtomicUsize,
+    scratch: &mut Vec<u8>,
 ) {
-    let (mut reply, payload) = if let Some(query) = dns::parse_query_fast(bytes, domain) {
-        let mut question = [0u8; MAX_QUESTION_WIRE];
-        let question_len = query.question.len();
-        question[..question_len].copy_from_slice(query.question);
-        (
-            Reply::Fast {
-                id: query.id,
-                question,
-                question_len,
-            },
-            query.payload,
-        )
-    } else {
-        let Ok(query) = Message::from_wire(bytes) else {
-            return;
+    let owned_payload;
+    let (mut reply, payload): (Reply, &[u8]) =
+        if let Some(query) = dns::parse_query_fast(bytes, domain, scratch) {
+            let mut question = [0u8; MAX_QUESTION_WIRE];
+            let question_len = query.question.len();
+            question[..question_len].copy_from_slice(query.question);
+            (
+                Reply::Fast {
+                    id: query.id,
+                    question,
+                    question_len,
+                },
+                scratch.as_slice(),
+            )
+        } else {
+            let Ok(query) = Message::from_wire(bytes) else {
+                return;
+            };
+            let (resp, payload) = response_for(&query, domain);
+            let Some(resp) = resp else {
+                return;
+            };
+            owned_payload = payload;
+            (Reply::Full(resp), owned_payload.as_slice())
         };
-        let (resp, payload) = response_for(&query, domain);
-        let Some(resp) = resp else {
-            return;
-        };
-        (Reply::Full(resp), payload)
-    };
     let mut client_id = ClientId::default();
     let copied = payload.len().min(8);
     client_id.0[..copied].copy_from_slice(&payload[..copied]);
@@ -273,6 +277,8 @@ fn send_loop(
     pending: Arc<AtomicUsize>,
 ) {
     let mut next_rec: Option<Record> = None;
+    let mut payload = Vec::with_capacity(MAX_UDP_PAYLOAD);
+    let mut wire = Vec::with_capacity(MAX_UDP_PAYLOAD);
     loop {
         let record = match next_rec.take() {
             Some(record) => record,
@@ -291,7 +297,7 @@ fn send_loop(
             Reply::Fast { .. } => true,
             Reply::Full(resp) => resp.rcode() == RCODE_NOERROR && resp.question.len() == 1,
         };
-        let mut payload = Vec::new();
+        payload.clear();
         if wants_answer {
             let mut limit = max_encoded as i64;
             let mut got_packet = false;
@@ -332,12 +338,13 @@ fn send_loop(
                 payload.extend_from_slice(&packet);
             }
         }
-        let Some(mut wire) = (match record.reply {
+        let encoded = match record.reply {
             Reply::Fast {
                 id,
                 question,
                 question_len,
-            } => dns::response_wire(id, &question[..question_len], &payload),
+            } => dns::write_response_wire(id, &question[..question_len], &payload, &mut wire)
+                .is_some(),
             Reply::Full(mut resp) => {
                 if resp.rcode() == RCODE_NOERROR && resp.question.len() == 1 {
                     let question = resp.question[0].clone();
@@ -349,11 +356,18 @@ fn send_loop(
                         data: dns::encode_rdata_txt(&payload),
                     }];
                 }
-                resp.to_wire().ok()
+                match resp.to_wire() {
+                    Ok(bytes) => {
+                        wire = bytes;
+                        true
+                    }
+                    Err(_) => false,
+                }
             }
-        }) else {
-            continue;
         };
+        if !encoded {
+            continue;
+        }
         if wire.len() > MAX_UDP_PAYLOAD {
             wire.truncate(MAX_UDP_PAYLOAD);
             wire[2] |= 0x02;
@@ -506,6 +520,7 @@ impl DnsttServer {
         let dial = Arc::clone(&self.dial);
         thread::spawn(move || accept_loop(listener_accept, key, upstream, dial));
         let mut buf = [0u8; 4096];
+        let mut scratch = Vec::with_capacity(MAX_UDP_PAYLOAD);
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, addr)) => {
@@ -517,6 +532,7 @@ impl DnsttServer {
                         &queue,
                         &events_tx,
                         &pending,
+                        &mut scratch,
                     );
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {

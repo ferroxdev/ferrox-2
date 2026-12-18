@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Res;
-use super::dns::{self, Message, Name, TYPE_TXT};
+use super::dns::{self, Message, Name, ParsedResponse, TYPE_TXT};
 use super::kcp::{KcpConn, KcpSink};
 use super::noise;
 use super::queue::{ClientId, QueuePacketConn};
@@ -73,7 +73,8 @@ fn send_query(
     };
     decoded[len] = 0xe0 | padding as u8;
     len += 1;
-    decoded[len..len + padding].copy_from_slice(&crate::psiphon_ssh::random::<8>()[..padding]);
+    let random = crate::psiphon_ssh::random::<10>();
+    decoded[len..len + padding].copy_from_slice(&random[..padding]);
     len += padding;
     if !packet.is_empty() {
         if packet.len() >= 224 {
@@ -87,10 +88,11 @@ fn send_query(
         decoded[len..len + packet.len()].copy_from_slice(packet);
         len += packet.len();
     }
-    let id = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
-    let wire = dns::query_wire(id, zone, &decoded[..len])
+    let id = u16::from_be_bytes([random[8], random[9]]);
+    let mut wire = [0u8; dns::MAX_QUERY_WIRE];
+    let wire = dns::write_query(id, zone, &decoded[..len], &mut wire)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    socket.send_to(&wire, resolver).map(|_| ())
+    socket.send_to(wire, resolver).map(|_| ())
 }
 
 fn recv_loop(
@@ -120,38 +122,43 @@ fn recv_loop(
             Err(_) => break,
         };
         finish_query(&inflight);
-        if !dns::parse_response_fast(&buf[..n], &zone, &mut payload) {
-            let Ok(message) = Message::from_wire(&buf[..n]) else {
-                continue;
-            };
-            if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
-                continue;
+        let parsed: &[u8] = match dns::parse_response_fast(&buf[..n], &zone, &mut payload) {
+            Some(ParsedResponse::Borrowed(bytes)) => bytes,
+            Some(ParsedResponse::Copied) => &payload,
+            None => {
+                let Ok(message) = Message::from_wire(&buf[..n]) else {
+                    continue;
+                };
+                if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
+                    continue;
+                }
+                if message.answer.len() != 1 {
+                    continue;
+                }
+                let answer = &message.answer[0];
+                if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
+                    continue;
+                }
+                payload.clear();
+                if dns::decode_rdata_txt_into(&answer.data, &mut payload).is_err() {
+                    continue;
+                }
+                &payload
             }
-            if message.answer.len() != 1 {
-                continue;
-            }
-            let answer = &message.answer[0];
-            if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
-                continue;
-            }
-            payload.clear();
-            if dns::decode_rdata_txt_into(&answer.data, &mut payload).is_err() {
-                continue;
-            }
-        }
+        };
         let mut offset = 0usize;
         let mut any = false;
-        while offset + 2 <= payload.len() {
-            let len = usize::from(u16::from_be_bytes([payload[offset], payload[offset + 1]]));
+        while offset + 2 <= parsed.len() {
+            let len = usize::from(u16::from_be_bytes([parsed[offset], parsed[offset + 1]]));
             let start = offset + 2;
             let Some(end) = start.checked_add(len) else {
                 break;
             };
-            if end > payload.len() {
+            if end > parsed.len() {
                 break;
             }
             any = true;
-            kcp.input(&payload[start..end]);
+            kcp.input(&parsed[start..end]);
             offset = end;
         }
         if any {
