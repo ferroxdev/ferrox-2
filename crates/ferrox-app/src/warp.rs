@@ -6325,7 +6325,7 @@ mod tests {
         let call = |method: &str, path: &str, _headers: &[(&str, &str)], body: &[u8]| {
             assert_eq!(method, "GET");
             assert_eq!(path, "/reg/a-device");
-            assert_eq!(body, []);
+            assert!(body.is_empty(), "a GET carries no body");
             Ok::<_, RegisterError>(fresh_reply.clone())
         };
         let fresh = refresh(&spec, &saved, &call).expect("a read-back");

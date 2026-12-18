@@ -56,6 +56,8 @@ ml-dsa = "0.1.2"
 blake3 = "1"
 zeroize = "1"
 socket2 = "0.6"
+tailscale = "0.7.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "iface-max-addr-count-8"] }
 tun-rs = "2.8.18"
 crypto_secretbox = "0.1"

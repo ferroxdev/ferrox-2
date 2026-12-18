@@ -104,6 +104,7 @@ mod sockopt;
 mod socks;
 mod ssh;
 mod stats;
+mod tailscale;
 mod tls_tool;
 mod transparent;
 mod tuic;

@@ -96,6 +96,8 @@ pub(crate) fn serve_json(label: &str, body: &str, test: bool, expand_env: bool) 
     crate::json::order_by_priority(&mut root);
     crate::lint::run(&mut root)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
+    crate::tailscale::normalize_endpoints(&mut root)
+        .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     serve_root(label, &root, None, test)
 }
 
@@ -460,6 +462,19 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     let configured = find_outbound_with(root, test)
         .unwrap_or_else(|reason| exit(&format!("bad config {label}: {reason}")));
     let loopback = find_loopback_outbound(root);
+    let tailscale = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .is_some_and(|outbounds| {
+            outbounds.iter().any(|outbound| {
+                canonical_protocol(
+                    outbound
+                        .get("protocol")
+                        .and_then(Json::as_str)
+                        .unwrap_or(""),
+                ) == "tailscale"
+            })
+        });
     let routing = routing_for(root)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")))
         .or_else(|| {
@@ -467,7 +482,8 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
                 .as_ref()
                 .filter(|geodata| !geodata.outbound().is_empty())
                 .map(|_| crate::router::Routing::empty())
-        });
+        })
+        .or_else(|| tailscale.then(crate::router::Routing::empty));
     // A loopback outbound names its inbound by tag, so it resolves only when no concrete dial or route table owns the default.
     let outbound = match configured.clone() {
         Some(Outbound::Freedom(_)) | None if routing.is_none() && loopback.is_some() => {
@@ -512,6 +528,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
             api.as_ref(),
             configured.as_ref(),
             geodata.as_ref().map(crate::geodata::Config::outbound),
+            test,
         )
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")))
     });
@@ -3046,6 +3063,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
+        | Outbound::Tailscale(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
@@ -4224,6 +4242,8 @@ pub(crate) enum Outbound {
     OpenVpn(Arc<crate::openvpn::OpenVpnOut>),
     /// The flow rides an `OpenConnect` `AnyConnect` tunnel.
     OpenConnect(Arc<crate::openconnect::OpenConnectOut>),
+    /// The flow rides a `Tailscale` tailnet: `MagicDNS` names and peer dials through `tsnet`.
+    Tailscale(Arc<crate::tailscale::TailscaleOut>),
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
@@ -4292,6 +4312,7 @@ impl Outbound {
             | Self::ReversePortal(_)
             | Self::OpenVpn(_)
             | Self::OpenConnect(_)
+            | Self::Tailscale(_)
             | Self::Api(_) => None,
         }
     }
@@ -5937,6 +5958,10 @@ fn inbound_name(inbound: &Json) -> Option<String> {
 /// The outbound one configured entry names, with the reason when this tree cannot dial it: a tag a
 /// rule can reach is built at startup, so a missing or unbuildable one stops the process, not a flow.
 pub(crate) fn build_outbound(config: &Json, tag: &str) -> Result<Outbound, String> {
+    build_outbound_with(config, tag, false)
+}
+
+fn build_outbound_with(config: &Json, tag: &str, test: bool) -> Result<Outbound, String> {
     if is_chain_config(config) {
         return Err(format!(
             "outbound `{tag}` is a chain; add chains in the startup config"
@@ -5967,7 +5992,7 @@ pub(crate) fn build_outbound(config: &Json, tag: &str) -> Result<Outbound, Strin
         "outbounds".to_owned(),
         Json::Arr(vec![config.clone()]),
     )]);
-    find_outbound(&single)
+    find_outbound_with(&single, test)
         .map_err(|reason| format!("outbound `{tag}` {reason}"))?
         .ok_or_else(|| format!("outbound `{tag}` protocol `{protocol}` is not carried"))
 }
@@ -6035,10 +6060,10 @@ fn reverse_portals(root: &Json) -> Result<Arc<crate::reverse::Portals>, String> 
 }
 
 /// One routing target, with loopback built as the named tag's second pass instead of refused.
-fn routed_outbound(root: &Json, config: &Json, tag: &str) -> Result<Outbound, String> {
+fn routed_outbound(root: &Json, config: &Json, tag: &str, test: bool) -> Result<Outbound, String> {
     if canonical_protocol(config.get("protocol").and_then(Json::as_str).unwrap_or("")) != "loopback"
     {
-        return build_outbound(config, tag);
+        return build_outbound_with(config, tag, test);
     }
     resolve_routed_loopback(root, config)
 }
@@ -6050,7 +6075,7 @@ fn route_shared(
     portals: &crate::reverse::Portals,
     observatory: Option<Arc<crate::observatory::Observatory>>,
 ) -> Result<Arc<RouteShared>, String> {
-    route_shared_with_api(root, routing, portals, observatory, None, None, None)
+    route_shared_with_api(root, routing, portals, observatory, None, None, None, false)
 }
 
 /// The tag an outbound's `streamSettings.sockopt.dialerProxy` names, with the empty string the
@@ -6310,6 +6335,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
+        | Outbound::Tailscale(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
@@ -6351,6 +6377,7 @@ fn build_chain_lanes(
     configs: &HashMap<&str, &Json>,
     tag: &str,
     hops: &[String],
+    test: bool,
 ) -> Result<Vec<ChainLane>, String> {
     let mut lanes = Vec::with_capacity(hops.len());
     for (index, hop) in hops.iter().enumerate() {
@@ -6375,7 +6402,7 @@ fn build_chain_lanes(
                 "chain `{tag}` needs private tag `{lane_tag}`, which an outbound already names"
             ));
         }
-        let mut out = routed_outbound(root, config, &lane_tag)?;
+        let mut out = routed_outbound(root, config, &lane_tag, test)?;
         // MASQUE's spec owns its carrier hop; the first position clears any hop the config named.
         let upstream = (index > 0).then(|| chain_lane_tag(tag, index - 1));
         if let Outbound::Masque(masque) = &mut out {
@@ -6434,7 +6461,7 @@ fn build_chain_lanes(
 
 /// The same table with the commander's tag reachable: a rule naming it hands the flow to the
 /// in-process API rather than to a configured outbound.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn route_shared_with_api(
     root: &Json,
     routing: crate::router::Routing,
@@ -6443,6 +6470,7 @@ fn route_shared_with_api(
     api: Option<&Arc<crate::commander::Api>>,
     default: Option<&Outbound>,
     geodata_outbound: Option<&str>,
+    test: bool,
 ) -> Result<Arc<RouteShared>, String> {
     let list = root.get("outbounds").and_then(Json::as_arr).unwrap_or(&[]);
     let Some(first) = list.first() else {
@@ -6527,7 +6555,10 @@ fn route_shared_with_api(
     }
     let mut chain_lanes: HashMap<String, Vec<ChainLane>> = HashMap::new();
     for (tag, hops) in &chain_specs {
-        chain_lanes.insert(tag.clone(), build_chain_lanes(root, &configs, tag, hops)?);
+        chain_lanes.insert(
+            tag.clone(),
+            build_chain_lanes(root, &configs, tag, hops, test)?,
+        );
     }
     let build = |config: &Json, tag: &str| -> Result<Outbound, String> {
         if let Some(group) = groups.get(tag) {
@@ -6540,7 +6571,7 @@ fn route_shared_with_api(
                 .map(|lane| lane.out.clone())
                 .ok_or_else(|| format!("chain `{tag}` has no built lanes"));
         }
-        routed_outbound(root, config, tag)
+        routed_outbound(root, config, tag, test)
     };
     let default = match default {
         Some(outbound) => outbound.clone(),
@@ -6654,6 +6685,13 @@ fn route_shared_with_api(
     for group in groups.values() {
         for member in group.members() {
             targets.push(member.as_str());
+        }
+    }
+    for (&tag, &config) in &configs {
+        if canonical_protocol(config.get("protocol").and_then(Json::as_str).unwrap_or(""))
+            == "tailscale"
+        {
+            targets.push(tag);
         }
     }
     for target in targets {
@@ -36238,6 +36276,10 @@ fn serve_connect_at(
         openconnect.serve_tcp(client, asked, prefix);
         return;
     }
+    if let Outbound::Tailscale(tailscale) = out {
+        tailscale.serve_tcp(client, asked, prefix);
+        return;
+    }
     if let Outbound::Masque(masque) = out {
         masque.serve_tcp(client, asked, prefix, None);
         return;
@@ -36663,6 +36705,7 @@ fn dial_socks_outbound(
         | Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
+        | Outbound::Tailscale(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Metrics { .. }
@@ -38764,6 +38807,7 @@ fn serve_udp_lane_with(
         Outbound::OpenConnect(openconnect) => {
             openconnect.serve_udp(relay, associate, peer, stop);
         }
+        Outbound::Tailscale(tailscale) => tailscale.serve_udp(relay, associate, peer, stop),
         Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
         Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
@@ -50795,6 +50839,7 @@ fn canonical_protocol(protocol: &str) -> &str {
         "block" => "blackhole",
         "tunnel" => "dokodemo-door",
         "utun" | "wintun" | "tun2socks" => "tun",
+        "tsnet" => "tailscale",
         other => other,
     }
 }
@@ -51297,6 +51342,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         "hysteria" => hysteria_outbound_refusal(outbound),
         "openvpn" => crate::openvpn::refusal(settings),
         "openconnect" => crate::openconnect::refusal(settings),
+        "tailscale" => crate::tailscale::refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -51382,6 +51428,7 @@ fn diagnose_outbounds(root: &Json) -> Vec<String> {
     refused
 }
 
+#[cfg(test)]
 fn find_outbound(root: &Json) -> Result<Option<Outbound>, String> {
     find_outbound_with(root, false)
 }
@@ -51457,6 +51504,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(openconnect) = find_openconnect_outbound(root)? {
         return Ok(Some(Outbound::OpenConnect(Arc::new(openconnect))));
+    }
+    if let Some(tailscale) = find_tailscale_outbound(root, test)? {
+        return Ok(Some(Outbound::Tailscale(tailscale)));
     }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
@@ -51541,6 +51591,31 @@ fn find_openconnect_outbound(
     crate::openconnect::OpenConnectOut::new(settings)
         .map(Some)
         .map_err(|reason| format!("openconnect outbound: {reason}"))
+}
+
+fn find_tailscale_outbound(
+    root: &Json,
+    test: bool,
+) -> Result<Option<Arc<crate::tailscale::TailscaleOut>>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "tailscale"
+    {
+        return Ok(None);
+    }
+    crate::tailscale::TailscaleOut::new(outbound, test)
+        .map(Some)
+        .map_err(|reason| format!("tailscale outbound: {reason}"))
 }
 
 /// The `WireGuard` outbound's device config, built once at startup so a bad key or
@@ -56085,6 +56160,7 @@ mod tests {
             None,
             None,
             Some("geo"),
+            false,
         )
         .expect("shared");
         assert!(shared.outbound_for("geo").is_some());
