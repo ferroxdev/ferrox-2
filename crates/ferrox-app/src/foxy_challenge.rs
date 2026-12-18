@@ -112,6 +112,9 @@ const FALLBACKS: [&str; 3] = [
 
 /// Cookies kept by domain, so a challenge solved on one host does not travel to another.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Upper bound on jar entries: far above any real foxy flow, far below memory-visible.
+const MAX_COOKIES: usize = 128;
+
 pub(crate) struct Jar {
     by_name: BTreeMap<(String, String), (String, bool)>,
 }
@@ -194,6 +197,17 @@ impl Jar {
                 continue;
             }
             let value = value.split('"').next().unwrap_or_default();
+            // Bounded jar: a hostile or looping edge must not grow this without limit across a long-lived client's life (every later request would also re-emit the whole header).
+            if name.len() > 128 || value.len() > 4096 {
+                continue;
+            }
+            if !self.by_name.contains_key(&(name.clone(), domain.clone()))
+                && self.by_name.len() >= MAX_COOKIES
+            {
+                if let Some(oldest) = self.by_name.keys().next().cloned() {
+                    self.by_name.remove(&oldest);
+                }
+            }
             self.by_name
                 .insert((name, domain), (value.to_owned(), host_only));
         }
@@ -1571,6 +1585,36 @@ mod header_host_cost {
             );
         }
         total
+    }
+
+    #[test]
+    fn the_jar_is_bounded_and_skips_oversized_cookies() {
+        let mut jar = Jar::default();
+        let long_value = "x".repeat(5000);
+        let reply = crate::foxy_account::Reply {
+            status: 200,
+            headers: vec![
+                ("Set-Cookie".to_owned(), format!("big={long_value}")),
+                ("Set-Cookie".to_owned(), "small=1".to_owned()),
+            ],
+            body: Vec::new(),
+        };
+        jar.absorb("edge.example.com", &reply);
+        let header = jar.header("edge.example.com").expect("small cookie kept");
+        assert_eq!(header, "small=1", "the oversized cookie is skipped whole");
+        for index in 0..(MAX_COOKIES + 64) {
+            let reply = crate::foxy_account::Reply {
+                status: 200,
+                headers: vec![("Set-Cookie".to_owned(), format!("c{index}=v{index}"))],
+                body: Vec::new(),
+            };
+            jar.absorb("edge.example.com", &reply);
+        }
+        assert_eq!(
+            jar.by_name.len(),
+            MAX_COOKIES,
+            "the jar never grows past its bound"
+        );
     }
 
     #[test]
