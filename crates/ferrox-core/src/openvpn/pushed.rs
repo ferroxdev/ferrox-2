@@ -257,7 +257,7 @@ impl PushedOptions {
                 continue;
             };
             let raw_name = parameters.get(0).unwrap_or("");
-            let lowered;
+            let mut lowered;
             let owned_lower;
             let name: &str = if raw_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
                 if raw_name.is_ascii() && raw_name.len() <= OPTION_NAME_MAX {
