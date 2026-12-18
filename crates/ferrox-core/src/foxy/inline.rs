@@ -49,6 +49,13 @@ impl<const N: usize> InlineBytes<N> {
     }
 
     #[inline]
+    pub(crate) fn from_inline_array(data: [u8; N], len: usize) -> Self {
+        Self {
+            bytes: SmallVec::from_buf_and_len(data, len),
+        }
+    }
+
+    #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
@@ -132,12 +139,29 @@ impl<const N: usize> InlineString<N> {
 
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        let mut out = Self::with_capacity(text.len());
-        out.push_str(text);
-        out
+        let len = text.len();
+        if len <= N {
+            let mut data = [0u8; N];
+            data[..len].copy_from_slice(text.as_bytes());
+            return Self {
+                bytes: InlineBytes::from_inline_array(data, len),
+            };
+        }
+        Self::from_owned(text.to_owned())
     }
 
-    fn from_owned(text: String) -> Self {
+    #[inline]
+    pub(crate) fn from_inline_array(data: [u8; N], len: usize) -> Self {
+        let bytes = InlineBytes::from_inline_array(data, len);
+        debug_assert!(
+            std::str::from_utf8(bytes.as_slice()).is_ok(),
+            "inline string holds UTF-8"
+        );
+        Self { bytes }
+    }
+
+    #[inline]
+    pub(crate) fn from_owned(text: String) -> Self {
         if text.len() <= N {
             return Self::from_text(&text);
         }
@@ -274,5 +298,58 @@ impl<const N: usize> Ord for InlineString<N> {
 impl<const N: usize> PartialOrd for InlineString<N> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+pub(crate) struct InlineWriter<const N: usize> {
+    data: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> InlineWriter<N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            data: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        self.data[self.len] = byte;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn push_char(&mut self, ch: char) {
+        if ch.is_ascii() {
+            self.push_byte(ch as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            self.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_str(&mut self, text: &str) {
+        self.extend_from_slice(text.as_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, add: &[u8]) {
+        let end = self.len + add.len();
+        self.data[self.len..end].copy_from_slice(add);
+        self.len = end;
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> InlineBytes<N> {
+        InlineBytes::from_inline_array(self.data, self.len)
+    }
+
+    #[inline]
+    pub(crate) fn finish_string(self) -> InlineString<N> {
+        InlineString::from_inline_array(self.data, self.len)
     }
 }

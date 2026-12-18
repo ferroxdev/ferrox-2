@@ -1,9 +1,7 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
-use std::borrow::Cow;
-
 use crate::b64;
-use crate::foxy::inline::{InlineBytes, InlineString};
+use crate::foxy::inline::{InlineBytes, InlineString, InlineWriter};
 use ring::{digest, hmac, pbkdf2};
 
 /// The OAuth origin serves the same account routes without the Fastly pat wall the API origin now answers with a bare 406.
@@ -242,8 +240,7 @@ fn hawk_payload_hash_into<'a>(body: &[u8], out: &'a mut [u8; 44]) -> &'a str {
     let mut encoded = [0u8; 44];
     let length = b64::encode_parts_into(&[tag.as_ref()], &mut encoded)
         .expect("a SHA-256 digest fits 44 base64 bytes");
-    let text = std::str::from_utf8(&encoded[..length]).expect("base64 is ASCII");
-    InlineString::from_text(text)
+    InlineString::from_inline_array(encoded, length)
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -258,7 +255,7 @@ pub fn hawk_normalised(
     nonce: &str,
 ) -> InlineString<174> {
     let hash = hawk_payload_hash(body);
-    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash.as_str())
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash.as_bytes())
 }
 
 fn hawk_normalised_with_hash(
@@ -268,27 +265,46 @@ fn hawk_normalised_with_hash(
     port: u16,
     timestamp: u64,
     nonce: &str,
-    hash: &str,
+    hash: &[u8],
 ) -> InlineString<174> {
-    let mut out = InlineString::<174>::with_capacity(
-        "hawk.1.header\n".len()
-            + decimal_len(timestamp)
-            + 1
-            + nonce.len()
-            + 1
-            + method.len()
-            + 1
-            + path.len()
-            + 1
-            + host.len()
-            + 1
-            + decimal_len(u64::from(port))
-            + 1
-            + hash.len()
-            + 2,
-    );
+    let capacity = "hawk.1.header\n".len()
+        + decimal_len(timestamp)
+        + 1
+        + nonce.len()
+        + 1
+        + method.len()
+        + 1
+        + path.len()
+        + 1
+        + host.len()
+        + 1
+        + decimal_len(u64::from(port))
+        + 1
+        + hash.len()
+        + 2;
+    if capacity <= 174 {
+        let mut out = InlineWriter::<174>::new();
+        write_hawk_normalised(&mut out, method, path, host, port, timestamp, nonce, hash);
+        return out.finish_string();
+    }
+    let mut out = String::with_capacity(capacity);
+    write_hawk_normalised(&mut out, method, path, host, port, timestamp, nonce, hash);
+    InlineString::from_owned(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_hawk_normalised<S: TextSink>(
+    out: &mut S,
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    timestamp: u64,
+    nonce: &str,
+    hash: &[u8],
+) {
     out.push_str("hawk.1.header\n");
-    push_u64(&mut out, timestamp);
+    push_u64(out, timestamp);
     out.push_byte(b'\n');
     out.push_str(nonce);
     out.push_byte(b'\n');
@@ -302,11 +318,10 @@ fn hawk_normalised_with_hash(
         out.push_byte(byte.to_ascii_lowercase());
     }
     out.push_byte(b'\n');
-    push_u64(&mut out, u64::from(port));
+    push_u64(out, u64::from(port));
     out.push_byte(b'\n');
-    out.push_str(hash);
+    out.push_bytes(hash);
     out.push_str("\n\n");
-    out
 }
 
 const fn decimal_len(mut value: u64) -> usize {
@@ -318,7 +333,7 @@ const fn decimal_len(mut value: u64) -> usize {
     digits
 }
 
-fn push_u64<const N: usize>(out: &mut InlineString<N>, value: u64) {
+fn push_u64<S: TextSink>(out: &mut S, value: u64) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     loop {
@@ -329,8 +344,8 @@ fn push_u64<const N: usize>(out: &mut InlineString<N>, value: u64) {
             break;
         }
     }
-    for byte in &digits[at..] {
-        out.push_byte(*byte);
+    for &byte in &digits[at..] {
+        out.push_byte(byte);
     }
 }
 
@@ -360,7 +375,7 @@ impl Signed<'_> {
         )
     }
 
-    fn normalised_with_hash(&self, hash: &str) -> InlineString<174> {
+    fn normalised_with_hash(&self, hash: &[u8]) -> InlineString<174> {
         hawk_normalised_with_hash(
             self.method,
             self.path,
@@ -376,38 +391,67 @@ impl Signed<'_> {
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<203> {
         let hash = hawk_payload_hash(self.body);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let tag = hmac::sign(&key, self.normalised_with_hash(hash.as_str()).as_bytes());
+        let tag = hmac::sign(&key, self.normalised_with_hash(hash.as_bytes()).as_bytes());
         let mut mac_buf = [0u8; 44];
         let mac_len = b64::encode_parts_into(&[tag.as_ref()], &mut mac_buf)
             .expect("a SHA-256 digest fits 44 base64 bytes");
-        let mac = std::str::from_utf8(&mac_buf[..mac_len]).expect("base64 is ASCII");
-        let mut header = InlineString::<203>::with_capacity(
-            "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
-                + token_id.len()
-                + decimal_len(self.timestamp)
-                + self.nonce.len()
-                + mac.len()
-                + if hash.is_empty() {
-                    0
-                } else {
-                    ", hash=\"\"".len() + hash.len()
-                },
-        );
-        header.push_str("Hawk id=\"");
-        header.push_str(token_id);
-        header.push_str("\", ts=\"");
-        push_u64(&mut header, self.timestamp);
-        header.push_str("\", nonce=\"");
-        header.push_str(self.nonce);
-        header.push_str("\", mac=\"");
-        header.push_str(&mac);
-        header.push('"');
-        if !hash.is_empty() {
-            header.push_str(", hash=\"");
-            header.push_str(hash.as_str());
-            header.push('"');
+        let mac = &mac_buf[..mac_len];
+        let capacity = "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
+            + token_id.len()
+            + decimal_len(self.timestamp)
+            + self.nonce.len()
+            + mac.len()
+            + if hash.is_empty() {
+                0
+            } else {
+                ", hash=\"\"".len() + hash.len()
+            };
+        if capacity <= 203 {
+            let mut header = InlineWriter::<203>::new();
+            write_hawk_header(
+                &mut header,
+                token_id,
+                self.timestamp,
+                self.nonce,
+                mac,
+                hash.as_bytes(),
+            );
+            return header.finish_string();
         }
-        header
+        let mut header = String::with_capacity(capacity);
+        write_hawk_header(
+            &mut header,
+            token_id,
+            self.timestamp,
+            self.nonce,
+            mac,
+            hash.as_bytes(),
+        );
+        InlineString::from_owned(header)
+    }
+}
+
+fn write_hawk_header<S: TextSink>(
+    out: &mut S,
+    token_id: &str,
+    timestamp: u64,
+    nonce: &str,
+    mac: &[u8],
+    hash: &[u8],
+) {
+    out.push_str("Hawk id=\"");
+    out.push_str(token_id);
+    out.push_str("\", ts=\"");
+    push_u64(out, timestamp);
+    out.push_str("\", nonce=\"");
+    out.push_str(nonce);
+    out.push_str("\", mac=\"");
+    out.push_bytes(mac);
+    out.push_byte(b'"');
+    if !hash.is_empty() {
+        out.push_str(", hash=\"");
+        out.push_bytes(hash);
+        out.push_byte(b'"');
     }
 }
 
@@ -473,7 +517,17 @@ fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
     if included > 1 {
         capacity += included - 1;
     }
+    if capacity <= N {
+        let mut out = InlineWriter::<N>::new();
+        write_body(fields, &mut out);
+        return out.finish();
+    }
     let mut out = InlineBytes::<N>::with_capacity(capacity);
+    write_body(fields, &mut out);
+    out
+}
+
+fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {
     out.push_byte(b'{');
     let mut first = true;
     for (key, value) in fields {
@@ -487,11 +541,10 @@ fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
         out.push_byte(b'"');
         out.push_str(key);
         out.push_str("\":\"");
-        escape_into(value, &mut out);
+        escape_into(value, out);
         out.push_byte(b'"');
     }
     out.push_byte(b'}');
-    out
 }
 
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
@@ -568,12 +621,22 @@ pub fn escape_json_into(value: &str, out: &mut String) {
 
 trait TextSink {
     fn push_str(&mut self, text: &str);
+    fn push_bytes(&mut self, bytes: &[u8]);
+    fn push_byte(&mut self, byte: u8);
     fn push_char(&mut self, ch: char);
 }
 
 impl TextSink for String {
     fn push_str(&mut self, text: &str) {
         String::push_str(self, text);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.push_str(std::str::from_utf8(bytes).expect("text sink bytes are UTF-8"));
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.push(char::from(byte));
     }
 
     fn push_char(&mut self, ch: char) {
@@ -586,8 +649,34 @@ impl<const N: usize> TextSink for InlineBytes<N> {
         self.extend_from_slice(text.as_bytes());
     }
 
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        InlineBytes::push_byte(self, byte);
+    }
+
     fn push_char(&mut self, ch: char) {
         InlineBytes::push_char(self, ch);
+    }
+}
+
+impl<const N: usize> TextSink for InlineWriter<N> {
+    fn push_str(&mut self, text: &str) {
+        InlineWriter::push_str(self, text);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        InlineWriter::push_byte(self, byte);
+    }
+
+    fn push_char(&mut self, ch: char) {
+        InlineWriter::push_char(self, ch);
     }
 }
 
