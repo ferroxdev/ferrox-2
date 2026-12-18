@@ -238,8 +238,7 @@ fn payload_hash_into(body: &[u8], encoded: &mut [u8; 44]) -> usize {
     ctx.update(body);
     ctx.update(b"\n");
     let tag = ctx.finish();
-    b64::encode_parts_into(&[tag.as_ref()], encoded)
-        .expect("a SHA-256 digest fits 44 base64 bytes")
+    b64::encode_into(tag.as_ref(), encoded).expect("a SHA-256 digest fits 44 base64 bytes")
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -395,7 +394,7 @@ impl Signed<'_> {
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
         let tag = hmac::sign(&key, self.normalised_with_hash(hash).as_bytes());
         let mut mac_buf = [0u8; 44];
-        let mac_len = b64::encode_parts_into(&[tag.as_ref()], &mut mac_buf)
+        let mac_len = b64::encode_into(tag.as_ref(), &mut mac_buf)
             .expect("a SHA-256 digest fits 44 base64 bytes");
         let mac = &mac_buf[..mac_len];
         let capacity = "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
@@ -410,25 +409,11 @@ impl Signed<'_> {
             };
         if capacity <= 203 {
             let mut header = InlineWriter::<203>::new();
-            write_hawk_header(
-                &mut header,
-                token_id,
-                self.timestamp,
-                self.nonce,
-                mac,
-                hash,
-            );
+            write_hawk_header(&mut header, token_id, self.timestamp, self.nonce, mac, hash);
             return header.finish_string();
         }
         let mut header = String::with_capacity(capacity);
-        write_hawk_header(
-            &mut header,
-            token_id,
-            self.timestamp,
-            self.nonce,
-            mac,
-            hash,
-        );
+        write_hawk_header(&mut header, token_id, self.timestamp, self.nonce, mac, hash);
         InlineString::from_owned(header)
     }
 }
