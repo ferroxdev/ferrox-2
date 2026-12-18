@@ -681,8 +681,8 @@ pub struct Candidate {
     /// The edge's name, shared rather than copied: a flow dials the edge many times and every one of them reads this name, so a lane that held it once and copied it per dial paid the copy per flow.
     pub host: std::sync::Arc<str>,
     pub port: u16,
-    pub country: std::sync::Arc<str>,
-    pub city: std::sync::Arc<str>,
+    pub country: inline::InlineString<16>,
+    pub city: inline::InlineString<16>,
 }
 
 impl Candidate {
@@ -1351,8 +1351,8 @@ mod tests {
         Candidate {
             host: std::sync::Arc::from(host),
             port: 443,
-            country: std::sync::Arc::from(country),
-            city: std::sync::Arc::from(city),
+            country: country.into(),
+            city: city.into(),
         }
     }
 
@@ -1456,7 +1456,7 @@ mod tests {
         ];
         let (kept, counts) = crate::alloc_count::measure(|| {
             let order = dial_order(&edges, "de", None, 3);
-            let kept = order.filtered(|edge| edge.city.as_ref() == "berlin");
+            let kept = order.filtered(|edge| edge.city.as_str() == "berlin");
             std::hint::black_box(kept.len());
             kept
         });

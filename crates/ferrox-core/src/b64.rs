@@ -123,6 +123,50 @@ pub const fn encoded_len(bytes: usize) -> usize {
     bytes.div_ceil(3).saturating_mul(4)
 }
 
+/// Coded length of one run, written straight into the caller's window without a temporary buffer.
+///
+/// # Errors
+/// [`std::io::ErrorKind::InvalidInput`] when `out` is shorter than the exact coded length.
+pub(crate) fn encode_into(bytes: &[u8], out: &mut [u8]) -> std::io::Result<usize> {
+    let len = encoded_len(bytes.len());
+    let out = out
+        .get_mut(..len)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let (whole, rest) = bytes.as_chunks::<3>();
+    let ptr = out.as_mut_ptr();
+    let mut at = 0usize;
+    for [a, b, c] in whole {
+        let word = (u32::from(*a) << 16) | (u32::from(*b) << 8) | u32::from(*c);
+        let first = ENC12[((word >> 12) & 0xfff) as usize];
+        let second = ENC12[(word & 0xfff) as usize];
+        // SAFETY: the window is exactly `len` bytes and each group writes four of them at `at`.
+        unsafe {
+            ptr.add(at).cast::<u16>().write_unaligned(first);
+            ptr.add(at + 2).cast::<u16>().write_unaligned(second);
+        }
+        at += 4;
+    }
+    if !rest.is_empty() {
+        let mut word = 0u32;
+        for byte in rest {
+            word = (word << 8) | u32::from(*byte);
+        }
+        word <<= 8 * (3 - rest.len());
+        let tail = [
+            STD[(word >> 18 & 63) as usize],
+            STD[(word >> 12 & 63) as usize],
+            if rest.len() > 1 {
+                STD[(word >> 6 & 63) as usize]
+            } else {
+                b'='
+            },
+            b'=',
+        ];
+        out[at..at + 4].copy_from_slice(&tail);
+    }
+    Ok(len)
+}
+
 /// The coded text of several runs put end to end, written straight into the caller's buffer: the concatenation is never a buffer of its own, so a credential costs one pass over its bytes instead of a staging copy and a coder pass.
 ///
 /// # Errors

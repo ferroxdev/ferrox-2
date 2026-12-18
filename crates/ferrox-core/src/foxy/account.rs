@@ -359,23 +359,19 @@ pub fn code_body(code: &str) -> InlineBytes<24> {
 /// The token-exchange body, whose grant distinguishes a first login from a refresh: one is signed with Hawk, the other is not.
 #[must_use]
 pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<184> {
-    let mut fields = [("", ""); 5];
-    let mut len = 0;
-    fields[len] = ("client_id", FXA_CLIENT_ID);
-    len += 1;
-    fields[len] = ("grant_type", grant);
-    len += 1;
-    fields[len] = ("scope", OAUTH_SCOPE);
-    len += 1;
-    if let Some(refresh) = refresh_token {
-        fields[len] = ("refresh_token", refresh);
-        len += 1;
-    }
-    if grant == "fxa-credentials" {
-        fields[len] = ("access_type", "offline");
-        len += 1;
-    }
-    body_buffer::<184>(&fields[..len])
+    let refresh = refresh_token.unwrap_or("");
+    let access = if grant == "fxa-credentials" {
+        "offline"
+    } else {
+        ""
+    };
+    body_buffer::<184>(&[
+        ("client_id", FXA_CLIENT_ID),
+        ("grant_type", grant),
+        ("scope", OAUTH_SCOPE),
+        ("refresh_token", refresh),
+        ("access_type", access),
+    ])
 }
 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
@@ -385,7 +381,7 @@ pub fn body(fields: &[(&str, &str)]) -> InlineBytes<224> {
 }
 
 #[inline]
-fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
+fn body_capacity(fields: &[(&str, &str)]) -> usize {
     let mut included = 0usize;
     let mut capacity = 2usize;
     for (key, value) in fields {
@@ -398,14 +394,73 @@ fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
     if included > 1 {
         capacity += included - 1;
     }
-    if capacity <= N {
-        let mut out = InlineWriter::<N>::new();
-        write_body(fields, &mut out);
+    capacity
+}
+
+#[inline]
+fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
+    let mut out = InlineWriter::<N>::new();
+    if try_write_body(fields, &mut out) {
         return out.finish();
     }
+    let capacity = body_capacity(fields);
     let mut out = InlineBytes::<N>::with_capacity(capacity);
     write_body(fields, &mut out);
     out
+}
+
+fn try_write_body<const N: usize>(fields: &[(&str, &str)], out: &mut InlineWriter<N>) -> bool {
+    if !out.try_push_byte(b'{') {
+        return false;
+    }
+    let mut first = true;
+    for (key, value) in fields {
+        if value.is_empty() {
+            continue;
+        }
+        if !first && !out.try_push_byte(b',') {
+            return false;
+        }
+        first = false;
+        if !out.try_push_byte(b'"')
+            || !out.try_push_str(key)
+            || !out.try_push_str("\":\"")
+            || !try_escape_into(value, out)
+            || !out.try_push_byte(b'"')
+        {
+            return false;
+        }
+    }
+    out.try_push_byte(b'}')
+}
+
+fn try_escape_into<const N: usize>(value: &str, out: &mut InlineWriter<N>) -> bool {
+    if !value
+        .as_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+    {
+        return out.try_push_str(value);
+    }
+    for ch in value.chars() {
+        let ok = match ch {
+            '"' => out.try_push_str("\\\""),
+            '\\' => out.try_push_str("\\\\"),
+            '\n' => out.try_push_str("\\n"),
+            '\r' => out.try_push_str("\\r"),
+            '\t' => out.try_push_str("\\t"),
+            '\u{00}'..='\u{1f}' => {
+                out.try_push_str("\\u00")
+                    && out.try_push_char(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'))
+                    && out.try_push_char(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'))
+            }
+            _ => out.try_push_char(ch),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {

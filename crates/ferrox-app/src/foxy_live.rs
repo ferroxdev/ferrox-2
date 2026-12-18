@@ -173,8 +173,8 @@ fn the_quic_probe_trusts_the_system_roots() {
     let edge = ferrox_core::foxy::Candidate {
         host: std::sync::Arc::from("edge.example"),
         port: 443,
-        country: std::sync::Arc::from("US"),
-        city: std::sync::Arc::from(""),
+        country: "US".into(),
+        city: "".into(),
     };
     let pass = Pass {
         token: std::sync::Arc::from(""),

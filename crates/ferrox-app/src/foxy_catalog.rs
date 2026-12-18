@@ -141,8 +141,8 @@ fn decode(text: &str) -> Vec<Candidate> {
         out.push(Candidate {
             host: std::sync::Arc::from(*host),
             port,
-            country: std::sync::Arc::from(*country),
-            city: std::sync::Arc::from(*city),
+            country: (*country).into(),
+            city: (*city).into(),
         });
     }
     out
@@ -250,10 +250,13 @@ pub(crate) fn edges_of(body: &Json) -> Vec<Candidate> {
         {
             continue;
         }
-        let country_code: std::sync::Arc<str> = std::sync::Arc::from(code);
+        let country_code: ferrox_core::foxy::inline::InlineString<16> = code.into();
         for city in country.get("cities").and_then(Json::as_arr).unwrap_or(&[]) {
-            let city_code: std::sync::Arc<str> =
-                std::sync::Arc::from(city.get("code").and_then(Json::as_str).unwrap_or(""));
+            let city_code: ferrox_core::foxy::inline::InlineString<16> = city
+                .get("code")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .into();
             for server in city.get("servers").and_then(Json::as_arr).unwrap_or(&[]) {
                 if matches!(server.get("quarantined"), Some(Json::Bool(true))) {
                     continue;
@@ -427,8 +430,8 @@ mod tests {
         listed.push(Candidate {
             host: std::sync::Arc::from("no.city"),
             port: 2499,
-            country: std::sync::Arc::from("NL"),
-            city: std::sync::Arc::from(""),
+            country: "NL".into(),
+            city: "".into(),
         });
         write_at(&path, &listed);
         let (stamp, read) = read_at(&path);

@@ -79,11 +79,9 @@ pub fn digest(leaf_der: &[u8]) -> Option<[u8; 32]> {
 #[must_use]
 pub fn spki_pin(leaf_der: &[u8]) -> Option<InlineString<51>> {
     let digest = digest(leaf_der)?;
-    let mut encoded = [0u8; 44];
-    let length = b64::encode_parts_into(&[&digest], &mut encoded).ok()?;
     let mut pin = [0u8; 51];
     pin[..7].copy_from_slice(b"sha256/");
-    pin[7..7 + length].copy_from_slice(&encoded[..length]);
+    let length = b64::encode_into(&digest, &mut pin[7..]).ok()?;
     Some(InlineString::from_inline_array(pin, 7 + length))
 }
 

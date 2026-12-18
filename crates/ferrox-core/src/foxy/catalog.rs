@@ -58,8 +58,8 @@ mod tests {
         Candidate {
             host: std::sync::Arc::from(host),
             port: 443,
-            country: std::sync::Arc::from(country),
-            city: std::sync::Arc::from(city),
+            country: country.into(),
+            city: city.into(),
         }
     }
 
