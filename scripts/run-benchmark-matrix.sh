@@ -265,6 +265,32 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-core openvpn-tcp-down-8 client \
     | grep -q "OpenVPN clients" \
     || { echo "selftest: the xray-core OpenVPN client skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_reference_engine openvpn-udp-down-8 corevpn)" == corevpn ]] \
+    || { echo "selftest: the CoreVPN OpenVPN server lost its CoreVPN reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine openvpn-udp-down-8 ferrox)" == openvpn3 ]] \
+    || { echo "selftest: an OpenVPN cell lost its OpenVPN 3 reference" >&2; failed=1; }
+  matrix_server_serves corevpn openvpn-udp-down-8 \
+    || { echo "selftest: CoreVPN stopped serving the OpenVPN UDP cells" >&2; failed=1; }
+  matrix_server_serves corevpn vless-raw-down-8 \
+    && { echo "selftest: CoreVPN was taken for a non-OpenVPN server" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-tcp-down-8 server \
+    | grep -q "OpenVPN UDP cells" \
+    || { echo "selftest: the CoreVPN TCP server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 server >/dev/null \
+    && { echo "selftest: the CoreVPN UDP server is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-tcp-down-8 client \
+    | grep -q "OpenVPN UDP cells" \
+    || { echo "selftest: the CoreVPN TCP client skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client openvpn \
+    | grep -q "post-quantum" \
+    || { echo "selftest: the CoreVPN client skip against official OpenVPN lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client ferrox >/dev/null \
+    && { echo "selftest: the CoreVPN client is skipped against ferrox" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-udp-down-8 client corevpn \
+    | grep -q "post-quantum" \
+    || { echo "selftest: the OpenVPN 3 client skip against CoreVPN lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-udp-down-8 client ferrox >/dev/null \
+    && { echo "selftest: the OpenVPN 3 client is skipped against ferrox" >&2; failed=1; }
   matrix_server_serves sshd ssh-raw-down-8 \
     || { echo "selftest: sshd stopped serving SSH" >&2; failed=1; }
   matrix_server_serves ferrox ssh-raw-down-8 \
@@ -501,7 +527,7 @@ if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
     engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
+    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3,corevpn"
   fi
 fi
 if ((all_clients)); then
@@ -572,7 +598,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core openvpn openvpn3; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core openvpn openvpn3 corevpn; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -1016,7 +1042,7 @@ trap 'matrix_stop_server; exit 124' INT TERM
 
 servers=()
 serve_ssh=0
-for want in ferrox xray-core sing-box openvpn; do
+for want in ferrox xray-core sing-box openvpn corevpn; do
   if engine_path "$want" >/dev/null; then servers+=("$want"); fi
 done
 ((${#servers[@]})) || fail "no server engine: the grid needs ferrox or xray-core"
@@ -1080,21 +1106,6 @@ while read -r id traffic connections iterations payload duration_ms; do
   if [[ "$id" == warp-gool-* ]] && (( shard_count > 1 )); then
     gool_sharded=1
   fi
-  cell_engines=(${engines[@]+"${engines[@]}"})
-  if [[ "$id" == hysteria-v1-* ]]; then
-    cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
-  fi
-  reference_engine="$(matrix_reference_engine "$id")"
-  needs_reference=1
-  if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
-    needs_reference=0
-  fi
-  reference_first=()
-  while IFS= read -r have; do
-    reference_first+=("$have")
-  done < <(matrix_reference_first "$reference_engine" "${cell_engines[@]}")
-  cell_engines=("${reference_first[@]}")
-  build_engine_args "${cell_engines[@]}"
   for server in "${servers[@]}"; do
     matrix_server_serves "$server" "$id" || continue
     if skip_reason="$(matrix_engine_skip_reason "$server" "$id" server)"; then
@@ -1104,6 +1115,21 @@ while read -r id traffic connections iterations payload duration_ms; do
       skipped_cells+=("$id--srv-$server ($skip_reason)")
       continue
     fi
+    cell_engines=(${engines[@]+"${engines[@]}"})
+    if [[ "$id" == hysteria-v1-* ]]; then
+      cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
+    fi
+    reference_engine="$(matrix_reference_engine "$id" "$server")"
+    needs_reference=1
+    if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
+      needs_reference=0
+    fi
+    reference_first=()
+    while IFS= read -r have; do
+      reference_first+=("$have")
+    done < <(matrix_reference_first "$reference_engine" "${cell_engines[@]}")
+    cell_engines=("${reference_first[@]}")
+    build_engine_args "${cell_engines[@]}"
     cell="$id--srv-$server"
     celldir="$out/cells/$cell"
     rm -rf "$celldir"
@@ -1186,14 +1212,14 @@ while read -r id traffic connections iterations payload duration_ms; do
     client_args=(--outbound-config "$(cat "$celldir/client.json")")
     # A reference that cannot serve this cell has no co-resident twin, so the memory row prices
     # each client's own charge instead of charging ferrox for the binary its server shares.
-    if matrix_engine_skip_reason "$reference_engine" "$id" server >/dev/null; then
+    if matrix_engine_skip_reason "$reference_engine" "$id" server "$server" >/dev/null; then
       client_args+=(--reference-client-only)
     fi
     reference_seen=0
     reference_skipped=""
     for have in ${cell_engines[@]+"${cell_engines[@]}"}; do
       label="${have%%=*}"
-      if skip_reason="$(matrix_engine_skip_reason "$label" "$id")"; then
+      if skip_reason="$(matrix_engine_skip_reason "$label" "$id" client "$server")"; then
         client_args+=(--skip-engine-for "$label=$skip_reason")
         [[ "$label" == "$reference_engine" ]] && reference_skipped="$skip_reason"
         continue

@@ -1,10 +1,11 @@
 # OpenVPN
 
-The OpenVPN client and TCP server endpoints are carried; the UDP server is not.
+The OpenVPN client and both server transports, TCP and UDP, are carried.
 The wire half both roles share lives in `crates/ferrox-core/src/openvpn/mod.rs`,
 and both lanes live in `crates/ferrox-app/src/openvpn.rs`: the packet framing, the
 long-form replay window, the two static-key control wrappers (`tls-auth` and
-`tls-crypt`), the AEAD, AES-CBC and AES-CFB/OFB data channels, key-method 2, the
+`tls-crypt`) on either the client or the server, the AEAD, AES-CBC and AES-CFB/OFB
+data channels, key-method 2, the
 OpenVPN PRF, the compression framing, the four-byte fragment header with its
 reassembler, the keepalive ping and OCC payloads, the typed options a
 `PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, the
@@ -14,11 +15,13 @@ TLS client or server advertises. A config that names
 or TCP, runs the control-channel TLS handshake and key-method 2, installs the
 pushed address, MTU and DNS on the userspace stack, and carries TCP and UDP
 flows. A top-level `openvpn_server` loads `ca.pem`, `server.pem` and
-`server.key` from its `pki` directory, binds TCP, waits for the client hard
-reset, answers with the server hard reset, completes TLS with client-CA
-verification and key-method 2, answers `PUSH_REQUEST` with a subnet address,
-route and keepalive push, and runs every accepted connection through the same
-control channel, data channel and userspace stack. The UDP server is open work.
+`server.key` from its `pki` directory, reads any `tls.control_wrap` key and
+direction for the server role, binds the configured TCP or UDP transport, waits
+for the client hard reset, answers with the server hard reset,
+completes TLS with client-CA verification and key-method 2, answers
+`PUSH_REQUEST` with a subnet address, route and keepalive push, and runs every
+accepted connection through the same control channel, data channel and
+userspace stack.
 
 The packet framing keeps the reference's five-bit opcode and three-bit key id,
 the eight-byte session ids, the acknowledgement list and the `P_DATA_V2` peer
@@ -175,8 +178,7 @@ rather than through the reference's per-codec key material views. AES-GCM and
 ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
 third cipher library; AES-CBC rides the same `aes` block cipher.
 
-What was not removed, and is not carried: the UDP server, server-side
-`tls-auth`/`tls-crypt` control wrapping, generating a
+What was not removed, and is not carried: generating a
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers
 (BF/CAST/DES/ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the
 compression framing (so an inbound LZO or LZ4 payload is refused), and route
@@ -192,10 +194,13 @@ No CI benchmark has measured an OpenVPN data record, so
 The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
 `openvpn-tcp-duplex-8`, `openvpn-tcp-latency-1`, `openvpn-udp-down-8`,
 `openvpn-udp-up-1`, `openvpn-udp-duplex-8` and `openvpn-udp-latency-1`: the
-official OpenVPN C server, ferrox and sing-box serve them, and the official
-OpenVPN 3 client, ferrox and sing-box are measured as clients. The lane is Linux-only because
-both official comparators need a real TUN device, so other runners report it
-skipped rather than green.
+official OpenVPN C server, ferrox, sing-box and [CoreVPN](https://github.com/quinnjr/corevpn)
+serve them, with CoreVPN serving only the UDP cells. The official OpenVPN 3 client, ferrox,
+sing-box and CoreVPN act as clients, with CoreVPN skipping the official
+OpenVPN server because it requires post-quantum TLS groups OpenSSL does not
+offer, and OpenVPN 3 skipping the CoreVPN server. The lane is Linux-only
+because all three comparators need a real TUN device, so other runners report
+it skipped rather than green.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/openvpn.rs

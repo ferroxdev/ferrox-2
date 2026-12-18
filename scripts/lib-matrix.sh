@@ -84,9 +84,16 @@ matrix_warp_needs_external_reference() {
 # The external engine a cell's ratio is read against; xray-core is the default reference, while the
 # standalone protocols name the engine that carries them at this pin.
 matrix_reference_engine() {
-  case "$1" in
+  local id="$1" server="${2:-}"
+  case "$id" in
     hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
-    openvpn-*) printf '%s\n' openvpn3 ;;
+    openvpn-*)
+      if [[ "$server" == corevpn ]]; then
+        printf '%s\n' corevpn
+      else
+        printf '%s\n' openvpn3
+      fi
+      ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -159,6 +166,8 @@ matrix_server_serves() {
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
     openvpn3:openvpn-*) return 1 ;;
+    corevpn:openvpn-*) return 0 ;;
+    corevpn:*) return 1 ;;
     ferrox:openvpn-*) return 0 ;;
     xray-core:openvpn-*) return 1 ;;
     sing-box:openvpn-*) return 0 ;;
@@ -173,28 +182,53 @@ matrix_server_serves() {
 # here rather than letting the cell fail as a workload fault: the reason reaches the bundle's
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
-  local engine="$1" id="$2" role="${3:-client}"
+  local engine="$1" id="$2" role="${3:-client}" server="${4:-}"
   if [[ "$id" == openvpn-* ]]; then
     if [[ "$role" == server ]]; then
       case "$engine" in
         openvpn | ferrox | sing-box) return 1 ;;
+        corevpn)
+          if [[ "$id" == openvpn-udp-* ]]; then
+            return 1
+          fi
+          printf '%s\n' "CoreVPN serves only the OpenVPN UDP cells"
+          return 0
+          ;;
         *)
-          printf '%s\n' "official OpenVPN, ferrox and sing-box are the OpenVPN servers in this matrix"
+          printf '%s\n' "official OpenVPN, CoreVPN, ferrox and sing-box are the OpenVPN servers in this matrix"
           return 0
           ;;
       esac
     else
       case "$engine" in
-        openvpn3 | ferrox | sing-box) return 1 ;;
+        openvpn3)
+          if [[ "$server" == corevpn ]]; then
+            printf '%s\n' "OpenVPN 3 cannot negotiate CoreVPN's post-quantum-only TLS groups"
+            return 0
+          fi
+          return 1
+          ;;
+        corevpn)
+          if [[ "$id" != openvpn-udp-* ]]; then
+            printf '%s\n' "CoreVPN carries only the OpenVPN UDP cells"
+            return 0
+          fi
+          if [[ "$server" == openvpn ]]; then
+            printf '%s\n' "CoreVPN's post-quantum TLS groups are not offered by the official OpenVPN server's OpenSSL"
+            return 0
+          fi
+          return 1
+          ;;
+        ferrox | sing-box) return 1 ;;
         *)
-          printf '%s\n' "official OpenVPN 3, sing-box and ferrox are the OpenVPN clients in this cell"
+          printf '%s\n' "official OpenVPN 3, CoreVPN, sing-box and ferrox are the OpenVPN clients in this cell"
           return 0
           ;;
       esac
     fi
   fi
-  if [[ "$engine" == openvpn || "$engine" == openvpn3 ]]; then
-    printf '%s\n' "official OpenVPN carries only the OpenVPN cells"
+  if [[ "$engine" == openvpn || "$engine" == openvpn3 || "$engine" == corevpn ]]; then
+    printf '%s\n' "official OpenVPN and CoreVPN carry only the OpenVPN cells"
     return 0
   fi
   if [[ "$engine" == ferrox-splice ]]; then

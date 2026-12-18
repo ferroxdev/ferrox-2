@@ -3301,10 +3301,27 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> std::io::Result<bool>
 /// Ask the kernel for the queue the reference gives its `WireGuard` socket. It
 /// may cap the request at `net.core.*mem_max`; the default is the smaller
 /// number, and a larger ask never costs the flow anything.
-fn widen(socket: &UdpSocket) {
+pub(crate) fn widen(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let value = libc::c_int::try_from(SOCKET_BUFFER).unwrap_or(libc::c_int::MAX);
+        for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+            // SAFETY: `value` lives for the call and `socket` owns the descriptor.
+            let _ = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const value).cast(),
+                    std::mem::size_of_val(&value) as libc::socklen_t,
+                )
+            };
+        }
+    }
 }
 
 fn is_initiation(packet: &[u8]) -> bool {

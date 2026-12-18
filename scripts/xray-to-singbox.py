@@ -742,6 +742,28 @@ def _server_inbound(inbound):
     return converted
 
 
+def _openvpn_control_wrap(tls):
+    if not isinstance(tls, dict):
+        return None
+    wrap = tls.get("control_wrap", tls.get("controlWrap"))
+    if not isinstance(wrap, dict):
+        return None
+    converted = {}
+    for key in ("type", "key", "direction"):
+        if key in wrap:
+            converted[key] = wrap[key]
+    if "key_path" in wrap:
+        converted["key_path"] = wrap["key_path"]
+    elif "keyPath" in wrap:
+        converted["key_path"] = wrap["keyPath"]
+    for snake, camel in (("force_cookie", "forceCookie"),):
+        if snake in wrap:
+            converted[snake] = wrap[snake]
+        elif camel in wrap:
+            converted[snake] = wrap[camel]
+    return converted or None
+
+
 def _openvpn_client(settings, tag):
     server = settings.get("server")
     server_port = settings.get("server_port")
@@ -804,6 +826,9 @@ def _openvpn_client(settings, tag):
         ):
             if key in tls:
                 converted_tls[key] = tls[key]
+        wrap = _openvpn_control_wrap(tls)
+        if wrap:
+            converted_tls["control_wrap"] = wrap
         if converted_tls:
             endpoint["tls"] = converted_tls
     return endpoint
@@ -851,6 +876,9 @@ def _openvpn_server(settings):
         "ping_interval": "10s",
         "ping_restart": "60s",
     }
+    wrap = _openvpn_control_wrap(settings.get("tls"))
+    if wrap:
+        endpoint["tls"]["control_wrap"] = wrap
     return endpoint
 
 

@@ -75,7 +75,7 @@ shar_core_lib_name() {
 
 engine_platform_supported() {
   case "$1" in
-    ours) [[ "$(uname -s)" == Linux ]] ;;
+    ours | corevpn) [[ "$(uname -s)" == Linux ]] ;;
     aerion | shar-core) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
     mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
@@ -116,7 +116,8 @@ build() {
     { [[ "$name" != concord ]] || built "$engine_dir/concord-bin" >/dev/null; } &&
     { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; } &&
     { [[ "$name" != openvpn ]] || built "$engine_dir/openvpn-bin" >/dev/null; } &&
-    { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; }; then
+    { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; } &&
+    { [[ "$name" != corevpn ]] || { built "$engine_dir/corevpn-bin" >/dev/null && built "$engine_dir/corevpn-server-bin" >/dev/null; }; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
       # script this tree edits is copied over it, or the cell runs the stale one.
@@ -128,7 +129,7 @@ build() {
       [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
       [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
-      [[ "$name" != openvpn && "$name" != openvpn3 ]] || cp scripts/run-openvpn.py "$binary" || return 1
+      [[ "$name" != openvpn && "$name" != openvpn3 && "$name" != corevpn ]] || cp scripts/run-openvpn.py "$binary" || return 1
       echo "$cached"
       return 0
     fi
@@ -358,6 +359,20 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       local openvpn3_bin
       openvpn3_bin="$(built "upstream/$name/build-matrix/test/ovpncli/ovpncli")" || return 1
       cp "$openvpn3_bin" "$engine_dir/openvpn3-bin" || return 1
+      cp scripts/run-openvpn.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    corevpn)
+      [[ "$(uname -s)" == Linux ]] || { note "CoreVPN matrix cells are Linux-only"; return 1; }
+      note "building the pinned CoreVPN at $rev (long: aws-lc-rs, sqlite)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/corevpn-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked --ignore-rust-version -p corevpn-cli -p corevpn-server) || return 1
+      local corevpn_cli_bin corevpn_server_bin
+      corevpn_cli_bin="$(built "$engine_dir/corevpn-target/release/corevpn")" || return 1
+      corevpn_server_bin="$(built "$engine_dir/corevpn-target/release/corevpn-server")" || return 1
+      cp "$corevpn_cli_bin" "$engine_dir/corevpn-bin" || return 1
+      cp "$corevpn_server_bin" "$engine_dir/corevpn-server-bin" || return 1
       cp scripts/run-openvpn.py "$binary" || return 1
       chmod +x "$binary"
       ;;
