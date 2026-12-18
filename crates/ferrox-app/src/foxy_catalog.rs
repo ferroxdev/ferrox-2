@@ -11,6 +11,9 @@ use std::sync::Mutex;
 pub(crate) const CATALOG_URL: &str = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records";
 
 /// The protocol entry the tunnel dials; a server with no `connect` entry is unreachable on this lane.
+/// Upper bound for the on-disk catalogue cache.
+const CATALOG_FILE_CAP: usize = 8 * 1024 * 1024;
+
 const CONNECT: &str = "connect";
 
 /// A placeholder row rather than a country, and the one row the reference drops.
@@ -147,7 +150,21 @@ fn decode(text: &str) -> Vec<Candidate> {
 
 /// The list the last process left, aged by what the filesystem saw; no file, an unreadable file and a file with no whole lines all read as no list.
 fn read_at(path: &std::path::Path) -> (u64, Vec<Candidate>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    use std::io::Read as _;
+    // Capped read: the cache file is own-process written, but a bloated/corrupt one must not allocate unboundedly at startup.
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, Vec::new());
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(CATALOG_FILE_CAP as u64 + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() > CATALOG_FILE_CAP
+    {
+        return (0, Vec::new());
+    }
+    let Ok(text) = String::from_utf8(raw) else {
         return (0, Vec::new());
     };
     let listed = decode(&text);
@@ -422,6 +439,23 @@ mod tests {
             stamp > 0 && stamp <= epoch(),
             "the file carries its own age"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_oversized_cache_file_reads_as_no_list() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-foxy-catalogue-{}-oversized",
+            std::process::id()
+        ));
+        let mut text = String::with_capacity(CATALOG_FILE_CAP + 4096);
+        while text.len() <= CATALOG_FILE_CAP {
+            text.push_str("filler line without tabs\n");
+        }
+        text.push_str("edge.sfo\t8443\tUS\tSFO\n");
+        std::fs::write(&path, text).expect("writes");
+        let (_, read) = read_at(&path);
+        assert!(read.is_empty(), "an oversized cache file is no list at all");
         let _ = std::fs::remove_file(&path);
     }
 

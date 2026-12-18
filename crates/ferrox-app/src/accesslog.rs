@@ -1835,6 +1835,7 @@ mod tests {
             crate::json::parse(&format!(r#"{{"log":{{"access":{quoted}}}}}"#)).expect("parses");
         install(&root).expect("access log installs");
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        // Chunked with flushes: `record` drops a line only after a 100ms bounded wait on a full queue (by design, a wedged sink degrades to loss), so an unpaced 5000-record burst races the writer thread's scheduling. Flushing between chunks keeps the assertion about ordering/completeness, not about thread scheduling.
         for index in 0..5000 {
             record(
                 Some(source),
@@ -1844,6 +1845,9 @@ mod tests {
                 "",
                 "",
             );
+            if index % 100 == 99 {
+                flush();
+            }
         }
         flush();
         let text = std::fs::read_to_string(&path).expect("reads the flood");
@@ -2994,10 +2998,11 @@ mod tests {
     /// A barrier behind a shutdown still acks (honestly, with the flush verdict) instead of being dropped on the floor.
     #[test]
     fn a_barrier_behind_shutdown_still_acks() {
-        let received = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let worker = spawn_writer_sink(SinkWriter::Other(Box::new(SharedVec(
-            std::sync::Arc::clone(&received),
-        ))))
+        // The gate parks the writer in its first flush until all three messages are queued, so the barrier-behind-shutdown ordering is deterministic instead of depending on the writer losing the race to the test's sends.
+        let gate = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let worker = spawn_writer_sink(SinkWriter::Other(Box::new(BlockingWriter {
+            gate: std::sync::Arc::clone(&gate),
+        })))
         .expect("writer spawns");
         worker
             .tx
@@ -3009,6 +3014,11 @@ mod tests {
             .tx
             .send(SinkMsg::Barrier(ack_tx))
             .expect("barrier queues");
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
         let acked = ack_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the barrier behind shutdown still acks");

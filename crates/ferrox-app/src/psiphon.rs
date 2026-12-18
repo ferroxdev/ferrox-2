@@ -5787,9 +5787,12 @@ fn replay_settings_with(
             .unwrap_or(0)
     };
     crate::psiphon_replay::Settings {
-        disable: flag(settings, "DisableReplay", "AETHER_PSIPHON_DISABLE_REPLAY")
-            || (field(settings, "DisableReplay").is_none()
-                && bool_setting(params, "DisableReplay")),
+        disable: if field(settings, "DisableReplay").is_some() {
+            flag(settings, "DisableReplay", "AETHER_PSIPHON_DISABLE_REPLAY")
+        } else {
+            flag(None, "DisableReplay", "AETHER_PSIPHON_DISABLE_REPLAY")
+                || bool_setting(params, "DisableReplay")
+        },
         candidate_count: count("ReplayCandidateCount", 10),
         ttl: seconds("ReplayDialParametersTTLSeconds", 86_400),
         target_upstream: amount("ReplayTargetUpstreamBytes"),
@@ -13981,6 +13984,21 @@ mod tests {
             "no tactics: reference default stands"
         );
         assert_eq!(plain.retain_failed, 0.25);
+        // An explicit raw `false` wins over tactics `true` (env unset in tests): tactics may not disable replay the operator turned on.
+        let raw_on = json::parse(r#"{"DisableReplay":false}"#).expect("raw");
+        let disable_params = json::parse(r#"{"DisableReplay":true}"#).expect("params");
+        assert!(
+            !replay_settings_with(Some(&raw_on), Some(&disable_params)).disable,
+            "explicit raw false beats tactics true"
+        );
+        assert!(
+            replay_settings_with(
+                Some(&json::parse("{}").expect("raw")),
+                Some(&disable_params)
+            )
+            .disable,
+            "tactics fills raw silence"
+        );
     }
 
     #[test]

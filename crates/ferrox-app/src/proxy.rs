@@ -75994,7 +75994,7 @@ mod tests {
         let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_addr = echo.local_addr().expect("addr");
         let (associate, _peer) = association_pair();
-        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let relay = std::sync::Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         let relay_addr = relay.local_addr().expect("addr");
         relay
             .set_read_timeout(Some(Duration::from_millis(400)))
@@ -76005,9 +76005,10 @@ mod tests {
         echo.set_read_timeout(Some(Duration::from_millis(50)))
             .expect("timeout");
         let out = Outbound::Freedom(Arc::new(FreedomOut::default()));
+        let serving_relay = std::sync::Arc::clone(&relay);
         let serving = thread::spawn(move || {
             serve_udp_lane(
-                &relay,
+                &serving_relay,
                 &out,
                 Some(&associate),
                 Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
@@ -76026,6 +76027,9 @@ mod tests {
             echo.recv_from(&mut back).is_err(),
             "a datagram from another host was forwarded"
         );
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(3), "the UDP lane");
     }
 
@@ -77757,6 +77761,9 @@ mod tests {
         let (target, payload, _) = open.open(&psk, method, &mut packet[..n]).expect("opens");
         assert_eq!(target, dest);
         assert_eq!(payload, b"ping");
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
         join_thread_within(serving, Duration::from_secs(5), "the ss2022 skip front");
     }
 

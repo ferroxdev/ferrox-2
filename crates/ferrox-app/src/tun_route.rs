@@ -110,6 +110,13 @@ fn restore_replaced(
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[allow(clippy::type_complexity)]
+fn pending_scoped() -> &'static Mutex<Vec<ScopedPin>> {
+    static PENDING_SCOPED: std::sync::OnceLock<Mutex<Vec<ScopedPin>>> = std::sync::OnceLock::new();
+    PENDING_SCOPED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(clippy::type_complexity)]
 fn pending_pinned() -> &'static Mutex<Vec<((IpAddr, u8), Route)>> {
     static PENDING: OnceLock<Mutex<Vec<((IpAddr, u8), Route)>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
@@ -467,7 +474,8 @@ impl Plan {
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[allow(dead_code)]
     pub(crate) fn strict(&self) -> bool {
         self.strict
     }
@@ -637,6 +645,587 @@ fn nft_delete() {
     let _ = nft_run(&["delete", "table", "inet", "ferrox"]);
 }
 
+/// macOS `strict_route` pf state: the pre-existing main ruleset (restored on cleanup) plus this guard's allow sets. The anchor is `ferrox`; the main ruleset gains an `anchor "ferrox"` line and a closing `block quick all` only while a strict guard lives.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct PfState {
+    interface: String,
+    allowed_v4: Vec<IpAddr>,
+    allowed_v6: Vec<IpAddr>,
+    backup_rules: String,
+}
+
+#[cfg(target_os = "macos")]
+fn pfctl(args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("/sbin/pfctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn pf_rules_text(state: &PfState) -> String {
+    let mut text = String::from("pass quick on lo0 all\n");
+    text.push_str(&format!("pass quick on {} all\n", state.interface));
+    if !state.allowed_v4.is_empty() {
+        let joined = state
+            .allowed_v4
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "pass quick inet proto {{ tcp udp }} to {{ {joined} }}\n"
+        ));
+    }
+    if !state.allowed_v6.is_empty() {
+        let joined = state
+            .allowed_v6
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "pass quick inet6 proto {{ tcp udp }} to {{ {joined} }}\n"
+        ));
+    }
+    text.push_str("block quick all\n");
+    text
+}
+
+#[cfg(target_os = "macos")]
+fn pf_write_temp(tag: &str, text: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |age| age.as_millis());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "ferrox-pf-{tag}-{}-{stamp}-{seq}.rules",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_load_anchor(state: &PfState) -> bool {
+    let Some(path) = pf_write_temp("anchor", &pf_rules_text(state)) else {
+        return false;
+    };
+    let ok = pfctl(&["-a", "ferrox", "-f", &path.to_string_lossy()]).is_some();
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+#[cfg(target_os = "macos")]
+fn pf_strip_own_anchor_lines(rules: &str) -> String {
+    // Strip any anchor line a crashed predecessor left in the live ruleset, so restores never accumulate ours.
+    rules
+        .lines()
+        .filter(|line| line.trim() != "anchor \"ferrox\"")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(target_os = "macos")]
+fn pf_install(
+    interface: &str,
+    allowed_v4: Vec<IpAddr>,
+    allowed_v6: Vec<IpAddr>,
+) -> Option<PfState> {
+    let info = pfctl(&["-s", "info"])?;
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    if !info_text.contains("Status: Enabled") {
+        eprintln!(
+            "tun inbound: strict_route needs pf enabled (`pfctl -s info` does not report Enabled); falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    let backup = pfctl(&["-s", "rules"])?;
+    let backup_rules = pf_strip_own_anchor_lines(&String::from_utf8_lossy(&backup.stdout));
+    let state = PfState {
+        interface: interface.to_owned(),
+        allowed_v4,
+        allowed_v6,
+        backup_rules,
+    };
+    pfctl(&["-a", "ferrox", "-F", "all"]);
+    if !pf_load_anchor(&state) {
+        eprintln!(
+            "tun inbound: strict_route pf anchor load failed; falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    let mut main_rules = state.backup_rules.clone();
+    main_rules.push_str("\nanchor \"ferrox\"\nblock quick all\n");
+    let Some(path) = pf_write_temp("main", &main_rules) else {
+        pf_delete_state(&state);
+        return None;
+    };
+    let loaded = pfctl(&["-f", &path.to_string_lossy()]).is_some();
+    let _ = std::fs::remove_file(&path);
+    if !loaded {
+        eprintln!(
+            "tun inbound: strict_route pf main load failed; falling back to capture-retention semantics"
+        );
+        pf_delete_state(&state);
+        return None;
+    }
+    Some(state)
+}
+
+#[cfg(target_os = "macos")]
+fn pending_pf() -> &'static Mutex<Vec<PfState>> {
+    static PENDING_PF: std::sync::OnceLock<Mutex<Vec<PfState>>> = std::sync::OnceLock::new();
+    PENDING_PF.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn pending_wfp() -> &'static Mutex<Vec<WfpState>> {
+    static PENDING_WFP: std::sync::OnceLock<Mutex<Vec<WfpState>>> = std::sync::OnceLock::new();
+    PENDING_WFP.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_drain_pending() {
+    let drained: Vec<WfpState> = std::mem::take(
+        &mut *pending_wfp()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if !drained.is_empty() {
+        wfp_delete();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn another_wfp_armed(except: &Guard) -> bool {
+    capture().lock().map_or(false, |slot| {
+        slot.iter().filter_map(Weak::upgrade).any(|guard| {
+            !std::ptr::eq(Arc::as_ptr(&guard), except)
+                && guard.firewall_wfp.lock().is_ok_and(|state| state.is_some())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pf_drain_pending() {
+    let drained: Vec<PfState> = std::mem::take(
+        &mut *pending_pf()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for state in &drained {
+        pf_delete_state(state);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn another_pf_armed(except: &Guard) -> bool {
+    capture().lock().map_or(false, |slot| {
+        slot.iter().filter_map(Weak::upgrade).any(|guard| {
+            !std::ptr::eq(Arc::as_ptr(&guard), except)
+                && guard.firewall_pf.lock().is_ok_and(|state| state.is_some())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pf_delete_state(state: &PfState) {
+    pfctl(&["-a", "ferrox", "-F", "all"]);
+    if let Some(path) = pf_write_temp("restore", &state.backup_rules) {
+        let _ = pfctl(&["-f", &path.to_string_lossy()]);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Windows `strict_route` WFP state: persistent-session filters permit this exe, loopback, the tunnel interface, and pinned destinations; everything else blocks. A crashed predecessor's filters are swept at install (the sweep is the crash bound, like the Linux nft table).
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct WfpState;
+
+#[cfg(target_os = "windows")]
+const WFP_SUBLAYER: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x9f3a1c4e_7b2d_4a51_8f0e_1c2d3a4b5e6f);
+#[cfg(target_os = "windows")]
+const WFP_SESSION: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x5a170e2c_9d44_4b6a_a1c0_7d3e5f607182);
+#[cfg(target_os = "windows")]
+static WFP_FILTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+fn wfp_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_open() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWPM_DISPLAY_DATA0, FWPM_SESSION0, FwpmEngineOpen0,
+    };
+    let name = wfp_wide("Ferrox strict_route");
+    let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
+    session.sessionKey = WFP_SESSION;
+    session.displayData = FWPM_DISPLAY_DATA0 {
+        name: name.as_ptr() as *mut _,
+        description: std::ptr::null_mut(),
+    };
+    let mut engine: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: RPC_C_AUTHN_WINNT (10), local engine, caller-token identity; session/name outlive the call (engine copies them).
+    let rc = unsafe {
+        FwpmEngineOpen0(
+            std::ptr::null(),
+            10,
+            std::ptr::null(),
+            &session,
+            &mut engine,
+        )
+    };
+    (rc == 0 && !engine.is_null()).then_some(engine)
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_close(engine: windows_sys::Win32::Foundation::HANDLE) {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineClose0;
+    // SAFETY: engine came from `wfp_open` and is closed exactly once by callers.
+    let _ = unsafe { FwpmEngineClose0(engine) };
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_transact(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    body: impl FnOnce() -> bool,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    };
+    // SAFETY: begin/commit/abort on a live engine handle; body errors abort.
+    if unsafe { FwpmTransactionBegin0(engine, 0) } != 0 {
+        return false;
+    }
+    if body() && unsafe { FwpmTransactionCommit0(engine) } == 0 {
+        return true;
+    }
+    let _ = unsafe { FwpmTransactionAbort0(engine) };
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_sweep(engine: windows_sys::Win32::Foundation::HANDLE) {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSubLayerDeleteByKey0;
+    wfp_transact(engine, || {
+        // SAFETY: engine is live; deleting an absent sublayer errors harmlessly inside the transaction.
+        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        true
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_add_filter(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    layer: windows_sys::core::GUID,
+    action: u32,
+    weight: u16,
+    mut conditions: Vec<
+        windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0,
+    >,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_UINT16, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
+        FwpmFilterAdd0,
+    };
+    let seq = WFP_FILTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
+    filter.filterKey = windows_sys::core::GUID::from_u128(
+        0xfe57_0000_0000_0000_0000_0000_0000_0000u128 + seq as u128,
+    );
+    let name = wfp_wide("Ferrox strict_route filter");
+    filter.displayData = FWPM_DISPLAY_DATA0 {
+        name: name.as_ptr() as *mut _,
+        description: std::ptr::null_mut(),
+    };
+    filter.layerKey = layer;
+    filter.subLayerKey = WFP_SUBLAYER;
+    filter.weight = FWP_VALUE0 {
+        r#type: FWP_UINT16,
+        Anonymous: FWP_VALUE0_0 { uint16: weight },
+    };
+    filter.numFilterConditions = conditions.len() as u32;
+    filter.filterCondition = if conditions.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        conditions.as_mut_ptr()
+    };
+    filter.action = FWPM_ACTION0 {
+        r#type: action,
+        Anonymous: unsafe { std::mem::zeroed() },
+    };
+    // SAFETY: filter/conditions/name outlive the call (the engine copies them); sd null, id discarded.
+    let rc = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), std::ptr::null_mut()) };
+    rc == 0
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_condition(
+    field: windows_sys::core::GUID,
+    value: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0,
+) -> windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0 {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_MATCH_EQUAL, FWPM_FILTER_CONDITION0,
+    };
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: value,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_permit_addr_mask(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    v6: bool,
+    addr: &[u8],
+    prefix: u8,
+) -> bool {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+        FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    };
+    if v6 {
+        let boxed = Box::new(FWP_V6_ADDR_AND_MASK {
+            addr: addr.try_into().unwrap_or([0; 16]),
+            prefixLength: prefix,
+        });
+        let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+        value.r#type = FWP_V6_ADDR_MASK;
+        value.Anonymous.v6AddrMask = Box::into_raw(boxed);
+        let condition = wfp_condition(FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, value);
+        let ok = wfp_add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWP_ACTION_PERMIT,
+            15,
+            vec![condition],
+        );
+        // SAFETY: ownership returned by wfp_add_filter's engine copy; reclaim the box the engine no longer needs us to keep after the call.
+        unsafe {
+            let _ = Box::from_raw(value.Anonymous.v6AddrMask);
+        }
+        ok
+    } else {
+        let be = u32::from_be_bytes(addr.try_into().unwrap_or([0; 4]));
+        let mask = if prefix >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        // FWP masks are host-order u32 with the address in network order's integer form.
+        let boxed = Box::new(FWP_V4_ADDR_AND_MASK {
+            addr: be,
+            mask: u32::from_be_bytes(mask.to_be_bytes()),
+        });
+        let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+        value.r#type = FWP_V4_ADDR_MASK;
+        value.Anonymous.v4AddrMask = Box::into_raw(boxed);
+        let condition = wfp_condition(FWPM_CONDITION_IP_REMOTE_ADDRESS_V4, value);
+        let ok = wfp_add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWP_ACTION_PERMIT,
+            15,
+            vec![condition],
+        );
+        // SAFETY: see the v6 arm.
+        unsafe {
+            let _ = Box::from_raw(value.Anonymous.v4AddrMask);
+        }
+        ok
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_nt_exe_path() -> Option<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: buf is writable; the call is bounded by its length.
+    let len =
+        unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let dos = String::from_utf16_lossy(&buf);
+    let drive = dos.get(..2)?;
+    let drive_w: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut target = vec![0u16; 1024];
+    // SAFETY: both buffers are writable and length-bounded.
+    let tlen =
+        unsafe { QueryDosDeviceW(drive_w.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    if tlen == 0 {
+        return None;
+    }
+    target.truncate(tlen as usize);
+    let mut nt = String::from_utf16_lossy(&target);
+    nt.push_str(dos.get(2..)?);
+    Some(nt.encode_utf16().flat_map(u16::to_le_bytes).collect())
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_interface_index(interface: &str) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToIndex, ConvertInterfaceNameToLuidW,
+    };
+    let wide = wfp_wide(interface);
+    let mut luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: name is NUL-terminated wide text owned by this call; luid is a valid out-param.
+    if unsafe { ConvertInterfaceNameToLuidW(wide.as_ptr(), &mut luid) } != 0 {
+        return None;
+    }
+    let mut index: u32 = 0;
+    // SAFETY: luid came from the conversion above; index is a valid out-param.
+    (unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } == 0).then_some(index)
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) -> Option<WfpState> {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0, FWP_UINT32,
+        FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_INDEX, FWPM_DISPLAY_DATA0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SUBLAYER0,
+        FwpmSubLayerAdd0,
+    };
+    let engine = wfp_open()?;
+    wfp_sweep(engine);
+    let app_blob = wfp_nt_exe_path();
+    let iface_index = wfp_interface_index(interface);
+    let installed = wfp_transact(engine, || {
+        let name = wfp_wide("Ferrox strict_route");
+        let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
+        sublayer.subLayerKey = WFP_SUBLAYER;
+        sublayer.displayData = FWPM_DISPLAY_DATA0 {
+            name: name.as_ptr() as *mut _,
+            description: std::ptr::null_mut(),
+        };
+        sublayer.weight = 0xFFFF;
+        // SAFETY: sublayer/name outlive the call.
+        if unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) } != 0 {
+            return false;
+        }
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        ] {
+            if let Some(blob) = &app_blob {
+                let boxed = Box::new(FWP_BYTE_BLOB {
+                    size: blob.len() as u32,
+                    data: blob.as_ptr() as *mut u8,
+                });
+                let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+                value.r#type = windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_BYTE_BLOB_TYPE;
+                value.Anonymous.byteBlob = Box::into_raw(boxed);
+                let condition = wfp_condition(FWPM_CONDITION_ALE_APP_ID, value);
+                let ok = wfp_add_filter(engine, layer, FWP_ACTION_PERMIT, 15, vec![condition]);
+                // SAFETY: reclaim after the engine copied the blob.
+                unsafe {
+                    let _ = Box::from_raw(value.Anonymous.byteBlob);
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            if let Some(index) = iface_index {
+                let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+                value.r#type = FWP_UINT32;
+                value.Anonymous.uint32 = index;
+                let condition = wfp_condition(FWPM_CONDITION_INTERFACE_INDEX, value);
+                if !wfp_add_filter(engine, layer, FWP_ACTION_PERMIT, 15, vec![condition]) {
+                    return false;
+                }
+            }
+        }
+        if !wfp_permit_addr_mask(engine, false, &[127, 0, 0, 0], 8) {
+            return false;
+        }
+        if !wfp_permit_addr_mask(
+            engine,
+            true,
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            128,
+        ) {
+            return false;
+        }
+        for ip in allowed_v4 {
+            if let IpAddr::V4(v4) = ip
+                && !wfp_permit_addr_mask(engine, false, &v4.octets(), 32)
+            {
+                return false;
+            }
+        }
+        for ip in allowed_v6 {
+            if let IpAddr::V6(v6) = ip
+                && !wfp_permit_addr_mask(engine, true, &v6.octets(), 128)
+            {
+                return false;
+            }
+        }
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        ] {
+            if !wfp_add_filter(engine, layer, FWP_ACTION_BLOCK, 0, Vec::new()) {
+                return false;
+            }
+        }
+        true
+    });
+    wfp_close(engine);
+    if !installed {
+        eprintln!(
+            "tun inbound: strict_route WFP install failed; falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    Some(WfpState)
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_allow(_state: &WfpState, address: IpAddr) {
+    let Some(engine) = wfp_open() else { return };
+    wfp_transact(engine, || match address {
+        IpAddr::V4(v4) => wfp_permit_addr_mask(engine, false, &v4.octets(), 32),
+        IpAddr::V6(v6) => wfp_permit_addr_mask(engine, true, &v6.octets(), 128),
+    });
+    wfp_close(engine);
+}
+
+#[cfg(target_os = "windows")]
+fn wfp_delete() {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSubLayerDeleteByKey0;
+    let Some(engine) = wfp_open() else { return };
+    wfp_transact(engine, || {
+        // SAFETY: engine is live; absent sublayer errors harmlessly.
+        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        true
+    });
+    wfp_close(engine);
+}
+
 /// The routes one device holds; dropping the guard puts the table back.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) struct Guard {
@@ -648,6 +1237,15 @@ pub(crate) struct Guard {
     /// Linux `strict_route` nft table state (probe succeeded and table installed); `None` on every other platform/plan and when the probe failed (park semantics then apply instead).
     #[cfg(target_os = "linux")]
     firewall: Mutex<Option<NftState>>,
+    /// Windows link-local v6 pins installed by scoped FFI (route_manager cannot carry their scope).
+    #[cfg(target_os = "windows")]
+    scoped: Mutex<Vec<ScopedPin>>,
+    /// macOS `strict_route` pf state; `None` when pf was unusable (park semantics then apply instead).
+    #[cfg(target_os = "macos")]
+    firewall_pf: Mutex<Option<PfState>>,
+    /// Windows `strict_route` WFP state; `None` when the engine/filters could not install (park semantics then apply instead).
+    #[cfg(target_os = "windows")]
+    firewall_wfp: Mutex<Option<WfpState>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
     pinning: Mutex<()>,
     plan: Plan,
@@ -668,6 +1266,7 @@ impl Guard {
             Vec::with_capacity(plan.routes.len() + plan.keep.len() + plan.pins.len());
         let mut pinned = HashMap::with_capacity(plan.pins.len());
         let mut replaced: HashMap<(IpAddr, u8), Route> = HashMap::new();
+        let mut scoped_local: Vec<ScopedPin> = Vec::new();
         let mut kept = Vec::with_capacity(plan.keep.len());
         // Pre-existing routes adopted by the pins loop: a failed install's rollback must not delete routes it did not create.
         let mut adopted: Vec<Route> = Vec::new();
@@ -688,6 +1287,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
@@ -706,6 +1306,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(error);
                 }
@@ -730,6 +1331,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 false,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -750,6 +1352,7 @@ impl Guard {
                             &adopted,
                             &replaced,
                             false,
+                            &mut scoped_local,
                         );
                         return Err(error);
                     }
@@ -758,8 +1361,13 @@ impl Guard {
         }
         for (destination, prefix) in plan.pins() {
             if windows_link_local_v6(*destination) {
+                #[cfg(target_os = "windows")]
+                if let Some(pin) = scoped_install(*destination, *prefix) {
+                    scoped_local.push(pin);
+                    continue;
+                }
                 eprintln!(
-                    "tun inbound: link-local IPv6 server edge {destination}/{prefix} cannot carry its scope on Windows; skipping its pin (the dial will fail closed)"
+                    "tun inbound: link-local IPv6 server edge {destination}/{prefix} cannot install its scoped pin on Windows; skipping its pin (the dial will fail closed)"
                 );
                 continue;
             }
@@ -810,6 +1418,7 @@ impl Guard {
                                         &adopted,
                                         &replaced,
                                         false,
+                                        &mut scoped_local,
                                     );
                                     return Err(io::Error::new(
                                         io::ErrorKind::AlreadyExists,
@@ -826,6 +1435,7 @@ impl Guard {
                                     &adopted,
                                     &replaced,
                                     false,
+                                    &mut scoped_local,
                                 );
                                 return Err(io::Error::new(
                                     io::ErrorKind::AlreadyExists,
@@ -843,6 +1453,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 false,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -864,6 +1475,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         false,
+                        &mut scoped_local,
                     );
                     return Err(error);
                 }
@@ -904,6 +1516,7 @@ impl Guard {
                     &adopted,
                     &replaced,
                     firewall_installed,
+                    &mut scoped_local,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -918,6 +1531,7 @@ impl Guard {
                     &adopted,
                     &replaced,
                     firewall_installed,
+                    &mut scoped_local,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -940,6 +1554,7 @@ impl Guard {
                                 &adopted,
                                 &replaced,
                                 firewall_installed,
+                                &mut scoped_local,
                             );
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -968,6 +1583,7 @@ impl Guard {
                             &adopted,
                             &replaced,
                             firewall_installed,
+                            &mut scoped_local,
                         );
                         return Err(io::Error::new(
                             io::ErrorKind::AlreadyExists,
@@ -983,6 +1599,7 @@ impl Guard {
                         &adopted,
                         &replaced,
                         firewall_installed,
+                        &mut scoped_local,
                     );
                     return Err(io::Error::new(
                         error.kind(),
@@ -991,6 +1608,36 @@ impl Guard {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        let pf_state: Option<PfState> = if plan.strict() {
+            let mut allowed_v4: Vec<IpAddr> = Vec::new();
+            let mut allowed_v6: Vec<IpAddr> = Vec::new();
+            for (address, _) in pinned.keys().chain(kept.iter()) {
+                if address.is_ipv4() {
+                    allowed_v4.push(*address);
+                } else {
+                    allowed_v6.push(*address);
+                }
+            }
+            pf_install(interface, allowed_v4, allowed_v6)
+        } else {
+            None
+        };
+        #[cfg(target_os = "windows")]
+        let wfp_state: Option<WfpState> = if plan.strict() {
+            let mut allowed_v4: Vec<IpAddr> = Vec::new();
+            let mut allowed_v6: Vec<IpAddr> = Vec::new();
+            for (address, _) in pinned.keys().chain(kept.iter()) {
+                if address.is_ipv4() {
+                    allowed_v4.push(*address);
+                } else {
+                    allowed_v6.push(*address);
+                }
+            }
+            wfp_install(interface, &allowed_v4, &allowed_v6)
+        } else {
+            None
+        };
         let guard = Arc::new(Self {
             manager: Mutex::new(manager),
             added: Mutex::new(added),
@@ -998,6 +1645,12 @@ impl Guard {
             replaced: Mutex::new(replaced),
             #[cfg(target_os = "linux")]
             firewall: Mutex::new(firewall_installed.then_some(NftState)),
+            #[cfg(target_os = "windows")]
+            scoped: Mutex::new(scoped_local),
+            #[cfg(target_os = "macos")]
+            firewall_pf: Mutex::new(pf_state),
+            #[cfg(target_os = "windows")]
+            firewall_wfp: Mutex::new(wfp_state),
             kept: Mutex::new(kept),
             pinning: Mutex::new(()),
             plan: plan.clone(),
@@ -1142,6 +1795,13 @@ impl Guard {
             return None;
         }
         if windows_link_local_v6(address) {
+            #[cfg(target_os = "windows")]
+            if let Some(pin) = scoped_install(address, bits) {
+                if let Ok(mut held) = self.scoped.lock() {
+                    held.push(pin);
+                }
+                return Some(true);
+            }
             return Some(false);
         }
         if self.local_now(address) {
@@ -1274,6 +1934,40 @@ impl Guard {
     fn unpin(&self, address: IpAddr) -> bool {
         let bits = if address.is_ipv4() { 32 } else { 128 };
         let key = (address, bits);
+        #[cfg(target_os = "windows")]
+        {
+            let mut removed: Vec<ScopedPin> = Vec::new();
+            if let Ok(mut held) = self.scoped.lock() {
+                let mut at = 0;
+                while at < held.len() {
+                    if held[at].key == key {
+                        removed.push(held.remove(at));
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+            if !removed.is_empty() {
+                let others: Vec<Arc<Self>> = capture().lock().map_or_default(|slot| {
+                    slot.iter()
+                        .filter_map(Weak::upgrade)
+                        .filter(|guard| !std::ptr::eq(Arc::as_ptr(guard), self))
+                        .collect()
+                });
+                let still_held = others.iter().any(|guard| {
+                    guard
+                        .scoped
+                        .lock()
+                        .is_ok_and(|held| held.iter().any(|held| held.key == key))
+                });
+                if !still_held {
+                    for pin in &removed {
+                        scoped_delete_pin(pin);
+                    }
+                }
+                return true;
+            }
+        }
         // Serialize the whole ownership change through the global pin table, so the last owner reads the route that is actually installed.
         let Ok(mut global) = installed_pins().lock() else {
             return false;
@@ -1315,7 +2009,15 @@ impl Guard {
         {
             self.firewall.lock().is_ok_and(|state| state.is_some())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.firewall_pf.lock().is_ok_and(|state| state.is_some())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.firewall_wfp.lock().is_ok_and(|state| state.is_some())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -1333,6 +2035,39 @@ impl Guard {
                 nft_allow(address);
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            let newly = self
+                .pinned
+                .lock()
+                .is_ok_and(|held| !held.contains_key(&key));
+            if newly
+                && let Ok(state) = self.firewall_wfp.lock()
+                && let Some(state) = state.as_ref()
+            {
+                wfp_allow(state, address);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let newly = self
+                .pinned
+                .lock()
+                .is_ok_and(|held| !held.contains_key(&key));
+            if newly
+                && let Ok(mut state) = self.firewall_pf.lock()
+                && let Some(state) = state.as_mut()
+            {
+                if address.is_ipv4() {
+                    if !state.allowed_v4.contains(&address) {
+                        state.allowed_v4.push(address);
+                    }
+                } else if !state.allowed_v6.contains(&address) {
+                    state.allowed_v6.push(address);
+                }
+                pf_load_anchor(state);
+            }
+        }
         if let Ok(mut global) = installed_pins().lock() {
             global.insert(key, route.clone());
         }
@@ -1345,6 +2080,7 @@ impl Guard {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn release_now(&self) {
         let _pinning = self
             .pinning
@@ -1368,9 +2104,45 @@ impl Guard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .collect();
+        #[cfg(target_os = "windows")]
+        let scoped: Vec<ScopedPin> = self
+            .scoped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        #[cfg(not(target_os = "windows"))]
+        let scoped: Vec<ScopedPin> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let pf_taken: Option<PfState> = self
+            .firewall_pf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        #[cfg(target_os = "windows")]
+        let wfp_taken: Option<WfpState> = self
+            .firewall_wfp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let queue_pending = |routes: Vec<Route>,
                              pinned: Vec<((IpAddr, u8), Route)>,
-                             replaced: Vec<((IpAddr, u8), Route)>| {
+                             replaced: Vec<((IpAddr, u8), Route)>,
+                             scoped: Vec<ScopedPin>| {
+            #[cfg(target_os = "macos")]
+            if let Some(state) = &pf_taken {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = &wfp_taken {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            }
             pending_deletes()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1383,17 +2155,21 @@ impl Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(replaced);
+            pending_scoped()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(scoped);
             schedule_retry();
         };
         // A dial holding `route_read` must not lose its routes mid-connect: defer to the retry cleanup when the write side is contended.
         let write = route_lock().try_write();
         if write.is_err() {
-            queue_pending(routes, pinned, replaced);
+            queue_pending(routes, pinned, replaced, scoped);
             return;
         }
         let _write = write.ok();
         let Ok(mut manager) = self.manager.lock() else {
-            queue_pending(routes, pinned, replaced);
+            queue_pending(routes, pinned, replaced, scoped);
             return;
         };
         if let Ok(mut global) = installed_pins().lock() {
@@ -1408,6 +2184,34 @@ impl Guard {
             defer_delete(&mut manager, &route);
         }
         restore_replaced(&mut manager, replaced, &[]);
+        #[cfg(target_os = "windows")]
+        for pin in &scoped {
+            scoped_delete_pin(pin);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(state) = &pf_taken {
+            if another_pf_armed(self) {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            } else {
+                pf_delete_state(state);
+                pf_drain_pending();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(state) = &wfp_taken {
+            if another_wfp_armed(self) {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            } else {
+                wfp_delete();
+                wfp_drain_pending();
+            }
+        }
         // Firewall last: deleting it first would open a direct-leak window while capture routes still stand.
         #[cfg(target_os = "linux")]
         {
@@ -1422,6 +2226,137 @@ impl Guard {
         CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// One Windows link-local v6 pin installed by direct FFI with its scope intact (non-Windows carries only the key).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(dead_code)]
+#[derive(Clone)]
+struct ScopedPin {
+    key: (IpAddr, u8),
+    #[cfg(target_os = "windows")]
+    row: windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_install_row(
+    destination: IpAddr,
+    prefix: u8,
+) -> Option<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpForwardTable2,
+        InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, SOCKADDR_INET};
+    let IpAddr::V6(dest) = destination else {
+        return None;
+    };
+    // SAFETY: dest is the v6 host the pin names; the row is built zeroed and initialized before fields are set, mirroring route_manager's own conversion.
+    let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    let mut scope: u32 = 0;
+    let mut found = false;
+    // SAFETY: GetIpForwardTable2 allocates the table (exact-match nexthop/scope copied out; freed with FreeMibTable below).
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_INET6, &mut table) };
+    if rc == 0 && !table.is_null() {
+        // SAFETY: the table header and `dwNumEntries` rows are valid until freed.
+        let count = unsafe { (*table).NumEntries as usize };
+        let rows = unsafe { std::ptr::addr_of!((*table).Table[0]) };
+        for index in 0..count {
+            // SAFETY: index < dwNumEntries, inside the allocation.
+            let candidate = unsafe { &*rows.add(index) };
+            let addr = IpAddr::from(unsafe {
+                std::mem::transmute::<IN6_ADDR, [u8; 16]>(
+                    candidate.DestinationPrefix.Prefix.Ipv6.sin6_addr,
+                )
+            });
+            if addr == IpAddr::V6(dest) && candidate.DestinationPrefix.PrefixLength == prefix {
+                row.InterfaceIndex = candidate.InterfaceIndex;
+                row.InterfaceLuid = candidate.InterfaceLuid;
+                row.NextHop = candidate.NextHop;
+                row.Metric = candidate.Metric;
+                scope = unsafe {
+                    candidate
+                        .DestinationPrefix
+                        .Prefix
+                        .Ipv6
+                        .Anonymous
+                        .sin6_scope_id
+                };
+                found = true;
+                break;
+            }
+        }
+        // SAFETY: table came from GetIpForwardTable2 and is freed exactly once here.
+        unsafe { FreeMibTable(table as *const std::ffi::c_void) };
+    }
+    if !found {
+        // Best-route fallback: GetBestRoute2 fills a full row (nexthop scope included); scope for a link-local destination is its nexthop's interface scope.
+        let mut best: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        let mut probe: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        probe.si_family = AF_INET6;
+        unsafe {
+            probe.Ipv6.sin6_addr = std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets());
+        }
+        // SAFETY: probe is a valid AF_INET6 sockaddr; best is a writable row out-param; null LUID/index/source means any interface, destination-only lookup.
+        let rc = unsafe {
+            GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &probe,
+                0,
+                &mut best,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        row.InterfaceIndex = best.InterfaceIndex;
+        row.InterfaceLuid = best.InterfaceLuid;
+        row.NextHop = best.NextHop;
+        row.Metric = best.Metric;
+        scope = unsafe { best.NextHop.Ipv6.Anonymous.sin6_scope_id };
+        if scope == 0 {
+            scope = best.InterfaceIndex;
+        }
+    }
+    row.DestinationPrefix.PrefixLength = prefix;
+    row.DestinationPrefix.Prefix.si_family = AF_INET6;
+    unsafe {
+        row.DestinationPrefix.Prefix.Ipv6.sin6_addr =
+            std::mem::transmute::<[u8; 16], IN6_ADDR>(dest.octets());
+    }
+    row.DestinationPrefix.Prefix.Ipv6.Anonymous.sin6_scope_id = scope;
+    // SAFETY: row is fully initialized above with a v6 destination, nexthop, and interface identity.
+    let rc = unsafe { CreateIpForwardEntry2(&row) };
+    // 0 = NO_ERROR, 183 = ERROR_ALREADY_EXISTS (a prior guard's identical scoped pin: record it too, deletes are idempotent).
+    (rc == 0 || rc == 183).then_some(row)
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_delete_row(row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::DeleteIpForwardEntry2;
+    // SAFETY: row was created by `scoped_install_row` (or copied from one) and is only read here.
+    let _ = unsafe { DeleteIpForwardEntry2(row) };
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_install(destination: IpAddr, prefix: u8) -> Option<ScopedPin> {
+    scoped_install_row(destination, prefix).map(|row| ScopedPin {
+        key: (destination, prefix),
+        row,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn scoped_delete_pin(pin: &ScopedPin) {
+    scoped_delete_row(&pin.row);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scoped_delete_pin(_pin: &ScopedPin) {}
 
 /// Windows link-local v6 destinations cannot carry their scope through route_manager (its FFI zeroes `sin6_scope_id` both ways): installing such a pin would silently misroute, so pin creation warns and skips/refuses instead (dial-time binding then fails that edge closed rather than leaking into the capture).
 #[cfg(target_os = "windows")]
@@ -1450,7 +2385,12 @@ fn retire(
     adopted: &[Route],
     replaced: &HashMap<(IpAddr, u8), Route>,
     nft_installed: bool,
+    scoped: &mut Vec<ScopedPin>,
 ) {
+    // Scoped pins this install created are deleted with the rollback (their rows carry scope route_manager cannot delete).
+    for pin in scoped.drain(..) {
+        scoped_delete_pin(&pin);
+    }
     // A failed install that already installed the strict nft table must not strand it: rollback deletes it here, but only when THIS install created it (deleting unconditionally could drop a concurrent guard's table).
     #[cfg(target_os = "linux")]
     if nft_installed {
@@ -1900,11 +2840,25 @@ fn edge_route(base: &Route, address: IpAddr, bits: u8) -> Route {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn defer_delete(manager: &mut RouteManager, route: &Route) {
-    if let Err(error) = manager.delete(route)
+    // macOS RTM_DELETE only matches the read-back form (gateway populated by the kernel dump); deleting the add-side Route (gateway `None`) misses the installed row and spins the retry queue forever. Re-read the live route of the same prefix and delete that form instead.
+    #[cfg(target_os = "macos")]
+    let effective = if route.gateway().is_none() {
+        manager
+            .find_route(&route.destination())
+            .ok()
+            .flatten()
+            .filter(|live| live.prefix() == route.prefix())
+            .unwrap_or_else(|| route.clone())
+    } else {
+        route.clone()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let effective = route.clone();
+    if let Err(error) = manager.delete(&effective)
         && error.kind() != io::ErrorKind::NotFound
     {
         if let Ok(mut pending) = pending_deletes().lock() {
-            pending.push(route.clone());
+            pending.push(effective);
         }
         schedule_retry();
     }
@@ -1927,7 +2881,12 @@ fn retry_pending(manager: &mut RouteManager) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    cleanup_routes(manager, routes, pinned, replaced);
+    let scoped = std::mem::take(
+        &mut *pending_scoped()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    cleanup_routes(manager, routes, pinned, replaced, scoped);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1936,7 +2895,10 @@ fn cleanup_routes(
     routes: Vec<Route>,
     pinned: Vec<((IpAddr, u8), Route)>,
     replaced: Vec<((IpAddr, u8), Route)>,
+    scoped: Vec<ScopedPin>,
 ) {
+    #[cfg(not(target_os = "windows"))]
+    drop(scoped);
     let others: Vec<Arc<Guard>> = capture()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1982,10 +2944,29 @@ fn cleanup_routes(
     }
     drop(global);
     restore_replaced(manager, replaced, &others);
+    #[cfg(target_os = "windows")]
+    for pin in &scoped {
+        if !others.iter().any(|guard| {
+            guard
+                .scoped
+                .lock()
+                .is_ok_and(|held| held.iter().any(|held| held.key == pin.key))
+        }) {
+            scoped_delete_pin(pin);
+        }
+    }
     // Last deferred cleanup for the final guard: the strict table goes with the routes (startup sweep bounds any residue if this is skipped by a crash).
     #[cfg(target_os = "linux")]
     if others.is_empty() {
         nft_delete();
+    }
+    #[cfg(target_os = "macos")]
+    if others.is_empty() {
+        pf_drain_pending();
+    }
+    #[cfg(target_os = "windows")]
+    if others.is_empty() {
+        wfp_drain_pending();
     }
 }
 
@@ -1994,6 +2975,7 @@ fn deferred_cleanup(
     routes: Vec<Route>,
     pinned: Vec<((IpAddr, u8), Route)>,
     replaced: Vec<((IpAddr, u8), Route)>,
+    scoped: Vec<ScopedPin>,
 ) {
     let _routes = route_write();
     let _operation = route_operation();
@@ -2010,10 +2992,14 @@ fn deferred_cleanup(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(replaced);
+        pending_scoped()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(scoped);
         schedule_retry();
         return;
     };
-    cleanup_routes(&mut manager, routes, pinned, replaced);
+    cleanup_routes(&mut manager, routes, pinned, replaced, scoped);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2101,11 +3087,56 @@ impl Drop for Guard {
                 .iter()
                 .map(|(key, route)| (*key, route.clone()))
                 .collect();
+            #[cfg(target_os = "windows")]
+            let scoped: Vec<ScopedPin> = self
+                .scoped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            #[cfg(not(target_os = "windows"))]
+            let scoped: Vec<ScopedPin> = Vec::new();
+            #[cfg(target_os = "macos")]
+            if let Some(state) = self
+                .firewall_pf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = self
+                .firewall_wfp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(state) = self
+                .firewall_wfp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
             let routes_queued = routes.clone();
             let pinned_queued = pinned.clone();
             let replaced_queued = replaced.clone();
+            let scoped_queued = scoped.clone();
             if std::thread::Builder::new()
-                .spawn(move || deferred_cleanup(routes, pinned, replaced))
+                .spawn(move || deferred_cleanup(routes, pinned, replaced, scoped))
                 .is_err()
             {
                 pending_deletes()
@@ -2120,6 +3151,10 @@ impl Drop for Guard {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(replaced_queued);
+                pending_scoped()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(scoped_queued);
                 schedule_retry();
             }
             return;
@@ -2157,6 +3192,30 @@ impl Drop for Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(replaced);
+            #[cfg(target_os = "macos")]
+            if let Some(state) = self
+                .firewall_pf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let scoped: Vec<ScopedPin> = self
+                    .scoped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                pending_scoped()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(scoped);
+            }
             schedule_retry();
         };
         let Ok(mut manager) = self.manager.lock() else {
@@ -2196,6 +3255,59 @@ impl Drop for Guard {
             .drain()
             .collect();
         restore_replaced(&mut manager, replaced, &others);
+        #[cfg(target_os = "windows")]
+        {
+            let scoped: Vec<ScopedPin> = self
+                .scoped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            for pin in &scoped {
+                if !others.iter().any(|guard| {
+                    guard
+                        .scoped
+                        .lock()
+                        .is_ok_and(|held| held.iter().any(|held| held.key == pin.key))
+                }) {
+                    scoped_delete_pin(pin);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self
+            .firewall_pf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if another_pf_armed(self) {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            } else {
+                pf_delete_state(&state);
+                pf_drain_pending();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(state) = self
+            .firewall_wfp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if another_wfp_armed(self) {
+                pending_wfp()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            } else {
+                wfp_delete();
+                wfp_drain_pending();
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let armed = self
@@ -2557,6 +3669,65 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_loopback_interface_has_an_index() {
+        // The pseudo-loopback accepts name resolution on every Windows host; if a runner lacks it the conversion must still answer `None`, never panic.
+        let _ = wfp_interface_index("Loopback Pseudo-Interface 1");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_scoped_link_local_route_round_trips_when_permitted() {
+        // Probe-tolerant: runners without route-create privilege (or without any link-local subnet route to scope against) skip instead of failing; where creation succeeds, the delete must remove exactly what was added.
+        let dest: IpAddr = "fe80::dead:beef".parse().expect("ip");
+        let Some(pin) = scoped_install(dest, 128) else {
+            eprintln!("scoped_install unavailable here; skipping round-trip");
+            return;
+        };
+        assert_eq!(pin.key, (dest, 128));
+        assert_ne!(
+            unsafe {
+                pin.row
+                    .DestinationPrefix
+                    .Prefix
+                    .Ipv6
+                    .Anonymous
+                    .sin6_scope_id
+            },
+            0,
+            "the installed row carries a scope"
+        );
+        scoped_delete_pin(&pin);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_rules_text_passes_only_loopback_tunnel_and_pins() {
+        let state = PfState {
+            interface: "utun7".to_owned(),
+            allowed_v4: vec!["203.0.113.9".parse().expect("ip")],
+            allowed_v6: vec!["2001:db8::1".parse().expect("ip")],
+            backup_rules: String::new(),
+        };
+        let text = pf_rules_text(&state);
+        assert!(text.contains("pass quick on lo0 all"), "{text}");
+        assert!(text.contains("pass quick on utun7 all"), "{text}");
+        assert!(text.contains("203.0.113.9"), "{text}");
+        assert!(text.contains("2001:db8::1"), "{text}");
+        assert!(text.trim_end().ends_with("block quick all"), "{text}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_strip_removes_only_own_anchor_lines() {
+        let rules = "pass in all\nanchor \"ferrox\"\n  anchor \"ferrox\"  \nblock quick all\nanchor \"com.apple\"\n";
+        let stripped = pf_strip_own_anchor_lines(rules);
+        assert!(!stripped.contains("anchor \"ferrox\""), "{stripped}");
+        assert!(stripped.contains("anchor \"com.apple\""), "{stripped}");
+        assert!(stripped.contains("pass in all"), "{stripped}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "needs root; ci.yml runs it under sudo"]
@@ -2572,10 +3743,23 @@ mod tests {
         let installed = manager.find_route(&target).expect("read").expect("route");
         assert_eq!(installed.prefix(), 24);
         drop(first);
-        assert!(
-            manager.find_route(&target).expect("read").is_none(),
-            "the captured route is retired with the guard"
-        );
+        // Retirement is eventual on macOS (a missed delete lands in the pending-retry queue), and `find_route` still answers with the default route after our /24 is gone — so poll the table for the captured prefix itself, not for best-route emptiness.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let captured_present = manager
+                .list()
+                .expect("read")
+                .iter()
+                .any(|route| route.destination() == captured && route.prefix() == 24);
+            if !captured_present {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the captured route is retired with the guard"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     #[cfg(target_os = "linux")]

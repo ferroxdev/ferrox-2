@@ -8,6 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The reference keeps a successful candidate for a week and a failed one on
 /// cooldown for two hours.
+/// Upper bound for the on-disk scan sidecar; the writer only ever appends recorded candidates, so a larger file is corrupt or foreign.
+const SCAN_FILE_CAP: usize = 16 * 1024 * 1024;
+
 const SCAN_SUCCESS_TTL: Duration = Duration::from_hours(168);
 const SCAN_FAILURE_COOLDOWN: Duration = Duration::from_hours(2);
 /// The reference caps the numbered candidate space at `MaxInt32`.
@@ -1577,10 +1580,24 @@ impl ScanState {
     }
 
     fn load(&mut self) {
+        use std::io::Read as _;
         let Some(path) = &self.path else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        // Capped read: a corrupt or bloated sidecar must not allocate unboundedly on every dial round.
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let mut raw = Vec::new();
+        if file
+            .take(SCAN_FILE_CAP as u64 + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() > SCAN_FILE_CAP
+        {
+            return;
+        }
+        let Ok(text) = String::from_utf8(raw) else {
             return;
         };
         let now_unix = Self::unix_now();
@@ -1829,6 +1846,26 @@ impl ScanState {
 #[cfg(test)]
 mod tests {
     use super::{CDN_SETS, CdnSet, select, snis};
+
+    #[test]
+    fn an_oversized_scan_sidecar_is_ignored() {
+        use std::fmt::Write as _;
+        let dir = std::env::temp_dir().join(format!("ferrox-scan-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let now = super::ScanState::unix_now();
+        let mut text = String::with_capacity(super::SCAN_FILE_CAP + 4096);
+        while text.len() <= super::SCAN_FILE_CAP {
+            text.push_str("not-a-candidate\n");
+        }
+        let _ = writeln!(text, "192.0.2.1\texample.com\t{now}\t0");
+        std::fs::write(dir.join("cdn-scan.tsv"), text).expect("writes");
+        let state = super::ScanState::persisted(&dir);
+        assert!(
+            state.entries.is_empty(),
+            "an oversized sidecar is ignored whole, never partially trusted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_persisted_scan_state_reloads_its_outcomes() {

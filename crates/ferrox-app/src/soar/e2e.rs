@@ -361,13 +361,17 @@ fn a_resolver_that_refuses_txt_falls_back_to_aaaa() {
 }
 
 fn dual_port() -> (UdpSocket, TcpListener) {
-    (0..32)
-        .find_map(|_| {
-            let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
-            let addr = udp.local_addr().expect("udp addr");
-            TcpListener::bind(addr).ok().map(|tcp| (udp, tcp))
-        })
-        .expect("a port for both UDP and TCP")
+    // The second bind races every other parallel test's ephemeral binds (and any TIME_WAIT the previous test left on this port): redraw fresh pairs until one lands, and name the last error if the range is truly exhausted instead of panicking bare.
+    let mut last = None;
+    for _ in 0..512 {
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let addr = udp.local_addr().expect("udp addr");
+        match TcpListener::bind(addr) {
+            Ok(tcp) => return (udp, tcp),
+            Err(error) => last = Some(error),
+        }
+    }
+    panic!("a port for both UDP and TCP: {last:?}")
 }
 
 fn next_frame(raw: &mut Vec<u8>) -> Option<Vec<u8>> {
