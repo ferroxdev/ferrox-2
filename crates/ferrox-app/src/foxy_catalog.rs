@@ -141,8 +141,8 @@ fn decode(text: &str) -> Vec<Candidate> {
         out.push(Candidate {
             host: std::sync::Arc::from(*host),
             port,
-            country: (*country).to_owned(),
-            city: (*city).to_owned(),
+            country: std::sync::Arc::from(*country),
+            city: std::sync::Arc::from(*city),
         });
     }
     out
@@ -250,12 +250,11 @@ pub(crate) fn edges_of(body: &Json) -> Vec<Candidate> {
         {
             continue;
         }
+        let country_code: std::sync::Arc<str> = std::sync::Arc::from(code);
         for city in country.get("cities").and_then(Json::as_arr).unwrap_or(&[]) {
-            let city_code = city
-                .get("code")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let city_code: std::sync::Arc<str> = std::sync::Arc::from(
+                city.get("code").and_then(Json::as_str).unwrap_or(""),
+            );
             for server in city.get("servers").and_then(Json::as_arr).unwrap_or(&[]) {
                 if matches!(server.get("quarantined"), Some(Json::Bool(true))) {
                     continue;
@@ -266,7 +265,7 @@ pub(crate) fn edges_of(body: &Json) -> Vec<Candidate> {
                 out.push(Candidate {
                     host: std::sync::Arc::from(host),
                     port,
-                    country: code.to_owned(),
+                    country: country_code.clone(),
                     city: city_code.clone(),
                 });
             }
@@ -429,8 +428,8 @@ mod tests {
         listed.push(Candidate {
             host: std::sync::Arc::from("no.city"),
             port: 2499,
-            country: "NL".to_owned(),
-            city: String::new(),
+            country: std::sync::Arc::from("NL"),
+            city: std::sync::Arc::from(""),
         });
         write_at(&path, &listed);
         let (stamp, read) = read_at(&path);

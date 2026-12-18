@@ -85,7 +85,7 @@ fn a_dummy_account_clears_the_edge_without_a_browser() {
         "POST",
         "/account/login",
         &[("Content-Type", crate::foxy_account::JSON_ACCEPT)],
-        &body,
+        body.as_slice(),
     )
     .expect("the edge answers the Firefox identity");
     assert_ne!(
@@ -173,8 +173,8 @@ fn the_quic_probe_trusts_the_system_roots() {
     let edge = ferrox_core::foxy::Candidate {
         host: std::sync::Arc::from("edge.example"),
         port: 443,
-        country: "US".to_owned(),
-        city: String::new(),
+        country: std::sync::Arc::from("US"),
+        city: std::sync::Arc::from(""),
     };
     let pass = Pass {
         token: std::sync::Arc::from(""),
