@@ -367,6 +367,28 @@ pub fn escape_json(value: &str) -> String {
 fn escaped_len(value: &str) -> Option<usize> {
     let mut len = 0usize;
     let mut escaped = false;
+    for &byte in value.as_bytes() {
+        if byte >= 0x80 {
+            return escaped_len_unicode(value);
+        }
+        len += match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => {
+                escaped = true;
+                2
+            }
+            0..=0x1f => {
+                escaped = true;
+                6
+            }
+            _ => 1,
+        };
+    }
+    escaped.then_some(len)
+}
+
+fn escaped_len_unicode(value: &str) -> Option<usize> {
+    let mut len = 0usize;
+    let mut escaped = false;
     for ch in value.chars() {
         len += match ch {
             '"' | '\\' | '\n' | '\r' | '\t' => {

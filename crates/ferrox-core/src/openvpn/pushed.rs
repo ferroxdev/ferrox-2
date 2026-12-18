@@ -204,21 +204,32 @@ impl OptionLine<'_> {
 }
 
 fn option_value<'a>(parameters: &'a OptionLine<'_>) -> Cow<'a, str> {
-    if parameters.len() > 2 {
-        let capacity = (1..parameters.len())
-            .map(|index| parameters.get(index).map_or(0, str::len))
-            .sum::<usize>()
-            + parameters.len().saturating_sub(2);
-        let mut joined = String::with_capacity(capacity);
-        for index in 1..parameters.len() {
-            if index > 1 {
-                joined.push(' ');
-            }
-            joined.push_str(parameters.get(index).unwrap_or(""));
+    match parameters.len() {
+        0 | 1 => Cow::Borrowed(""),
+        2 => Cow::Borrowed(parameters.get(1).unwrap_or("")),
+        3 => {
+            let first = parameters.get(1).unwrap_or("");
+            let second = parameters.get(2).unwrap_or("");
+            let mut joined = String::with_capacity(first.len() + 1 + second.len());
+            joined.push_str(first);
+            joined.push(' ');
+            joined.push_str(second);
+            Cow::Owned(joined)
         }
-        Cow::Owned(joined)
-    } else {
-        Cow::Borrowed(parameters.get(1).unwrap_or(""))
+        len => {
+            let capacity = (1..len)
+                .map(|index| parameters.get(index).map_or(0, str::len))
+                .sum::<usize>()
+                + len.saturating_sub(2);
+            let mut joined = String::with_capacity(capacity);
+            for index in 1..len {
+                if index > 1 {
+                    joined.push(' ');
+                }
+                joined.push_str(parameters.get(index).unwrap_or(""));
+            }
+            Cow::Owned(joined)
+        }
     }
 }
 
