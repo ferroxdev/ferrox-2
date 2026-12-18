@@ -142,7 +142,9 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
         in_zone: false,
         apex: false,
     };
-    let mut labels: Vec<&[u8]> = Vec::new();
+    let mut labels_small: [&[u8]; 16] = [&[]; 16];
+    let mut labels_large: Vec<&[u8]> = Vec::new();
+    let mut nlabels = 0usize;
     let mut i = HDR;
     loop {
         let n = *msg
@@ -155,9 +157,23 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
         if n > MAX_LABEL || i + 1 + n > msg.len() {
             return Err("soar: malformed DNS message".to_owned());
         }
-        labels.push(&msg[i + 1..i + 1 + n]);
+        let label = &msg[i + 1..i + 1 + n];
+        if labels_large.is_empty() && nlabels < labels_small.len() {
+            labels_small[nlabels] = label;
+        } else {
+            if labels_large.is_empty() {
+                labels_large.extend_from_slice(&labels_small);
+            }
+            labels_large.push(label);
+        }
+        nlabels += 1;
         i += 1 + n;
     }
+    let labels: &[&[u8]] = if labels_large.is_empty() {
+        &labels_small[..nlabels]
+    } else {
+        &labels_large
+    };
     if i + 4 > msg.len() {
         return Err("soar: malformed DNS message".to_owned());
     }
@@ -189,11 +205,13 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
     if q.apex {
         return Ok(q);
     }
-    let mut enc = Vec::new();
-    for label in &labels[..labels.len() - zl] {
+    let prefix = &labels[..labels.len() - zl];
+    let encoded_len: usize = prefix.iter().map(|label| label.len()).sum();
+    let mut enc = Vec::with_capacity(encoded_len);
+    for label in prefix {
         enc.extend_from_slice(label);
     }
-    q.payload = std::str::from_utf8(&enc).ok().and_then(base32::decode);
+    q.payload = base32::decode_in_place(enc);
     Ok(q)
 }
 
@@ -370,6 +388,7 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
         }
         if typ == TYPE_TXT {
             a.has_txt = true;
+            a.txt.reserve(rdlen);
             let mut rd = &msg[i..i + rdlen];
             while !rd.is_empty() {
                 let n = rd[0] as usize;

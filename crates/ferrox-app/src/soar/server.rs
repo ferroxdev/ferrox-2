@@ -199,7 +199,14 @@ impl Wire {
     }
 
     fn reply(&self, q: &Query, addr: SocketAddr, rcode: u8, payload: Option<&[u8]>) {
-        let mut message = Vec::with_capacity(512);
+        let cap = 256
+            + q.question.len()
+            + match payload {
+                Some(payload) if q.qtype == dns::TYPE_AAAA => payload.len() * 2 + 32,
+                Some(payload) => payload.len() + 16,
+                None => 0,
+            };
+        let mut message = Vec::with_capacity(cap);
         dns::append_answer(&mut message, q, rcode, payload);
         if message.len() > q.size
             && !self

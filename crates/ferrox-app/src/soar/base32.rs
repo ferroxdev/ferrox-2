@@ -62,34 +62,45 @@ fn encode_each(data: &[u8], mut emit: impl FnMut(u8)) {
 }
 
 pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 5 / 8);
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    for chunk in chunks {
+    decode_in_place(text.as_bytes().to_vec())
+}
+
+pub(super) fn decode_in_place(mut text: Vec<u8>) -> Option<Vec<u8>> {
+    let len = text.len();
+    let mut pos = 0usize;
+    let mut out = 0usize;
+    while pos + 8 <= len {
         let mut n = 0u64;
-        for &byte in chunk {
+        for &byte in &text[pos..pos + 8] {
             n = (n << 5) | u64::from(value_of(byte)?);
         }
-        out.extend_from_slice(&[
+        let bytes = [
             (n >> 32) as u8,
             (n >> 24) as u8,
             (n >> 16) as u8,
             (n >> 8) as u8,
             n as u8,
-        ]);
+        ];
+        text[out..out + 5].copy_from_slice(&bytes);
+        out += 5;
+        pos += 8;
     }
     let mut buffer = 0u32;
     let mut bits = 0u32;
-    for &byte in rest {
+    while pos < len {
+        let byte = text[pos];
+        pos += 1;
         buffer = (buffer << 5) | u32::from(value_of(byte)?);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
-            out.push((buffer >> bits) as u8);
+            text[out] = (buffer >> bits) as u8;
+            out += 1;
             buffer &= (1 << bits) - 1;
         }
     }
-    Some(out)
+    text.truncate(out);
+    Some(text)
 }
 
 fn value_of(byte: u8) -> Option<u8> {

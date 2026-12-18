@@ -374,7 +374,8 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # raw-pointer Dst instead of chunks slices in xor_groups_impl and the partial
 # tail, so the Shadowsocks ChaCha seal inside this probe costs 372736 fewer
 # instructions; the bytes are unchanged and the differential tests still pass.
-ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49444140 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
+# Re-blessed 49444184 by soar: the Soar packet, frame and DNS layout moves this probe 44 instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
+ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49444184 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
 # and only a non-closing terminator pays a second, CRLF-only pass; the line is
