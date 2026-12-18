@@ -432,10 +432,10 @@ mod tests {
         let read_cap = server.read_buf.lock().unwrap().capacity();
         let pending_ptr = server.state.lock().unwrap().pending.as_ptr();
         let pending_cap = server.state.lock().unwrap().pending.capacity();
-        client.write_all(b"second").unwrap();
-        let mut got = [0u8; 6];
+        client.write_all(b"other").unwrap();
+        let mut got = [0u8; 5];
         server.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"second");
+        assert_eq!(&got, b"other");
         assert!(std::ptr::eq(
             client.write_buf.lock().unwrap().as_ptr(),
             write_ptr

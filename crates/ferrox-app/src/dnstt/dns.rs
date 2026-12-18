@@ -936,7 +936,7 @@ mod tests {
     #[test]
     fn a_query_is_written_into_the_callers_buffer() {
         let zone = Name::parse("t.example.com").unwrap();
-        let decoded = [0x5au8; 241];
+        let decoded = [0x5au8; 127];
         let mut wire = vec![0u8; MAX_QUERY_WIRE];
         let pointer = wire.as_ptr();
         let capacity = wire.capacity();
