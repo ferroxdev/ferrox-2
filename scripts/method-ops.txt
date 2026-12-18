@@ -972,3 +972,7 @@ record-layer  aead::seal_cost::the_sealed_plaintext_costs_the_zero_fill_and_noth
 record-layer  aead::seal_cost::the_sealed_plaintext_costs_no_zero_fill  ferrox_core::aead::seal_cost::the_sealed_plaintext_costs_no_zero_fill
 mux-variants  singmux::read_cost::the_frame_read_costs_the_scratch_and_the_copy  ferrox_app::singmux::read_cost::the_frame_read_costs_the_scratch_and_the_copy
 mux-variants  singmux::read_cost::the_frame_read_reads_into_the_owned_buffer  ferrox_app::singmux::read_cost::the_frame_read_reads_into_the_owned_buffer
+
+# dnstt: the DNS hot path encodes into and parses from the caller's room.
+dnstt  dnstt::dns::tests::the_query_encode_probe_costs_the_encode_and_nothing_else  ferrox_app::dnstt::dns::write_query
+dnstt  dnstt::dns::tests::the_response_borrow_probe_costs_the_parse_and_nothing_else  ferrox_app::dnstt::dns::parse_response_fast
