@@ -711,7 +711,7 @@ fn client_config(dial: &Dial) -> Option<quiche::Config> {
             dial.host.clone(),
             Arc::clone(&dial.verify_names),
             &[crate::quic::ALPN],
-        )?
+        )
     } else if dial.config.insecure {
         crate::quic::quiche_config_insecure(None)
     } else {
