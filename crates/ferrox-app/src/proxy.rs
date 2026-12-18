@@ -51433,6 +51433,7 @@ fn find_outbound(root: &Json) -> Result<Option<Outbound>, String> {
     find_outbound_with(root, false)
 }
 
+#[allow(clippy::too_many_lines)]
 fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, String> {
     let Some(first) = root
         .get("outbounds")
