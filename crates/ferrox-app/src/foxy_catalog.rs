@@ -252,9 +252,8 @@ pub(crate) fn edges_of(body: &Json) -> Vec<Candidate> {
         }
         let country_code: std::sync::Arc<str> = std::sync::Arc::from(code);
         for city in country.get("cities").and_then(Json::as_arr).unwrap_or(&[]) {
-            let city_code: std::sync::Arc<str> = std::sync::Arc::from(
-                city.get("code").and_then(Json::as_str).unwrap_or(""),
-            );
+            let city_code: std::sync::Arc<str> =
+                std::sync::Arc::from(city.get("code").and_then(Json::as_str).unwrap_or(""));
             for server in city.get("servers").and_then(Json::as_arr).unwrap_or(&[]) {
                 if matches!(server.get("quarantined"), Some(Json::Bool(true))) {
                     continue;

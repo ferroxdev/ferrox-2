@@ -167,7 +167,8 @@ impl<const N: usize> InlineString<N> {
 
     pub fn push(&mut self, ch: char) {
         let mut buf = [0u8; 4];
-        self.bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        self.bytes
+            .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
 
     #[must_use]

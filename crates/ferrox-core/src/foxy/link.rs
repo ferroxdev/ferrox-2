@@ -94,7 +94,10 @@ impl FoxyLink {
 
     #[must_use]
     pub fn param(&self, key: &str) -> &str {
-        match self.params.binary_search_by(|(known, _)| known.as_str().cmp(key)) {
+        match self
+            .params
+            .binary_search_by(|(known, _)| known.as_str().cmp(key))
+        {
             Ok(at) => self.params[at].1.as_str(),
             Err(_) => "",
         }

@@ -1243,8 +1243,8 @@ mod tests {
             )
         );
         assert!(!first.contains("refresh_token"));
-        let refresh = String::from_utf8(token_body("refresh_token", Some("rt")).to_vec())
-            .expect("ascii");
+        let refresh =
+            String::from_utf8(token_body("refresh_token", Some("rt")).to_vec()).expect("ascii");
         assert!(refresh.contains(r#""grant_type":"refresh_token""#));
         assert!(!refresh.contains("access_type"));
     }

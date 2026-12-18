@@ -5705,8 +5705,8 @@ mod tests {
                     Arc::new(roots),
                     provider(),
                 )
-                    .build()
-                    .expect("verifier")
+                .build()
+                .expect("verifier")
                     as Arc<dyn rustls::client::danger::ServerCertVerifier>;
             let mut anchor_roots = RootStore::empty();
             anchor_roots
@@ -5751,9 +5751,8 @@ mod tests {
                 Arc::new(roots.clone()),
                 provider(),
             )
-                .build()
-                .expect("verifier")
-                as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+            .build()
+            .expect("verifier") as Arc<dyn rustls::client::danger::ServerCertVerifier>;
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
