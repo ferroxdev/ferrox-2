@@ -6,9 +6,15 @@ use std::ops::Deref;
 
 use smallvec::SmallVec;
 
-#[derive(Clone)]
 pub struct InlineBytes<const N: usize> {
     bytes: SmallVec<[u8; N]>,
+}
+
+impl<const N: usize> Clone for InlineBytes<N> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::from_slice(self.as_slice())
+    }
 }
 
 impl<const N: usize> InlineBytes<N> {
@@ -47,6 +53,13 @@ impl<const N: usize> InlineBytes<N> {
     #[inline]
     pub fn extend_from_slice(&mut self, add: &[u8]) {
         self.bytes.extend_from_slice(add);
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self {
+            bytes: SmallVec::from_slice(bytes),
+        }
     }
 
     #[inline]
@@ -140,12 +153,9 @@ impl<const N: usize> InlineString<N> {
 
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        let len = text.len();
-        if len <= N {
-            let mut data = [0u8; N];
-            data[..len].copy_from_slice(text.as_bytes());
+        if text.len() <= N {
             return Self {
-                bytes: InlineBytes::from_inline_array(data, len),
+                bytes: InlineBytes::from_slice(text.as_bytes()),
             };
         }
         Self::from_owned(text.to_owned())
@@ -402,11 +412,11 @@ impl<const N: usize> InlineWriter<N> {
 
     #[inline]
     pub(crate) fn finish(self) -> InlineBytes<N> {
-        InlineBytes::from_inline_array(self.data, self.len)
+        InlineBytes::from_slice(&self.data[..self.len])
     }
 
     #[inline]
     pub(crate) fn finish_string(self) -> InlineString<N> {
-        InlineString::from_inline_array(self.data, self.len)
+        InlineString::from_inline_bytes(InlineBytes::from_slice(&self.data[..self.len]))
     }
 }
