@@ -45,9 +45,9 @@ vless-raw-udp-8|best|0.89|359
 vmess-raw-udp-8|server-threads|1.36|
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
 # server's eight-worker splice pool, where xray-core keeps the same sixteen flows inside 10-11 OS
-# threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
-# client reactor does not serve this leg.
-vless-raw-mixed-8|server-threads|1.90|
+# threads. CI runs read 17 vs 10 (1.70x), 15 vs 11 (1.36x), and 21 vs 10 (2.10x); the
+# client reactor does not serve this leg, so the top of the spread is filed.
+vless-raw-mixed-8|server-threads|2.10|
 vless-raw-mixed-8|best|0.70|
 vless-raw-mixed-8|best-splice|0.69|
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
