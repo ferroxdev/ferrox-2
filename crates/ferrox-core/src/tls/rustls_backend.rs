@@ -5654,10 +5654,13 @@ mod tests {
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
                 .expect("anchor");
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-                    .build()
-                    .expect("verifier")
-                    as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider(),
+                )
+                .build()
+                .expect("verifier")
+                as Arc<dyn rustls::client::danger::ServerCertVerifier>;
             let mut anchor_roots = RootStore::empty();
             anchor_roots
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
@@ -5697,10 +5700,13 @@ mod tests {
             .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
             .expect("anchor");
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(roots.clone()))
-                .build()
-                .expect("verifier")
-                as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots.clone()),
+                provider(),
+            )
+            .build()
+            .expect("verifier")
+            as Arc<dyn rustls::client::danger::ServerCertVerifier>;
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
