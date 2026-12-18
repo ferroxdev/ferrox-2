@@ -2664,7 +2664,10 @@ mod tests {
             r#","groups":"X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768""#,
         ))
         .expect("parses");
-        assert_eq!(config.tls.curves.as_ref(), &[0x11ec]);
+        assert_eq!(
+            config.tls.curves.as_ref(),
+            &[0x11ec, 0x11eb, 0x0202, 0x0201]
+        );
     }
 
     #[test]
