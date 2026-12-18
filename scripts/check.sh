@@ -64,6 +64,7 @@ if [[ $fast == 0 ]]; then
     check-worktree-artifacts \
     check-leak-surface \
     check-dependency-policy \
+    check-sync-only \
     check-comments \
     check-merge-markers \
     check-fixture-safety \
@@ -80,6 +81,7 @@ if [[ $fast == 0 ]]; then
   python3 scripts/check-comparator-rows.py --selftest
   python3 scripts/check-matrix-legs.py --selftest
   ./scripts/check-fixture-safety.sh --selftest
+  ./scripts/check-sync-only.sh --selftest
   ./scripts/run-benchmark-matrix.sh --selftest
   ./scripts/release-plan.sh --selftest
   python3 scripts/live_speedtest_redact.py --selftest
