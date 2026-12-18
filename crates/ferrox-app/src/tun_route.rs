@@ -644,6 +644,177 @@ fn nft_delete() {
     let _ = nft_run(&["delete", "table", "inet", "ferrox"]);
 }
 
+/// macOS `strict_route` pf state: the pre-existing main ruleset (restored on cleanup) plus this guard's allow sets. The anchor is `ferrox`; the main ruleset gains an `anchor "ferrox"` line and a closing `block quick all` only while a strict guard lives.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct PfState {
+    interface: String,
+    allowed_v4: Vec<IpAddr>,
+    allowed_v6: Vec<IpAddr>,
+    backup_rules: String,
+}
+
+#[cfg(target_os = "macos")]
+fn pfctl(args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("/sbin/pfctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn pf_rules_text(state: &PfState) -> String {
+    let mut text = String::from("pass quick on lo0 all\n");
+    text.push_str(&format!("pass quick on {} all\n", state.interface));
+    if !state.allowed_v4.is_empty() {
+        let joined = state
+            .allowed_v4
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "pass quick inet proto {{ tcp udp }} to {{ {joined} }}\n"
+        ));
+    }
+    if !state.allowed_v6.is_empty() {
+        let joined = state
+            .allowed_v6
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "pass quick inet6 proto {{ tcp udp }} to {{ {joined} }}\n"
+        ));
+    }
+    text.push_str("block quick all\n");
+    text
+}
+
+#[cfg(target_os = "macos")]
+fn pf_write_temp(tag: &str, text: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write as _;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |age| age.as_millis());
+    let path = std::env::temp_dir().join(format!(
+        "ferrox-pf-{tag}-{}-{stamp}.rules",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_load_anchor(state: &PfState) -> bool {
+    let Some(path) = pf_write_temp("anchor", &pf_rules_text(state)) else {
+        return false;
+    };
+    let ok = pfctl(&["-a", "ferrox", "-f", &path.to_string_lossy()]).is_some();
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+#[cfg(target_os = "macos")]
+fn pf_install(
+    interface: &str,
+    allowed_v4: Vec<IpAddr>,
+    allowed_v6: Vec<IpAddr>,
+) -> Option<PfState> {
+    let info = pfctl(&["-s", "info"])?;
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    if !info_text.contains("Status: Enabled") {
+        eprintln!(
+            "tun inbound: strict_route needs pf enabled (`pfctl -s info` does not report Enabled); falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    let backup = pfctl(&["-s", "rules"])?;
+    // Strip any anchor line a crashed predecessor left in the live ruleset, so restores never accumulate ours.
+    let backup_rules: String = String::from_utf8_lossy(&backup.stdout)
+        .lines()
+        .filter(|line| line.trim() != "anchor \"ferrox\"")
+        .collect::<Vec<_>>()
+        .join("\n");
+    let state = PfState {
+        interface: interface.to_owned(),
+        allowed_v4,
+        allowed_v6,
+        backup_rules,
+    };
+    pfctl(&["-a", "ferrox", "-F", "all"]);
+    if !pf_load_anchor(&state) {
+        eprintln!(
+            "tun inbound: strict_route pf anchor load failed; falling back to capture-retention semantics"
+        );
+        return None;
+    }
+    let mut main_rules = state.backup_rules.clone();
+    main_rules.push_str("\nanchor \"ferrox\"\nblock quick all\n");
+    let Some(path) = pf_write_temp("main", &main_rules) else {
+        pf_delete_state(&state);
+        return None;
+    };
+    let loaded = pfctl(&["-f", &path.to_string_lossy()]).is_some();
+    let _ = std::fs::remove_file(&path);
+    if !loaded {
+        eprintln!(
+            "tun inbound: strict_route pf main load failed; falling back to capture-retention semantics"
+        );
+        pf_delete_state(&state);
+        return None;
+    }
+    Some(state)
+}
+
+#[cfg(target_os = "macos")]
+fn pending_pf() -> &'static Mutex<Vec<PfState>> {
+    static PENDING_PF: std::sync::OnceLock<Mutex<Vec<PfState>>> = std::sync::OnceLock::new();
+    PENDING_PF.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn pf_drain_pending() {
+    let drained: Vec<PfState> = std::mem::take(
+        &mut *pending_pf()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for state in &drained {
+        pf_delete_state(state);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn another_pf_armed(except: &Guard) -> bool {
+    capture().lock().map_or(false, |slot| {
+        slot.iter().filter_map(Weak::upgrade).any(|guard| {
+            !std::ptr::eq(Arc::as_ptr(&guard), except)
+                && guard.firewall_pf.lock().is_ok_and(|state| state.is_some())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pf_delete_state(state: &PfState) {
+    pfctl(&["-a", "ferrox", "-F", "all"]);
+    if let Some(path) = pf_write_temp("restore", &state.backup_rules) {
+        let _ = pfctl(&["-f", &path.to_string_lossy()]);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// The routes one device holds; dropping the guard puts the table back.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) struct Guard {
@@ -658,6 +829,9 @@ pub(crate) struct Guard {
     /// Windows link-local v6 pins installed by scoped FFI (route_manager cannot carry their scope).
     #[cfg(target_os = "windows")]
     scoped: Mutex<Vec<ScopedPin>>,
+    /// macOS `strict_route` pf state; `None` when pf was unusable (park semantics then apply instead).
+    #[cfg(target_os = "macos")]
+    firewall_pf: Mutex<Option<PfState>>,
     kept: Mutex<Vec<(IpAddr, u8)>>,
     pinning: Mutex<()>,
     plan: Plan,
@@ -1020,6 +1194,21 @@ impl Guard {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        let pf_state: Option<PfState> = if plan.strict() {
+            let mut allowed_v4: Vec<IpAddr> = Vec::new();
+            let mut allowed_v6: Vec<IpAddr> = Vec::new();
+            for (address, _) in pinned.keys().chain(kept.iter()) {
+                if address.is_ipv4() {
+                    allowed_v4.push(*address);
+                } else {
+                    allowed_v6.push(*address);
+                }
+            }
+            pf_install(interface, allowed_v4, allowed_v6)
+        } else {
+            None
+        };
         let guard = Arc::new(Self {
             manager: Mutex::new(manager),
             added: Mutex::new(added),
@@ -1029,6 +1218,8 @@ impl Guard {
             firewall: Mutex::new(firewall_installed.then_some(NftState)),
             #[cfg(target_os = "windows")]
             scoped: Mutex::new(scoped_local),
+            #[cfg(target_os = "macos")]
+            firewall_pf: Mutex::new(pf_state),
             kept: Mutex::new(kept),
             pinning: Mutex::new(()),
             plan: plan.clone(),
@@ -1387,7 +1578,11 @@ impl Guard {
         {
             self.firewall.lock().is_ok_and(|state| state.is_some())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.firewall_pf.lock().is_ok_and(|state| state.is_some())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -1403,6 +1598,26 @@ impl Guard {
             let armed = self.firewall.lock().is_ok_and(|state| state.is_some());
             if newly && armed {
                 nft_allow(address);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let newly = self
+                .pinned
+                .lock()
+                .is_ok_and(|held| !held.contains_key(&key));
+            if newly
+                && let Ok(mut state) = self.firewall_pf.lock()
+                && let Some(state) = state.as_mut()
+            {
+                if address.is_ipv4() {
+                    if !state.allowed_v4.contains(&address) {
+                        state.allowed_v4.push(address);
+                    }
+                } else if !state.allowed_v6.contains(&address) {
+                    state.allowed_v6.push(address);
+                }
+                pf_load_anchor(state);
             }
         }
         if let Ok(mut global) = installed_pins().lock() {
@@ -1449,10 +1664,23 @@ impl Guard {
             .collect();
         #[cfg(not(target_os = "windows"))]
         let scoped: Vec<ScopedPin> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let pf_taken: Option<PfState> = self
+            .firewall_pf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let queue_pending = |routes: Vec<Route>,
                              pinned: Vec<((IpAddr, u8), Route)>,
                              replaced: Vec<((IpAddr, u8), Route)>,
                              scoped: Vec<ScopedPin>| {
+            #[cfg(target_os = "macos")]
+            if let Some(state) = &pf_taken {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            }
             pending_deletes()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1497,6 +1725,18 @@ impl Guard {
         #[cfg(target_os = "windows")]
         for pin in &scoped {
             scoped_delete_pin(pin);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(state) = &pf_taken {
+            if another_pf_armed(self) {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state.clone());
+            } else {
+                pf_delete_state(state);
+                pf_drain_pending();
+            }
         }
         // Firewall last: deleting it first would open a direct-leak window while capture routes still stand.
         #[cfg(target_os = "linux")]
@@ -2232,6 +2472,10 @@ fn cleanup_routes(
     if others.is_empty() {
         nft_delete();
     }
+    #[cfg(target_os = "macos")]
+    if others.is_empty() {
+        pf_drain_pending();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2359,6 +2603,18 @@ impl Drop for Guard {
                 .clone();
             #[cfg(not(target_os = "windows"))]
             let scoped: Vec<ScopedPin> = Vec::new();
+            #[cfg(target_os = "macos")]
+            if let Some(state) = self
+                .firewall_pf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
             let routes_queued = routes.clone();
             let pinned_queued = pinned.clone();
             let replaced_queued = replaced.clone();
@@ -2420,6 +2676,18 @@ impl Drop for Guard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(replaced);
+            #[cfg(target_os = "macos")]
+            if let Some(state) = self
+                .firewall_pf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
             #[cfg(target_os = "windows")]
             {
                 let scoped: Vec<ScopedPin> = self
@@ -2488,6 +2756,23 @@ impl Drop for Guard {
                 }) {
                     scoped_delete_pin(pin);
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self
+            .firewall_pf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if another_pf_armed(self) {
+                pending_pf()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            } else {
+                pf_delete_state(&state);
+                pf_drain_pending();
             }
         }
         #[cfg(target_os = "linux")]
