@@ -92,7 +92,7 @@ fn response_for(query: &Message, domain: &Name) -> (Option<Message>, Vec<u8>) {
         return (Some(resp), Vec::new());
     }
     let question = &resp.question[0];
-    let Some(prefix) = question.name.trim_suffix(domain) else {
+    let Some(prefix) = question.name.prefix_before(domain) else {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     };
@@ -105,13 +105,7 @@ fn response_for(query: &Message, domain: &Name) -> (Option<Message>, Vec<u8>) {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     }
-    let encoded: Vec<u8> = prefix
-        .0
-        .iter()
-        .flatten()
-        .map(|byte| byte.to_ascii_uppercase())
-        .collect();
-    let Some(payload) = dns::base32_decode(&encoded) else {
+    let Some(payload) = dns::base32_decode_labels(prefix) else {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     };

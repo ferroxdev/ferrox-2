@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Res;
-use super::dns::{self, CLASS_IN, Message, Name, Question, Rr, TYPE_OPT, TYPE_TXT};
+use super::dns::{self, Message, Name, TYPE_TXT};
 use super::kcp::{KcpConn, KcpSink};
 use super::noise;
 use super::queue::{ClientId, QueuePacketConn};
@@ -56,15 +56,19 @@ fn send_query(
     client_id: ClientId,
     packet: &[u8],
 ) -> io::Result<()> {
-    let mut decoded = Vec::with_capacity(8 + 1 + 8 + 1 + packet.len());
-    decoded.extend_from_slice(&client_id.0);
+    let mut decoded = [0u8; 8 + 1 + 8 + 1 + 224];
+    let mut len = 0usize;
+    decoded[..8].copy_from_slice(&client_id.0);
+    len += 8;
     let padding = if packet.is_empty() {
         NUM_PADDING_POLL
     } else {
         NUM_PADDING
     };
-    decoded.push(0xe0 | padding as u8);
-    decoded.extend_from_slice(&crate::psiphon_ssh::random::<8>()[..padding]);
+    decoded[len] = 0xe0 | padding as u8;
+    len += 1;
+    decoded[len..len + padding].copy_from_slice(&crate::psiphon_ssh::random::<8>()[..padding]);
+    len += padding;
     if !packet.is_empty() {
         if packet.len() >= 224 {
             return Err(io::Error::new(
@@ -72,36 +76,13 @@ fn send_query(
                 "packet too long",
             ));
         }
-        decoded.push(packet.len() as u8);
-        decoded.extend_from_slice(packet);
+        decoded[len] = packet.len() as u8;
+        len += 1;
+        decoded[len..len + packet.len()].copy_from_slice(packet);
+        len += packet.len();
     }
-    let mut encoded = dns::base32_encode(&decoded);
-    for byte in &mut encoded {
-        *byte = byte.to_ascii_lowercase();
-    }
-    let mut labels: Vec<Vec<u8>> = encoded.chunks(63).map(<[u8]>::to_vec).collect();
-    labels.extend(zone.0.iter().cloned());
-    let name = Name::new(labels).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let id = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
-    let query = Message {
-        id,
-        flags: 0x0100,
-        question: vec![Question {
-            name,
-            rtype: TYPE_TXT,
-            class: CLASS_IN,
-        }],
-        additional: vec![Rr {
-            name: Name::default(),
-            rtype: TYPE_OPT,
-            class: 4096,
-            ttl: 0,
-            data: Vec::new(),
-        }],
-        ..Message::default()
-    };
-    let wire = query
-        .to_wire()
+    let wire = dns::query_wire(id, zone, &decoded[..len])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     socket.send_to(&wire, resolver).map(|_| ())
 }
@@ -140,7 +121,7 @@ fn recv_loop(
             continue;
         }
         let answer = &message.answer[0];
-        if answer.name.trim_suffix(&zone).is_none() || answer.rtype != TYPE_TXT {
+        if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
             continue;
         }
         let Ok(payload) = dns::decode_rdata_txt(&answer.data) else {

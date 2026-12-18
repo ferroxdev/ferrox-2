@@ -63,7 +63,7 @@ impl Name {
         out
     }
 
-    pub(crate) fn trim_suffix(&self, suffix: &Self) -> Option<Self> {
+    pub(crate) fn prefix_before(&self, suffix: &Self) -> Option<&[Vec<u8>]> {
         if self.0.len() < suffix.0.len() {
             return None;
         }
@@ -73,7 +73,13 @@ impl Name {
                 return None;
             }
         }
-        Some(Self(self.0[..split].to_vec()))
+        Some(&self.0[..split])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_suffix(&self, suffix: &Self) -> Option<Self> {
+        self.prefix_before(suffix)
+            .map(|prefix| Self(prefix.to_vec()))
     }
 }
 
@@ -316,6 +322,7 @@ pub(crate) fn encode_rdata_txt(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn base32_encode(data: &[u8]) -> Vec<u8> {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = Vec::with_capacity(data.len().div_ceil(5) * 8);
@@ -337,16 +344,31 @@ pub(crate) fn base32_encode(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn base32_decode(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 5 / 8);
+    decode_base32(data.iter().copied(), data.len() * 5 / 8, false)
+}
+
+pub(crate) fn base32_decode_labels(labels: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let len = labels.iter().map(Vec::len).sum::<usize>();
+    decode_base32(labels.iter().flatten().copied(), len * 5 / 8, true)
+}
+
+fn decode_base32(
+    data: impl Iterator<Item = u8>,
+    capacity: usize,
+    fold_case: bool,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(capacity);
     let mut quantum = [0u8; 8];
     let mut filled = 0usize;
-    for &raw in data {
+    for raw in data {
         if raw == b'\r' || raw == b'\n' {
             continue;
         }
         quantum[filled] = match raw {
             b'A'..=b'Z' => raw - b'A',
+            b'a'..=b'z' if fold_case => raw - b'a',
             b'2'..=b'7' => raw - b'2' + 26,
             _ => return None,
         };
@@ -360,6 +382,70 @@ pub(crate) fn base32_decode(data: &[u8]) -> Option<Vec<u8>> {
         push_base32_quantum(&mut out, &quantum, filled);
     }
     Some(out)
+}
+
+pub(crate) fn query_wire(id: u16, zone: &Name, decoded: &[u8]) -> Result<Vec<u8>, String> {
+    let encoded_len = (decoded.len() * 8).div_ceil(5);
+    if encoded_len > 255 {
+        return Err("name is longer than 255 octets".to_owned());
+    }
+    let encoded_labels = encoded_len.div_ceil(63);
+    let name_len = encoded_len
+        + encoded_labels
+        + zone
+            .0
+            .iter()
+            .try_fold(1usize, |sum, label| sum.checked_add(label.len() + 1))
+            .ok_or_else(|| "name is longer than 255 octets".to_owned())?;
+    if name_len > 255 {
+        return Err("name is longer than 255 octets".to_owned());
+    }
+    let mut encoded = [0u8; 255];
+    encode_base32_lower(decoded, &mut encoded[..encoded_len]);
+    let mut wire = Vec::with_capacity(12 + name_len + 4 + 11);
+    wire.extend_from_slice(&id.to_be_bytes());
+    wire.extend_from_slice(&0x0100u16.to_be_bytes());
+    wire.extend_from_slice(&1u16.to_be_bytes());
+    wire.extend_from_slice(&0u16.to_be_bytes());
+    wire.extend_from_slice(&0u16.to_be_bytes());
+    wire.extend_from_slice(&1u16.to_be_bytes());
+    for label in encoded[..encoded_len].chunks(63) {
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+    }
+    for label in &zone.0 {
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+    }
+    wire.push(0);
+    wire.extend_from_slice(&TYPE_TXT.to_be_bytes());
+    wire.extend_from_slice(&CLASS_IN.to_be_bytes());
+    wire.push(0);
+    wire.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    wire.extend_from_slice(&4096u16.to_be_bytes());
+    wire.extend_from_slice(&0u32.to_be_bytes());
+    wire.extend_from_slice(&0u16.to_be_bytes());
+    Ok(wire)
+}
+
+fn encode_base32_lower(data: &[u8], out: &mut [u8]) {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut pos = 0usize;
+    for chunk in data.chunks(5) {
+        let mut buf = [0u8; 5];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let bits = u64::from(buf[0]) << 32
+            | u64::from(buf[1]) << 24
+            | u64::from(buf[2]) << 16
+            | u64::from(buf[3]) << 8
+            | u64::from(buf[4]);
+        let out_len = (chunk.len() * 8).div_ceil(5);
+        for i in 0..out_len {
+            let shift = 35 - i * 5;
+            out[pos] = ALPHABET[((bits >> shift) & 31) as usize];
+            pos += 1;
+        }
+    }
 }
 
 fn push_base32_quantum(out: &mut Vec<u8>, q: &[u8; 8], len: usize) {
@@ -405,6 +491,84 @@ mod tests {
         assert_eq!(base32_decode(b"A\r\nB"), Some(vec![0]));
         assert_eq!(base32_encode(b"\0\x44"), b"ABCA");
         assert_eq!(base32_encode(b"foobar"), b"MZXW6YTBOI");
+    }
+
+    fn legacy_query_wire(id: u16, zone: &Name, decoded: &[u8]) -> Result<Vec<u8>, String> {
+        let mut encoded = base32_encode(decoded);
+        for byte in &mut encoded {
+            *byte = byte.to_ascii_lowercase();
+        }
+        let mut labels: Vec<Vec<u8>> = encoded.chunks(63).map(<[u8]>::to_vec).collect();
+        labels.extend(zone.0.iter().cloned());
+        let name = Name::new(labels)?;
+        Message {
+            id,
+            flags: 0x0100,
+            question: vec![Question {
+                name,
+                rtype: TYPE_TXT,
+                class: CLASS_IN,
+            }],
+            additional: vec![Rr {
+                name: Name::default(),
+                rtype: TYPE_OPT,
+                class: 4096,
+                ttl: 0,
+                data: Vec::new(),
+            }],
+            ..Message::default()
+        }
+        .to_wire()
+    }
+
+    #[test]
+    fn query_wire_matches_message_builder() {
+        let zones = [
+            Name::parse(".").unwrap(),
+            Name::parse("t.example").unwrap(),
+            Name::parse(&format!("{}.example", "a".repeat(63))).unwrap(),
+            Name::new(vec![vec![b'a'; 63]; 3]).unwrap(),
+        ];
+        let decoded: Vec<u8> = (0..241).map(|i| (i * 37 + 11) as u8).collect();
+        for zone in &zones {
+            for len in 0..=decoded.len() {
+                let want = legacy_query_wire(0x1234, zone, &decoded[..len]);
+                let got = query_wire(0x1234, zone, &decoded[..len]);
+                assert_eq!(got.is_ok(), want.is_ok(), "len {len}");
+                if let (Ok(got), Ok(want)) = (got, want) {
+                    assert_eq!(got, want, "len {len} zone {}", zone.canonical());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn base32_labels_match_uppercased_decode() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"mzxw6", b"ytboi"],
+            &[b"mZXW6", b"ytBOI"],
+            &[b"m\r\nz", b"xw6ytboi"],
+            &[b"mzxw6", b"ytbo!"],
+            &[b"a"],
+        ];
+        for labels in cases {
+            let labels: Vec<Vec<u8>> = labels.iter().map(|label| label.to_vec()).collect();
+            let encoded: Vec<u8> = labels
+                .iter()
+                .flatten()
+                .map(|byte| byte.to_ascii_uppercase())
+                .collect();
+            assert_eq!(base32_decode_labels(&labels), base32_decode(&encoded));
+        }
+    }
+
+    #[test]
+    fn prefix_before_borrows_the_name_labels() {
+        let name = Name::parse("payload.T.Example").unwrap();
+        let suffix = Name::parse("t.example").unwrap();
+        let prefix = name.prefix_before(&suffix).unwrap();
+        assert!(std::ptr::eq(prefix.as_ptr(), name.0.as_ptr()));
+        assert_eq!(prefix, &[b"payload".to_vec()]);
     }
 
     #[test]
