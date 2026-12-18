@@ -6,10 +6,26 @@ import statistics
 import sys
 
 SCENARIOS = (
+    "parse_answer_a_batch8",
+    "parse_answer_uppercase_batch8",
+    "parse_answer_root_owner",
+    "parse_answer_txt_batch12",
+    "parse_answer_cname_batch8",
     "reachable_cname_chain32",
     "reachable_unrelated8",
     "reachable_unrelated16",
     "reachable_unrelated32",
+    "build_query_edns_v4",
+    "build_query_edns_v6_padding",
+    "build_query_edns_padding",
+    "build_query_edns_v4_padding",
+    "build_query_edns_v6",
+    "build_query_edns_long_name",
+    "build_query_edns_root_name",
+    "build_query_edns_v4_padding_64",
+    "build_query_edns_v6_padding_64",
+    "build_query_edns_padding_128",
+    "build_query_edns_long_name_v6",
 )
 
 

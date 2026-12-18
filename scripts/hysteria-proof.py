@@ -21,6 +21,11 @@ SCENARIOS = (
     "v2_read_auth_response_full_tcp",
     "v2_verify_auth_response",
     "v2_verify_auth_response_padding",
+    "v2_verify_auth_request_wrong",
+    "v2_verify_auth_request_any_padding",
+    "v2_is_hysteria_auth_shape_long_plain",
+    "v2_read_auth_response_full_udp_plain",
+    "v2_verify_auth_response_tcp_high",
 )
 
 
