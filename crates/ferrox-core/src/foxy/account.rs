@@ -188,14 +188,14 @@ fn write_hawk_normalised<S: TextSink>(
     out.push_byte(b'\n');
     out.push_str(nonce);
     out.push_byte(b'\n');
-    for &byte in method.as_bytes() {
-        out.push_byte(byte.to_ascii_uppercase());
+    for ch in method.chars() {
+        out.push_char(ch.to_ascii_uppercase());
     }
     out.push_byte(b'\n');
     out.push_str(path);
     out.push_byte(b'\n');
-    for &byte in host.as_bytes() {
-        out.push_byte(byte.to_ascii_lowercase());
+    for ch in host.chars() {
+        out.push_char(ch.to_ascii_lowercase());
     }
     out.push_byte(b'\n');
     push_u64(out, u64::from(port));
