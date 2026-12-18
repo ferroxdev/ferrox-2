@@ -4,8 +4,8 @@
 // bamsoftware DNSTT server and client on one side, ferrox-app on the other.
 // `parity` pairs all four combinations, so both cross pairs prove the wire is
 // interoperable in both directions; `bench` drives the two same-engine pairs
-// and reports the first flow after session readiness, warm fetches, CPU, resident anonymous memory and
-// query economy.
+// and reports the median of the first three flows after session readiness, warm
+// fetches, CPU, resident anonymous memory and query economy.
 //
 // Run: go run . parity -ferrox ../../target/release/ferrox-app -ref-dir ../../upstream/dnstt
 package main
@@ -377,12 +377,25 @@ func runPair(p *pairConfig) (report, error) {
 		return report{}, fmt.Errorf("%s: preflight payload mismatch", name)
 	}
 
-	started := time.Now()
-	cold, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
-	coldMS := float64(time.Since(started).Microseconds()) / 1000
-	if err != nil {
-		return report{}, fmt.Errorf("%s: cold fetch: %w", name, err)
+	const coldFetches = 3
+	var cold fetched
+	coldMSs := make([]float64, 0, coldFetches)
+	for i := 0; i < coldFetches; i++ {
+		started := time.Now()
+		got, err := fetch(clientAddr, origin.addr, socks, p.sizes[0])
+		elapsed := float64(time.Since(started).Microseconds()) / 1000
+		if err != nil {
+			return report{}, fmt.Errorf("%s: cold fetch: %w", name, err)
+		}
+		if i == 0 {
+			cold = got
+		} else if got.digest() != cold.digest() {
+			return report{}, fmt.Errorf("%s: cold payload mismatch", name)
+		}
+		coldMSs = append(coldMSs, elapsed)
 	}
+	sort.Float64s(coldMSs)
+	coldMS := coldMSs[len(coldMSs)/2]
 	digest := cold.digest()
 	warm := make(map[int][]float64, len(p.sizes))
 	total := cold.size
