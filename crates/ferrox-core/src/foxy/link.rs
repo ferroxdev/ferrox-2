@@ -94,9 +94,9 @@ impl FoxyLink {
                     params.last_mut().expect("just compared").1 = decoded.1;
                 }
                 Some(std::cmp::Ordering::Greater) => {
-                    match params.binary_search_by(|(known, _)| {
-                        known.as_bytes().cmp(decoded.0.as_bytes())
-                    }) {
+                    match params
+                        .binary_search_by(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes()))
+                    {
                         Ok(at) => params[at].1 = decoded.1,
                         Err(at) => params.insert(at, decoded),
                     }
@@ -227,10 +227,7 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
             }
             let start = at;
             at += 1;
-            while at < bytes.len()
-                && bytes[at] != b'+'
-                && escape_byte(bytes, at).is_none()
-            {
+            while at < bytes.len() && bytes[at] != b'+' && escape_byte(bytes, at).is_none() {
                 at += 1;
             }
             let run = &bytes[start..at];

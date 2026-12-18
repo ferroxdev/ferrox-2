@@ -251,10 +251,22 @@ pub fn hawk_normalised(
     body: &[u8],
     timestamp: u64,
     nonce: &str,
-) -> InlineString<174> {
+) -> String {
     let mut hash = [0u8; 44];
     let len = payload_hash_into(body, &mut hash);
-    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash[..len])
+    let capacity = hawk_capacity(method, path, host, port, timestamp, nonce, len);
+    let mut out = String::with_capacity(capacity);
+    write_hawk_normalised(
+        &mut out,
+        method,
+        path,
+        host,
+        port,
+        timestamp,
+        nonce,
+        &hash[..len],
+    );
+    out
 }
 
 fn hawk_capacity(
@@ -281,27 +293,6 @@ fn hawk_capacity(
         + 1
         + hash_len
         + 2
-}
-
-#[allow(clippy::too_many_arguments)]
-fn hawk_normalised_with_hash(
-    method: &str,
-    path: &str,
-    host: &str,
-    port: u16,
-    timestamp: u64,
-    nonce: &str,
-    hash: &[u8],
-) -> InlineString<174> {
-    let capacity = hawk_capacity(method, path, host, port, timestamp, nonce, hash.len());
-    if capacity <= 174 {
-        let mut out = InlineWriter::<174>::new();
-        write_hawk_normalised(&mut out, method, path, host, port, timestamp, nonce, hash);
-        return out.finish_string();
-    }
-    let mut out = String::with_capacity(capacity);
-    write_hawk_normalised(&mut out, method, path, host, port, timestamp, nonce, hash);
-    InlineString::from_owned(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,7 +360,7 @@ pub struct Signed<'a> {
 
 impl Signed<'_> {
     #[must_use]
-    pub fn normalised(&self) -> InlineString<174> {
+    pub fn normalised(&self) -> String {
         hawk_normalised(
             self.method,
             self.path,
@@ -382,7 +373,7 @@ impl Signed<'_> {
     }
 
     #[must_use]
-    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<203> {
+    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> String {
         let mut hash_buf = [0u8; 44];
         let hash_len = payload_hash_into(self.body, &mut hash_buf);
         let hash = &hash_buf[..hash_len];
@@ -437,14 +428,9 @@ impl Signed<'_> {
             } else {
                 ", hash=\"\"".len() + hash.len()
             };
-        if capacity <= 203 {
-            let mut header = InlineWriter::<203>::new();
-            write_hawk_header(&mut header, token_id, self.timestamp, self.nonce, mac, hash);
-            return header.finish_string();
-        }
         let mut header = String::with_capacity(capacity);
         write_hawk_header(&mut header, token_id, self.timestamp, self.nonce, mac, hash);
-        InlineString::from_owned(header)
+        header
     }
 }
 

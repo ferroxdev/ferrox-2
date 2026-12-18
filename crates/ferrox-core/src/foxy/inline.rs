@@ -37,6 +37,15 @@ impl<const N: usize> InlineBytes<N> {
 
     #[inline]
     pub fn push_byte(&mut self, byte: u8) {
+        if !self.bytes.spilled() && self.bytes.len() < N {
+            let len = self.bytes.len();
+            // SAFETY: the inline buffer has room at `len`.
+            unsafe {
+                *self.bytes.as_mut_ptr().add(len) = byte;
+                self.bytes.set_len(len + 1);
+            }
+            return;
+        }
         self.bytes.push(byte);
     }
 
@@ -53,6 +62,20 @@ impl<const N: usize> InlineBytes<N> {
 
     #[inline]
     pub fn extend_from_slice(&mut self, add: &[u8]) {
+        let len = self.bytes.len();
+        let end = len + add.len();
+        if !self.bytes.spilled() && end <= N {
+            // SAFETY: the inline buffer has room for the appended bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    add.as_ptr(),
+                    self.bytes.as_mut_ptr().add(len),
+                    add.len(),
+                );
+                self.bytes.set_len(end);
+            }
+            return;
+        }
         self.bytes.extend_from_slice(add);
     }
 
@@ -175,15 +198,6 @@ impl<const N: usize> InlineString<N> {
     #[inline]
     pub(crate) fn from_inline_array(data: [u8; N], len: usize) -> Self {
         let bytes = InlineBytes::from_inline_array(data, len);
-        debug_assert!(
-            std::str::from_utf8(bytes.as_slice()).is_ok(),
-            "inline string holds UTF-8"
-        );
-        Self { bytes }
-    }
-
-    #[inline]
-    pub(crate) fn from_inline_bytes(bytes: InlineBytes<N>) -> Self {
         debug_assert!(
             std::str::from_utf8(bytes.as_slice()).is_ok(),
             "inline string holds UTF-8"
@@ -467,10 +481,5 @@ impl<const N: usize> InlineWriter<N> {
     pub(crate) fn finish(self) -> InlineBytes<N> {
         // SAFETY: len is within N and every byte before it was written.
         unsafe { InlineBytes::from_inline_buf_unchecked(self.data, self.len) }
-    }
-
-    #[inline]
-    pub(crate) fn finish_string(self) -> InlineString<N> {
-        InlineString::from_inline_bytes(self.finish())
     }
 }
