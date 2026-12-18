@@ -30,6 +30,11 @@ on:
         required: false
         default: ""
         type: string
+      trees_json:
+        description: "JSON array of pinned engines to build in parallel"
+        required: false
+        default: '["ferrox"]'
+        type: string
       cpu_class:
         description: "Pin the measuring host vendor so the ms-scale cells compare one class (any|intel|amd)"
         required: false
@@ -79,7 +84,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: ${{ fromJSON(format('["{0}"]', replace(inputs.trees, ',', '","'))) }}
+        engine: ${{ fromJSON(inputs.trees_json) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

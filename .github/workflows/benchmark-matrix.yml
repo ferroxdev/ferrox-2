@@ -100,6 +100,7 @@ jobs:
       oses: ${{ steps.plan.outputs.oses }}
       flags: ${{ steps.plan.outputs.flags }}
       trees: ${{ steps.plan.outputs.trees }}
+      trees_json: ${{ steps.plan.outputs.trees_json }}
       engine_key: ${{ steps.plan.outputs.engine_key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -220,12 +221,14 @@ jobs:
             case "$label" in ferrox | ferrox-splice) continue ;; esac
             trees="${trees:+$trees,}$label"
           done
+          trees_json="$(python3 -c 'import json,sys; print(json.dumps([x for x in sys.argv[1].split(",") if x] or ["ferrox"]))' "$trees")"
           {
             echo "tier=$tier"
             echo "cells=$cells"
             echo "oses=$oses"
             echo "flags=$flags"
             echo "trees=$trees"
+            echo "trees_json=$trees_json"
             echo "engine_key=$engine_key"
           } >> "$GITHUB_OUTPUT"
           echo "tier $tier cells: $cells"
@@ -269,6 +272,7 @@ jobs:
       flags: ${{ needs.setup.outputs.flags }}
       engine_key: ${{ needs.setup.outputs.engine_key }}
       trees: ${{ needs.setup.outputs.trees }}
+      trees_json: ${{ needs.setup.outputs.trees_json }}
       cpu_class: ${{ inputs.cpu_class || 'any' }}
 
   refresh:
