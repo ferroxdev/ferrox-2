@@ -180,9 +180,7 @@ impl Wire {
                 socket.send(packet)?;
                 Ok(())
             }
-            Self::UdpServer {
-                socket, remote, ..
-            } => {
+            Self::UdpServer { socket, remote, .. } => {
                 socket.send_to(packet, *remote)?;
                 Ok(())
             }
