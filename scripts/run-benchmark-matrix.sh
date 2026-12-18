@@ -900,21 +900,17 @@ build_engine_args() {
   done
 }
 xray_requested=0
-ferrox_requested=0
 for entry in $engine_list; do
   label="${entry%%=*}"
   [[ "$label" != "$entry" ]] || label="$entry"
   [[ "$label" == xray-core ]] && xray_requested=1
-  [[ "$label" == ferrox ]] && ferrox_requested=1
 done
 if ((xray_requested)); then
   [[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
 fi
 ferrox_present=0
 for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_present=1; done
-if ((ferrox_requested)); then
-  [[ "$ferrox_present" == "1" ]] || fail "no ferrox engine: the matrix gates nothing without it"
-fi
+[[ "$ferrox_present" == "1" ]] || fail "no ferrox engine: the matrix gates nothing without it"
 
 
 manifest() {

@@ -4,6 +4,7 @@ note() { echo "note: $*" >&2; }
 fail() { echo "::error::$*" >&2; exit 1; }
 
 : "${engine_build_dir:=$PWD/.parity-build}"
+case "$engine_build_dir" in /*) ;; *) engine_build_dir="$PWD/$engine_build_dir" ;; esac
 
 release_of() {
   awk -v want="$1" '
@@ -274,7 +275,7 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
     mihomo)
       note "building the pinned Mihomo at $rev"
       (cd "upstream/$name" && GOENV=off GOWORK=off CGO_ENABLED=0 \
-        go build -trimpath -o "$engine_build_dir/mihomo-bin$(exe_suffix)" .) || return 1
+        go build -trimpath -o "$OLDPWD/$engine_dir/mihomo-bin$(exe_suffix)" .) || return 1
       cp scripts/run-clash.py "$binary" || return 1
       chmod +x "$binary"
       ;;

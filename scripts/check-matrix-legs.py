@@ -273,7 +273,8 @@ def within_baseline(leg, ratio, filed):
 
 def carries_throughput(cell):
     """Idle, held-open and reconnect cells move no payload, so they have no throughput leg."""
-    return cell.get("workload", {}).get("traffic") not in ("idle", "held-open", "reconnect")
+    workload = cell.get("workload") or {}
+    return workload.get("traffic") not in ("idle", "held-open", "reconnect")
 
 
 def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
@@ -889,8 +890,8 @@ def main():
             return 1
         bases = sorted({key[0] for key in grouped if "setup" not in key[0]})
         print(
-            f"::notice::no cell in {args.cells} carries an xray-core reference "
-            f"client for its protocol; leg attribution skipped for "
+            f"::notice::no throughput-bearing xray-core reference in {args.cells}; "
+            f"leg attribution skipped for "
             f"{len(bases)} scenario base(s): {', '.join(bases)}"
         )
 
