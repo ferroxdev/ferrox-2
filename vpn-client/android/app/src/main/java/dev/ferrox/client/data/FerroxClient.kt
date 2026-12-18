@@ -2459,7 +2459,7 @@ class FerroxClient(context: Context) {
                     return@repeat
                 }
                 if (code !in 200..299) throw IOException("HTTP $code")
-                val body = response.body ?: throw IOException("Empty response")
+                val body = response.body
                 return body.byteStream().use { readLimited(it) }
             }
         }
