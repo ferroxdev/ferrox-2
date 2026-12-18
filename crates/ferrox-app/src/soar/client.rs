@@ -453,18 +453,18 @@ impl SoarClient {
             return false;
         };
         let (pn, sent) = if let Some((pn, sent, _, expected)) = self.inflight.get(&answer.txn) {
-                if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
-                    return false;
-                }
-                (*pn, *sent)
-            } else if let Some((pn, sent, _, expected)) = self.late.get(&answer.txn) {
-                if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
-                    return false;
-                }
-                (*pn, *sent)
-            } else {
+            if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
                 return false;
-            };
+            }
+            (*pn, *sent)
+        } else if let Some((pn, sent, _, expected)) = self.late.get(&answer.txn) {
+            if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
+                return false;
+            }
+            (*pn, *sent)
+        } else {
+            return false;
+        };
         if answer.rcode == 3 {
             if answer.has_txt
                 && answer.txt.len() == super::SIG
