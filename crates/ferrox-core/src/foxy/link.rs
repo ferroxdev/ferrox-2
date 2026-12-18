@@ -96,7 +96,7 @@ impl FoxyLink {
     pub fn param(&self, key: &str) -> &str {
         match self
             .params
-            .binary_search_by(|(known, _)| known.as_str().cmp(key))
+            .binary_search_by(|(known, _)| known.as_bytes().cmp(key.as_bytes()))
         {
             Ok(at) => self.params[at].1.as_str(),
             Err(_) => "",
@@ -173,7 +173,7 @@ fn percent_decode(text: &str) -> InlineString<32> {
     if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
         return InlineString::from_text(text);
     }
-    let mut out = InlineBytes::<32>::with_capacity(bytes.len());
+    let mut out = InlineBytes::<32>::new();
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
