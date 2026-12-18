@@ -1,6 +1,8 @@
 name: dnstt
 
 on:
+  push:
+    branches: [p1-dnstt-kcp-noise-dns-tunneling--m161]
   workflow_dispatch:
     inputs:
       trials:
