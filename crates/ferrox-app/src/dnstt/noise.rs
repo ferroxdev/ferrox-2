@@ -426,16 +426,30 @@ mod tests {
         let mut got = [0u8; 5];
         server.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"first");
+        server.write_all(b"hello").unwrap();
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
         let write_ptr = client.write_buf.lock().unwrap().as_ptr();
         let write_cap = client.write_buf.lock().unwrap().capacity();
         let read_ptr = server.read_buf.lock().unwrap().as_ptr();
         let read_cap = server.read_buf.lock().unwrap().capacity();
         let pending_ptr = server.state.lock().unwrap().pending.as_ptr();
         let pending_cap = server.state.lock().unwrap().pending.capacity();
+        let server_write_ptr = server.write_buf.lock().unwrap().as_ptr();
+        let server_write_cap = server.write_buf.lock().unwrap().capacity();
+        let client_read_ptr = client.read_buf.lock().unwrap().as_ptr();
+        let client_read_cap = client.read_buf.lock().unwrap().capacity();
+        let client_pending_ptr = client.state.lock().unwrap().pending.as_ptr();
+        let client_pending_cap = client.state.lock().unwrap().pending.capacity();
         client.write_all(b"other").unwrap();
         let mut got = [0u8; 5];
         server.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"other");
+        server.write_all(b"world").unwrap();
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"world");
         assert!(std::ptr::eq(
             client.write_buf.lock().unwrap().as_ptr(),
             write_ptr
@@ -451,6 +465,21 @@ mod tests {
             pending_ptr
         ));
         assert_eq!(server.state.lock().unwrap().pending.capacity(), pending_cap);
+        assert!(std::ptr::eq(
+            server.write_buf.lock().unwrap().as_ptr(),
+            server_write_ptr
+        ));
+        assert_eq!(server.write_buf.lock().unwrap().capacity(), server_write_cap);
+        assert!(std::ptr::eq(
+            client.read_buf.lock().unwrap().as_ptr(),
+            client_read_ptr
+        ));
+        assert_eq!(client.read_buf.lock().unwrap().capacity(), client_read_cap);
+        assert!(std::ptr::eq(
+            client.state.lock().unwrap().pending.as_ptr(),
+            client_pending_ptr
+        ));
+        assert_eq!(client.state.lock().unwrap().pending.capacity(), client_pending_cap);
     }
 
     fn hex(data: &[u8]) -> String {

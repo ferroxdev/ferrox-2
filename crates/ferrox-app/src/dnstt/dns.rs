@@ -897,6 +897,37 @@ mod tests {
     }
 
     #[test]
+    fn server_query_and_reply_buffers_stay_fixed_across_repeats() {
+        let zone = Name::parse("t.example.com").unwrap();
+        let decoded = [0x5au8; 127];
+        let query = query_wire(0x1234, &zone, &decoded).unwrap();
+        let mut scratch = Vec::new();
+        let fast = parse_query_fast(&query, &zone, &mut scratch).unwrap();
+        let question = &query[12..12 + fast.question.len()];
+        let scratch_ptr = scratch.as_ptr();
+        let scratch_cap = scratch.capacity();
+        assert_eq!(scratch, decoded);
+        for _ in 0..3 {
+            assert!(parse_query_fast(&query, &zone, &mut scratch).is_some());
+        }
+        assert!(std::ptr::eq(scratch.as_ptr(), scratch_ptr));
+        assert_eq!(scratch.capacity(), scratch_cap);
+
+        let reply: Vec<u8> = (0..944).map(|i| (i * 13 + 5) as u8).collect();
+        let mut wire = Vec::new();
+        write_response_wire(0x1234, question, &reply, &mut wire).unwrap();
+        let wire_ptr = wire.as_ptr();
+        let wire_cap = wire.capacity();
+        let first = wire.clone();
+        for _ in 0..3 {
+            write_response_wire(0x1234, question, &reply, &mut wire).unwrap();
+        }
+        assert!(std::ptr::eq(wire.as_ptr(), wire_ptr));
+        assert_eq!(wire.capacity(), wire_cap);
+        assert_eq!(wire, first);
+    }
+
+    #[test]
     fn the_query_encode_probe_costs_the_encode_and_nothing_else() {
         let zone = Name::parse("t.example.com").unwrap();
         let decoded = [0x5au8; 127];
