@@ -947,7 +947,7 @@ pub(crate) fn normalize_endpoints(root: &mut Json) -> Result<(), String> {
         return Ok(());
     };
     let endpoints = match value {
-        Json::Arr(items) => items.to_vec(),
+        Json::Arr(items) => items.clone(),
         Json::Null => return Ok(()),
         _ => return Err("endpoints is not an array".to_owned()),
     };

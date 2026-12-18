@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::b64;
+use crate::foxy::inline::{InlineBytes, InlineString};
 use ring::{digest, hmac, pbkdf2};
 
 /// The OAuth origin serves the same account routes without the Fastly pat wall the API origin now answers with a bare 406.
@@ -109,15 +110,20 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
 #[must_use]
-pub fn hawk_payload_hash(body: &[u8]) -> String {
+pub fn hawk_payload_hash(body: &[u8]) -> InlineString<64> {
     if body.is_empty() {
-        return String::new();
+        return InlineString::new();
     }
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"hawk.1.payload\napplication/json\n");
     ctx.update(body);
     ctx.update(b"\n");
-    b64::encode(ctx.finish().as_ref())
+    let tag = ctx.finish();
+    let mut encoded = [0u8; 44];
+    let length = b64::encode_parts_into(&[tag.as_ref()], &mut encoded)
+        .expect("a SHA-256 digest fits 44 base64 bytes");
+    let text = std::str::from_utf8(&encoded[..length]).expect("base64 is ASCII");
+    InlineString::from_text(text)
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -130,9 +136,9 @@ pub fn hawk_normalised(
     body: &[u8],
     timestamp: u64,
     nonce: &str,
-) -> String {
+) -> InlineString<224> {
     let hash = hawk_payload_hash(body);
-    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash)
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash.as_str())
 }
 
 fn hawk_normalised_with_hash(
@@ -143,8 +149,8 @@ fn hawk_normalised_with_hash(
     timestamp: u64,
     nonce: &str,
     hash: &str,
-) -> String {
-    let mut out = String::with_capacity(
+) -> InlineString<224> {
+    let mut out = InlineString::<224>::with_capacity(
         "hawk.1.header\n".len()
             + decimal_len(timestamp)
             + 1
@@ -192,7 +198,7 @@ const fn decimal_len(mut value: u64) -> usize {
     digits
 }
 
-fn push_u64(out: &mut String, value: u64) {
+fn push_u64<const N: usize>(out: &mut InlineString<N>, value: u64) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     let mut left = value;
@@ -223,7 +229,7 @@ pub struct Signed<'a> {
 
 impl Signed<'_> {
     #[must_use]
-    pub fn normalised(&self) -> String {
+    pub fn normalised(&self) -> InlineString<224> {
         hawk_normalised(
             self.method,
             self.path,
@@ -235,7 +241,7 @@ impl Signed<'_> {
         )
     }
 
-    fn normalised_with_hash(&self, hash: &str) -> String {
+    fn normalised_with_hash(&self, hash: &str) -> InlineString<224> {
         hawk_normalised_with_hash(
             self.method,
             self.path,
@@ -248,12 +254,15 @@ impl Signed<'_> {
     }
 
     #[must_use]
-    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> String {
+    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<224> {
         let hash = hawk_payload_hash(self.body);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let mac =
-            b64::encode(hmac::sign(&key, self.normalised_with_hash(&hash).as_bytes()).as_ref());
-        let mut header = String::with_capacity(
+        let tag = hmac::sign(&key, self.normalised_with_hash(hash.as_str()).as_bytes());
+        let mut mac_buf = [0u8; 44];
+        let mac_len = b64::encode_parts_into(&[tag.as_ref()], &mut mac_buf)
+            .expect("a SHA-256 digest fits 44 base64 bytes");
+        let mac = std::str::from_utf8(&mac_buf[..mac_len]).expect("base64 is ASCII");
+        let mut header = InlineString::<224>::with_capacity(
             "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
                 + token_id.len()
                 + decimal_len(self.timestamp)
@@ -272,7 +281,7 @@ impl Signed<'_> {
         );
         if !hash.is_empty() {
             header.push_str(", hash=\"");
-            header.push_str(&hash);
+            header.push_str(hash.as_str());
             header.push('"');
         }
         header
@@ -281,7 +290,11 @@ impl Signed<'_> {
 
 /// The login body; `verification_method` asks for the two-factor code, which the account may not have enrolled, so the caller retries without it.
 #[must_use]
-pub fn login_body(email: &str, auth_pw: &str, verification_method: Option<&str>) -> Vec<u8> {
+pub fn login_body(
+    email: &str,
+    auth_pw: &str,
+    verification_method: Option<&str>,
+) -> InlineBytes<224> {
     body(&[
         ("email", email),
         ("authPW", auth_pw),
@@ -291,13 +304,13 @@ pub fn login_body(email: &str, auth_pw: &str, verification_method: Option<&str>)
 
 /// The two-factor body, the one call a username and a password cannot make on their own.
 #[must_use]
-pub fn code_body(code: &str) -> Vec<u8> {
+pub fn code_body(code: &str) -> InlineBytes<224> {
     body(&[("code", code)])
 }
 
 /// The token-exchange body, whose grant distinguishes a first login from a refresh: one is signed with Hawk, the other is not.
 #[must_use]
-pub fn token_body(grant: &str, refresh_token: Option<&str>) -> Vec<u8> {
+pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<224> {
     let mut fields = [("", ""); 5];
     let mut len = 0;
     fields[len] = ("client_id", FXA_CLIENT_ID);
@@ -319,7 +332,7 @@ pub fn token_body(grant: &str, refresh_token: Option<&str>) -> Vec<u8> {
 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
 #[must_use]
-pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
+pub fn body(fields: &[(&str, &str)]) -> InlineBytes<224> {
     let mut included = 0usize;
     let mut capacity = 2usize;
     for (key, value) in fields {
@@ -332,31 +345,32 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
     if included > 1 {
         capacity += included - 1;
     }
-    let mut out = String::with_capacity(capacity);
-    out.push('{');
+    let mut out = InlineBytes::<224>::with_capacity(capacity);
+    out.push_byte(b'{');
     let mut first = true;
     for (key, value) in fields {
         if value.is_empty() {
             continue;
         }
         if !first {
-            out.push(',');
+            out.push_byte(b',');
         }
         first = false;
-        out.push('"');
+        out.push_byte(b'"');
         out.push_str(key);
         out.push_str("\":\"");
         escape_into(value, &mut out);
-        out.push('"');
+        out.push_byte(b'"');
     }
-    out.push('}');
-    out.into_bytes()
+    out.push_byte(b'}');
+    out
 }
 
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 pub fn escape_json(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+    let capacity = escaped_len(value).unwrap_or(value.len());
+    let mut out = String::with_capacity(capacity);
     escape_into(value, &mut out);
     out
 }
@@ -407,7 +421,33 @@ pub fn escape_json_into(value: &str, out: &mut String) {
     escape_into(value, out);
 }
 
-fn escape_into(value: &str, out: &mut String) {
+trait TextSink {
+    fn push_str(&mut self, text: &str);
+    fn push_char(&mut self, ch: char);
+}
+
+impl TextSink for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn push_char(&mut self, ch: char) {
+        self.push(ch);
+    }
+}
+
+impl<const N: usize> TextSink for InlineBytes<N> {
+    fn push_str(&mut self, text: &str) {
+        self.extend_from_slice(text.as_bytes());
+    }
+
+    fn push_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+fn escape_into<S: TextSink>(value: &str, out: &mut S) {
     if !value
         .as_bytes()
         .iter()
@@ -419,7 +459,7 @@ fn escape_into(value: &str, out: &mut String) {
     escape_chars(value, out);
 }
 
-fn escape_chars(value: &str, out: &mut String) {
+fn escape_chars<S: TextSink>(value: &str, out: &mut S) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -429,10 +469,10 @@ fn escape_chars(value: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{00}'..='\u{1f}' => {
                 out.push_str("\\u00");
-                out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
-                out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+                out.push_char(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
+                out.push_char(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
             }
-            _ => out.push(ch),
+            _ => out.push_char(ch),
         }
     }
 }
@@ -944,9 +984,10 @@ mod tests {
 
     #[test]
     fn a_login_body_asks_for_two_factor_only_when_it_is_asked_for() {
-        let plain = String::from_utf8(login_body("a@b.c", "pw", None)).expect("ascii");
+        let plain = String::from_utf8(login_body("a@b.c", "pw", None).to_vec()).expect("ascii");
         assert_eq!(plain, r#"{"email":"a@b.c","authPW":"pw"}"#);
-        let two = String::from_utf8(login_body("a@b.c", "pw", Some("email-2fa"))).expect("ascii");
+        let two = String::from_utf8(login_body("a@b.c", "pw", Some("email-2fa")).to_vec())
+            .expect("ascii");
         assert_eq!(
             two,
             r#"{"email":"a@b.c","authPW":"pw","verificationMethod":"email-2fa"}"#
@@ -956,14 +997,14 @@ mod tests {
     #[test]
     fn a_two_factor_body_carries_the_code_and_nothing_else() {
         assert_eq!(
-            String::from_utf8(code_body("123456")).expect("ascii"),
+            String::from_utf8(code_body("123456").to_vec()).expect("ascii"),
             r#"{"code":"123456"}"#
         );
     }
 
     #[test]
     fn the_two_grants_are_different_bodies_and_only_one_is_hawked() {
-        let first = String::from_utf8(token_body("fxa-credentials", None)).expect("ascii");
+        let first = String::from_utf8(token_body("fxa-credentials", None).to_vec()).expect("ascii");
         assert_eq!(
             first,
             format!(
@@ -971,7 +1012,8 @@ mod tests {
             )
         );
         assert!(!first.contains("refresh_token"));
-        let refresh = String::from_utf8(token_body("refresh_token", Some("rt"))).expect("ascii");
+        let refresh = String::from_utf8(token_body("refresh_token", Some("rt")).to_vec())
+            .expect("ascii");
         assert!(refresh.contains(r#""grant_type":"refresh_token""#));
         assert!(!refresh.contains("access_type"));
     }
@@ -979,7 +1021,7 @@ mod tests {
     #[test]
     fn a_body_escapes_what_json_would_not_carry_raw() {
         assert_eq!(
-            String::from_utf8(body(&[("k", "a\"b\\c\nd"), ("e", "")])).expect("ascii"),
+            String::from_utf8(body(&[("k", "a\"b\\c\nd"), ("e", "")]).to_vec()).expect("ascii"),
             r#"{"k":"a\"b\\c\nd"}"#
         );
     }
@@ -987,7 +1029,7 @@ mod tests {
     #[test]
     fn a_body_keeps_a_non_ascii_value_whole() {
         assert_eq!(
-            String::from_utf8(body(&[("email", "ï@example.com")])).expect("utf-8"),
+            String::from_utf8(body(&[("email", "ï@example.com")]).to_vec()).expect("utf-8"),
             "{\"email\":\"ï@example.com\"}"
         );
     }

@@ -593,8 +593,8 @@ fn catalog_fixture() -> Vec<Candidate> {
         .map(|index| Candidate {
             host: Arc::from(format!("edge-{index:02}.example.test")),
             port: 443,
-            country: "US".to_owned(),
-            city: if index % 2 == 0 { "nyc" } else { "sf" }.to_owned(),
+            country: "US".into(),
+            city: (if index % 2 == 0 { "nyc" } else { "sf" }).into(),
         })
         .collect()
 }

@@ -4934,7 +4934,7 @@ mod tests {
                 session.handshake().is_ok()
             })
         };
-        assert!(attempt(&pin), "the pinned key is the identity");
+        assert!(attempt(pin.as_str()), "the pinned key is the identity");
         assert!(
             !attempt("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "another key is refused"
@@ -5701,7 +5701,10 @@ mod tests {
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
                 .expect("anchor");
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider(),
+                )
                     .build()
                     .expect("verifier")
                     as Arc<dyn rustls::client::danger::ServerCertVerifier>;
@@ -5744,7 +5747,10 @@ mod tests {
             .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
             .expect("anchor");
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(roots.clone()))
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots.clone()),
+                provider(),
+            )
                 .build()
                 .expect("verifier")
                 as Arc<dyn rustls::client::danger::ServerCertVerifier>;
