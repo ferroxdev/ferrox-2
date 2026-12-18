@@ -161,6 +161,7 @@ fn route_of(host: &str, path: &str) -> u8 {
             .filter(|(_, port)| port.parse::<u16>().is_ok())
             .map_or(host, |(host, _)| host)
     };
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
     // Host classification is label-boundary aware: a substring match would relay lookalike hosts (`accounts.firefox.com.evil.example`) through the foxy relay.
     let is_suffix = |suffix: &str| {
         hostname.eq_ignore_ascii_case(suffix)
