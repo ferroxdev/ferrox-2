@@ -21,7 +21,7 @@ pub fn tier(
 ) -> Vec<Candidate> {
     let cap = max_alternates.saturating_add(1);
     let has_city = !city.is_empty();
-    let mut out = Vec::with_capacity(cap.min(edges.len()));
+    let mut out: Vec<Candidate> = Vec::with_capacity(cap.min(edges.len()));
     for want_city in [true, false] {
         if out.len() >= cap {
             break;
