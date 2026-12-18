@@ -16,13 +16,24 @@ const VERIFIER_ALPHABET: &[u8] =
 const LANGUAGE: &str = "en-US,en;q=0.5";
 
 fn verifier() -> Option<String> {
-    let mut raw = [0u8; VERIFIER_LEN];
-    getrandom::fill(&mut raw).ok()?;
-    Some(
-        raw.iter()
-            .map(|byte| char::from(VERIFIER_ALPHABET[usize::from(*byte) % VERIFIER_ALPHABET.len()]))
-            .collect(),
-    )
+    // Rejection sampling: 256 is not a multiple of the 66-char alphabet, so plain modulo would bias the first 58 symbols ~1.5x — material for a PKCE secret refreshed per sign-in.
+    let alphabet = VERIFIER_ALPHABET.len();
+    let limit = (256 / alphabet) * alphabet;
+    let mut out = String::with_capacity(VERIFIER_LEN);
+    while out.len() < VERIFIER_LEN {
+        let mut raw = [0u8; VERIFIER_LEN];
+        getrandom::fill(&mut raw).ok()?;
+        for byte in raw {
+            if out.len() >= VERIFIER_LEN {
+                break;
+            }
+            let value = usize::from(byte);
+            if value < limit {
+                out.push(char::from(VERIFIER_ALPHABET[value % alphabet]));
+            }
+        }
+    }
+    Some(out)
 }
 
 fn challenge(verifier: &str) -> String {

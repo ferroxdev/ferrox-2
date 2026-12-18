@@ -152,22 +152,37 @@ pub(crate) fn request_path(candidate: &Endpoint, target: &str) -> String {
 
 /// The category a host and origin-form path belong to, as a route bit.
 fn route_of(host: &str, path: &str) -> u8 {
-    let hostname = host
-        .rsplit_once(':')
-        .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map_or(host, |(host, _)| host);
+    let hostname = if let Some(end) = host.strip_prefix('[').and_then(|h| h.find(']')) {
+        &host[1..1 + end]
+    } else {
+        host.rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(host, |(host, _)| host)
+    };
+    // Host classification is label-boundary aware: a substring match would relay lookalike hosts (`accounts.firefox.com.evil.example`) through the foxy relay.
+    let is_suffix = |suffix: &str| {
+        hostname.eq_ignore_ascii_case(suffix)
+            || (hostname.len() > suffix.len() + 1
+                && hostname[..hostname.len() - suffix.len() - 1].ends_with('.')
+                && hostname[hostname.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+    };
+    let has_label = |label: &str| {
+        hostname
+            .split('.')
+            .any(|part| part.eq_ignore_ascii_case(label))
+    };
     let mut route = 0;
     if path.contains("/api/v1/fpn/") {
         route |= GUARDIAN;
     }
-    if host.contains("accounts.firefox.com") || path.contains("accounts.firefox.com") {
+    if is_suffix("accounts.firefox.com") || path.contains("accounts.firefox.com") {
         route |= FXA;
     }
-    if host.contains("FoxyConfig") || path.contains("FoxyConfig") || path.contains("foxy_config") {
+    if has_label("foxyconfig") || path.contains("FoxyConfig") || path.contains("foxy_config") {
         route |= CONFIG;
     }
     if hostname.eq_ignore_ascii_case("firefox.settings.services.mozilla.com")
-        || host.contains("vpn-serverlist")
+        || has_label("vpn-serverlist")
         || path.contains("vpn-serverlist")
     {
         route |= SERVER_LIST;
@@ -503,6 +518,22 @@ mod tests {
             !Relay::parse(None, &link("relay=relay.example"), &roots())
                 .expect("parses")
                 .route_matches("www.cloudflare.com", "/cdn-cgi/trace")
+        );
+        // Lookalike hosts must not classify: substring matching would relay their traffic through the foxy relay.
+        assert!(
+            !Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("accounts.firefox.com.evil.example", "/v1/session")
+        );
+        assert!(
+            !Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("notvpn-serverlist.example", "/x")
+        );
+        assert!(
+            Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("[2001:db8::1]:8443", "/api/v1/fpn/token")
         );
     }
 
