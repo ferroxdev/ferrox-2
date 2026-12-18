@@ -45,10 +45,7 @@ struct Record {
     client_id: ClientId,
 }
 
-enum Event {
-    Record(Record),
-    Wake(ClientId),
-}
+type Event = Option<Record>;
 
 pub(crate) struct DnsttServer {
     socket: UdpSocket,
@@ -183,7 +180,7 @@ fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record)
     {
         return false;
     }
-    if events.send(Event::Record(record)).is_err() {
+    if events.send(Some(record)).is_err() {
         pending.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
@@ -277,15 +274,15 @@ fn send_loop(
 ) {
     let mut next_rec: Option<Record> = None;
     loop {
-        let mut record = match next_rec.take() {
+        let record = match next_rec.take() {
             Some(record) => record,
             None => loop {
                 match events.recv() {
-                    Ok(Event::Record(record)) => {
+                    Ok(Some(record)) => {
                         pending.fetch_sub(1, Ordering::AcqRel);
                         break record;
                     }
-                    Ok(Event::Wake(_)) => continue,
+                    Ok(None) => continue,
                     Err(_) => return,
                 }
             },
@@ -312,12 +309,12 @@ fn send_loop(
                         break;
                     }
                     match events.recv_timeout(deadline - now) {
-                        Ok(Event::Record(record)) => {
+                        Ok(Some(record)) => {
                             pending.fetch_sub(1, Ordering::AcqRel);
                             next_rec = Some(record);
                             break;
                         }
-                        Ok(Event::Wake(_)) => continue,
+                        Ok(None) => continue,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -485,8 +482,8 @@ impl DnsttServer {
         let (events_tx, events_rx) = mpsc::channel::<Event>();
         let wake_tx = events_tx.clone();
         let mut queue = QueuePacketConn::new(Some(SERVER_TIMEOUT));
-        queue.set_wake(move |client_id| {
-            let _ = wake_tx.send(Event::Wake(client_id));
+        queue.set_wake(move |_| {
+            let _ = wake_tx.send(None);
         });
         let queue = Arc::new(queue);
         let pending = Arc::new(AtomicUsize::new(0));
