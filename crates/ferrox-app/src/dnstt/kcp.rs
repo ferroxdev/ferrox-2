@@ -751,6 +751,9 @@ impl KcpConn {
         let now = self.now_ms();
         let mut output = |buf: Vec<u8>| self.emit(buf);
         state.kcp.input(data, true, false, now, &mut output);
+        if state.kcp.acklist.len() >= 16 {
+            state.kcp.flush(false, now, &mut output);
+        }
         if state.kcp.peek_size() > 0
             || state.kcp.wait_snd() < state.kcp.snd_wnd.min(state.kcp.rmt_wnd) as usize
         {
