@@ -1432,12 +1432,9 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         skip_wire_name(msg, &mut at)?;
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
-    let max_records = msg.len().saturating_sub(at) / 11;
-    let capacity = answers.min(max_records);
-    let mut cnames: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(capacity);
-    let mut cname_rdata = Vec::with_capacity(capacity);
-    let mut cname_next = Vec::with_capacity(capacity);
+    let mut cnames: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut cname_rdata = Vec::new();
+    let mut cname_next = Vec::new();
     for _ in 0..answers {
         let owner_at = at;
         skip_wire_name(msg, &mut at)?;

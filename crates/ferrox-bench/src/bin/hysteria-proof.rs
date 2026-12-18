@@ -495,18 +495,14 @@ fn auth_response(udp: bool, cc_rx: u64, padding: &str) -> Vec<u8> {
     out
 }
 
-fn bool_case(iters: u64, block: Vec<u8>, check: impl Fn(&[u8]) -> bool) -> Bench {
-    stateless(
-        iters,
-        || check(black_box(block.as_slice())),
-        |value| u64::from(value),
-    )
+fn bool_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> bool) -> Bench {
+    stateless(iters, || check(black_box(block)), u64::from)
 }
 
-fn option_bool_case(iters: u64, block: Vec<u8>, check: impl Fn(&[u8]) -> Option<bool>) -> Bench {
+fn option_bool_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> Option<bool>) -> Bench {
     stateless(
         iters,
-        || check(black_box(block.as_slice())),
+        || check(black_box(block)),
         |value| match value {
             Some(true) => 1,
             Some(false) => 2,
@@ -515,14 +511,10 @@ fn option_bool_case(iters: u64, block: Vec<u8>, check: impl Fn(&[u8]) -> Option<
     )
 }
 
-fn response_case(
-    iters: u64,
-    block: Vec<u8>,
-    check: impl Fn(&[u8]) -> Option<(bool, u64)>,
-) -> Bench {
+fn response_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> Option<(bool, u64)>) -> Bench {
     stateless(
         iters,
-        || check(black_box(block.as_slice())),
+        || check(black_box(block)),
         |value| match value {
             Some((udp, rate)) => u64::from(udp) | (rate << 1),
             None => u64::MAX,
@@ -532,14 +524,14 @@ fn response_case(
 
 fn v2_verify_auth_request() -> Bench {
     let block = auth_request("secret", 0, "");
-    bool_case(100_000, block, |block| {
+    bool_case(100_000, &block, |block| {
         v2::verify_auth_request(block, "secret")
     })
 }
 
 fn v2_verify_auth_request_padding() -> Bench {
     let block = auth_request("secret", 1_310_720, "cover");
-    bool_case(100_000, block, |block| {
+    bool_case(100_000, &block, |block| {
         v2::verify_auth_request(block, "secret")
     })
 }
@@ -550,7 +542,7 @@ fn v2_verify_auth_request_long() -> Bench {
         123_456,
         "padding-padding-padding-padding-padding",
     );
-    bool_case(50_000, block, |block| {
+    bool_case(50_000, &block, |block| {
         v2::verify_auth_request(
             block,
             "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
@@ -560,21 +552,21 @@ fn v2_verify_auth_request_long() -> Bench {
 
 fn v2_verify_auth_request_any() -> Bench {
     let block = auth_request("second", 65_536, "");
-    bool_case(100_000, block, |block| {
+    bool_case(100_000, &block, |block| {
         v2::verify_auth_request_any(block, &["first", "second", "third"])
     })
 }
 
 fn v2_verify_auth_request_any_single() -> Bench {
     let block = auth_request("only", 0, "");
-    bool_case(100_000, block, |block| {
+    bool_case(100_000, &block, |block| {
         v2::verify_auth_request_any(block, &["only"])
     })
 }
 
 fn v2_verify_auth_request_any_many() -> Bench {
     let block = auth_request("token7", 1_048_576, "cover");
-    bool_case(50_000, block, |block| {
+    bool_case(50_000, &block, |block| {
         v2::verify_auth_request_any(
             block,
             &[
@@ -586,12 +578,12 @@ fn v2_verify_auth_request_any_many() -> Bench {
 
 fn v2_is_hysteria_auth_shape() -> Bench {
     let block = auth_request("secret", 0, "");
-    bool_case(100_000, block, |block| v2::is_hysteria_auth_shape(block))
+    bool_case(100_000, &block, v2::is_hysteria_auth_shape)
 }
 
 fn v2_is_hysteria_auth_shape_padding() -> Bench {
     let block = auth_request("secret", 131_072, "cover");
-    bool_case(100_000, block, |block| v2::is_hysteria_auth_shape(block))
+    bool_case(100_000, &block, v2::is_hysteria_auth_shape)
 }
 
 fn v2_is_hysteria_auth_shape_long() -> Bench {
@@ -600,37 +592,37 @@ fn v2_is_hysteria_auth_shape_long() -> Bench {
         4_194_304,
         "padding-padding-padding-padding",
     );
-    bool_case(50_000, block, |block| v2::is_hysteria_auth_shape(block))
+    bool_case(50_000, &block, v2::is_hysteria_auth_shape)
 }
 
 fn v2_read_auth_response() -> Bench {
     let block = auth_response(true, 0, "");
-    option_bool_case(100_000, block, |block| v2::read_auth_response(block))
+    option_bool_case(100_000, &block, v2::read_auth_response)
 }
 
 fn v2_read_auth_response_tcp() -> Bench {
     let block = auth_response(false, 65_536, "");
-    option_bool_case(100_000, block, |block| v2::read_auth_response(block))
+    option_bool_case(100_000, &block, v2::read_auth_response)
 }
 
 fn v2_read_auth_response_full_udp() -> Bench {
     let block = auth_response(true, 1_310_720, "cover");
-    response_case(100_000, block, |block| v2::read_auth_response_full(block))
+    response_case(100_000, &block, v2::read_auth_response_full)
 }
 
 fn v2_read_auth_response_full_tcp() -> Bench {
     let block = auth_response(false, 0, "cover");
-    response_case(100_000, block, |block| v2::read_auth_response_full(block))
+    response_case(100_000, &block, v2::read_auth_response_full)
 }
 
 fn v2_verify_auth_response() -> Bench {
     let block = auth_response(true, 123, "");
-    bool_case(100_000, block, |block| v2::verify_auth_response(block))
+    bool_case(100_000, &block, v2::verify_auth_response)
 }
 
 fn v2_verify_auth_response_padding() -> Bench {
     let block = auth_response(false, 456, "cover");
-    bool_case(100_000, block, |block| v2::verify_auth_response(block))
+    bool_case(100_000, &block, v2::verify_auth_response)
 }
 
 fn main() {
