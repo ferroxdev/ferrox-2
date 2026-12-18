@@ -194,13 +194,18 @@ impl<const N: usize> InlineString<N> {
 
     #[inline]
     pub fn push_byte(&mut self, byte: u8) {
-        self.bytes.push_byte(byte);
+        if byte.is_ascii() {
+            self.bytes.push_byte(byte);
+        } else {
+            self.bytes.push_char(char::from(byte));
+        }
     }
 
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(self.bytes.as_slice()).expect("inline string holds UTF-8")
+        // SAFETY: every constructor and mutator keeps the bytes valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(self.bytes.as_slice()) }
     }
 
     #[inline]
