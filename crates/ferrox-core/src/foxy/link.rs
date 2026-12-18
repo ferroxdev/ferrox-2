@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 
 use smallvec::SmallVec;
 
-use crate::foxy::inline::{InlineBytes, InlineString};
+use crate::foxy::inline::InlineString;
 
 pub const SCHEME: &str = "foxy://";
 /// The Guardian origin a link gets when it names no other.
@@ -15,7 +15,7 @@ pub const DEFAULT_GUARDIAN: &str = "https://vpn.mozilla.org";
 pub struct FoxyLink {
     /// The authority, empty when the parameters follow the scheme directly.
     pub authority: InlineString<32>,
-    pub params: SmallVec<[(InlineString<32>, InlineString<32>); 12]>,
+    pub params: Vec<(InlineString<32>, InlineString<32>)>,
     pub name: InlineString<32>,
 }
 
@@ -71,29 +71,36 @@ impl FoxyLink {
         };
         let pairs: SmallVec<[&str; 16]> =
             query.split('&').filter(|pair| !pair.is_empty()).collect();
-        let mut params: SmallVec<[(InlineString<32>, InlineString<32>); 12]> = SmallVec::new();
+        let mut params: Vec<(InlineString<32>, InlineString<32>)> = Vec::with_capacity(pairs.len());
+        let mut bad_port = false;
         for pair in pairs {
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
                 None => (pair, ""),
             };
-            let key = percent_decode(key);
-            let value = percent_decode(value);
-            match params.binary_search_by(|(known, _)| known.cmp(&key)) {
-                Ok(at) => params[at].1 = value,
-                Err(at) => params.insert(at, (key, value)),
+            let mut decoded = (InlineString::new(), InlineString::new());
+            percent_decode_into(key, &mut decoded.0);
+            percent_decode_into(value, &mut decoded.1);
+            if decoded.0.as_bytes() == b"port" {
+                let port_text = decoded.1.as_str();
+                bad_port = port_text.parse::<u16>().map_or(true, |port| port == 0);
+            }
+            match params.binary_search_by(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes())) {
+                Ok(at) => params[at].1 = decoded.1,
+                Err(at) => params.insert(at, decoded),
             }
         }
-        if let Some((_, port)) = params.iter().find(|(key, _)| key.as_str() == "port")
-            && port.as_str().parse::<u16>().map_or(true, |port| port == 0)
-        {
+        if bad_port {
             return Err(FoxyLinkError::Port);
         }
-        Ok(Self {
-            authority: percent_decode(authority),
+        let mut link = Self {
+            authority: InlineString::new(),
             params,
-            name: percent_decode(name_enc),
-        })
+            name: InlineString::new(),
+        };
+        percent_decode_into(authority, &mut link.authority);
+        percent_decode_into(name_enc, &mut link.name);
+        Ok(link)
     }
 
     #[must_use]
@@ -173,9 +180,16 @@ impl FoxyLink {
 }
 
 fn percent_decode(text: &str) -> InlineString<32> {
+    let mut out = InlineString::new();
+    percent_decode_into(text, &mut out);
+    out
+}
+
+fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
     let bytes = text.as_bytes();
     if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
-        return InlineString::from_text(text);
+        out.push_str(text);
+        return;
     }
     if bytes.len() <= 64 {
         let mut buf = [MaybeUninit::<u8>::uninit(); 64];
@@ -193,20 +207,25 @@ fn percent_decode(text: &str) -> InlineString<32> {
         // SAFETY: the loop initialised bytes 0..len.
         let decoded = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
         if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
-            return InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+            *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+            return;
         }
-        return InlineString::from_inline_bytes(InlineBytes::from_slice(decoded));
+        // SAFETY: ASCII is UTF-8, and non-ASCII was validated above.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
+        return;
     }
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         let (byte, step) = decode_next(bytes, at);
-        out.push(byte);
+        decoded.push(byte);
         at += step;
     }
-    match String::from_utf8(out) {
-        Ok(text) => InlineString::from_owned(text),
-        Err(err) => InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    match String::from_utf8(decoded) {
+        Ok(text) => out.push_str(&text),
+        Err(err) => {
+            *out = InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned());
+        }
     }
 }
 
