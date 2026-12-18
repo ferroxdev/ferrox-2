@@ -1526,3 +1526,7 @@ dnstt ops-retired-instructions UNBLESSED scripts/count-ops.sh
 dnstt syscalls-per-connect UNBLESSED scripts/count-ops.sh
 dnstt payload-copies-per-record UNBLESSED no copy checker yet
 dnstt nanoseconds-per-record UNBLESSED .github/workflows/dnstt.yml (bench)
+tailscale ops-retired-instructions UNBLESSED scripts/count-ops.sh
+tailscale syscalls-per-connect UNBLESSED scripts/count-ops.sh
+tailscale payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+tailscale nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml

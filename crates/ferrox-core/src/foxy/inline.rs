@@ -416,6 +416,28 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
+    pub(crate) fn push_ascii_case(&mut self, text: &str, upper: bool) {
+        let add = text.as_bytes();
+        let end = self.len + add.len();
+        assert!(end <= N);
+        // SAFETY: assert proved the slice fits inside the uninitialised window, and the transform keeps UTF-8 valid.
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(
+                self.data.as_mut_ptr().cast::<u8>().add(self.len),
+                add.len(),
+            );
+            for (slot, &byte) in dst.iter_mut().zip(add) {
+                *slot = if upper {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+            }
+        }
+        self.len = end;
+    }
+
+    #[inline]
     pub(crate) fn push_str(&mut self, text: &str) {
         self.extend_from_slice(text.as_bytes());
     }

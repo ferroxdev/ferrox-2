@@ -2596,7 +2596,7 @@ mod tests {
         let raw = piped(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
         let reply = read_reply(&mut raw.as_slice(), DEFAULT_READ_CHUNK).expect("reads");
         assert_eq!(reply.status, 407);
-        assert_eq!(reply.body, Vec::new());
+        assert!(reply.body.is_empty(), "a head carries no body");
         assert_eq!(reply.header_number("X-Quota-Reset"), None);
     }
 

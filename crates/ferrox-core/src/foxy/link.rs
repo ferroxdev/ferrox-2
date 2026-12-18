@@ -85,9 +85,22 @@ impl FoxyLink {
                 let port_text = decoded.1.as_str();
                 bad_port = port_text.parse::<u16>().map_or(true, |port| port == 0);
             }
-            match params.binary_search_by(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes())) {
-                Ok(at) => params[at].1 = decoded.1,
-                Err(at) => params.insert(at, decoded),
+            match params
+                .last()
+                .map(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes()))
+            {
+                None | Some(std::cmp::Ordering::Less) => params.push(decoded),
+                Some(std::cmp::Ordering::Equal) => {
+                    params.last_mut().expect("just compared").1 = decoded.1;
+                }
+                Some(std::cmp::Ordering::Greater) => {
+                    match params.binary_search_by(|(known, _)| {
+                        known.as_bytes().cmp(decoded.0.as_bytes())
+                    }) {
+                        Ok(at) => params[at].1 = decoded.1,
+                        Err(at) => params.insert(at, decoded),
+                    }
+                }
             }
         }
         if bad_port {
@@ -194,25 +207,45 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
     }
     if bytes.len() <= 64 {
         let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+        let base = buf.as_mut_ptr().cast::<u8>();
         let mut len = 0;
-        let mut high = 0u8;
         let mut at = 0;
         while at < bytes.len() {
-            let (byte, step) = decode_next(bytes, at);
-            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-            unsafe { buf.get_unchecked_mut(len).write(byte) };
-            len += 1;
-            high |= byte;
-            at += step;
+            if let Some(byte) = escape_byte(bytes, at) {
+                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+                unsafe { base.add(len).write(byte) };
+                len += 1;
+                at += 3;
+                continue;
+            }
+            if bytes[at] == b'+' {
+                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+                unsafe { base.add(len).write(b' ') };
+                len += 1;
+                at += 1;
+                continue;
+            }
+            let start = at;
+            at += 1;
+            while at < bytes.len()
+                && bytes[at] != b'+'
+                && escape_byte(bytes, at).is_none()
+            {
+                at += 1;
+            }
+            let run = &bytes[start..at];
+            // SAFETY: every output consumes at least one input, so len + run.len() <= bytes.len() <= 64.
+            unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), base.add(len), run.len()) };
+            len += run.len();
         }
         // SAFETY: the loop initialised bytes 0..len.
-        let decoded = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
-            *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
-            return;
+        let decoded = unsafe { std::slice::from_raw_parts(base, len) };
+        match std::str::from_utf8(decoded) {
+            Ok(text) => out.push_str(text),
+            Err(_) => {
+                *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+            }
         }
-        // SAFETY: ASCII is UTF-8, and non-ASCII was validated above.
-        out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
         return;
     }
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -231,12 +264,20 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
 }
 
 #[inline]
-fn decode_next(bytes: &[u8], at: usize) -> (u8, usize) {
+fn escape_byte(bytes: &[u8], at: usize) -> Option<u8> {
     if bytes[at] == b'%'
         && at + 2 < bytes.len()
         && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
     {
-        return (hi << 4 | lo, 3);
+        return Some(hi << 4 | lo);
+    }
+    None
+}
+
+#[inline]
+fn decode_next(bytes: &[u8], at: usize) -> (u8, usize) {
+    if let Some(byte) = escape_byte(bytes, at) {
+        return (byte, 3);
     }
     if bytes[at] == b'+' {
         return (b' ', 1);

@@ -320,15 +320,11 @@ fn write_hawk_normalised<S: TextSink>(
     out.push_byte(b'\n');
     out.push_str(nonce);
     out.push_byte(b'\n');
-    for ch in method.chars() {
-        out.push_char(ch.to_ascii_uppercase());
-    }
+    out.push_ascii_upper(method);
     out.push_byte(b'\n');
     out.push_str(path);
     out.push_byte(b'\n');
-    for ch in host.chars() {
-        out.push_char(ch.to_ascii_lowercase());
-    }
+    out.push_ascii_lower(host);
     out.push_byte(b'\n');
     push_u64(out, u64::from(port));
     out.push_byte(b'\n');
@@ -356,9 +352,7 @@ fn push_u64<S: TextSink>(out: &mut S, value: u64) {
             break;
         }
     }
-    for &byte in &digits[at..] {
-        out.push_byte(byte);
-    }
+    out.push_bytes(&digits[at..]);
 }
 
 /// One request's worth of what Hawk signs: where it went and what it carried.
@@ -702,6 +696,18 @@ trait TextSink {
     fn push_bytes(&mut self, bytes: &[u8]);
     fn push_byte(&mut self, byte: u8);
     fn push_char(&mut self, ch: char);
+
+    fn push_ascii_upper(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.push_char(ch.to_ascii_uppercase());
+        }
+    }
+
+    fn push_ascii_lower(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.push_char(ch.to_ascii_lowercase());
+        }
+    }
 }
 
 impl TextSink for String {
@@ -714,11 +720,34 @@ impl TextSink for String {
     }
 
     fn push_byte(&mut self, byte: u8) {
-        self.push(char::from(byte));
+        if byte.is_ascii() {
+            // SAFETY: an ASCII byte keeps the string UTF-8.
+            unsafe { self.as_mut_vec().push(byte) };
+        } else {
+            self.push(char::from(byte));
+        }
     }
 
     fn push_char(&mut self, ch: char) {
         self.push(ch);
+    }
+
+    fn push_ascii_upper(&mut self, text: &str) {
+        let start = self.len();
+        self.push_str(text);
+        // SAFETY: ASCII case mapping changes only ASCII bytes and keeps UTF-8.
+        for byte in unsafe { self.as_mut_vec()[start..].iter_mut() } {
+            byte.make_ascii_uppercase();
+        }
+    }
+
+    fn push_ascii_lower(&mut self, text: &str) {
+        let start = self.len();
+        self.push_str(text);
+        // SAFETY: ASCII case mapping changes only ASCII bytes and keeps UTF-8.
+        for byte in unsafe { self.as_mut_vec()[start..].iter_mut() } {
+            byte.make_ascii_lowercase();
+        }
     }
 }
 
@@ -755,6 +784,14 @@ impl<const N: usize> TextSink for InlineWriter<N> {
 
     fn push_char(&mut self, ch: char) {
         InlineWriter::push_char(self, ch);
+    }
+
+    fn push_ascii_upper(&mut self, text: &str) {
+        self.push_ascii_case(text, true);
+    }
+
+    fn push_ascii_lower(&mut self, text: &str) {
+        self.push_ascii_case(text, false);
     }
 }
 

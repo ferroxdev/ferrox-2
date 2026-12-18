@@ -2144,7 +2144,7 @@ mod tests {
                 &|method, url, _, body| {
                     calls.set(calls.get() + 1);
                     if method == "POST" {
-                        assert_ne!(body, []);
+                        assert!(!body.is_empty(), "a callback carries its code");
                         return Ok(reply(
                             302,
                             vec![(
