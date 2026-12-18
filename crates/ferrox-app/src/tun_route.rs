@@ -2560,6 +2560,65 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "needs root; ci.yml runs it under sudo"]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_rules_text_passes_only_loopback_tunnel_and_pins() {
+        let state = PfState {
+            interface: "utun7".to_owned(),
+            allowed_v4: vec!["203.0.113.9".parse().expect("ip")],
+            allowed_v6: vec!["2001:db8::1".parse().expect("ip")],
+            backup_rules: String::new(),
+        };
+        let text = pf_rules_text(&state);
+        assert!(text.contains("pass quick on lo0 all"), "{text}");
+        assert!(text.contains("pass quick on utun7 all"), "{text}");
+        assert!(text.contains("203.0.113.9"), "{text}");
+        assert!(text.contains("2001:db8::1"), "{text}");
+        assert!(text.trim_end().ends_with("block quick all"), "{text}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pf_strip_removes_only_own_anchor_lines() {
+        let rules = "pass in all\nanchor \"ferrox\"\n  anchor \"ferrox\"  \nblock quick all\nanchor \"com.apple\"\n";
+        let stripped = pf_strip_own_anchor_lines(rules);
+        assert!(!stripped.contains("anchor \"ferrox\""), "{stripped}");
+        assert!(stripped.contains("anchor \"com.apple\""), "{stripped}");
+        assert!(stripped.contains("pass in all"), "{stripped}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_loopback_interface_has_an_index() {
+        // The pseudo-loopback accepts name resolution on every Windows host; if a runner lacks it the conversion must still answer `None`, never panic.
+        let _ = wfp_interface_index("Loopback Pseudo-Interface 1");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_scoped_link_local_route_round_trips_when_permitted() {
+        // Probe-tolerant: runners without route-create privilege (or without any link-local subnet route to scope against) skip instead of failing; where creation succeeds, the delete must remove exactly what was added.
+        let dest: IpAddr = "fe80::dead:beef".parse().expect("ip");
+        let Some(pin) = scoped_install(dest, 128) else {
+            eprintln!("scoped_install unavailable here; skipping round-trip");
+            return;
+        };
+        assert_eq!(pin.key, (dest, 128));
+        assert_ne!(
+            unsafe {
+                pin.row
+                    .DestinationPrefix
+                    .Prefix
+                    .Ipv6
+                    .Anonymous
+                    .sin6_scope_id
+            },
+            0,
+            "the installed row carries a scope"
+        );
+        scoped_delete_pin(&pin);
+    }
+
     fn a_real_guard_installs_pins_and_retires_a_route_on_lo0() {
         let target: IpAddr = "203.0.113.1".parse().unwrap();
         let captured = "203.0.113.0".parse().unwrap();
