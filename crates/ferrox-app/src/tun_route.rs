@@ -3663,10 +3663,15 @@ mod tests {
         let installed = manager.find_route(&target).expect("read").expect("route");
         assert_eq!(installed.prefix(), 24);
         drop(first);
-        assert!(
-            manager.find_route(&target).expect("read").is_none(),
-            "the captured route is retired with the guard"
-        );
+        // macOS deletes that miss on the first attempt land in the pending-retry queue, so retirement is eventual there rather than synchronous: poll briefly instead of asserting the instant.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while manager.find_route(&target).expect("read").is_some() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the captured route is retired with the guard"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     #[cfg(target_os = "linux")]
