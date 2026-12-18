@@ -183,11 +183,11 @@ fn ranges_remove_in_place() {
     assert_eq!(ranges.as_ptr(), base);
     assert_eq!(ranges.capacity(), capacity);
     frames::remove(&mut ranges, 2, 4);
-    assert_eq!(ranges, vec![(0, 2), (20, 30)]);
+    assert_eq!(ranges, vec![(0, 2), (4, 10), (20, 30)]);
     assert_eq!(ranges.as_ptr(), base);
     assert_eq!(ranges.capacity(), capacity);
     frames::remove(&mut ranges, 5, 25);
-    assert_eq!(ranges, vec![(0, 2), (25, 30)]);
+    assert_eq!(ranges, vec![(0, 2), (4, 5), (25, 30)]);
     assert_eq!(ranges.as_ptr(), base);
     assert_eq!(ranges.capacity(), capacity);
     frames::remove(&mut ranges, 0, 30);
