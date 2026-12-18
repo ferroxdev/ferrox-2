@@ -110,11 +110,11 @@ const FALLBACKS: [&str; 3] = [
     "api.accounts.firefox.com",
 ];
 
-/// Cookies kept by domain, so a challenge solved on one host does not travel to another.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
 /// Upper bound on jar entries: far above any real foxy flow, far below memory-visible.
 const MAX_COOKIES: usize = 128;
 
+/// Cookies kept by domain, so a challenge solved on one host does not travel to another.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Jar {
     by_name: BTreeMap<(String, String), (String, bool)>,
 }
