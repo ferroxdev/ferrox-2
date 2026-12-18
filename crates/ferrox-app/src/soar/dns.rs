@@ -390,7 +390,7 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
     if !aaaa.is_empty() && !a.has_txt {
         let mut data = vec![0u8; aaaa.len() * AAAA_CHUNK];
         let mut seen = [false; 256];
-        for rr in aaaa {
+        for &rr in &aaaa {
             let k = rr[0] as usize;
             if k >= aaaa.len() || seen[k] {
                 return Err("soar: malformed DNS message".to_owned());
