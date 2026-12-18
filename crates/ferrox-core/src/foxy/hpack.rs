@@ -791,11 +791,8 @@ fn qpack_walk<'a>(
                 return None;
             }
             let index = read_integer(block, &mut at, 6)?;
-            let (name, value) = QPACK_STATIC.get(index)?;
-            if !visit(
-                Literal::Borrowed(name.as_bytes()),
-                Literal::Borrowed(value.as_bytes()),
-            ) {
+            let (name, value) = *QPACK_STATIC.get(index)?;
+            if !visit(Literal::Borrowed(name), Literal::Borrowed(value)) {
                 return Some(());
             }
         } else if first & 0xC0 == 0x40 {
@@ -804,9 +801,9 @@ fn qpack_walk<'a>(
                 return None;
             }
             let index = read_integer(block, &mut at, 4)?;
-            let (name, _) = QPACK_STATIC.get(index)?;
+            let (name, _) = *QPACK_STATIC.get(index)?;
             let value = string_literal(block, &mut at)?;
-            if !visit(Literal::Borrowed(name.as_bytes()), value) {
+            if !visit(Literal::Borrowed(name), value) {
                 return Some(());
             }
         } else if first & 0xE0 == 0x20 {
@@ -834,6 +831,7 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 /// Visits each field of a QPACK block without building the field list. Returning `false` stops the walk; a malformed or dynamic line still returns `None`.
+#[must_use]
 pub fn qpack_visit(block: &[u8], mut visit: impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
     qpack_walk(block, |name, value| {
         visit(name.as_bytes(), value.as_bytes())
