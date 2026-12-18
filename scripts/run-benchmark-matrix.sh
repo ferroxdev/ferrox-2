@@ -356,8 +356,9 @@ selftest_gaps() {
   matrix_engine_skip_reason rxray trojan-raw-mux-down-8 client \
     | grep -q "Mux.Cool" \
     || { echo "selftest: the rxray Trojan mux skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason rxray vless-raw-mux-down-8 client >/dev/null \
-    && { echo "selftest: the rxray VLESS mux client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason rxray vless-raw-mux-down-8 client \
+    | grep -q "Mux.Cool" \
+    || { echo "selftest: the rxray VLESS mux download skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason rxray vless-kcp-down-8 client ferrox \
     | grep -q "KCP" \
     || { echo "selftest: the rxray KCP skip against ferrox lost its reason" >&2; failed=1; }

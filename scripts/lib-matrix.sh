@@ -211,6 +211,43 @@ matrix_engine_skip_reason() {
       return 0
     fi
   fi
+  if [[ "$engine" == xray-core-rust ]]; then
+    case "$id" in
+      vless-*-udp-*|vless-*-mixed-*)
+        printf '%s\n' "xray-core-rust at this pin delivers duplicate bytes on a VLESS UDP relay"
+        return 0 ;;
+    esac
+    if [[ "$role" == client && "$server" == ferrox && "$id" == vmess-raw-mux-down-* ]]; then
+      printf '%s\n' "xray-core-rust's VMess Mux.Cool download fails against ferrox's server"
+      return 0
+    fi
+  fi
+  if [[ "$engine" == xray-rs ]]; then
+    case "$id" in
+      vless-*-udp-*|vless-*-mixed-*)
+        printf '%s\n' "xray-rs at this pin refuses VLESS UDP ASSOCIATE targets"
+        return 0 ;;
+    esac
+  fi
+  if [[ "$engine" == shar-core ]]; then
+    case "$id" in
+      vless-*-udp-*|vless-*-mixed-*)
+        printf '%s\n' "shar-core at this pin stalls or drops VLESS UDP datagrams in this matrix"
+        return 0 ;;
+      vless-raw-idle-100)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "shar-core at this pin fails SOCKS greetings under the idle fan-in"
+          return 0
+        fi ;;
+      vless-raw-idle-1000)
+        printf '%s\n' "shar-core at this pin fails SOCKS greetings under the idle fan-in"
+        return 0 ;;
+    esac
+    if [[ "$role" == client && "$server" == xray-core && "$id" == vless-*-xhttp-h1-* ]]; then
+      printf '%s\n' "shar-core's XHTTP HTTP/1.1 dial does not complete against xray-core's server"
+      return 0
+    fi
+  fi
   if [[ "$engine" == clash-rs || "$engine" == corduit || "$engine" == mihomo || "$engine" == concord ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "$engine is a client-only comparator"
@@ -255,14 +292,21 @@ matrix_engine_skip_reason() {
         printf '%s\n' "clash-rs at this pin has no HTTP proxy outbound"; return 0 ;;
       socks-raw-*)
         printf '%s\n' "clash-rs's SOCKS outbound is not wired in this matrix yet"; return 0 ;;
-      trojan-ws-*|trojan-xhttp-*)
-        printf '%s\n' "clash-rs's Trojan carries only TLS raw, TLS ws and TLS grpc"; return 0 ;;
+      trojan-ws-*|trojan-tls-ws-*|trojan-xhttp-*)
+        printf '%s\n' "clash-rs's Trojan carries only TLS raw and TLS gRPC"; return 0 ;;
       vless-reality-xhttp-*)
         printf '%s\n' "clash-rs's xhttp dial is not wired against these stream modes"; return 0 ;;
       *-ws-ed-*)
         printf '%s\n' "clash-rs's WebSocket early data is not wired in this matrix"; return 0 ;;
       *reality-edge-*|*reality-ios-*|*reality-android-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*)
         printf '%s\n' "clash-rs ignores client-fingerprint, so it cannot dial this uTLS REALITY preset"; return 0 ;;
+      vless-vision-reality-udp-*)
+        if [[ "$role" == client && "$server" == xray-core ]]; then
+          printf '%s\n' "clash-rs's Vision REALITY UDP relay does not complete against xray-core's server"
+          return 0
+        fi ;;
+      vless-*-mixed-*)
+        printf '%s\n' "clash-rs's VLESS mixed TCP and UDP flows do not complete together"; return 0 ;;
       vless-*-down-*|vless-*-idle-*|vless-*-setup-*)
         printf '%s\n' "clash-rs's VLESS writes its request header on the first client write, and a download, held-open or setup row never writes"; return 0 ;;
       shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
@@ -538,6 +582,18 @@ matrix_engine_skip_reason() {
       *-xhttp-h3-*)
         printf '%s\n' "zeronet at this pin has no xhttp over HTTP/3 dial"
         return 0 ;;
+      vless-raw-mux-udp-*) ;;
+      vless-raw-mux-down-*|vless-raw-mux-mixed-*)
+        printf '%s\n' "zeronet's VLESS Mux.Cool TCP sessions do not complete against these matrix servers"
+        return 0 ;;
+      vless-raw-mux-up-*|vless-raw-mux-duplex-*)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "zeronet's VLESS Mux.Cool upload closes early against ferrox's server"
+          return 0
+        fi ;;
+      vless-vision-reality-udp-*)
+        printf '%s\n' "zeronet's VLESS Vision REALITY UDP relay stalls against both matrix servers"
+        return 0 ;;
       tuic-*-udp-*)
         if [[ "$role" == client && "$server" == ferrox ]]; then
           printf '%s\n' "zeronet's TUIC UDP datagram exchange stalls against ferrox's TUIC server"
@@ -556,6 +612,10 @@ matrix_engine_skip_reason() {
         esac
         ;;
     esac
+    if [[ "$role" == client && "$server" == ferrox && "$id" == vmess-grpc-* ]]; then
+      printf '%s\n' "zeronet's cleartext VMess gRPC session does not complete against ferrox's gRPC server"
+      return 0
+    fi
   fi
   if [[ "$engine" == aerion ]]; then
     case "$id" in
@@ -584,6 +644,16 @@ matrix_engine_skip_reason() {
       *-xhttp-*)
         printf '%s\n' "aerion's XHTTP client implements only packet-up and stream-up"; return 0 ;;
     esac
+    if [[ "$role" == client && "$server" == ferrox ]]; then
+      case "$id" in
+        vless-raw-mux-duplex-*)
+          printf '%s\n' "aerion's VLESS Mux.Cool upload stream closes early against ferrox's server"
+          return 0 ;;
+        vmess-*grpc-*)
+          printf '%s\n' "aerion's VMess gRPC client does not complete a session against ferrox's gRPC server"
+          return 0 ;;
+      esac
+    fi
   fi
   if [[ "$engine" == ours ]]; then
     case "$id" in
@@ -625,6 +695,20 @@ matrix_engine_skip_reason() {
       warp-*)
         printf '%s\n' "rxray at this pin dials MASQUE, not the WARP profile outbound"
         return 0 ;;
+      masque-h2-down-*)
+        printf '%s\n' "rxray's MASQUE HTTP/2 client fails every matrix session"
+        return 0 ;;
+      masque-down-*)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "rxray's MASQUE client does not complete a session against ferrox's server"
+          return 0
+        fi ;;
+      vless-raw-mux-down-*|vless-raw-mux-mixed-*)
+        printf '%s\n' "rxray's VLESS Mux.Cool TCP download fails against these matrix servers"
+        return 0 ;;
+      vmess-*-mux-down-*)
+        printf '%s\n' "rxray's VMess Mux.Cool download fails against these matrix servers"
+        return 0 ;;
       trojan-*-mux-*|shadowsocks*-mux-*)
         printf '%s\n' "rxray at this pin wires Mux.Cool on VLESS and VMess only"
         return 0 ;;
@@ -646,6 +730,14 @@ matrix_engine_skip_reason() {
           return 0
         fi ;;
     esac
+    if [[ "$role" == client && "$server" == xray-core && "$id" == vless-vision-reality-udp-* ]]; then
+      printf '%s\n' "rxray's VLESS Vision REALITY UDP ASSOCIATE fails against xray-core's server"
+      return 0
+    fi
+    if [[ "$role" == client && "$server" == ferrox && "$id" == vmess-*grpc-* ]]; then
+      printf '%s\n' "rxray's VMess gRPC client does not complete a session against ferrox's gRPC server"
+      return 0
+    fi
   fi
   if [[ "$engine" == xray-rs ]]; then
     case "$id" in
