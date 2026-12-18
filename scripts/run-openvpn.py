@@ -92,14 +92,16 @@ def server_profile(config, profile):
     directory = settings.get("pki") or os.environ.get("MATRIX_OPENVPN_PKI")
     port = settings.get("port") or os.environ.get("MATRIX_OPENVPN_PORT")
     sink = settings.get("sink") or SINK
+    network = settings.get("network") or "tcp"
     if not directory or not port:
         fail("the server cell has no pki or port")
+    proto = "udp" if network.startswith("udp") else "tcp-server"
     pki(directory)
     with open(profile, "w") as file:
         file.write(
             f"""port {port}
 local 0.0.0.0
-proto tcp-server
+proto {proto}
 dev tun
 duplicate-cn
 topology subnet
@@ -122,11 +124,13 @@ verb 3
 
 
 def client_profile(profile, port, directory, remote_host):
+    network = os.environ.get("MATRIX_OPENVPN_NETWORK", "tcp")
+    proto = "udp" if network.startswith("udp") else "tcp-client"
     with open(profile, "w") as file:
         file.write(
             f"""client
 dev tun
-proto tcp-client
+proto {proto}
 remote {remote_host} {port}
 nobind
 persist-key

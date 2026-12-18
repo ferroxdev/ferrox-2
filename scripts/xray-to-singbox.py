@@ -827,7 +827,7 @@ def _openvpn_server(settings):
         "tag": settings.get("tag", "openvpn-server"),
         "listen": settings.get("listen", "0.0.0.0"),
         "listen_port": int(port),
-        "network": "tcp",
+        "network": settings.get("network", "tcp"),
         "address": ["10.8.0.1/24"],
         "topology": "subnet",
         "tls": {

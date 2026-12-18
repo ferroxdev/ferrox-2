@@ -62,6 +62,7 @@ matrix_tcp_udp_srvport() {
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
+    openvpn-udp-*) return 0 ;;
     *-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*) return 0 ;;
     *) return 1 ;;
   esac
@@ -1634,10 +1635,12 @@ scenario_config() {
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     openvpn-*)
       local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
+      local network="tcp"
+      [[ "$1" == openvpn-udp-* ]] && network="udp"
       [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
       cat <<EOF
-{"inbounds": [], "openvpn_server": {"tag": "matrix-server", "port": $port, "pki": "$dir", "sink": "$sink"},
- "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "tcp",
+{"inbounds": [], "openvpn_server": {"tag": "matrix-server", "port": $port, "pki": "$dir", "sink": "$sink", "network": "$network"},
+ "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "$network",
    "tls": {"server_name": "server.test", "certificate_path": "$dir/ca.pem",
            "client_certificate_path": "$dir/client.pem", "client_key_path": "$dir/client.key"},
    "data_ciphers": ["AES-256-GCM"], "auth": "SHA256", "mtu": 1500}},
@@ -1782,6 +1785,10 @@ standard_scenarios() {
   echo "openvpn-tcp-up-1 upload 1 2048 65536"
   echo "openvpn-tcp-duplex-8 full-duplex 8 128 65536"
   echo "openvpn-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "openvpn-udp-down-8 download 8 256 65536"
+  echo "openvpn-udp-up-1 upload 1 2048 65536"
+  echo "openvpn-udp-duplex-8 full-duplex 8 128 65536"
+  echo "openvpn-udp-latency-1 tcp-latency 1 1000 64 0"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
   echo "vmess-tls-ws-down-8 download 8 256 65536"
   echo "trojan-tls-ws-down-8 download 8 256 65536"

@@ -96,6 +96,11 @@ enum Wire {
         buffer: Box<[u8]>,
         timeout: Option<Duration>,
     },
+    UdpServer {
+        socket: UdpSocket,
+        remote: SocketAddr,
+        inbound: Receiver<Vec<u8>>,
+    },
     Tcp {
         stream: Connection,
         incoming: Vec<u8>,
@@ -175,6 +180,12 @@ impl Wire {
                 socket.send(packet)?;
                 Ok(())
             }
+            Self::UdpServer {
+                socket, remote, ..
+            } => {
+                socket.send_to(packet, *remote)?;
+                Ok(())
+            }
             Self::Tcp { stream, .. } => {
                 let length = u16::try_from(packet.len()).map_err(|_| {
                     io::Error::other("openvpn TCP frame is longer than 65535 bytes")
@@ -205,7 +216,7 @@ impl Wire {
     }
 
     fn send_many(&mut self, packets: &[Vec<u8>]) -> io::Result<()> {
-        if matches!(self, Self::Udp { .. }) {
+        if matches!(self, Self::Udp { .. } | Self::UdpServer { .. }) {
             for packet in packets {
                 self.send(packet)?;
             }
@@ -254,6 +265,24 @@ impl Wire {
                     Ok(size) => Ok(Some(buffer[..size].to_vec())),
                     Err(error) if TlsError::is_timeout(&error) => Ok(None),
                     Err(error) => Err(error),
+                }
+            }
+            Self::UdpServer { inbound, .. } => {
+                if timeout.is_zero() {
+                    return match inbound.try_recv() {
+                        Ok(packet) => Ok(Some(packet)),
+                        Err(mpsc::TryRecvError::Empty) => Ok(None),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                        }
+                    };
+                }
+                match inbound.recv_timeout(timeout) {
+                    Ok(packet) => Ok(Some(packet)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    }
                 }
             }
             Self::Tcp {
@@ -1229,6 +1258,7 @@ fn finish_inbound(
 #[derive(Clone, Debug)]
 struct OpenVpnServerConfig {
     address: SocketAddr,
+    network: String,
     tls: Arc<TlsServerConfig>,
     data_ciphers: Vec<String>,
     fallback_cipher: String,
@@ -1253,12 +1283,14 @@ impl OpenVpnServerConfig {
             .parse::<IpAddr>()
             .map_err(|_| format!("openvpn_server: listen `{listen}` is not an IP"))?;
         let network = field_str(settings, "network", "network").unwrap_or("tcp");
-        if !matches!(network, "tcp" | "tcp4" | "tcp6") {
+        if !matches!(network, "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6") {
             return Err(format!(
-                "openvpn_server: unsupported network `{network}` (expected tcp, tcp4 or tcp6)"
+                "openvpn_server: unsupported network `{network}` (expected tcp, tcp4, tcp6, udp, udp4 or udp6)"
             ));
         }
-        if (network == "tcp4" && !ip.is_ipv4()) || (network == "tcp6" && !ip.is_ipv6()) {
+        if ((network == "tcp4" || network == "udp4") && !ip.is_ipv4())
+            || ((network == "tcp6" || network == "udp6") && !ip.is_ipv6())
+        {
             return Err(format!("openvpn_server: `{network}` cannot listen on {ip}"));
         }
         let port = field_u32(settings, "port", "port").unwrap_or(u32::from(DEFAULT_PORT));
@@ -1340,6 +1372,7 @@ impl OpenVpnServerConfig {
         };
         Ok(Self {
             address: SocketAddr::new(ip, port),
+            network: network.to_owned(),
             tls,
             data_ciphers,
             fallback_cipher,
@@ -1357,6 +1390,9 @@ pub(crate) fn serve_server(settings: &Json, out: Outbound, test: bool) -> Result
     let config = Arc::new(OpenVpnServerConfig::parse(settings)?);
     if test {
         return Ok(());
+    }
+    if config.network.starts_with("udp") {
+        return serve_server_udp(config, out);
     }
     let address = config.address;
     let listener = crate::conn::Listener::bind(&Target::Ip(address))
@@ -1383,7 +1419,87 @@ pub(crate) fn serve_server(settings: &Json, out: Outbound, test: bool) -> Result
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+fn serve_server_udp(config: Arc<OpenVpnServerConfig>, out: Outbound) -> Result<(), String> {
+    let address = config.address;
+    let socket = UdpSocket::bind(address)
+        .map_err(|error| format!("openvpn_server: cannot bind UDP on {address}: {error}"))?;
+    let socket = Arc::new(socket);
+    let peers: Arc<Mutex<std::collections::HashMap<SocketAddr, (u64, Sender<Vec<u8>>)>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server-udp".to_owned())
+        .spawn(move || {
+            let mut buffer = vec![0u8; 65_535];
+            let mut next_peer = 0u64;
+            loop {
+                let (size, remote) = match socket.recv_from(&mut buffer) {
+                    Ok(received) => received,
+                    Err(error) => {
+                        eprintln!("openvpn_server: UDP receive: {error}");
+                        continue;
+                    }
+                };
+                let packet = buffer[..size].to_vec();
+                let mut map = peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let packet = match map.get(&remote) {
+                    Some((_, sender)) => match sender.send(packet) {
+                        Ok(()) => continue,
+                        Err(mpsc::SendError(packet)) => packet,
+                    },
+                    None => packet,
+                };
+                let (sender, inbound) = mpsc::channel();
+                let _ = sender.send(packet);
+                next_peer = next_peer.wrapping_add(1);
+                let peer = next_peer;
+                map.insert(remote, (peer, sender.clone()));
+                drop(map);
+                let Ok(worker_socket) = socket.try_clone() else {
+                    let mut map = peers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.get(&remote).is_some_and(|(id, _)| *id == peer) {
+                        map.remove(&remote);
+                    }
+                    continue;
+                };
+                let config = Arc::clone(&config);
+                let out = out.clone();
+                let worker_peers = Arc::clone(&peers);
+                let spawned = std::thread::Builder::new()
+                    .name("ferrox-openvpn-server-conn".to_owned())
+                    .spawn(move || {
+                        let wire = Wire::UdpServer {
+                            socket: worker_socket,
+                            remote,
+                            inbound,
+                        };
+                        if let Err(error) = run_server_wire(&config, out, wire, remote) {
+                            eprintln!("openvpn_server: {error}");
+                        }
+                        let mut map = worker_peers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if map.get(&remote).is_some_and(|(id, _)| *id == peer) {
+                            map.remove(&remote);
+                        }
+                    });
+                if spawned.is_err() {
+                    let mut map = peers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.get(&remote).is_some_and(|(id, _)| *id == peer) {
+                        map.remove(&remote);
+                    }
+                }
+            }
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the UDP receive thread: {error}"))?;
+    Ok(())
+}
+
 fn run_server_connection(
     config: &OpenVpnServerConfig,
     out: Outbound,
@@ -1396,6 +1512,23 @@ fn run_server_connection(
     stream
         .set_write_timeout(Some(DIAL_TIMEOUT))
         .map_err(|error| format!("openvpn_server: write timeout: {error}"))?;
+    let wire = Wire::Tcp {
+        stream,
+        incoming: Vec::new(),
+        cursor: 0,
+        chunk: vec![0u8; 65_536].into_boxed_slice(),
+        timeout: None,
+    };
+    run_server_wire(config, out, wire, remote)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_server_wire(
+    config: &OpenVpnServerConfig,
+    out: Outbound,
+    wire: Wire,
+    remote: SocketAddr,
+) -> Result<(), String> {
     let local = random_session_id()?;
     let shared = Arc::new(Mutex::new(RawQueues {
         outbound: VecDeque::new(),
@@ -1404,13 +1537,7 @@ fn run_server_connection(
     let handshaking = Arc::new(AtomicBool::new(true));
     let wake = Wake::new();
     let mut control = ControlStream::new(
-        Wire::Tcp {
-            stream,
-            incoming: Vec::new(),
-            cursor: 0,
-            chunk: vec![0u8; 65_536].into_boxed_slice(),
-            timeout: None,
-        },
+        wire,
         remote,
         local,
         ControlProtection::None,
@@ -1439,10 +1566,11 @@ fn run_server_connection(
             client_session_id: &client_session,
             server_session_id: &local,
             protocol: TlsProtocol::from_network(
-                if config.address.is_ipv6() {
-                    "tcp6"
-                } else {
-                    "tcp"
+                match (config.network.starts_with("tcp"), config.address.is_ipv6()) {
+                    (true, true) => "tcp6",
+                    (true, false) => "tcp",
+                    (false, true) => "udp6",
+                    (false, false) => "udp",
                 },
                 false,
             ),

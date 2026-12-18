@@ -1131,8 +1131,13 @@ while read -r id traffic connections iterations payload duration_ms; do
     if [[ "$id" == openvpn-* ]]; then
       readyport="$srvport"
       export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
+      if [[ "$id" == openvpn-udp-* ]]; then
+        export MATRIX_OPENVPN_NETWORK=udp
+      else
+        export MATRIX_OPENVPN_NETWORK=tcp
+      fi
     else
-      unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
+      unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP MATRIX_OPENVPN_NETWORK
     fi
     coverport=""
     if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
@@ -1348,7 +1353,14 @@ PY
         continue
       fi
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
-      if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
+      if [[ "$id" == openvpn-udp-* ]]; then
+        ready=0
+        matrix_wait_udp 127.0.0.1 "$readyport" || ready=1
+      else
+        ready=0
+        matrix_wait_tcp 127.0.0.1 "$readyport" || ready=1
+      fi
+      if (( ready )) || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")
         status=1
         {

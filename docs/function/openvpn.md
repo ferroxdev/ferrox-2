@@ -190,9 +190,10 @@ has been blessed; the four rows above stay `UNBLESSED` until
 No CI benchmark has measured an OpenVPN data record, so
 `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
 The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
-`openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C
-server, ferrox and sing-box serve them, and the official OpenVPN 3 client,
-ferrox and sing-box are measured as clients. The lane is Linux-only because
+`openvpn-tcp-duplex-8`, `openvpn-tcp-latency-1`, `openvpn-udp-down-8`,
+`openvpn-udp-up-1`, `openvpn-udp-duplex-8` and `openvpn-udp-latency-1`: the
+official OpenVPN C server, ferrox and sing-box serve them, and the official
+OpenVPN 3 client, ferrox and sing-box are measured as clients. The lane is Linux-only because
 both official comparators need a real TUN device, so other runners report it
 skipped rather than green.
 
