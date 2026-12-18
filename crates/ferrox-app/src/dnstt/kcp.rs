@@ -814,7 +814,9 @@ impl KcpConn {
                     let n = state.kcp.recv(out);
                     return Ok(n.max(0) as usize);
                 }
-                let mut buffer = vec![0u8; size];
+                let mut buffer = std::mem::take(&mut state.buffer);
+                buffer.clear();
+                buffer.resize(size, 0);
                 let n = state.kcp.recv(&mut buffer);
                 if n > 0 {
                     let n = n as usize;
@@ -824,6 +826,9 @@ impl KcpConn {
                     state.offset = copy;
                     return Ok(copy);
                 }
+                buffer.clear();
+                state.buffer = buffer;
+                state.offset = 0;
             }
             state = self.cv.wait(state).unwrap();
         }
@@ -985,5 +990,47 @@ impl KcpListener {
         state.sessions.clear();
         drop(state);
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push(conv: u32, sn: u32, data: &[u8]) -> Vec<u8> {
+        let seg = Segment {
+            conv,
+            cmd: CMD_PUSH,
+            sn,
+            data: data.to_vec(),
+            ..Segment::default()
+        };
+        let mut out = Vec::new();
+        seg.encode(&mut out);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn read_some_reuses_the_leftover_buffer() {
+        let conn = KcpConn::new(7, 1400, Arc::new(|_| {}));
+        conn.input(&push(7, 0, b"first"));
+        let mut byte = [0u8; 1];
+        assert_eq!(conn.read_some(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [b'f']);
+        let pointer = conn.state.lock().unwrap().buffer.as_ptr();
+        let capacity = conn.state.lock().unwrap().buffer.capacity();
+        let mut rest = [0u8; 4];
+        conn.read_some(&mut rest).unwrap();
+        assert_eq!(&rest, b"irst");
+        conn.input(&push(7, 1, b"other"));
+        conn.read_some(&mut byte).unwrap();
+        assert_eq!(byte, [b'o']);
+        assert!(std::ptr::eq(
+            conn.state.lock().unwrap().buffer.as_ptr(),
+            pointer
+        ));
+        assert_eq!(conn.state.lock().unwrap().buffer.capacity(), capacity);
+        conn.close();
     }
 }
