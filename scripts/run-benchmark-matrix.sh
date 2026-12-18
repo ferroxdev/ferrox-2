@@ -739,7 +739,7 @@ plan_server_usable() {
 
 plan_needed_engines() {
   local entry label id server reference_engine shard_count needs_reference
-  local plan_labels="" needed="" serving cell_labels seen out=""
+  local plan_labels="" needed="" serving cell_labels seen="" out=""
   local -a ids=()
   resolve_engine_list
   for entry in ${engines_list//,/ }; do
