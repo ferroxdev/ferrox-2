@@ -452,17 +452,19 @@ impl SoarClient {
         let Ok(mut answer) = dns::parse_answer(bytes) else {
             return false;
         };
-        let known = self
-            .inflight
-            .get(&answer.txn)
-            .or_else(|| self.late.get(&answer.txn));
-        let Some((pn, sent, _, expected)) = known else {
-            return false;
-        };
-        let (pn, sent) = (*pn, *sent);
-        if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
-            return false;
-        }
+        let (pn, sent) = if let Some((pn, sent, _, expected)) = self.inflight.get(&answer.txn) {
+                if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
+                    return false;
+                }
+                (*pn, *sent)
+            } else if let Some((pn, sent, _, expected)) = self.late.get(&answer.txn) {
+                if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
+                    return false;
+                }
+                (*pn, *sent)
+            } else {
+                return false;
+            };
         if answer.rcode == 3 {
             if answer.has_txt
                 && answer.txt.len() == super::SIG
