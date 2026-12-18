@@ -118,7 +118,11 @@ unsafe fn encode_raw(bytes: &[u8], ptr: *mut u8) {
         }
         at += 4;
     }
-    debug_assert_eq!(at, encoded_len(bytes.len()), "the alphabet fills the exact coded length");
+    debug_assert_eq!(
+        at,
+        encoded_len(bytes.len()),
+        "the alphabet fills the exact coded length"
+    );
 }
 
 /// The coded length of `bytes`, saturated: a length no `usize` buffer could hold is `usize::MAX`, so the caller's window check refuses it instead of wrapping short.
