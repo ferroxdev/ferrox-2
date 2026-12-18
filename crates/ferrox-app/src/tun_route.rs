@@ -855,10 +855,10 @@ struct WfpState {
 
 #[cfg(target_os = "windows")]
 const WFP_SUBLAYER: windows_sys::core::GUID =
-    windows_sys::core::GUID::from_u128(0x9f3a_1c4e_7b2d_4a51_8f0e_1c2d_3a4b5e6f1);
+    windows_sys::core::GUID::from_u128(0x9f3a1c4e_7b2d_4a51_8f0e_1c2d3a4b5e6f);
 #[cfg(target_os = "windows")]
 const WFP_SESSION: windows_sys::core::GUID =
-    windows_sys::core::GUID::from_u128(0x5a17_0e2c_9d44_4b6a_a1c0_7d3e_5f6071829);
+    windows_sys::core::GUID::from_u128(0x5a170e2c_9d44_4b6a_a1c0_7d3e5f607182);
 #[cfg(target_os = "windows")]
 static WFP_FILTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -921,10 +921,10 @@ fn wfp_transact(
 
 #[cfg(target_os = "windows")]
 fn wfp_sweep(engine: windows_sys::Win32::Foundation::HANDLE) {
-    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSublayerDeleteByKey0;
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSubLayerDeleteByKey0;
     wfp_transact(engine, || {
         // SAFETY: engine is live; deleting an absent sublayer errors harmlessly inside the transaction.
-        let _ = unsafe { FwpmSublayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine, &WFP_SUBLAYER) };
         true
     });
 }
@@ -970,7 +970,7 @@ fn wfp_add_filter(
         Anonymous: unsafe { std::mem::zeroed() },
     };
     // SAFETY: filter/conditions/name outlive the call (the engine copies them); sd null, id discarded.
-    let rc = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null(), std::ptr::null_mut()) };
+    let rc = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), std::ptr::null_mut()) };
     rc == 0
 }
 
@@ -997,10 +997,10 @@ fn wfp_permit_addr_mask(
     prefix: u8,
 ) -> bool {
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_V4_ADDR_AND_MASK,
-        FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-        FWPM_CONDITION_IP_REMOTE_ADDRESS_V4, FWPM_CONDITION_IP_REMOTE_ADDRESS_V6,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+        FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     };
     if v6 {
         let boxed = Box::new(FWP_V6_ADDR_AND_MASK {
@@ -1105,7 +1105,7 @@ fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
         FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0, FWP_UINT32,
         FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_INDEX, FWPM_DISPLAY_DATA0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SUBLAYER0,
-        FwpmSublayerAdd0,
+        FwpmSubLayerAdd0,
     };
     let engine = wfp_open()?;
     wfp_sweep(engine);
@@ -1121,7 +1121,7 @@ fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
         };
         sublayer.weight = 0xFFFF;
         // SAFETY: sublayer/name outlive the call.
-        if unsafe { FwpmSublayerAdd0(engine, &sublayer, std::ptr::null()) } != 0 {
+        if unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null()) } != 0 {
             return false;
         }
         for layer in [
@@ -1218,11 +1218,11 @@ fn wfp_allow(state: &WfpState, address: IpAddr) {
 
 #[cfg(target_os = "windows")]
 fn wfp_delete() {
-    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSublayerDeleteByKey0;
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmSubLayerDeleteByKey0;
     let Some(engine) = wfp_open() else { return };
     wfp_transact(engine, || {
         // SAFETY: engine is live; absent sublayer errors harmlessly.
-        let _ = unsafe { FwpmSublayerDeleteByKey0(engine, &WFP_SUBLAYER) };
+        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine, &WFP_SUBLAYER) };
         true
     });
     wfp_close(engine);
