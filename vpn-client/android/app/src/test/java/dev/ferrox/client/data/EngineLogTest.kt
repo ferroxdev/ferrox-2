@@ -84,7 +84,7 @@ class EngineLogTest {
 
         var nonRaceAttempts = 0
         val nonRace = runCatching {
-            retryEphemeralOnce(false, { picks.removeAt(0) }) { _ ->
+            retryEphemeralOnce(false, { 1111 to 2222 }) { _ ->
                 nonRaceAttempts++
                 throw EngineException("config refused")
             }
