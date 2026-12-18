@@ -37,6 +37,7 @@ pub(crate) struct TailscaleOut {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum DnsLookup {
     Found(Vec<IpAddr>),
     NotFound,
@@ -444,7 +445,8 @@ impl TailscaleOut {
 
     pub(crate) fn serve_tcp(&self, _client: Connection, asked: &Destination, _prefix: &[u8]) {
         eprintln!(
-            "tailscale: the endpoint is not ready ({})",
+            "tailscale: endpoint `{}` is not ready ({})",
+            self.tag,
             asked.authority()
         );
     }
@@ -456,6 +458,7 @@ impl TailscaleOut {
         _peer: Option<IpAddr>,
         stop: Option<&AtomicBool>,
     ) {
+        eprintln!("tailscale: endpoint `{}` is not ready for UDP", self.tag);
         let _ = relay.set_read_timeout(Some(crate::budgets::SESSION_POLL));
         let mut buf = [0u8; 512];
         loop {
@@ -509,7 +512,7 @@ pub(crate) fn normalize_endpoints(root: &mut Json) -> Result<(), String> {
         return Ok(());
     };
     let endpoints = match value {
-        Json::Arr(items) => items.to_vec(),
+        Json::Arr(items) => items.clone(),
         Json::Null => return Ok(()),
         _ => return Err("endpoints is not an array".to_owned()),
     };
