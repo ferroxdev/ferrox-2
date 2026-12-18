@@ -1433,27 +1433,38 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
     let max_records = msg.len().saturating_sub(at) / 11;
-    let mut records: Vec<(String, u16, usize)> = Vec::with_capacity(answers.min(max_records));
-    let mut cname_count = 0usize;
+    let capacity = answers.min(max_records);
+    let mut cnames: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(capacity);
+    let mut cname_rdata = Vec::with_capacity(capacity);
+    let mut cname_next = Vec::with_capacity(capacity);
     for _ in 0..answers {
-        let mut owner = read_wire_name(msg, &mut at)?;
-        owner.make_ascii_lowercase();
+        let owner_at = at;
+        skip_wire_name(msg, &mut at)?;
         let kind = read_u16(msg, at)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
         if kind == 5 {
-            cname_count += 1;
+            let mut cursor = owner_at;
+            let mut owner = read_wire_name(msg, &mut cursor)?;
+            owner.make_ascii_lowercase();
+            let index = cname_rdata.len();
+            let next = match cnames.entry(owner) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(index);
+                    usize::MAX
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let next = *slot.get();
+                    slot.insert(index);
+                    next
+                }
+            };
+            cname_rdata.push(start);
+            cname_next.push(next);
         }
-        records.push((owner, kind, start));
         at = end;
-    }
-    let mut cnames: std::collections::HashMap<&str, Vec<usize>> =
-        std::collections::HashMap::with_capacity(cname_count);
-    for (index, (owner, kind, _)) in records.iter().enumerate() {
-        if *kind == 5 {
-            cnames.entry(owner.as_str()).or_default().push(index);
-        }
     }
     let queried = String::from_utf8_lossy(queried)
         .trim_end_matches('.')
@@ -1464,15 +1475,15 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         if !reachable.insert(owner.clone()) {
             continue;
         }
-        if let Some(indices) = cnames.get(owner.as_str()) {
-            for &index in indices {
-                let mut cursor = records[index].2;
-                let mut target = read_wire_name(msg, &mut cursor)?;
-                target.make_ascii_lowercase();
-                if !reachable.contains(target.as_str()) {
-                    pending.push(target);
-                }
+        let mut index = cnames.get(owner.as_str()).copied().unwrap_or(usize::MAX);
+        while index != usize::MAX {
+            let mut cursor = cname_rdata[index];
+            let mut target = read_wire_name(msg, &mut cursor)?;
+            target.make_ascii_lowercase();
+            if !reachable.contains(target.as_str()) {
+                pending.push(target);
             }
+            index = cname_next[index];
         }
     }
     Some(reachable)

@@ -27,6 +27,21 @@ SCENARIOS = (
     "v1_client_request_large",
     "v1_server_response_large",
     "v1_udp_unchecked_large",
+    "v2_verify_auth_request",
+    "v2_verify_auth_request_padding",
+    "v2_verify_auth_request_long",
+    "v2_verify_auth_request_any",
+    "v2_verify_auth_request_any_single",
+    "v2_verify_auth_request_any_many",
+    "v2_is_hysteria_auth_shape",
+    "v2_is_hysteria_auth_shape_padding",
+    "v2_is_hysteria_auth_shape_long",
+    "v2_read_auth_response",
+    "v2_read_auth_response_tcp",
+    "v2_read_auth_response_full_udp",
+    "v2_read_auth_response_full_tcp",
+    "v2_verify_auth_response",
+    "v2_verify_auth_response_padding",
 )
 
 

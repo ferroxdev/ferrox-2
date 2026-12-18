@@ -779,11 +779,11 @@ pub fn qpack_literal_many(fields: &[(&str, &str)], out: &mut Vec<u8>) {
     }
 }
 
-/// Reads every field of a QPACK block whose references stay inside the static table — indexed lines, static name references, literal names Huffman-coded or not — and refuses anything naming dynamic state.
-#[must_use]
-pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+fn qpack_walk<'a>(
+    block: &'a [u8],
+    mut visit: impl FnMut(Literal<'a>, Literal<'a>) -> bool,
+) -> Option<()> {
     let mut at = qpack_prefix(block)?;
-    let mut fields = Vec::new();
     while at < block.len() {
         let first = block[at];
         if first & 0x80 != 0 {
@@ -792,7 +792,12 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             }
             let index = read_integer(block, &mut at, 6)?;
             let (name, value) = QPACK_STATIC.get(index)?;
-            fields.push((name.to_vec(), value.to_vec()));
+            if !visit(
+                Literal::Borrowed(name.as_bytes()),
+                Literal::Borrowed(value.as_bytes()),
+            ) {
+                return Some(());
+            }
         } else if first & 0xC0 == 0x40 {
             if first & 0x10 == 0 {
                 // The T bit clear names the dynamic table, which this lane never fills. The N bit beside it is a hint about a later hop's table and says nothing about this one.
@@ -801,16 +806,38 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             let index = read_integer(block, &mut at, 4)?;
             let (name, _) = QPACK_STATIC.get(index)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.to_vec(), value.into_vec()));
+            if !visit(Literal::Borrowed(name.as_bytes()), value) {
+                return Some(());
+            }
         } else if first & 0xE0 == 0x20 {
             let name = qpack_name(block, &mut at)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.into_vec(), value.into_vec()));
+            if !visit(name, value) {
+                return Some(());
+            }
         } else {
             return None;
         }
     }
+    Some(())
+}
+
+/// Reads every field of a QPACK block whose references stay inside the static table — indexed lines, static name references, literal names Huffman-coded or not — and refuses anything naming dynamic state.
+#[must_use]
+pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut fields = Vec::new();
+    qpack_walk(block, |name, value| {
+        fields.push((name.into_vec(), value.into_vec()));
+        true
+    })?;
     Some(fields)
+}
+
+/// Visits each field of a QPACK block without building the field list. Returning `false` stops the walk; a malformed or dynamic line still returns `None`.
+pub fn qpack_visit(block: &[u8], mut visit: impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
+    qpack_walk(block, |name, value| {
+        visit(name.as_bytes(), value.as_bytes())
+    })
 }
 
 /// One CONNECT request, three fields, literal names and values: the smallest header block a CONNECT can be written in, with the `Bearer` scheme the edge answers — a bare token is a 400.
