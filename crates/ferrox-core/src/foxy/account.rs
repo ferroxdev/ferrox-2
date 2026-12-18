@@ -225,22 +225,21 @@ pub fn hawk_payload_hash(body: &[u8]) -> InlineString<44> {
         return InlineString::new();
     }
     let mut encoded = [0u8; 44];
-    hawk_payload_hash_into(body, &mut encoded).to_owned()
+    let length = payload_hash_into(body, &mut encoded);
+    InlineString::from_inline_array(encoded, length)
 }
 
-fn hawk_payload_hash_into<'a>(body: &[u8], out: &'a mut [u8; 44]) -> &'a str {
+fn payload_hash_into(body: &[u8], encoded: &mut [u8; 44]) -> usize {
     if body.is_empty() {
-        return "";
+        return 0;
     }
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"hawk.1.payload\napplication/json\n");
     ctx.update(body);
     ctx.update(b"\n");
     let tag = ctx.finish();
-    let mut encoded = [0u8; 44];
-    let length = b64::encode_parts_into(&[tag.as_ref()], &mut encoded)
-        .expect("a SHA-256 digest fits 44 base64 bytes");
-    InlineString::from_inline_array(encoded, length)
+    b64::encode_parts_into(&[tag.as_ref()], encoded)
+        .expect("a SHA-256 digest fits 44 base64 bytes")
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -254,8 +253,9 @@ pub fn hawk_normalised(
     timestamp: u64,
     nonce: &str,
 ) -> InlineString<174> {
-    let hash = hawk_payload_hash(body);
-    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash.as_bytes())
+    let mut hash = [0u8; 44];
+    let len = payload_hash_into(body, &mut hash);
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, &hash[..len])
 }
 
 fn hawk_normalised_with_hash(
@@ -389,9 +389,11 @@ impl Signed<'_> {
 
     #[must_use]
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<203> {
-        let hash = hawk_payload_hash(self.body);
+        let mut hash_buf = [0u8; 44];
+        let hash_len = payload_hash_into(self.body, &mut hash_buf);
+        let hash = &hash_buf[..hash_len];
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let tag = hmac::sign(&key, self.normalised_with_hash(hash.as_bytes()).as_bytes());
+        let tag = hmac::sign(&key, self.normalised_with_hash(hash).as_bytes());
         let mut mac_buf = [0u8; 44];
         let mac_len = b64::encode_parts_into(&[tag.as_ref()], &mut mac_buf)
             .expect("a SHA-256 digest fits 44 base64 bytes");
@@ -414,7 +416,7 @@ impl Signed<'_> {
                 self.timestamp,
                 self.nonce,
                 mac,
-                hash.as_bytes(),
+                hash,
             );
             return header.finish_string();
         }
@@ -425,7 +427,7 @@ impl Signed<'_> {
             self.timestamp,
             self.nonce,
             mac,
-            hash.as_bytes(),
+            hash,
         );
         InlineString::from_owned(header)
     }
