@@ -634,10 +634,21 @@ fn the_quic_lane_reaches_the_edge_over_udp_or_says_why_not() {
         quic_v2: true,
     };
     // The same authority over TCP, so a failure names the protocol, not the address.
-    let peer = format!("{}:{}", edge.host, edge.port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next());
+    // Installed-first like every other edge dial in-tree: a diagnostic must not disclose the edge hostname to the LAN stub when a resolver is configured.
+    let peer = crate::dnsapp::installed()
+        .and_then(|resolver| resolver.lookup_local(&edge.host))
+        .and_then(|(ips, _)| ips.first().copied())
+        .map(|ip| std::net::SocketAddr::new(ip, edge.port))
+        .or_else(|| {
+            if crate::dnsapp::installed().is_some() {
+                None
+            } else {
+                format!("{}:{}", edge.host, edge.port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut addrs| addrs.next())
+            }
+        });
     let tcp = peer
         .and_then(|peer| std::net::TcpStream::connect_timeout(&peer, Duration::from_secs(10)).ok());
     println!(
