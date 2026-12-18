@@ -149,8 +149,6 @@ def load_cells(input_dir):
             sys.exit(f"unreadable cell {path}: {exc}")
         scenario = doc.get("scenario") or path.parent.name
         cells[scenario] = doc
-    if not cells:
-        sys.exit(f"no cells under {input_dir}")
     return cells
 
 

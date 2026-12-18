@@ -100,6 +100,7 @@ jobs:
       oses: ${{ steps.plan.outputs.oses }}
       flags: ${{ steps.plan.outputs.flags }}
       trees: ${{ steps.plan.outputs.trees }}
+      engine_key: ${{ steps.plan.outputs.engine_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -193,72 +194,47 @@ jobs:
             echo "::error::no scenario survived the filter" >&2
             exit 1
           fi
-          flags=""
-          [[ -n "$WANT_REPEATS" ]] && flags="$flags --repeats $WANT_REPEATS"
-          [[ -n "$WANT_SHARDS" ]] && flags="$flags --shards $WANT_SHARDS"
-          [[ "${WANT_GAPS:-false}" == "true" ]] && flags="$flags --gaps"
           if [[ -n "$WANT_WILDCARD" && ! "$WANT_WILDCARD" =~ ^[0-9]+$ ]]; then
             echo "::error::wildcard must be a non-negative integer, got: $WANT_WILDCARD" >&2
             exit 2
           fi
-          optional="zeronet,xray-rs,rxray,ours,aerion,clash-rs,corduit,shar-core"
-          trees="xray-core,xray-core-rust,sing-box,xray-rust,mihomo,concord,aether,openvpn,openvpn3"
-          add_tree() {
-            local have
-            for have in ${trees//,/ }; do
-              [[ "$have" == "$1" ]] && return 0
-            done
-            trees="$trees,$1"
-          }
-          add_optional_tree() {
-            [[ ",$optional," == *",$1,"* ]] && add_tree "$1"
-            return 0
-          }
-          # --all-clients fetches the whole optional set; a wildcard fetches the
-          # ranked rows. Each OS builds only the candidates it supports at run time.
-          add_optional_trees() {
-            local engine
-            for engine in ${optional//,/ }; do add_tree "$engine"; done
-          }
-          add_wildcard_trees() {
-            [[ -f scripts/bench-wildcard.tsv ]] || return 0
-            local engine rest
-            while read -r engine rest; do
-              [[ -z "$engine" || "$engine" == \#* ]] && continue
-              add_optional_tree "$engine"
-            done < scripts/bench-wildcard.tsv
-            return 0
-          }
-          if [[ "$tier" == "smoke" && -z "$WANT_ENGINES" ]]; then trees="xray-core,xray-core-rust,sing-box"; fi
-          if [[ -n "$WANT_ENGINES" ]]; then
-            # A typed list is the caller's own, ferrox included or not.
-            flags="$flags --engines $WANT_ENGINES"
-            for entry in ${WANT_ENGINES//,/ }; do
-              label="${entry%%=*}"
-              case "$label" in
-                xray-core | xray-core-rust | sing-box | xray-rust | mihomo | concord | aether | openvpn | openvpn3) add_tree "$label" ;;
-              esac
-              add_optional_tree "$label"
-            done
-          fi
+          flags=""
+          [[ -n "$WANT_REPEATS" ]] && flags="$flags --repeats $WANT_REPEATS"
+          [[ -n "$WANT_SHARDS" ]] && flags="$flags --shards $WANT_SHARDS"
+          [[ "${WANT_GAPS:-false}" == "true" ]] && flags="$flags --gaps"
+          plan_args=(./scripts/run-benchmark-matrix.sh --plan-engines --tier "$tier" --plan-ids "$ids")
+          [[ -n "$WANT_ENGINES" ]] && plan_args+=(--engines "$WANT_ENGINES")
+          [[ -n "$WANT_SHARDS" ]] && plan_args+=(--shards "$WANT_SHARDS")
           if [[ "${WANT_ALL_CLIENTS:-false}" == "true" ]]; then
-            flags="$flags --all-clients"
-            add_optional_trees
+            plan_args+=(--all-clients)
           elif [[ -n "$WANT_WILDCARD" ]]; then
-            flags="$flags --wildcard $WANT_WILDCARD"
-            [[ "$WANT_WILDCARD" == "0" ]] || add_wildcard_trees
-          elif [[ -z "$WANT_ENGINES" && "$tier" != "smoke" ]]; then
-            flags="$flags --wildcard 1"
-            add_wildcard_trees
+            plan_args+=(--wildcard "$WANT_WILDCARD")
           fi
+          if ! needed="$(MATRIX_GOOL_SHARDS="${WANT_SHARDS:-1}" "${plan_args[@]}")"; then
+            echo "::error::could not plan the engines these cells need" >&2
+            exit 1
+          fi
+          if [[ -z "$needed" ]]; then
+            echo "::error::no engine can run the selected cells" >&2
+            exit 1
+          fi
+          flags="$flags --engines $needed"
+          engine_key="$(printf '%s' "$needed" | sha256sum | cut -c1-12)"
+          trees=""
+          for label in ${needed//,/ }; do
+            case "$label" in ferrox | ferrox-splice) continue ;; esac
+            trees="${trees:+$trees,}$label"
+          done
           {
             echo "tier=$tier"
             echo "cells=$cells"
             echo "oses=$oses"
             echo "flags=$flags"
             echo "trees=$trees"
+            echo "engine_key=$engine_key"
           } >> "$GITHUB_OUTPUT"
           echo "tier $tier cells: $cells"
+          echo "engines: $needed (key $engine_key)"
 
   fetch:
     name: fetch the comparator trees this plan compares against
@@ -269,6 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: fetch at the pins
+        if: needs.setup.outputs.trees != ''
         shell: bash
         env:
           TREES: ${{ needs.setup.outputs.trees }}
@@ -295,6 +272,7 @@ jobs:
       tier: ${{ needs.setup.outputs.tier }}
       cells: ${{ needs.setup.outputs.cells }}
       flags: ${{ needs.setup.outputs.flags }}
+      engine_key: ${{ needs.setup.outputs.engine_key }}
       cpu_class: ${{ inputs.cpu_class || 'any' }}
 
   refresh:
@@ -456,7 +434,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/parity-engines
-          key: matrix-engines-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py') }}
+          key: matrix-engines-v3-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py') }}
       - name: add the inner hop's loopback address
         if: runner.os == 'macOS'
         shell: bash

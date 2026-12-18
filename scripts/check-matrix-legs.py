@@ -271,6 +271,12 @@ def within_baseline(leg, ratio, filed):
     return ratio >= filed - 0.10 - 1e-9
 
 
+def carries_throughput(cell):
+    """Idle, held-open and reconnect cells move no payload, so they have no throughput leg."""
+    workload = cell.get("workload") or {}
+    return workload.get("traffic") not in ("idle", "held-open", "reconnect")
+
+
 def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
     """Every leg gap in the matrix, before baseline reconciliation."""
     holes = []
@@ -281,6 +287,8 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
             continue
         reference = grouped.get((base, REFERENCE))
         if reference is None:
+            continue
+        if not carries_throughput(reference):
             continue
         reference_mib_s = median_throughput(reference, REFERENCE)
         if reference_mib_s is None or reference_mib_s <= 0:
@@ -692,6 +700,26 @@ def selftest():
                 f"attribution: {proc.stderr}"
             )
 
+        # A reconnect row moves no payload: it has a zero throughput control and
+        # must not fail leg attribution for lacking a throughput ratio.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        for server in ("xray-core", "ferrox"):
+            scenario = cells / f"selftest-vless-raw-reconnect-16--srv-{server}" / "cell.json"
+            scenario.parent.mkdir(parents=True, exist_ok=True)
+            scenario.write_text(json.dumps({
+                "scenario": f"selftest-vless-raw-reconnect-16--srv-{server}",
+                "workload": {"traffic": "reconnect"},
+                "engines": [
+                    {"name": "xray-core", "runs": [{"throughput_mib_s": 0}] * 3},
+                    {"name": "ferrox", "runs": [{"throughput_mib_s": 0}] * 3},
+                ],
+                "failures": [],
+            }))
+        proc = run_self(cells)
+        if proc.returncode != 0:
+            return f"a reconnect cell failed throughput leg attribution: {proc.stderr}"
+
     for leg, ratio, filed, want in (
         ("client", 0.50, 0.56, True),
         ("client", 0.40, 0.56, False),
@@ -862,8 +890,8 @@ def main():
             return 1
         bases = sorted({key[0] for key in grouped if "setup" not in key[0]})
         print(
-            f"::notice::no cell in {args.cells} carries an xray-core reference "
-            f"client for its protocol; leg attribution skipped for "
+            f"::notice::no throughput-bearing xray-core reference in {args.cells}; "
+            f"leg attribution skipped for "
             f"{len(bases)} scenario base(s): {', '.join(bases)}"
         )
 

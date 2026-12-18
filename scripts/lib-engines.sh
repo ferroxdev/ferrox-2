@@ -3,6 +3,9 @@
 note() { echo "note: $*" >&2; }
 fail() { echo "::error::$*" >&2; exit 1; }
 
+: "${engine_build_dir:=$PWD/.parity-build}"
+case "$engine_build_dir" in /*) ;; *) engine_build_dir="$PWD/$engine_build_dir" ;; esac
+
 release_of() {
   awk -v want="$1" '
     /^\[sources\./ { in_source = ($0 == "[sources." want "]") }
@@ -159,35 +162,35 @@ build() {
       ;;
     zeronet)
       note "building the pinned Zray-Core at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/zeronet-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/zeronet-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked -p zray-cli --bin zray) || return 1
       local zray_bin
-      zray_bin="$(built "$engine_dir/zeronet-target/release/zray")" || return 1
+      zray_bin="$(built "$engine_build_dir/zeronet-target/release/zray")" || return 1
       cp "$zray_bin" "$binary" || return 1
       ;;
     xray-rs)
       note "building the pinned xray-rs at $rev"
       (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-xray-rs.py" . &&
-        CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rs-target" \
+        CARGO_TARGET_DIR="$engine_build_dir/xray-rs-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin xray) || return 1
       local xray_rs_bin
-      xray_rs_bin="$(built "$engine_dir/xray-rs-target/release/xray")" || return 1
+      xray_rs_bin="$(built "$engine_build_dir/xray-rs-target/release/xray")" || return 1
       cp "$xray_rs_bin" "$binary" || return 1
       ;;
     rxray)
       note "building the pinned rxray at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/rxray-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/rxray-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin rxray) || return 1
       local rxray_bin
-      rxray_bin="$(built "$engine_dir/rxray-target/release/rxray")" || return 1
+      rxray_bin="$(built "$engine_build_dir/rxray-target/release/rxray")" || return 1
       cp "$rxray_bin" "$binary" || return 1
       ;;
     xray-rust)
       note "building the pinned xray-rust at $rev (long: aws-lc-rs, quinn, prost)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rust-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/xray-rust-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release -p xray-cli --bin xray-rust) || return 1
       local rust_cli
-      rust_cli="$(built "$engine_dir/xray-rust-target/release/xray-rust")" || return 1
+      rust_cli="$(built "$engine_build_dir/xray-rust-target/release/xray-rust")" || return 1
       cp "$rust_cli" "$binary" || return 1
       ;;
     xray-core-rust)
@@ -239,32 +242,32 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
           ;;
       esac
       note "building the pinned Aether at $rev (long: BoringSSL, quiche)"
-      (cd "upstream/$name/aether" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/aether-target" \
+      (cd "upstream/$name/aether" && CARGO_TARGET_DIR="$engine_build_dir/aether-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin aether) || return 1
       local aether_bin
-      aether_bin="$(built "$engine_dir/aether-target/release/aether")" || return 1
+      aether_bin="$(built "$engine_build_dir/aether-target/release/aether")" || return 1
       cp "$aether_bin" "$engine_dir/aether-bin" || return 1
       cp scripts/run-aether.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     clash-rs)
       note "building the pinned clash-rs at $rev (long: aws-lc-rs, protobuf)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/clash-rs-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/clash-rs-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked -p clash-rs) || return 1
       local clash_bin
-      clash_bin="$(built "$engine_dir/clash-rs-target/release/clash-rs")" || return 1
+      clash_bin="$(built "$engine_build_dir/clash-rs-target/release/clash-rs")" || return 1
       cp "$clash_bin" "$engine_dir/clash-rs-bin" || return 1
       cp scripts/run-clash.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     corduit)
       note "building the pinned Corduit replay example at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/corduit-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/corduit-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked --example engine_config_repro --features reality) || return 1
       local corduit_bin
-      corduit_bin="$(built "$engine_dir/corduit-target/release/examples/engine_config_repro")" || return 1
+      corduit_bin="$(built "$engine_build_dir/corduit-target/release/examples/engine_config_repro")" || return 1
       cp "$corduit_bin" "$engine_dir/corduit-bin" || return 1
       cp scripts/run-corduit.py "$binary" || return 1
       chmod +x "$binary"
@@ -282,11 +285,11 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
         return 1
       }
       note "building the pinned Concord at $rev (long: aws-lc-rs, quiche)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/concord-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/concord-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked -p concord-desktop --bin concord) || return 1
       local concord_bin
-      concord_bin="$(built "$engine_dir/concord-target/release/concord")" || return 1
+      concord_bin="$(built "$engine_build_dir/concord-target/release/concord")" || return 1
       cp "$concord_bin" "$engine_dir/concord-bin" || return 1
       cp scripts/run-clash.py "$binary" || return 1
       chmod +x "$binary"
@@ -297,11 +300,11 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
         return 1
       }
       note "building the pinned ours at $rev (long: many workspace crates)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/ours-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/ours-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked -p ours --bin ours) || return 1
       local ours_bin
-      ours_bin="$(built "$engine_dir/ours-target/release/ours")" || return 1
+      ours_bin="$(built "$engine_build_dir/ours-target/release/ours")" || return 1
       cp "$ours_bin" "$engine_dir/ours-bin" || return 1
       cp scripts/run-ours.py "$binary" || return 1
       chmod +x "$binary"
@@ -312,11 +315,11 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
         return 1
       }
       note "building the pinned Aerion at $rev (long: BoringSSL)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/aerion-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/aerion-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked --bin aerion) || return 1
       local aerion_bin
-      aerion_bin="$(built "$engine_dir/aerion-target/release/aerion")" || return 1
+      aerion_bin="$(built "$engine_build_dir/aerion-target/release/aerion")" || return 1
       cp "$aerion_bin" "$engine_dir/aerion-bin" || return 1
       cp scripts/run-aerion.py "$binary" || return 1
       chmod +x "$binary"
@@ -327,13 +330,13 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
         return 1
       }
       note "building the pinned SharCore ffid at $rev (long: BoringSSL)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/shar-core-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/shar-core-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
         cargo build --release --locked -p sc-ffi) || return 1
       local shar_name shar_lib
       shar_name="$(shar_core_lib_name)"
-      chmod +x "$engine_dir/shar-core-target/release/$shar_name" 2>/dev/null || true
-      shar_lib="$(built "$engine_dir/shar-core-target/release/$shar_name")" || return 1
+      chmod +x "$engine_build_dir/shar-core-target/release/$shar_name" 2>/dev/null || true
+      shar_lib="$(built "$engine_build_dir/shar-core-target/release/$shar_name")" || return 1
       cp "$shar_lib" "$engine_dir/$shar_name" || return 1
       chmod +x "$engine_dir/$shar_name" 2>/dev/null || true
       cp scripts/run-shar-core.py "$binary" || return 1

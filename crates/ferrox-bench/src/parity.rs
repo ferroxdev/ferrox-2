@@ -2336,8 +2336,19 @@ fn run_reconnect_flow(plan: &ReconnectPlan, index: usize) -> FlowResult {
     let mut result = FlowResult::empty();
     for _ in 0..plan.iterations {
         match socks_tunnel(plan.engine, plan.target) {
-            Ok((stream, setup)) => {
+            Ok((mut stream, setup)) => {
                 result.setup.push(setup);
+                if let Err(e) = stream.write_all(&[0xA5]) {
+                    result.stopped = Some(format!("flow {index}: reconnect trigger write: {e}"));
+                    break;
+                }
+                let mut ready = [0u8; 1];
+                if let Err(e) = stream.read_exact(&mut ready) {
+                    result.stopped = Some(format!(
+                        "flow {index}: reconnect target did not confirm: {e}"
+                    ));
+                    break;
+                }
                 let _ = stream.shutdown(Shutdown::Both);
             }
             Err(reason) => {
@@ -2923,7 +2934,7 @@ fn spawn_sink(
             handles.push(std::thread::spawn(move || {
                 let listener_done = thread_done;
                 loop {
-                    let (stream, _) = loop {
+                    let (mut stream, _) = loop {
                         if listener_done.load(Ordering::Relaxed) {
                             return;
                         }
@@ -2947,7 +2958,12 @@ fn spawn_sink(
                         return;
                     }
                     if reconnect {
-                        drop(stream);
+                        let mut trigger = [0u8; 1];
+                        if stream.read_exact(&mut trigger).is_err() {
+                            return;
+                        }
+                        let _ = stream.write_all(&[0xA5]);
+                        let _ = stream.shutdown(Shutdown::Both);
                         continue;
                     }
                     if hold {
