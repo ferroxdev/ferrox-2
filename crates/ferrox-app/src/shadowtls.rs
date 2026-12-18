@@ -780,11 +780,17 @@ impl Reader {
     fn verify_record(&mut self) -> Verified {
         self.at = 0;
         self.pending_end = 0;
-        if let Ok(verified) = verify_fields(&mut self.ignore, &mut self.read, &self.frame) {
-            verified
-        } else {
-            send_alert(&mut self.io);
-            Verified::End
+        match verify_fields(&mut self.ignore, &mut self.read, &self.frame) {
+            Ok(Verified::Payload) => {
+                self.at = 9;
+                self.pending_end = self.frame.len();
+                Verified::Payload
+            }
+            Ok(verified) => verified,
+            Err(()) => {
+                send_alert(&mut self.io);
+                Verified::End
+            }
         }
     }
 
