@@ -847,11 +847,7 @@ fn pf_delete_state(state: &PfState) {
 /// Windows `strict_route` WFP state: persistent-session filters permit this exe, loopback, the tunnel interface, and pinned destinations; everything else blocks. A crashed predecessor's filters are swept at install (the sweep is the crash bound, like the Linux nft table).
 #[cfg(target_os = "windows")]
 #[derive(Clone)]
-struct WfpState {
-    interface: String,
-    allowed_v4: Vec<IpAddr>,
-    allowed_v6: Vec<IpAddr>,
-}
+struct WfpState;
 
 #[cfg(target_os = "windows")]
 const WFP_SUBLAYER: windows_sys::core::GUID =
@@ -1198,17 +1194,12 @@ fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
         );
         return None;
     }
-    Some(WfpState {
-        interface: interface.to_owned(),
-        allowed_v4: allowed_v4.to_vec(),
-        allowed_v6: allowed_v6.to_vec(),
-    })
+    Some(WfpState)
 }
 
 #[cfg(target_os = "windows")]
-fn wfp_allow(state: &WfpState, address: IpAddr) {
+fn wfp_allow(_state: &WfpState, address: IpAddr) {
     let Some(engine) = wfp_open() else { return };
-    let _ = state;
     wfp_transact(engine, || match address {
         IpAddr::V4(v4) => wfp_permit_addr_mask(engine, false, &v4.octets(), 32),
         IpAddr::V6(v6) => wfp_permit_addr_mask(engine, true, &v6.octets(), 128),
@@ -2047,15 +2038,7 @@ impl Guard {
                 && let Ok(state) = self.firewall_wfp.lock()
                 && let Some(state) = state.as_ref()
             {
-                let mut state = state.clone();
-                if address.is_ipv4() {
-                    if !state.allowed_v4.contains(&address) {
-                        state.allowed_v4.push(address);
-                    }
-                } else if !state.allowed_v6.contains(&address) {
-                    state.allowed_v6.push(address);
-                }
-                wfp_allow(&state, address);
+                wfp_allow(state, address);
             }
         }
         #[cfg(target_os = "macos")]
