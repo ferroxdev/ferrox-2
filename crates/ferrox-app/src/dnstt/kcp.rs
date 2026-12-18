@@ -502,7 +502,12 @@ impl Kcp {
         0
     }
 
-    pub(crate) fn flush(&mut self, ack_only: bool, now: u32, output: &mut dyn FnMut(Vec<u8>)) -> u32 {
+    pub(crate) fn flush(
+        &mut self,
+        ack_only: bool,
+        now: u32,
+        output: &mut dyn FnMut(Vec<u8>),
+    ) -> u32 {
         let mut out = Vec::with_capacity(self.mtu as usize);
         macro_rules! make_space {
             ($space:expr) => {
