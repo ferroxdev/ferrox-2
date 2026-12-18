@@ -359,10 +359,21 @@ pub(crate) mod android {
         if tun_fd >= 0 && (tun_fd < 3 || unsafe { libc::fcntl(tun_fd, libc::F_GETFD) } < 0) {
             return Err(-1);
         }
+        // Fork the tunnel fd into a non-CLOEXEC duplicate for the child: vfork shares the fd table, so clearing CLOEXEC on the caller's fd in the child would silently make the host process's own copy inheritable by every later exec. The duplicate is closed in the parent only after the exec verdict (closing earlier would, under vfork sharing, close the child's pre-exec fd too).
+        let inherit_fd = if tun_fd >= 0 {
+            let dup = unsafe { libc::fcntl(tun_fd, libc::F_DUPFD, 3) };
+            if dup < 0 {
+                return Err(-1);
+            }
+            dup
+        } else {
+            -1
+        };
+        let effective_fd = if inherit_fd >= 0 { inherit_fd } else { tun_fd };
         let c_argv = pure::c_strings(argv).map_err(|_| -1)?;
         let mut c_env = envp(env_pairs, tun_fd >= 0).map_err(|_| -1)?;
-        if tun_fd >= 0
-            && let Ok(value) = CString::new(format!("FERROX_TUN_FD={tun_fd}"))
+        if effective_fd >= 0
+            && let Ok(value) = CString::new(format!("FERROX_TUN_FD={effective_fd}"))
         {
             c_env.push(value);
         }
@@ -433,12 +444,7 @@ pub(crate) mod android {
                         }
                     }
                 }
-                if tun_fd >= 0 {
-                    let flags = libc::fcntl(tun_fd, libc::F_GETFD);
-                    if flags >= 0 {
-                        libc::fcntl(tun_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                    }
-                }
+                // The inherited duplicate is already non-CLOEXEC; nothing to clear (and clearing on the shared vfork fd table would mutate the parent's copy).
                 libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                 let errno = errno_raw();
                 let bytes = errno.to_ne_bytes();
@@ -475,6 +481,9 @@ pub(crate) mod android {
             unsafe { libc::close(err_read) };
             if capture {
                 unsafe { libc::close(read_fd) };
+            }
+            if inherit_fd >= 0 {
+                unsafe { libc::close(inherit_fd) };
             }
             return Err(-1);
         }
