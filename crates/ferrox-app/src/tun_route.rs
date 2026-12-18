@@ -1121,7 +1121,7 @@ fn wfp_install(interface: &str, allowed_v4: &[IpAddr], allowed_v6: &[IpAddr]) ->
         };
         sublayer.weight = 0xFFFF;
         // SAFETY: sublayer/name outlive the call.
-        if unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null()) } != 0 {
+        if unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) } != 0 {
             return false;
         }
         for layer in [
