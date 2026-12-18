@@ -1799,7 +1799,6 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
         ("certificate_profile", "certificateProfile"),
         ("ns_certificate_type", "nsCertificateType"),
         ("crl_path", "crlPath"),
-        ("groups", "groups"),
         ("cipher", "cipher"),
     ] {
         if field_str(tls, field, camel).is_some_and(|value| !value.is_empty()) {
@@ -1829,6 +1828,33 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
         ("serverName", Json::Str(server_name.to_owned())),
         ("disableSystemRoot", Json::Bool(true)),
     ];
+    let mut groups = Vec::new();
+    match tls.get("groups") {
+        None => {}
+        Some(Json::Str(text)) => {
+            groups.extend(
+                text.split(|ch: char| matches!(ch, ':' | ','))
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        Some(Json::Arr(items)) => {
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err("openvpn: `tls.groups` is not a list of strings".to_owned());
+                };
+                let name = text.trim();
+                if !name.is_empty() {
+                    groups.push(name.to_owned());
+                }
+            }
+        }
+        Some(_) => return Err("openvpn: `tls.groups` is not a list of strings".to_owned()),
+    }
+    if !groups.is_empty() {
+        settings.push(("curvePreferences", Json::Str(groups.join(","))));
+    }
     let mut certificates = Vec::new();
     let ca_inline = string_list(tls.get("certificate"));
     let ca_path =
@@ -2110,6 +2136,18 @@ mod tests {
         assert_eq!(config.auth, "SHA1");
         assert_eq!(config.mtu, 1500);
         assert_eq!(config.protection_kind, ProtectionKind::None);
+    }
+
+    #[test]
+    fn tls_groups_reach_the_configured_curves() {
+        let config = OpenVpnClientConfig::parse(&tls_settings(
+            r#","groups":"X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768""#,
+        ))
+        .expect("parses");
+        assert_eq!(
+            config.tls.curves.as_ref(),
+            &[0x11ec, 0x11eb, 0x0202, 0x0201]
+        );
     }
 
     #[test]

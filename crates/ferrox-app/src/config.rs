@@ -1352,6 +1352,8 @@ fn curve_id(name: &str) -> Option<u16> {
         "x25519mlkem768" => 0x11ec,
         "secp256r1mlkem768" => 0x11eb,
         "secp384r1mlkem1024" => 0x11ed,
+        "mlkem768" => 0x0201,
+        "mlkem1024" => 0x0202,
         _ => return None,
     })
 }
@@ -6735,8 +6737,15 @@ mod tests {
         );
         assert_eq!(
             dial(r#""fingerprint": "unsafe", "curvePreferences": ["x25519mlkem768", "x25519"]"#),
+            vec![0x11ec, 0x001d],
+            "the stock client offers the ML-KEM hybrid aws-lc-rs carries"
+        );
+        assert_eq!(
+            dial(
+                r#""fingerprint": "unsafe", "curvePreferences": ["secp384r1mlkem1024", "x25519"]"#,
+            ),
             vec![0x001d],
-            "a group ring cannot carry is dropped, not replaced by a stock one"
+            "a group the provider cannot carry is dropped, not replaced by a stock one"
         );
     }
 

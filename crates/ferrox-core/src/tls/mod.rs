@@ -141,10 +141,19 @@ pub struct TlsConfig {
 }
 
 /// Whether a client build can offer a group a config named: the shaped hello draws its own key
-/// shares, including the ML-KEM hybrid, while the stock rustls provider is ring's three curves.
+/// shares, including the ML-KEM hybrid, while the stock rustls provider carries the classical
+/// curves and aws-lc-rs's ML-KEM groups.
 pub fn curve_supported(group: u16, shaped: bool) -> bool {
-    let stock = [shaped::keys::P256, shaped::keys::P384, shaped::keys::X25519];
-    stock.contains(&group) || (shaped && group == shaped::keys::X25519_MLKEM768)
+    let classical = [shaped::keys::P256, shaped::keys::P384, shaped::keys::X25519];
+    let pq = [
+        shaped::keys::X25519_MLKEM768,
+        shaped::keys::SECP256R1_MLKEM768,
+        shaped::keys::MLKEM768,
+        shaped::keys::MLKEM1024,
+    ];
+    classical.contains(&group)
+        || (shaped && group == shaped::keys::X25519_MLKEM768)
+        || (!shaped && pq.contains(&group))
 }
 
 /// xray's `masterKeyLog`: the traffic secrets of every handshake on the config, one NSS line each,

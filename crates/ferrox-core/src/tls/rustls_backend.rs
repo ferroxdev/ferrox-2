@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 type RootStore = rustls::RootCertStore;
 
-/// The ring provider every identity shares: building it spends two vectors.
+/// The aws-lc-rs provider every identity shares: building it spends two vectors.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
         std::sync::OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
 }
 
-/// Whether ring's provider has a suite, which decides if a named id can stay on the rustls path.
+/// Whether the provider has a suite, which decides if a named id can stay on the rustls path.
 pub(crate) fn carries(id: u16) -> bool {
     provider()
         .cipher_suites
@@ -44,8 +44,7 @@ fn order_kx_groups(provider: &mut rustls::crypto::CryptoProvider, order: &[u16])
     let named: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = order
         .iter()
         .filter_map(|&want| {
-            provider
-                .kx_groups
+            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
                 .iter()
                 .copied()
                 .find(|group| u16::from(group.name()) == want)
@@ -1450,7 +1449,7 @@ impl<S: Stream> TlsProvider for RustlsProvider<S> {
     }
 
     fn suites(&self) -> Vec<String> {
-        rustls::crypto::ring::ALL_CIPHER_SUITES
+        rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
             .iter()
             .map(|cs| format!("{:?}", cs.suite()))
             .collect()
@@ -2696,7 +2695,7 @@ impl<S: Stream> TlsProvider for RustlsServerProvider<S> {
     fn suites(&self) -> Vec<String> {
         match &self.inner {
             ServerInner::Shaped(server) => server.suites(),
-            _ => rustls::crypto::ring::ALL_CIPHER_SUITES
+            _ => rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
                 .iter()
                 .map(|cs| format!("{:?}", cs.suite()))
                 .collect(),
@@ -3814,9 +3813,9 @@ mod tests {
         });
     }
 
-    /// The provider's reachable set: the TLS 1.3 trio and ring's six TLS 1.2 AEAD suites, no CBC or static-RSA id.
+    /// The provider's reachable set: the TLS 1.3 trio and six TLS 1.2 AEAD suites, no CBC or static-RSA id.
     #[test]
-    fn the_reachable_set_is_the_tls13_trio_and_ring_s_six_tls12_aead_suites() {
+    fn the_reachable_set_is_the_tls13_trio_and_six_tls12_aead_suites() {
         let ids: Vec<u16> = provider()
             .cipher_suites
             .iter()
@@ -3834,7 +3833,7 @@ mod tests {
         ] {
             assert!(
                 !ids.contains(&id),
-                "ring has no CBC or static-RSA suite ({id:#06x})"
+                "the provider has no CBC or static-RSA suite ({id:#06x})"
             );
         }
     }
