@@ -154,31 +154,30 @@ graph TD
 | hello-cap-bytes | 16384 | ferrox-app-hysteria_v1::tests::a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped |
 <!-- counts:end -->
 
-The `.github/workflows/ci.yml` `hysteria-proof` job builds the base and head release binaries, and `scripts/hysteria-proof.py` compares six alternating repeats per scenario. In CI run `49966195866` (artifact `hysteria-proof` `17075974615`) all **21** rows were bit-identical, allocated no more and ran faster, with at least one allocation saved on every row:
+The `.github/workflows/ci.yml` `hysteria-proof` job builds the base and head release binaries, and `scripts/hysteria-proof.py` compares six alternating repeats per scenario. In CI run `50256681996` all **20** QPACK auth and response rows were bit-identical, allocated zero bytes on the head, and ran faster, with every row saving all of its field-list allocations:
 
 | scenario | allocations base → head | allocated bytes base → head | time base → head |
 | --- | --- | --- | --- |
-| `v2_tcp_request` | 4 -> 1 | 150 -> 85 | 4.7x |
-| `v2_tcp_request_body` | 4 -> 1 | 174 -> 115 | 4.64x |
-| `v2_tcp_response` | 4 -> 1 | 477 -> 197 | 4.04x |
-| `v2_udp_checked` | 4 -> 1 | 1281 -> 1225 | 2.49x |
-| `v2_udp_unchecked` | 4 -> 1 | 4177 -> 4121 | 1.59x |
-| `v2_h3_response_bodyless` | 5 -> 1 | 248 -> 81 | 2.51x |
-| `v2_h3_response_body` | 6 -> 1 | 4456 -> 4208 | 1.81x |
-| `v2_tcp_request_pad` | 4 -> 1 | 4182 -> 4117 | 1.66x |
-| `v2_tcp_request_body_large` | 4 -> 1 | 4130 -> 2568 | 2.02x |
-| `v2_tcp_response_large` | 4 -> 1 | 14365 -> 6149 | 1.49x |
-| `v2_udp_unchecked_large` | 4 -> 1 | 16465 -> 16409 | 1.27x |
-| `v2_h3_response_headers` | 10 -> 1 | 8184 -> 2453 | 1.22x |
-| `v1_client_hello` | 2 -> 1 | 102 -> 83 | 2.43x |
-| `v1_server_hello` | 2 -> 1 | 134 -> 115 | 2.43x |
-| `v1_client_request` | 4 -> 1 | 585 -> 529 | 3.66x |
-| `v1_server_response` | 2 -> 1 | 143 -> 135 | 2.4x |
-| `v1_udp_checked` | 4 -> 1 | 600 -> 538 | 3.85x |
-| `v1_udp_unchecked` | 4 -> 1 | 1112 -> 1050 | 2.83x |
-| `v1_client_request_large` | 4 -> 1 | 8265 -> 8209 | 1.53x |
-| `v1_server_response_large` | 2 -> 1 | 4111 -> 4103 | 1.4x |
-| `v1_udp_unchecked_large` | 4 -> 1 | 8280 -> 8218 | 1.68x |
+| `v2_verify_auth_request` | 14 -> 0 | 661 -> 0 | 3.94x |
+| `v2_verify_auth_request_padding` | 16 -> 0 | 688 -> 0 | 3.7x |
+| `v2_verify_auth_request_long` | 16 -> 0 | 787 -> 0 | 3.54x |
+| `v2_verify_auth_request_any` | 14 -> 0 | 665 -> 0 | 3.68x |
+| `v2_verify_auth_request_any_single` | 14 -> 0 | 659 -> 0 | 3.98x |
+| `v2_verify_auth_request_any_many` | 16 -> 0 | 688 -> 0 | 3.14x |
+| `v2_is_hysteria_auth_shape` | 14 -> 0 | 661 -> 0 | 3.96x |
+| `v2_is_hysteria_auth_shape_padding` | 16 -> 0 | 687 -> 0 | 4.43x |
+| `v2_is_hysteria_auth_shape_long` | 16 -> 0 | 744 -> 0 | 4.28x |
+| `v2_read_auth_response` | 7 -> 0 | 233 -> 0 | 3.12x |
+| `v2_read_auth_response_tcp` | 7 -> 0 | 238 -> 0 | 3.44x |
+| `v2_read_auth_response_full_udp` | 9 -> 0 | 260 -> 0 | 3.21x |
+| `v2_read_auth_response_full_tcp` | 9 -> 0 | 255 -> 0 | 3.2x |
+| `v2_verify_auth_response` | 7 -> 0 | 235 -> 0 | 3.13x |
+| `v2_verify_auth_response_padding` | 9 -> 0 | 257 -> 0 | 3.11x |
+| `v2_verify_auth_request_wrong` | 16 -> 0 | 686 -> 0 | 3.66x |
+| `v2_verify_auth_request_any_padding` | 16 -> 0 | 698 -> 0 | 3.54x |
+| `v2_is_hysteria_auth_shape_long_plain` | 14 -> 0 | 733 -> 0 | 4.04x |
+| `v2_read_auth_response_full_udp_plain` | 7 -> 0 | 233 -> 0 | 3.46x |
+| `v2_verify_auth_response_tcp_high` | 9 -> 0 | 271 -> 0 | 2.88x |
 
 These figures price operations in memory, not a network data record.
 
@@ -211,6 +210,8 @@ Up-1 clears both legs: 455 against 368 MiB/s behind the xray server and 694 agai
 `hysteria::serve_loop` retires 2 749 401 → 2 684 380 instructions on the earlier run (`ops.yml` base `3e00131c` against branch a CI run); `drive_once` read 169 974 → 172 708 there. On an earlier CI ops run (``ops.yml`, x86_64 Linux, rustc 1.99.1) `serve_loop`, `serve_stream` and `read_request` are `inlined-not-a-frame`, `drive_once` 491 127 (scheduler-dependent), `auth_exchange` 29 119 and `open_pooled` 3 649 824.
 
 ## What we removed
+
+- **The QPACK field list on every Hysteria v2 auth and response read.** `qpack_fields` built a `Vec` of borrowed fields for each plain-literal block; the Hysteria readers now walk the same QPACK bytes through a local visitor that hands each name and value straight to the caller, so the auth and response paths allocate nothing. Static-table and Huffman-coded blocks fall back to `qpack_fields` and still allocate that list. The twenty proof rows above gate the plain-literal path, and the byte checks in each row hold its checksum unchanged.
 
 - **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again. A CI run reads client hello **259262 → 168589**, server hello **263363 → 172692**, server response **225902 → 164537**, the XPlus keystream **480424896 → 29589504** and the ordered walk **16424 → 12299**; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted: **197259 → 216810** and **299831 → 459633**.
 - **A second certificate reader and its temp file.** Both versions now share `tls_identity_from_settings`, so inline `certificate`/`key` and the whole `certificates` list work as on `security: tls`. `a_carrier_that_owns_tls_reads_the_same_certificate_list`, `hysteria_serves_the_certificate_the_sni_names` and `hysteria_v1_serves_the_certificate_the_sni_names` gate the parse and both serves. The file staging, its PEM pass and the second config reader are gone; BoringSSL still parses each DER entry.
