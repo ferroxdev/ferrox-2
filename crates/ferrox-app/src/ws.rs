@@ -337,6 +337,9 @@ pub(crate) struct WsReader<R: Read = Connection> {
     deferred: Option<std::io::Error>,
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the syscall gate"))]
     reads: usize,
+    /// Descriptor the pool parks this lane on after a poll timeout, when the read side is a socket.
+    #[cfg(any(unix, windows))]
+    wait: Option<crate::proxy::WaitFd>,
 }
 
 struct Frame {
@@ -460,6 +463,10 @@ impl<R: Read> WsReader<R> {
                     }
                     // A lane's poll: the frame resumes from the bytes already in hand.
                     None if crate::proxy::relay_step_owns_poll() => {
+                        #[cfg(any(unix, windows))]
+                        if let Some(fd) = self.wait {
+                            crate::proxy::note_wait_fd(fd);
+                        }
                         self.have.truncate(base);
                         return Err(error);
                     }
@@ -1495,7 +1502,14 @@ fn split(
     let Ok(write) = read.try_clone() else {
         return None;
     };
-    Some(split_halves(read, write, early, have, at, masked))
+    #[cfg(any(unix, windows))]
+    let wait = Some(crate::proxy::wait_key(&read));
+    let (mut reader, writer) = split_halves(read, write, early, have, at, masked);
+    #[cfg(any(unix, windows))]
+    {
+        reader.wait = wait;
+    }
+    Some((reader, writer))
 }
 
 /// The same split over halves that cannot clone: `have` is the buffer the head read left, with `at` already past the head.
@@ -1530,6 +1544,7 @@ pub(crate) fn split_halves<R: Read, W: crate::proxy::FrameWrite + 'static>(
         handshake: None,
         deferred: None,
         reads: 0,
+        wait: None,
     };
     (
         reader,
@@ -1893,6 +1908,7 @@ mod tests {
                     handshake: None,
                     deferred: None,
                     reads: 0,
+                    wait: None,
                 };
                 let mut whole = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -1936,6 +1952,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut byte = [0u8; 1];
         let error = reader.read(&mut byte).expect_err("the payload is missing");
@@ -2092,6 +2109,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut buf = [0u8; 600];
         let n = reader.read(&mut buf).expect("reads");
@@ -2130,6 +2148,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut buf = [0u8; 600];
         let n = reader.read(&mut buf).expect("reads");
@@ -2164,6 +2183,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         }
     }
 
@@ -2234,6 +2254,7 @@ mod tests {
             handshake: Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut buf = [0u8; 16];
         assert_eq!(reader.read(&mut buf).expect("read"), 0);
@@ -2318,6 +2339,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut buf = [0u8; 4096];
         let n = reader.read(&mut buf).expect("reads");
@@ -2385,6 +2407,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let frame = |fin: bool, opcode: u8, payload: &[u8]| {
             let mut wire = vec![u8::from(fin) * 0x80 + opcode];
@@ -2508,6 +2531,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut whole = Vec::new();
         let mut buf = [0u8; 4096];
@@ -2559,6 +2583,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut whole = Vec::new();
         let mut buf = [0u8; 4096];
@@ -2617,6 +2642,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         };
         let mut whole = Vec::new();
         let mut got = 0usize;
@@ -2862,6 +2888,7 @@ mod tests {
             handshake: None,
             deferred: None,
             reads: 0,
+            wait: None,
         }
     }
 
