@@ -504,6 +504,22 @@ mod tests {
                 .expect("parses")
                 .route_matches("www.cloudflare.com", "/cdn-cgi/trace")
         );
+        // Lookalike hosts must not classify: substring matching would relay their traffic through the foxy relay.
+        assert!(
+            !Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("accounts.firefox.com.evil.example", "/v1/session")
+        );
+        assert!(
+            !Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("notvpn-serverlist.example", "/x")
+        );
+        assert!(
+            Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches("[2001:db8::1]:8443", "/api/v1/fpn/token")
+        );
     }
 
     #[test]
