@@ -63,6 +63,19 @@ impl<const N: usize> InlineBytes<N> {
         }
     }
 
+    /// # Safety
+    /// Bytes in `0..len` must be initialised.
+    #[inline]
+    pub(crate) unsafe fn from_inline_buf_unchecked(
+        data: MaybeUninit<[u8; N]>,
+        len: usize,
+    ) -> Self {
+        debug_assert!(len <= N);
+        // SAFETY: the caller guarantees bytes 0..len are initialised.
+        let bytes = unsafe { SmallVec::from_buf_and_len_unchecked(data, len) };
+        Self { bytes }
+    }
+
     #[inline]
     pub(crate) fn from_inline_array(data: [u8; N], len: usize) -> Self {
         Self {
@@ -334,7 +347,7 @@ impl<const N: usize> PartialOrd for InlineString<N> {
 }
 
 pub(crate) struct InlineWriter<const N: usize> {
-    data: [MaybeUninit<u8>; N],
+    data: MaybeUninit<[u8; N]>,
     len: usize,
 }
 
@@ -342,15 +355,22 @@ impl<const N: usize> InlineWriter<N> {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            data: [MaybeUninit::uninit(); N],
+            data: MaybeUninit::uninit(),
             len: 0,
         }
     }
 
     #[inline]
-    pub(crate) fn push_byte(&mut self, byte: u8) {
-        self.data[self.len].write(byte);
+    fn write_byte(&mut self, byte: u8) {
+        // SAFETY: callers proved len < N, so the slot lies inside the array.
+        unsafe { *self.data.as_mut_ptr().cast::<u8>().add(self.len) = byte };
         self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        assert!(self.len < N);
+        self.write_byte(byte);
     }
 
     #[inline]
@@ -384,8 +404,7 @@ impl<const N: usize> InlineWriter<N> {
         if self.len == N {
             return false;
         }
-        self.data[self.len].write(byte);
-        self.len += 1;
+        self.write_byte(byte);
         true
     }
 
@@ -412,7 +431,7 @@ impl<const N: usize> InlineWriter<N> {
         unsafe {
             std::ptr::copy_nonoverlapping(
                 add.as_ptr(),
-                self.data.as_mut_ptr().add(self.len).cast::<u8>(),
+                self.data.as_mut_ptr().cast::<u8>().add(self.len),
                 add.len(),
             );
         }
@@ -421,10 +440,8 @@ impl<const N: usize> InlineWriter<N> {
 
     #[inline]
     pub(crate) fn finish(self) -> InlineBytes<N> {
-        // SAFETY: writes are contiguous from zero, so the first len bytes are initialised.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), self.len) };
-        InlineBytes::from_slice(bytes)
+        // SAFETY: len is within N and every byte before it was written.
+        unsafe { InlineBytes::from_inline_buf_unchecked(self.data, self.len) }
     }
 
     #[inline]

@@ -210,7 +210,7 @@ fn percent_decode(text: &str) -> InlineString<32> {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn decode_next(bytes: &[u8], at: usize) -> (u8, usize) {
     if bytes[at] == b'%'
         && at + 2 < bytes.len()
