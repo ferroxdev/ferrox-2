@@ -1,5 +1,6 @@
 //! Noise NK over KCP with two-byte length-prefixed transport messages.
 
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,8 @@ const MAX_MESSAGE: usize = 65535;
 
 struct NoiseState {
     transport: TransportState,
-    pending: VecDeque<u8>,
+    pending: Vec<u8>,
+    pending_offset: usize,
 }
 
 pub(crate) struct NoiseStream {
@@ -54,21 +56,31 @@ impl ByteIo for NoiseStream {
     fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
         let mut filled = 0;
         while filled < buf.len() {
-            let mut state = self.state.lock().unwrap();
-            while filled < buf.len() {
-                let Some(byte) = state.pending.pop_front() else {
-                    break;
-                };
-                buf[filled] = byte;
-                filled += 1;
-            }
-            drop(state);
-            if filled == buf.len() {
-                return Ok(());
+            {
+                let mut state = self.state.lock().unwrap();
+                let available = state.pending.len() - state.pending_offset;
+                if available > 0 {
+                    let take = available.min(buf.len() - filled);
+                    let start = state.pending_offset;
+                    buf[filled..filled + take].copy_from_slice(&state.pending[start..start + take]);
+                    filled += take;
+                    state.pending_offset += take;
+                    if state.pending_offset == state.pending.len() {
+                        state.pending.clear();
+                        state.pending_offset = 0;
+                    }
+                    continue;
+                }
             }
             let plain = self.read_message()?;
-            let mut state = self.state.lock().unwrap();
-            state.pending.extend(plain);
+            let take = plain.len().min(buf.len() - filled);
+            buf[filled..filled + take].copy_from_slice(&plain[..take]);
+            filled += take;
+            if take < plain.len() {
+                let mut state = self.state.lock().unwrap();
+                state.pending = plain;
+                state.pending_offset = take;
+            }
         }
         Ok(())
     }
@@ -76,23 +88,19 @@ impl ByteIo for NoiseStream {
     fn write_all(&self, buf: &[u8]) -> io::Result<()> {
         let _guard = self.write_lock.lock().unwrap();
         for chunk in buf.chunks(MAX_CHUNK) {
-            let msg = {
+            let mut frame = [0u8; 2 + MAX_CHUNK + 16];
+            let n = {
                 let mut state = self.state.lock().unwrap();
-                let mut out = vec![0u8; chunk.len() + 16];
-                let n = state
+                state
                     .transport
-                    .write_message(chunk, &mut out)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                out.truncate(n);
-                out
+                    .write_message(chunk, &mut frame[2..])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
             };
-            let len = u16::try_from(msg.len()).map_err(|_| {
+            let len = u16::try_from(n).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "noise message too long")
             })?;
-            let mut frame = Vec::with_capacity(2 + msg.len());
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.extend_from_slice(&msg);
-            self.io.write_all(&frame)?;
+            frame[..2].copy_from_slice(&len.to_be_bytes());
+            self.io.write_all(&frame[..2 + n])?;
         }
         Ok(())
     }
@@ -195,7 +203,8 @@ fn client_handshake_io(
         io,
         state: Mutex::new(NoiseState {
             transport,
-            pending: VecDeque::new(),
+            pending: Vec::new(),
+            pending_offset: 0,
         }),
         write_lock: Mutex::new(()),
     }))
@@ -243,7 +252,8 @@ fn server_handshake_io(
         io,
         state: Mutex::new(NoiseState {
             transport,
-            pending: VecDeque::new(),
+            pending: Vec::new(),
+            pending_offset: 0,
         }),
         write_lock: Mutex::new(()),
     }))

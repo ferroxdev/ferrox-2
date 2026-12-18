@@ -24,21 +24,28 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(240);
 const RESPONSE_TTL: u32 = 60;
 const RECORD_BACKLOG: usize = 100;
+const MAX_QUESTION_WIRE: usize = 259;
 
 fn io_string(error: io::Error) -> String {
     error.to_string()
 }
 
+enum Reply {
+    Fast {
+        id: u16,
+        question: [u8; MAX_QUESTION_WIRE],
+        question_len: usize,
+    },
+    Full(Message),
+}
+
 struct Record {
-    resp: Message,
+    reply: Reply,
     addr: SocketAddr,
     client_id: ClientId,
 }
 
-enum Event {
-    Record(Record),
-    Wake(ClientId),
-}
+type Event = Option<Record>;
 
 pub(crate) struct DnsttServer {
     socket: UdpSocket,
@@ -92,7 +99,7 @@ fn response_for(query: &Message, domain: &Name) -> (Option<Message>, Vec<u8>) {
         return (Some(resp), Vec::new());
     }
     let question = &resp.question[0];
-    let Some(prefix) = question.name.trim_suffix(domain) else {
+    let Some(prefix) = question.name.prefix_before(domain) else {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     };
@@ -105,13 +112,7 @@ fn response_for(query: &Message, domain: &Name) -> (Option<Message>, Vec<u8>) {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     }
-    let encoded: Vec<u8> = prefix
-        .0
-        .iter()
-        .flatten()
-        .map(|byte| byte.to_ascii_uppercase())
-        .collect();
-    let Some(payload) = dns::base32_decode(&encoded) else {
+    let Some(payload) = dns::base32_decode_labels(prefix) else {
         resp.flags |= RCODE_NAME;
         return (Some(resp), Vec::new());
     };
@@ -179,7 +180,7 @@ fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record)
     {
         return false;
     }
-    if events.send(Event::Record(record)).is_err() {
+    if events.send(Some(record)).is_err() {
         pending.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
@@ -195,12 +196,27 @@ fn handle_query(
     events: &Sender<Event>,
     pending: &AtomicUsize,
 ) {
-    let Ok(query) = Message::from_wire(bytes) else {
-        return;
-    };
-    let (resp, payload) = response_for(&query, domain);
-    let Some(mut resp) = resp else {
-        return;
+    let (mut reply, payload) = if let Some(query) = dns::parse_query_fast(bytes, domain) {
+        let mut question = [0u8; MAX_QUESTION_WIRE];
+        let question_len = query.question.len();
+        question[..question_len].copy_from_slice(query.question);
+        (
+            Reply::Fast {
+                id: query.id,
+                question,
+                question_len,
+            },
+            query.payload,
+        )
+    } else {
+        let Ok(query) = Message::from_wire(bytes) else {
+            return;
+        };
+        let (resp, payload) = response_for(&query, domain);
+        let Some(resp) = resp else {
+            return;
+        };
+        (Reply::Full(resp), payload)
     };
     let mut client_id = ClientId::default();
     let copied = payload.len().min(8);
@@ -233,14 +249,16 @@ fn handle_query(
                 });
             }
         }
-    } else if resp.rcode() == RCODE_NOERROR {
+    } else if let Reply::Full(resp) = &mut reply
+        && resp.rcode() == RCODE_NOERROR
+    {
         resp.flags |= RCODE_NAME;
     }
     enqueue_record(
         events,
         pending,
         Record {
-            resp,
+            reply,
             addr,
             client_id,
         },
@@ -256,22 +274,25 @@ fn send_loop(
 ) {
     let mut next_rec: Option<Record> = None;
     loop {
-        let mut record = match next_rec.take() {
+        let record = match next_rec.take() {
             Some(record) => record,
             None => loop {
                 match events.recv() {
-                    Ok(Event::Record(record)) => {
+                    Ok(Some(record)) => {
                         pending.fetch_sub(1, Ordering::AcqRel);
                         break record;
                     }
-                    Ok(Event::Wake(_)) => continue,
+                    Ok(None) => continue,
                     Err(_) => return,
                 }
             },
         };
-        if record.resp.rcode() == RCODE_NOERROR && record.resp.question.len() == 1 {
-            let question = record.resp.question[0].clone();
-            let mut payload = Vec::new();
+        let wants_answer = match &record.reply {
+            Reply::Fast { .. } => true,
+            Reply::Full(resp) => resp.rcode() == RCODE_NOERROR && resp.question.len() == 1,
+        };
+        let mut payload = Vec::new();
+        if wants_answer {
             let mut limit = max_encoded as i64;
             let mut got_packet = false;
             let deadline = Instant::now() + MAX_RESPONSE_DELAY;
@@ -288,12 +309,12 @@ fn send_loop(
                         break;
                     }
                     match events.recv_timeout(deadline - now) {
-                        Ok(Event::Record(record)) => {
+                        Ok(Some(record)) => {
                             pending.fetch_sub(1, Ordering::AcqRel);
                             next_rec = Some(record);
                             break;
                         }
-                        Ok(Event::Wake(_)) => continue,
+                        Ok(None) => continue,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -310,16 +331,27 @@ fn send_loop(
                 payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
                 payload.extend_from_slice(&packet);
             }
-            let answer = Rr {
-                name: question.name,
-                rtype: question.rtype,
-                class: question.class,
-                ttl: RESPONSE_TTL,
-                data: dns::encode_rdata_txt(&payload),
-            };
-            record.resp.answer = vec![answer];
         }
-        let Ok(mut wire) = record.resp.to_wire() else {
+        let Some(mut wire) = (match record.reply {
+            Reply::Fast {
+                id,
+                question,
+                question_len,
+            } => dns::response_wire(id, &question[..question_len], &payload),
+            Reply::Full(mut resp) => {
+                if resp.rcode() == RCODE_NOERROR && resp.question.len() == 1 {
+                    let question = resp.question[0].clone();
+                    resp.answer = vec![Rr {
+                        name: question.name,
+                        rtype: question.rtype,
+                        class: question.class,
+                        ttl: RESPONSE_TTL,
+                        data: dns::encode_rdata_txt(&payload),
+                    }];
+                }
+                resp.to_wire().ok()
+            }
+        }) else {
             continue;
         };
         if wire.len() > MAX_UDP_PAYLOAD {
@@ -450,8 +482,8 @@ impl DnsttServer {
         let (events_tx, events_rx) = mpsc::channel::<Event>();
         let wake_tx = events_tx.clone();
         let mut queue = QueuePacketConn::new(Some(SERVER_TIMEOUT));
-        queue.set_wake(move |client_id| {
-            let _ = wake_tx.send(Event::Wake(client_id));
+        queue.set_wake(move |_| {
+            let _ = wake_tx.send(None);
         });
         let queue = Arc::new(queue);
         let pending = Arc::new(AtomicUsize::new(0));

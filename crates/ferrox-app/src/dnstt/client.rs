@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Res;
-use super::dns::{self, CLASS_IN, Message, Name, Question, Rr, TYPE_OPT, TYPE_TXT};
+use super::dns::{self, Message, Name, TYPE_TXT};
 use super::kcp::{KcpConn, KcpSink};
 use super::noise;
 use super::queue::{ClientId, QueuePacketConn};
@@ -18,7 +18,7 @@ use super::smux::{SmuxSession, Stream};
 
 const NUM_PADDING: usize = 3;
 const NUM_PADDING_POLL: usize = 8;
-const POLL_LIMIT: usize = 16;
+const POLL_LIMIT: usize = 4;
 const INIT_POLL_DELAY: Duration = Duration::from_millis(500);
 const MAX_POLL_DELAY: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -36,9 +36,15 @@ fn dns_name_capacity(domain: &Name) -> usize {
     capacity * 63 / 64 * 5 / 8
 }
 
-fn add_poll(poll: &AtomicUsize) {
+fn fill_polls(poll: &AtomicUsize, target: usize) {
     let _ = poll.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-        (value < POLL_LIMIT).then_some(value + 1)
+        (value < target).then_some(target)
+    });
+}
+
+fn finish_query(inflight: &AtomicUsize) {
+    let _ = inflight.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+        value.checked_sub(1)
     });
 }
 
@@ -56,15 +62,19 @@ fn send_query(
     client_id: ClientId,
     packet: &[u8],
 ) -> io::Result<()> {
-    let mut decoded = Vec::with_capacity(8 + 1 + 8 + 1 + packet.len());
-    decoded.extend_from_slice(&client_id.0);
+    let mut decoded = [0u8; 8 + 1 + 8 + 1 + 224];
+    let mut len = 0usize;
+    decoded[..8].copy_from_slice(&client_id.0);
+    len += 8;
     let padding = if packet.is_empty() {
         NUM_PADDING_POLL
     } else {
         NUM_PADDING
     };
-    decoded.push(0xe0 | padding as u8);
-    decoded.extend_from_slice(&crate::psiphon_ssh::random::<8>()[..padding]);
+    decoded[len] = 0xe0 | padding as u8;
+    len += 1;
+    decoded[len..len + padding].copy_from_slice(&crate::psiphon_ssh::random::<8>()[..padding]);
+    len += padding;
     if !packet.is_empty() {
         if packet.len() >= 224 {
             return Err(io::Error::new(
@@ -72,36 +82,13 @@ fn send_query(
                 "packet too long",
             ));
         }
-        decoded.push(packet.len() as u8);
-        decoded.extend_from_slice(packet);
+        decoded[len] = packet.len() as u8;
+        len += 1;
+        decoded[len..len + packet.len()].copy_from_slice(packet);
+        len += packet.len();
     }
-    let mut encoded = dns::base32_encode(&decoded);
-    for byte in &mut encoded {
-        *byte = byte.to_ascii_lowercase();
-    }
-    let mut labels: Vec<Vec<u8>> = encoded.chunks(63).map(<[u8]>::to_vec).collect();
-    labels.extend(zone.0.iter().cloned());
-    let name = Name::new(labels).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let id = u16::from_be_bytes(crate::psiphon_ssh::random::<2>());
-    let query = Message {
-        id,
-        flags: 0x0100,
-        question: vec![Question {
-            name,
-            rtype: TYPE_TXT,
-            class: CLASS_IN,
-        }],
-        additional: vec![Rr {
-            name: Name::default(),
-            rtype: TYPE_OPT,
-            class: 4096,
-            ttl: 0,
-            data: Vec::new(),
-        }],
-        ..Message::default()
-    };
-    let wire = query
-        .to_wire()
+    let wire = dns::query_wire(id, zone, &decoded[..len])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     socket.send_to(&wire, resolver).map(|_| ())
 }
@@ -111,10 +98,12 @@ fn recv_loop(
     zone: Name,
     kcp: Arc<KcpConn>,
     poll: Arc<AtomicUsize>,
+    inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     wake: Sender<()>,
 ) {
     let mut buf = [0u8; 4096];
+    let mut payload = Vec::with_capacity(1024);
     while !stop.load(Ordering::Acquire) {
         let n = match socket.recv_from(&mut buf) {
             Ok((n, _)) => n,
@@ -130,22 +119,26 @@ fn recv_loop(
             }
             Err(_) => break,
         };
-        let Ok(message) = Message::from_wire(&buf[..n]) else {
-            continue;
-        };
-        if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
-            continue;
+        finish_query(&inflight);
+        if !dns::parse_response_fast(&buf[..n], &zone, &mut payload) {
+            let Ok(message) = Message::from_wire(&buf[..n]) else {
+                continue;
+            };
+            if message.flags & 0x8000 != 0x8000 || message.rcode() != dns::RCODE_NOERROR {
+                continue;
+            }
+            if message.answer.len() != 1 {
+                continue;
+            }
+            let answer = &message.answer[0];
+            if answer.name.prefix_before(&zone).is_none() || answer.rtype != TYPE_TXT {
+                continue;
+            }
+            payload.clear();
+            if dns::decode_rdata_txt_into(&answer.data, &mut payload).is_err() {
+                continue;
+            }
         }
-        if message.answer.len() != 1 {
-            continue;
-        }
-        let answer = &message.answer[0];
-        if answer.name.trim_suffix(&zone).is_none() || answer.rtype != TYPE_TXT {
-            continue;
-        }
-        let Ok(payload) = dns::decode_rdata_txt(&answer.data) else {
-            continue;
-        };
         let mut offset = 0usize;
         let mut any = false;
         while offset + 2 <= payload.len() {
@@ -162,7 +155,8 @@ fn recv_loop(
             offset = end;
         }
         if any {
-            add_poll(&poll);
+            let pending = inflight.load(Ordering::Acquire);
+            fill_polls(&poll, POLL_LIMIT.saturating_sub(pending));
             let _ = wake.send(());
         }
     }
@@ -176,6 +170,7 @@ fn send_loop(
     client_id: ClientId,
     queue: Arc<QueuePacketConn>,
     poll: Arc<AtomicUsize>,
+    inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     events: mpsc::Receiver<()>,
 ) {
@@ -187,7 +182,7 @@ fn send_loop(
         let packet = if let Some(packet) = queue.pop_outgoing(LOCAL) {
             let _ = take_poll(&poll);
             Some(packet)
-        } else if take_poll(&poll) {
+        } else if inflight.load(Ordering::Acquire) < POLL_LIMIT && take_poll(&poll) {
             None
         } else if now >= deadline {
             from_timer = true;
@@ -208,9 +203,10 @@ fn send_loop(
             poll_delay = INIT_POLL_DELAY;
         }
         let payload = packet.as_deref().unwrap_or(&[]);
-        if send_query(&socket, resolver, &zone, client_id, payload).is_err()
-            && stop.load(Ordering::Acquire)
-        {
+        let sent = send_query(&socket, resolver, &zone, client_id, payload).is_ok();
+        if sent {
+            inflight.fetch_add(1, Ordering::AcqRel);
+        } else if stop.load(Ordering::Acquire) {
             break;
         }
         deadline = Instant::now() + poll_delay;
@@ -266,10 +262,12 @@ impl DnsttClient {
         let kcp = KcpConn::new(conv, mtu, sink);
         let stop = Arc::new(AtomicBool::new(false));
         let poll = Arc::new(AtomicUsize::new(0));
+        let inflight = Arc::new(AtomicUsize::new(0));
         let zone_recv = zone.clone();
         let kcp_recv = Arc::clone(&kcp);
         let stop_recv = Arc::clone(&stop);
         let poll_recv = Arc::clone(&poll);
+        let inflight_recv = Arc::clone(&inflight);
         let wake_recv = wake_tx.clone();
         thread::spawn(move || {
             recv_loop(
@@ -277,6 +275,7 @@ impl DnsttClient {
                 zone_recv,
                 kcp_recv,
                 poll_recv,
+                inflight_recv,
                 stop_recv,
                 wake_recv,
             );
@@ -285,6 +284,7 @@ impl DnsttClient {
         let queue_send = Arc::clone(&queue);
         let stop_send = Arc::clone(&stop);
         let poll_send = Arc::clone(&poll);
+        let inflight_send = Arc::clone(&inflight);
         thread::spawn(move || {
             send_loop(
                 send_socket,
@@ -293,6 +293,7 @@ impl DnsttClient {
                 client_id,
                 queue_send,
                 poll_send,
+                inflight_send,
                 stop_send,
                 wake_rx,
             );

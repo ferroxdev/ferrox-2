@@ -246,8 +246,9 @@ impl Kcp {
             }
         }
         if moved > 0 {
-            let segments: Vec<_> = self.rcv_buf.drain(..moved).collect();
-            self.rcv_queue.extend(segments);
+            for seg in self.rcv_buf.drain(..moved) {
+                self.rcv_queue.push(seg);
+            }
         }
         if self.rcv_queue.len() < self.rcv_wnd as usize && fast_recover {
             self.probe |= ASK_TELL;
@@ -394,8 +395,9 @@ impl Kcp {
             }
         }
         if count > 0 {
-            let segments: Vec<_> = self.rcv_buf.drain(..count).collect();
-            self.rcv_queue.extend(segments);
+            for seg in self.rcv_buf.drain(..count) {
+                self.rcv_queue.push(seg);
+            }
         }
         repeat
     }
@@ -589,12 +591,11 @@ impl Kcp {
             new_count += 1;
         }
         if new_count > 0 {
-            let mut moved: Vec<_> = self.snd_queue.drain(..new_count).collect();
-            for (i, seg) in moved.iter_mut().enumerate() {
+            for (i, mut seg) in self.snd_queue.drain(..new_count).enumerate() {
                 seg.conv = self.conv;
                 seg.cmd = CMD_PUSH;
                 seg.sn = self.snd_nxt.wrapping_add(i as u32);
-                self.snd_buf.push(seg.clone());
+                self.snd_buf.push(seg);
             }
             self.snd_nxt = next;
         }
