@@ -518,7 +518,6 @@ impl Kcp {
             () => {
                 if !out.is_empty() {
                     output(std::mem::take(&mut out));
-                    out = Vec::with_capacity(self.mtu as usize);
                 }
             };
         }
@@ -728,7 +727,7 @@ impl KcpConn {
                     break;
                 }
                 let now = self.now_ms();
-                let mut output = |buf: &[u8]| self.emit(buf);
+                let mut output = |buf: Vec<u8>| self.emit(buf);
                 let interval = state.kcp.flush(false, now, &mut output);
                 if state.kcp.wait_snd() < state.kcp.snd_wnd.min(state.kcp.rmt_wnd) as usize {
                     self.cv.notify_all();
@@ -745,7 +744,7 @@ impl KcpConn {
             return;
         }
         let now = self.now_ms();
-        let mut output = |buf: &[u8]| self.emit(buf);
+        let mut output = |buf: Vec<u8>| self.emit(buf);
         state.kcp.input(data, true, false, now, &mut output);
         if state.kcp.peek_size() > 0
             || state.kcp.wait_snd() < state.kcp.snd_wnd.min(state.kcp.rmt_wnd) as usize
@@ -761,7 +760,7 @@ impl KcpConn {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
             let now = self.now_ms();
-            let mut output = |buf: &[u8]| self.emit(buf);
+            let mut output = |buf: Vec<u8>| self.emit(buf);
             state.kcp.flush(false, now, &mut output);
             state.closed = true;
         }
@@ -847,7 +846,7 @@ impl KcpConn {
                     chunk = &chunk[size..];
                 }
                 let now = self.now_ms();
-                let mut output = |buf: &[u8]| self.emit(buf);
+                let mut output = |buf: Vec<u8>| self.emit(buf);
                 state.kcp.flush(false, now, &mut output);
                 self.cv.notify_all();
                 return Ok(data.len());
