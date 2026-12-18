@@ -1813,6 +1813,7 @@ standard_scenarios() {
   echo "vless-raw-idle-100 held-open 100 1 1 10000"
   echo "vless-raw-idle-1000 held-open 1000 1 1 10000"
   echo "vless-raw-reconnect-16 reconnect 16 32 1 0"
+  echo "vless-tls-raw-reconnect-16 reconnect 16 32 1 0"
   echo "vless-raw-udp-8 udp 8 64 1200 0"
   echo "vless-raw-mixed-8 mixed 8 16 1200 0"
   echo "vless-vision-reality-udp-8 udp 8 64 1200 0"
