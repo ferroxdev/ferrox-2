@@ -320,8 +320,8 @@ matrix_engine_skip_reason() {
           shadowsocks-raw-*) ;;
           *) printf '%s\n' "corduit's Shadowsocks has no stream layer"; return 0 ;;
         esac ;;
-      snell-v6-*)
-        printf '%s\n' "corduit has no Snell v6"; return 0 ;;
+      snell-*)
+        printf '%s\n' "corduit's FFI config parser rejects Snell"; return 0 ;;
       vless-*-up-*)
         printf '%s\n' "corduit's VLESS waits for the server response header before writing, so an upload-only row deadlocks"; return 0 ;;
     esac
