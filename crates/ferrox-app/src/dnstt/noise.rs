@@ -469,7 +469,10 @@ mod tests {
             server.write_buf.lock().unwrap().as_ptr(),
             server_write_ptr
         ));
-        assert_eq!(server.write_buf.lock().unwrap().capacity(), server_write_cap);
+        assert_eq!(
+            server.write_buf.lock().unwrap().capacity(),
+            server_write_cap
+        );
         assert!(std::ptr::eq(
             client.read_buf.lock().unwrap().as_ptr(),
             client_read_ptr
@@ -479,7 +482,10 @@ mod tests {
             client.state.lock().unwrap().pending.as_ptr(),
             client_pending_ptr
         ));
-        assert_eq!(client.state.lock().unwrap().pending.capacity(), client_pending_cap);
+        assert_eq!(
+            client.state.lock().unwrap().pending.capacity(),
+            client_pending_cap
+        );
     }
 
     fn hex(data: &[u8]) -> String {
