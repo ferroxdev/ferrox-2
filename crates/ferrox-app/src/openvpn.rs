@@ -2337,6 +2337,7 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
     let mut settings = vec![
         ("serverName", Json::Str(server_name.to_owned())),
         ("disableSystemRoot", Json::Bool(true)),
+        ("fingerprint", Json::Str("unsafe".to_owned())),
     ];
     let mut groups = Vec::new();
     match tls.get("groups") {
@@ -2646,6 +2647,15 @@ mod tests {
         assert_eq!(config.auth, "SHA1");
         assert_eq!(config.mtu, 1500);
         assert_eq!(config.protection_kind, ProtectionKind::None);
+    }
+
+    #[test]
+    fn tls_client_offers_ed25519_with_the_stock_hello() {
+        let config = OpenVpnClientConfig::parse(&tls_settings("")).expect("parses");
+        assert_eq!(
+            config.tls.fingerprint,
+            Some(ferrox_core::tls::Fingerprint::stock())
+        );
     }
 
     #[test]
