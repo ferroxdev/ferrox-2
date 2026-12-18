@@ -9,6 +9,7 @@ pub(super) const TYPE_SOA: u16 = 6;
 pub(super) const TYPE_OPT: u16 = 41;
 const CLASS_IN: u16 = 1;
 const HDR: usize = 12;
+const OPT_LEN: usize = 11;
 const MAX_LABEL: usize = 63;
 const MAX_NAME: usize = 253;
 const AAAA_CHUNK: usize = 15;
@@ -64,10 +65,12 @@ impl Zone {
 }
 
 fn append_opt(b: &mut Vec<u8>, size: u16) {
+    let start = b.len();
     b.push(0);
     b.extend_from_slice(&TYPE_OPT.to_be_bytes());
     b.extend_from_slice(&size.to_be_bytes());
     b.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    debug_assert_eq!(b.len() - start, OPT_LEN);
 }
 
 pub(super) fn append_query(
@@ -91,26 +94,8 @@ pub(super) fn append_query(
     b
 }
 
-pub(super) fn question(message: &[u8]) -> Option<Vec<u8>> {
-    if message.len() < HDR || u16::from_be_bytes([message[4], message[5]]) != 1 {
-        return None;
-    }
-    let mut i = HDR;
-    loop {
-        let n = *message.get(i)? as usize;
-        if n == 0 {
-            i += 1;
-            break;
-        }
-        if n > MAX_LABEL || i + 1 + n > message.len() {
-            return None;
-        }
-        i += 1 + n;
-    }
-    if i + 4 > message.len() {
-        return None;
-    }
-    Some(message[HDR..i + 4].to_vec())
+pub(super) fn query_question(message: &[u8]) -> &[u8] {
+    &message[HDR..message.len() - OPT_LEN]
 }
 
 pub(super) struct Query {
@@ -207,11 +192,7 @@ pub(super) fn parse_query(msg: &[u8], zone: &Zone) -> Res<Query> {
     }
     let prefix = &labels[..labels.len() - zl];
     let encoded_len: usize = prefix.iter().map(|label| label.len()).sum();
-    let mut enc = Vec::with_capacity(encoded_len);
-    for label in prefix {
-        enc.extend_from_slice(label);
-    }
-    q.payload = base32::decode_in_place(enc);
+    q.payload = base32::decode_labels(prefix.iter().copied(), encoded_len);
     Ok(q)
 }
 
@@ -286,20 +267,26 @@ pub(super) fn append_answer(b: &mut Vec<u8>, q: &Query, rcode: u8, payload: Opti
 }
 
 fn append_aaaa(b: &mut Vec<u8>, q: &Query, rcode: u8, payload: &[u8]) {
-    let mut data = Vec::with_capacity(2 + payload.len());
-    data.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    data.extend_from_slice(payload);
-    let recs = data.len().div_ceil(AAAA_CHUNK);
+    let header = (payload.len() as u16).to_be_bytes();
+    let total = 2 + payload.len();
+    let recs = total.div_ceil(AAAA_CHUNK);
     answer_header(b, q, rcode, recs as u16);
     for index in 0..recs {
         b.extend_from_slice(&[0xC0, HDR as u8]);
         b.extend_from_slice(&TYPE_AAAA.to_be_bytes());
         b.extend_from_slice(&CLASS_IN.to_be_bytes());
         b.extend_from_slice(&[0, 0, 0, 0, 0, 16, index as u8]);
-        let start = index * AAAA_CHUNK;
-        let chunk = &data[start..(start + AAAA_CHUNK).min(data.len())];
-        b.extend_from_slice(chunk);
-        b.extend(std::iter::repeat_n(0u8, AAAA_CHUNK - chunk.len()));
+        if index == 0 {
+            b.extend_from_slice(&header);
+            let n = payload.len().min(AAAA_CHUNK - 2);
+            b.extend_from_slice(&payload[..n]);
+            b.extend(std::iter::repeat_n(0u8, AAAA_CHUNK - 2 - n));
+        } else {
+            let start = index * AAAA_CHUNK - 2;
+            let end = (start + AAAA_CHUNK).min(payload.len());
+            b.extend_from_slice(&payload[start..end]);
+            b.extend(std::iter::repeat_n(0u8, AAAA_CHUNK - (end - start)));
+        }
     }
     if q.has_opt {
         append_opt(b, 1232);
@@ -325,16 +312,15 @@ pub(super) fn append_no_data(b: &mut Vec<u8>, q: &Query, zone: &Zone) {
     b.extend_from_slice(&TYPE_SOA.to_be_bytes());
     b.extend_from_slice(&CLASS_IN.to_be_bytes());
     b.extend_from_slice(&[0, 0, 0, 60]);
-    let mut rd = Vec::new();
-    rd.extend_from_slice(zone.wire());
-    rd.push(0);
-    rd.extend_from_slice(zone.wire());
-    rd.push(0);
+    let rd_len = zone.wire().len() * 2 + 22;
+    b.extend_from_slice(&(rd_len as u16).to_be_bytes());
+    b.extend_from_slice(zone.wire());
+    b.push(0);
+    b.extend_from_slice(zone.wire());
+    b.push(0);
     for value in [1u32, 3600, 600, 86400, 60] {
-        rd.extend_from_slice(&value.to_be_bytes());
+        b.extend_from_slice(&value.to_be_bytes());
     }
-    b.extend_from_slice(&(rd.len() as u16).to_be_bytes());
-    b.extend_from_slice(&rd);
     if q.has_opt {
         append_opt(b, 1232);
     }
@@ -403,10 +389,10 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
     }
     if !aaaa.is_empty() && !a.has_txt {
         let mut data = vec![0u8; aaaa.len() * AAAA_CHUNK];
-        let mut seen = vec![false; aaaa.len()];
+        let mut seen = [false; 256];
         for rr in aaaa {
             let k = rr[0] as usize;
-            if k >= seen.len() || seen[k] {
+            if k >= aaaa.len() || seen[k] {
                 return Err("soar: malformed DNS message".to_owned());
             }
             seen[k] = true;
@@ -417,7 +403,9 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
         if 2 + n > data.len() {
             return Err("soar: malformed DNS message".to_owned());
         }
-        a.txt = data[2..2 + n].to_vec();
+        data.copy_within(2..2 + n, 0);
+        data.truncate(n);
+        a.txt = data;
         a.has_txt = true;
     }
     Ok(a)

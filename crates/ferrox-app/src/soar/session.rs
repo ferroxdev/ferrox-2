@@ -409,6 +409,17 @@ impl Session {
         self.streams.keys().copied().collect()
     }
 
+    pub(super) fn any_unfinished(&self) -> bool {
+        self.streams.values().any(|stream| !stream.finished())
+    }
+
+    pub(super) fn finished_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.streams
+            .iter()
+            .filter(|(_, stream)| stream.finished())
+            .map(|(&id, _)| id)
+    }
+
     /// Both directions are done, or the peer reset: the slot can carry a later stream again.
     pub(super) fn finished(&self, id: u64) -> bool {
         self.streams.get(&id).is_some_and(Stream::finished)
@@ -447,6 +458,15 @@ impl Session {
             self.ctrl(frames::MAX_STREAM, id, 0, window);
         }
         data
+    }
+
+    pub(super) fn take_any_read(&mut self) -> Option<(u64, Vec<u8>)> {
+        let id = self
+            .streams
+            .iter()
+            .find(|(_, stream)| !stream.rbuf.is_empty())
+            .map(|(&id, _)| id)?;
+        Some((id, self.take_read(id)))
     }
 
     pub(super) fn read_len(&self, id: u64) -> usize {

@@ -2,6 +2,23 @@
 
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
+const REV: [u8; 256] = {
+    let mut table = [u8::MAX; 256];
+    let mut i = 0;
+    while i < 32 {
+        let lower = ALPHABET[i];
+        let upper = if lower.is_ascii_lowercase() {
+            lower - (b'a' - b'A')
+        } else {
+            lower
+        };
+        table[lower as usize] = i as u8;
+        table[upper as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
 pub(super) fn encode(data: &[u8]) -> String {
     let mut out = Vec::with_capacity((data.len() * 8).div_ceil(5));
     encode_each(data, |byte| out.push(byte));
@@ -76,7 +93,11 @@ pub(super) fn decode_in_place(mut text: Vec<u8>) -> Option<Vec<u8>> {
     while pos + 8 <= len {
         let mut n = 0u64;
         for &byte in &text[pos..pos + 8] {
-            n = (n << 5) | u64::from(value_of(byte)?);
+            let value = REV[byte as usize] as u64;
+            if value == u64::from(u8::MAX) {
+                return None;
+            }
+            n = (n << 5) | value;
         }
         let bytes = [
             (n >> 32) as u8,
@@ -92,9 +113,12 @@ pub(super) fn decode_in_place(mut text: Vec<u8>) -> Option<Vec<u8>> {
     let mut buffer = 0u32;
     let mut bits = 0u32;
     while pos < len {
-        let byte = text[pos];
+        let value = u32::from(REV[text[pos] as usize]);
+        if value == u32::from(u8::MAX) {
+            return None;
+        }
         pos += 1;
-        buffer = (buffer << 5) | u32::from(value_of(byte)?);
+        buffer = (buffer << 5) | value;
         bits += 5;
         if bits >= 8 {
             bits -= 8;
@@ -107,11 +131,27 @@ pub(super) fn decode_in_place(mut text: Vec<u8>) -> Option<Vec<u8>> {
     Some(text)
 }
 
-fn value_of(byte: u8) -> Option<u8> {
-    match byte {
-        b'a'..=b'z' => Some(byte - b'a'),
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'2'..=b'7' => Some(byte - b'2' + 26),
-        _ => None,
+pub(super) fn decode_labels<'a>(
+    labels: impl IntoIterator<Item = &'a [u8]>,
+    encoded_len: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(encoded_len * 5 / 8);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for label in labels {
+        for &byte in label {
+            let value = u32::from(REV[byte as usize]);
+            if value == u32::from(u8::MAX) {
+                return None;
+            }
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
     }
+    Some(out)
 }
