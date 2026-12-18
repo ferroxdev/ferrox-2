@@ -77,12 +77,12 @@ pub fn digest(leaf_der: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[must_use]
-pub fn spki_pin(leaf_der: &[u8]) -> Option<InlineString<64>> {
+pub fn spki_pin(leaf_der: &[u8]) -> Option<InlineString<51>> {
     let digest = digest(leaf_der)?;
     let mut encoded = [0u8; 44];
     let length = b64::encode_parts_into(&[&digest], &mut encoded).ok()?;
     let text = std::str::from_utf8(&encoded[..length]).ok()?;
-    let mut pin = InlineString::<64>::with_capacity("sha256/".len() + length);
+    let mut pin = InlineString::<51>::with_capacity("sha256/".len() + length);
     pin.push_str("sha256/");
     pin.push_str(text);
     Some(pin)

@@ -110,7 +110,7 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
 #[must_use]
-pub fn hawk_payload_hash(body: &[u8]) -> InlineString<64> {
+pub fn hawk_payload_hash(body: &[u8]) -> InlineString<44> {
     if body.is_empty() {
         return InlineString::new();
     }
@@ -136,7 +136,7 @@ pub fn hawk_normalised(
     body: &[u8],
     timestamp: u64,
     nonce: &str,
-) -> InlineString<224> {
+) -> InlineString<174> {
     let hash = hawk_payload_hash(body);
     hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash.as_str())
 }
@@ -149,8 +149,8 @@ fn hawk_normalised_with_hash(
     timestamp: u64,
     nonce: &str,
     hash: &str,
-) -> InlineString<224> {
-    let mut out = InlineString::<224>::with_capacity(
+) -> InlineString<174> {
+    let mut out = InlineString::<174>::with_capacity(
         "hawk.1.header\n".len()
             + decimal_len(timestamp)
             + 1
@@ -169,21 +169,21 @@ fn hawk_normalised_with_hash(
     );
     out.push_str("hawk.1.header\n");
     push_u64(&mut out, timestamp);
-    out.push('\n');
+    out.push_byte(b'\n');
     out.push_str(nonce);
-    out.push('\n');
-    for ch in method.chars() {
-        out.push(ch.to_ascii_uppercase());
+    out.push_byte(b'\n');
+    for &byte in method.as_bytes() {
+        out.push_byte(byte.to_ascii_uppercase());
     }
-    out.push('\n');
+    out.push_byte(b'\n');
     out.push_str(path);
-    out.push('\n');
-    for ch in host.chars() {
-        out.push(ch.to_ascii_lowercase());
+    out.push_byte(b'\n');
+    for &byte in host.as_bytes() {
+        out.push_byte(byte.to_ascii_lowercase());
     }
-    out.push('\n');
+    out.push_byte(b'\n');
     push_u64(&mut out, u64::from(port));
-    out.push('\n');
+    out.push_byte(b'\n');
     out.push_str(hash);
     out.push_str("\n\n");
     out
@@ -211,7 +211,7 @@ fn push_u64<const N: usize>(out: &mut InlineString<N>, value: u64) {
         }
     }
     for byte in &digits[at..] {
-        out.push(char::from(*byte));
+        out.push_byte(*byte);
     }
 }
 
@@ -229,7 +229,7 @@ pub struct Signed<'a> {
 
 impl Signed<'_> {
     #[must_use]
-    pub fn normalised(&self) -> InlineString<224> {
+    pub fn normalised(&self) -> InlineString<174> {
         hawk_normalised(
             self.method,
             self.path,
@@ -241,7 +241,7 @@ impl Signed<'_> {
         )
     }
 
-    fn normalised_with_hash(&self, hash: &str) -> InlineString<224> {
+    fn normalised_with_hash(&self, hash: &str) -> InlineString<174> {
         hawk_normalised_with_hash(
             self.method,
             self.path,
@@ -254,7 +254,7 @@ impl Signed<'_> {
     }
 
     #[must_use]
-    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<224> {
+    pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> InlineString<203> {
         let hash = hawk_payload_hash(self.body);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
         let tag = hmac::sign(&key, self.normalised_with_hash(hash.as_str()).as_bytes());
@@ -262,7 +262,7 @@ impl Signed<'_> {
         let mac_len = b64::encode_parts_into(&[tag.as_ref()], &mut mac_buf)
             .expect("a SHA-256 digest fits 44 base64 bytes");
         let mac = std::str::from_utf8(&mac_buf[..mac_len]).expect("base64 is ASCII");
-        let mut header = InlineString::<224>::with_capacity(
+        let mut header = InlineString::<203>::with_capacity(
             "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
                 + token_id.len()
                 + decimal_len(self.timestamp)
@@ -294,8 +294,8 @@ pub fn login_body(
     email: &str,
     auth_pw: &str,
     verification_method: Option<&str>,
-) -> InlineBytes<224> {
-    body(&[
+) -> InlineBytes<96> {
+    body_buffer::<96>(&[
         ("email", email),
         ("authPW", auth_pw),
         ("verificationMethod", verification_method.unwrap_or("")),
@@ -304,13 +304,13 @@ pub fn login_body(
 
 /// The two-factor body, the one call a username and a password cannot make on their own.
 #[must_use]
-pub fn code_body(code: &str) -> InlineBytes<224> {
-    body(&[("code", code)])
+pub fn code_body(code: &str) -> InlineBytes<24> {
+    body_buffer::<24>(&[("code", code)])
 }
 
 /// The token-exchange body, whose grant distinguishes a first login from a refresh: one is signed with Hawk, the other is not.
 #[must_use]
-pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<224> {
+pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<184> {
     let mut fields = [("", ""); 5];
     let mut len = 0;
     fields[len] = ("client_id", FXA_CLIENT_ID);
@@ -327,12 +327,17 @@ pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<224> 
         fields[len] = ("access_type", "offline");
         len += 1;
     }
-    body(&fields[..len])
+    body_buffer::<184>(&fields[..len])
 }
 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
 #[must_use]
 pub fn body(fields: &[(&str, &str)]) -> InlineBytes<224> {
+    body_buffer::<224>(fields)
+}
+
+#[inline]
+fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
     let mut included = 0usize;
     let mut capacity = 2usize;
     for (key, value) in fields {
@@ -345,7 +350,7 @@ pub fn body(fields: &[(&str, &str)]) -> InlineBytes<224> {
     if included > 1 {
         capacity += included - 1;
     }
-    let mut out = InlineBytes::<224>::with_capacity(capacity);
+    let mut out = InlineBytes::<N>::with_capacity(capacity);
     out.push_byte(b'{');
     let mut first = true;
     for (key, value) in fields {
@@ -442,8 +447,7 @@ impl<const N: usize> TextSink for InlineBytes<N> {
     }
 
     fn push_char(&mut self, ch: char) {
-        let mut buf = [0u8; 4];
-        self.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        InlineBytes::push_char(self, ch);
     }
 }
 

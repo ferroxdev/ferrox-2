@@ -3,78 +3,67 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Deref;
 
+use smallvec::SmallVec;
+
 #[derive(Clone)]
 pub struct InlineBytes<const N: usize> {
-    inline: [u8; N],
-    heap: Option<Vec<u8>>,
-    len: usize,
+    bytes: SmallVec<[u8; N]>,
 }
 
 impl<const N: usize> InlineBytes<N> {
+    #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inline: [0; N],
-            heap: None,
-            len: 0,
+            bytes: SmallVec::new(),
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        if capacity > N {
-            Self {
-                inline: [0; N],
-                heap: Some(Vec::with_capacity(capacity)),
-                len: 0,
-            }
-        } else {
-            Self::new()
+        Self {
+            bytes: SmallVec::with_capacity(capacity),
         }
     }
 
+    #[inline]
     pub fn push_byte(&mut self, byte: u8) {
-        self.extend_from_slice(&[byte]);
+        self.bytes.push(byte);
     }
 
+    #[inline]
+    pub fn push_char(&mut self, ch: char) {
+        if ch.is_ascii() {
+            self.bytes.push(ch as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            self.bytes
+                .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+
+    #[inline]
     pub fn extend_from_slice(&mut self, add: &[u8]) {
-        if add.is_empty() {
-            return;
-        }
-        let new_len = self.len + add.len();
-        if let Some(heap) = &mut self.heap {
-            heap.extend_from_slice(add);
-            self.len = new_len;
-            return;
-        }
-        if new_len <= N {
-            self.inline[self.len..new_len].copy_from_slice(add);
-            self.len = new_len;
-            return;
-        }
-        let mut heap = Vec::with_capacity(new_len);
-        heap.extend_from_slice(&self.inline[..self.len]);
-        heap.extend_from_slice(add);
-        self.heap = Some(heap);
-        self.len = new_len;
+        self.bytes.extend_from_slice(add);
     }
 
+    #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        match &self.heap {
-            Some(heap) => heap.as_slice(),
-            None => &self.inline[..self.len],
-        }
+        self.bytes.as_slice()
     }
 
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.len
+        self.bytes.len()
     }
 
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.bytes.is_empty()
     }
 
     #[must_use]
@@ -125,6 +114,7 @@ pub struct InlineString<const N: usize> {
 }
 
 impl<const N: usize> InlineString<N> {
+    #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -132,6 +122,7 @@ impl<const N: usize> InlineString<N> {
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -150,42 +141,47 @@ impl<const N: usize> InlineString<N> {
         if text.len() <= N {
             return Self::from_text(&text);
         }
-        let bytes = text.into_bytes();
-        let len = bytes.len();
         Self {
             bytes: InlineBytes {
-                inline: [0; N],
-                heap: Some(bytes),
-                len,
+                bytes: SmallVec::from_vec(text.into_bytes()),
             },
         }
     }
 
+    #[inline]
     pub fn push_str(&mut self, text: &str) {
         self.bytes.extend_from_slice(text.as_bytes());
     }
 
+    #[inline]
     pub fn push(&mut self, ch: char) {
-        let mut buf = [0u8; 4];
-        self.bytes
-            .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        self.bytes.push_char(ch);
     }
 
+    #[inline]
+    pub fn push_byte(&mut self, byte: u8) {
+        self.bytes.push_byte(byte);
+    }
+
+    #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(self.bytes.as_slice()).expect("inline string holds UTF-8")
     }
 
+    #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
@@ -245,7 +241,7 @@ impl<const N: usize> fmt::Write for InlineString<N> {
 
 impl<const N: usize> PartialEq for InlineString<N> {
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -253,25 +249,25 @@ impl<const N: usize> Eq for InlineString<N> {}
 
 impl<const N: usize> PartialEq<str> for InlineString<N> {
     fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl<const N: usize> PartialEq<&str> for InlineString<N> {
     fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl<const N: usize> PartialEq<String> for InlineString<N> {
     fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl<const N: usize> Ord for InlineString<N> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_bytes().cmp(other.as_bytes())
     }
 }
 
