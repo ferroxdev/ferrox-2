@@ -459,10 +459,10 @@ impl SoarClient {
             } else {
                 return false;
             };
-        if !answer
-            .question
-            .eq_ignore_ascii_case(dns::query_question(expected))
-        {
+        let Some(question) = dns::query_question(expected) else {
+            return false;
+        };
+        if !answer.question.eq_ignore_ascii_case(question) {
             return false;
         }
         if answer.rcode == 3 {

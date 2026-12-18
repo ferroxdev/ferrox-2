@@ -94,8 +94,8 @@ pub(super) fn append_query(
     b
 }
 
-pub(super) fn query_question(message: &[u8]) -> &[u8] {
-    &message[HDR..message.len() - OPT_LEN]
+pub(super) fn query_question(message: &[u8]) -> Option<&[u8]> {
+    message.get(HDR..message.len().checked_sub(OPT_LEN)?)
 }
 
 pub(super) struct Query {
