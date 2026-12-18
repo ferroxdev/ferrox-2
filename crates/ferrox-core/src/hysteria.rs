@@ -1396,6 +1396,16 @@ struct H3Draft {
 }
 
 impl H3Draft {
+    fn empty() -> Self {
+        Self {
+            method: None,
+            path: None,
+            authority: None,
+            headers: Vec::new(),
+            bad: false,
+        }
+    }
+
     fn with_capacity(header_count: usize) -> Self {
         Self {
             method: None,
@@ -1462,28 +1472,21 @@ impl H3Draft {
 /// The fields of a QPACK request block, split into the pseudo-headers a masquerade answer and an origin request both need and the ordinary headers copied onward. A block naming no `:method` is not a request; the body stays empty for the caller to fill from the `DATA` frame.
 pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
     // A browser request becomes a hand-written HTTP/1.1 exchange on the cover path, so every field must be free of the bytes that would end a line there; a pseudo-header's value additionally cannot carry the space that separates request-line parts.
-    let mut header_count = 0usize;
+    let mut draft = H3Draft::empty();
     let mut shaped = true;
-    let mut has_method = false;
     if visit_plain_qpack(block, &mut |name, value| {
-        if name == &b":method"[..] {
-            has_method = true;
-        } else if !name.starts_with(b":") {
-            header_count += 1;
+        if !field_name_ok(name) || !field_value_ok(value) {
+            shaped = false;
+            return false;
         }
-        shaped &= field_name_ok(name) && field_value_ok(value);
+        draft.field(name, value);
         true
     })
     .is_some()
     {
-        if !shaped || !has_method {
+        if !shaped {
             return None;
         }
-        let mut draft = H3Draft::with_capacity(header_count);
-        visit_plain_qpack(block, &mut |name, value| {
-            draft.field(name, value);
-            true
-        })?;
         return draft.finish();
     }
     let fields = hpack::qpack_fields(block)?;
