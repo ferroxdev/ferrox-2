@@ -474,7 +474,7 @@ impl Plan {
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn strict(&self) -> bool {
         self.strict
     }
@@ -1632,6 +1632,7 @@ impl Guard {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn release_now(&self) {
         let _pinning = self
             .pinning
