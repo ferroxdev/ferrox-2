@@ -2833,11 +2833,25 @@ fn edge_route(base: &Route, address: IpAddr, bits: u8) -> Route {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn defer_delete(manager: &mut RouteManager, route: &Route) {
-    if let Err(error) = manager.delete(route)
+    // macOS RTM_DELETE only matches the read-back form (gateway populated by the kernel dump); deleting the add-side Route (gateway `None`) misses the installed row and spins the retry queue forever. Re-read the live route of the same prefix and delete that form instead.
+    #[cfg(target_os = "macos")]
+    let effective = if route.gateway().is_none() {
+        manager
+            .find_route(&route.destination())
+            .ok()
+            .flatten()
+            .filter(|live| live.prefix() == route.prefix())
+            .unwrap_or_else(|| route.clone())
+    } else {
+        route.clone()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let effective = route.clone();
+    if let Err(error) = manager.delete(&effective)
         && error.kind() != io::ErrorKind::NotFound
     {
         if let Ok(mut pending) = pending_deletes().lock() {
-            pending.push(route.clone());
+            pending.push(effective);
         }
         schedule_retry();
     }
