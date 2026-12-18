@@ -72,7 +72,7 @@ import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
-import dev.ferrox.client.ui.components.passwordVisualTransformation
+import dev.ferrox.client.ui.components.PasswordField
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -288,12 +288,10 @@ fun SettingsScreen(client: FerroxClient) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
+                PasswordField(
                     value = draft.proxyPassword,
                     onValueChange = { draft = draft.copy(proxyPassword = it) },
-                    label = { Text(t("proxy_password")) },
-                    singleLine = true,
-                    visualTransformation = passwordVisualTransformation(),
+                    label = t("proxy_password"),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val authMissing = draft.proxyUsername.isBlank() || draft.proxyPassword.isEmpty()
@@ -1012,13 +1010,10 @@ private fun FoxyDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
+                PasswordField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text(t("password")) },
-                    singleLine = true,
-                    visualTransformation = passwordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    label = t("password"),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

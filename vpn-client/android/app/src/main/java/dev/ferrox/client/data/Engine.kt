@@ -459,7 +459,7 @@ class Engine(
                     process,
                     processPid(process),
                     timeoutMs,
-                    tunOwned != null,
+                    false,
                     tunReady,
                     tunFailed,
                     generation,

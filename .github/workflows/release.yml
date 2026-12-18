@@ -262,15 +262,15 @@ jobs:
             sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
           fi
           missing=0
-          for path in platforms/android-37.2 build-tools/36.0.0 platform-tools ndk/28.2.13676358; do
+          for path in platforms/android-37.2 build-tools/37.0.0 platform-tools ndk/31.0.16996043; do
             [ -d "$ANDROID_HOME/$path" ] || missing=1
           done
           if [ "$missing" = 1 ]; then
             yes | "$sdkmanager" --licenses >/dev/null || true
-            "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+            "$sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools" "ndk;31.0.16996043" >/dev/null
           fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/31.0.16996043" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -283,7 +283,7 @@ jobs:
         run: ./vpn-client/android/scripts/build-engine.sh release
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
-          gradle-version: "9.9.3"
+          gradle-version: "9.9.4"
       - name: release signing key, when the secret is set
         shell: bash
         env:
@@ -318,7 +318,7 @@ jobs:
         env:
           ANDROID_SIGNING_SHA256: ${{ vars.ANDROID_SIGNING_SHA256 }}
         run: |
-          tools="$ANDROID_HOME/build-tools/36.0.0"
+          tools="$ANDROID_HOME/build-tools/37.0.0"
           for apk in app/build/outputs/apk/release/app-*-release.apk; do
             certs="$("$tools/apksigner" verify --verbose --print-certs "$apk")"
             printf '%s\n' "$certs"

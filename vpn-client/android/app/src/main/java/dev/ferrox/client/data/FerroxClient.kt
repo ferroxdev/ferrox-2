@@ -543,9 +543,9 @@ class FerroxClient(context: Context) {
                 it.copy(
                     connection = ConnectionState.Connected,
                     enginePid = launch.pidValue,
-                    socksPort = front?.socksPort?.takeIf { it > 0 } ?: launch.socksPort,
-                    mixedPort = front?.mixedPort ?: 0,
-                    httpPort = front?.httpPort ?: 0,
+                    socksPort = front.socksPort.takeIf { it > 0 } ?: launch.socksPort,
+                    mixedPort = front.mixedPort,
+                    httpPort = front.httpPort,
                     stats = Stats(startedMs = connectedAt),
                 )
             }
