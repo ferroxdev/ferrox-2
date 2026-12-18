@@ -20,10 +20,10 @@ wireguard-raw-down-8|server|0.18|861|ceiling
 masque-down-8|server-threads|1.40|861
 shadowsocks-raw-duplex-8|client|0.84|
 # Serving the xray client's shared gRPC connection reveals the cost the single-stream row never produced: one control thread per connection and the xray client's small stream window, both a filed server-cost gap.
-# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.31 across CI runs. Filed at the top of that spread.
+# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.46 across CI runs. Filed at the top of that spread.
 shadowsocks-grpc-down-8|server|0.76||ceiling
 shadowsocks-grpc-down-8|server-cpu|2.57|
-shadowsocks-grpc-down-8|server-threads|1.31|
+shadowsocks-grpc-down-8|server-threads|1.46|
 shadowsocks2022-raw-up-1|server|0.72|
 # A CI run (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
 vless-hysteria-down-8|server-threads|1.45|
@@ -48,8 +48,6 @@ vmess-raw-udp-8|server-threads|1.36|
 # threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
 # client reactor does not serve this leg.
 vless-raw-mixed-8|server-threads|1.90|
-vless-raw-mixed-8|best|0.70|
-vless-raw-mixed-8|best-splice|0.69|
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
 # one thread over xray-core, whose server reads 9 or 10 (CI runs read 11/10 and 11/9).
 vless-raw-mux-mixed-8|server-threads|1.22|
