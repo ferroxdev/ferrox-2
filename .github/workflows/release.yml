@@ -731,7 +731,7 @@ jobs:
             ```powershell
             Expand-Archive ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip -DestinationPath .
             cd ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc
-            .\ferrox-cli.exe up --vpn --psiphon   # elevated terminal for the TUN device
+            .\ferrox-cli.exe up --vpn --psiphon-cdn   # elevated terminal for the TUN device
             .\ferrox-cli.exe down
             ```
 
@@ -740,11 +740,13 @@ jobs:
             ```bash
             tar xzf ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin.tar.gz   # choose your package
             cd ferrox-VERSION_PLACEHOLDER-x86_64-apple-darwin
-            ./ferrox-cli.sh up --vpn --psiphon    # sudo prompt for the TUN device
+            ./ferrox-cli.sh up --vpn --psiphon-cdn    # sudo prompt for the TUN device
             ./ferrox-cli.sh down
             ```
 
-            Swap `--psiphon` for `--veepn` (anonymous), `--foxy` (Firefox account), `--warp`, a `--link 'SCHEME://...'` share link, or `--config mine.json`. Without `--vpn`, the lane serves loopback fronts only; `ferrox-cli ports` prints them.
+            Swap `--psiphon-cdn` for `--veepn` (anonymous), `--foxy` (Firefox account), `--warp`, a `--link 'SCHEME://...'` share link, or `--config mine.json`. Without `--vpn`, the lane serves loopback fronts only; `ferrox-cli ports` prints them.
+
+            `--psiphon-cdn` requests Psiphon CDN fronting and is the Psiphon path for restricted networks; plain `--psiphon` dials Psiphon servers directly and commonly fails where those servers are blocked.
 
             ### Desktop and Android apps
 

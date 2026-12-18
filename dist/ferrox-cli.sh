@@ -4,8 +4,8 @@
 #   ferrox-cli login                           save the foxy account once (0600)
 #   ferrox-cli up --foxy --vpn                 the Foxy lane, TUN whole-device
 #   ferrox-cli up --veepn --vpn                the VeePN lane, no account needed
-#   ferrox-cli up --psiphon --vpn              the Psiphon lane, native OSSH/SSH
-#   ferrox-cli up --psiphon-cdn --vpn          the same lane, CDN fronting requested
+#   ferrox-cli up --psiphon-cdn --vpn          the Psiphon lane, CDN-fronted OSSH/SSH
+#   ferrox-cli up --psiphon --vpn              direct Psiphon; often blocked in restricted networks
 #   ferrox-cli locations --veepn               VeePN region ids
 #   ferrox-cli up --vless 'vless://...'        any vless share link
 #   ferrox-cli up --vmess 'vmess://...'        any vmess share link
@@ -289,7 +289,7 @@ need_value() {
     die "--vless needs a vless:// share link; nothing was started.
   example: ferrox-cli up --vless 'vless://uuid@host:443?type=ws&security=tls&sni=host&path=/ws'
   a config instead: ferrox-cli up --config mine.json
-  no server to name: ferrox-cli up --foxy   or   ferrox-cli up --veepn   or   ferrox-cli up --psiphon"
+  no server to name: ferrox-cli up --foxy   or   ferrox-cli up --veepn   or   ferrox-cli up --psiphon-cdn"
   fi
   if [ "$flag" = --vmess ]; then
     die "--vmess needs a vmess:// share link or HOST:PORT; nothing was started.
@@ -354,7 +354,7 @@ so no password is asked again and FxA sends no new-sign-in mail.
 
 and from the same fresh package, with nothing to type in at all:
   ferrox-cli up --veepn --vpn                   # anonymous, no account, no server
-  ferrox-cli up --psiphon --vpn                 # native OSSH/SSH, no client binary
+  ferrox-cli up --psiphon-cdn --vpn             # CDN-fronted OSSH/SSH, no client binary
 
 several lanes at once
   ferrox-cli up --foxy --instance work --country DE
@@ -371,8 +371,10 @@ several lanes at once
 outbound (choose one)
   --foxy                 Foxy lane; account from \$FOXY_CREDENTIALS
   --veepn                VeePN lane; anonymous, no account and no server
-  --psiphon              Psiphon lane; native OSSH/SSH, no client binary
-  --psiphon-cdn          the same lane with CDN fronting + beast mode requested
+  --psiphon-cdn          Psiphon lane with CDN fronting + beast mode requested;
+                         use this in restricted networks
+  --psiphon              Psiphon lane dialled directly; often blocked where
+                         Psiphon servers are censored
   --warp                 the WARP (Aether) lane by itself; with --foxy,
                          --psiphon or --veepn it chains that carrier through WARP
   --vless LINK           any vless:// share link
@@ -420,10 +422,10 @@ locations
   lane already downloads. Each lane remembers its own exit, so changing one
   does not move another.
 
-psiphon options (native OSSH/SSH transport and the lane's local SOCKS)
-  --psiphon-cdn          CDN fronting + beast mode in one shortcut; fronted
-                         entries ride fronted-meek, and a list with no fronted
-                         entry falls back to SSH/OSSH with one line
+psiphon options (native OSSH/SSH transport and the lane's local SOCKS; use --psiphon-cdn where direct Psiphon is blocked)
+  --psiphon-cdn          recommended Psiphon path: CDN fronting + beast mode;
+                         fronted entries ride fronted-meek, and a list with no
+                         fronted entry falls back to SSH/OSSH with one line
   --psiphon-fronted      an alias for --psiphon-cdn
   --psiphon-region CC    two-letter egress region, else the remembered one
   --country CC           an alias for --psiphon-region on this lane
@@ -4538,7 +4540,7 @@ if [ -n "$FXA_USER_AGENT" ] && [ "$OUTBOUND" != foxy ]; then
   die "--fxa-user-agent belongs to the foxy lane; nothing was started."
 fi
 if [ "$WANT_WARP" = 1 ] && [ "$OUTBOUND" != foxy ] && [ "$OUTBOUND" != psiphon ] && [ "$OUTBOUND" != veepn ] && [ "$OUTBOUND" != warp ]; then
-  die "--warp starts the WARP lane by itself, or chains foxy, psiphon or veepn through it (up --warp, up --foxy --warp, up --psiphon --warp, up --veepn --warp); nothing was started."
+  die "--warp starts the WARP lane by itself, or chains foxy, Psiphon or veepn through it (up --warp, up --foxy --warp, up --psiphon-cdn --warp, up --veepn --warp); nothing was started."
 fi
 if [ "$WARP_MODE_SET" = 1 ] && [ "$WANT_WARP" != 1 ] && [ "$UDP_VIA" != warp ]; then
   die "--warp-mode belongs to --warp or --udp-via warp; nothing was started."
