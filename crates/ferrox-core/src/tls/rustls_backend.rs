@@ -302,20 +302,39 @@ pub fn verify_cert_pinned(
     cert_pins: &Arc<[[u8; 32]]>,
     server_name: &str,
 ) -> bool {
+    verify_cert_pinned_names(chain, cert_pins, server_name, &[])
+}
+
+/// [`verify_cert_pinned`] with the reference's `verifyPeerCertByName` contract: a leaf pin accepts on the pin alone, while a pinned CA still verifies the chain against the listed names instead of the SNI.
+#[must_use]
+pub fn verify_cert_pinned_names(
+    chain: &[Vec<u8>],
+    cert_pins: &Arc<[[u8; 32]]>,
+    server_name: &str,
+    names: &[String],
+) -> bool {
     let Some((leaf, rest)) = chain.split_first() else {
         return false;
     };
-    let Ok(name) = rustls::pki_types::ServerName::try_from(server_name.to_owned()) else {
-        return false;
-    };
     let leaf = rustls::pki_types::CertificateDer::from(leaf.as_slice());
+    if certificate_pinned(cert_pins, &leaf) {
+        return true;
+    }
+    let name = match rustls::pki_types::ServerName::try_from(server_name.to_owned()) {
+        Ok(name) => name,
+        Err(_) if !names.is_empty() => {
+            rustls::pki_types::ServerName::try_from("verify.invalid".to_owned())
+                .expect("a literal server name parses")
+        }
+        Err(_) => return false,
+    };
     let intermediates: Vec<_> = rest
         .iter()
         .map(|cert| rustls::pki_types::CertificateDer::from(cert.as_slice()))
         .collect();
     let verifier = CertPinned {
         cert_pins: cert_pins.clone(),
-        names: std::sync::Arc::default(),
+        names: names.into(),
     };
     rustls::client::danger::ServerCertVerifier::verify_server_cert(
         &verifier,
@@ -4997,6 +5016,48 @@ mod tests {
             "a pinned non-CA intermediate must not anchor the chain"
         );
         assert!(check(true), "a pinned CA intermediate still anchors");
+    }
+
+    #[test]
+    fn a_pinned_ca_honours_verify_names_while_a_leaf_pin_ignores_them() {
+        let mint = || {
+            let x_key = rcgen::KeyPair::generate().expect("key");
+            let mut x_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+            x_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let x_cert = x_params.self_signed(&x_key).expect("x cert");
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&x_cert.pem(), x_key).expect("issuer");
+            let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+            let leaf_params =
+                rcgen::CertificateParams::new(vec!["tls.test".to_owned()]).expect("params");
+            let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf");
+            (x_cert.der().to_vec(), leaf.der().to_vec())
+        };
+        let (x_der, leaf_der) = mint();
+        let chain = vec![leaf_der.clone(), x_der.clone()];
+        let ca_pin: Arc<[[u8; 32]]> = Arc::from(vec![sha2::Sha256::digest(&x_der).into()]);
+        let leaf_pin: Arc<[[u8; 32]]> = Arc::from(vec![sha2::Sha256::digest(&leaf_der).into()]);
+        let names = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            verify_cert_pinned_names(&chain, &ca_pin, "wrong.test", &names(&["tls.test"])),
+            "a pinned CA verifies the leaf against verifyPeerCertByName"
+        );
+        assert!(
+            !verify_cert_pinned_names(&chain, &ca_pin, "tls.test", &names(&["wrong.test"])),
+            "a pinned CA does not fall back to the SNI when verifyPeerCertByName is set"
+        );
+        assert!(
+            verify_cert_pinned_names(&chain, &leaf_pin, "wrong.test", &names(&["wrong.test"])),
+            "a leaf pin accepts on the pin alone and ignores verifyPeerCertByName"
+        );
+        assert!(
+            verify_cert_pinned_names(&chain, &leaf_pin, "not a dns name /", &[]),
+            "a leaf pin accepts even when the supplied SNI cannot be parsed"
+        );
     }
 
     /// A material built for an insecure config names its verifier too: `verifyPeerCertByName` is a contract like a pin, so `insecure` skips trust but never the name check. The cache key still separates the modes.

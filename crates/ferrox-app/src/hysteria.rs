@@ -39,7 +39,7 @@ pub(crate) struct Dial {
     pub(crate) address: String,
     pub(crate) port: u16,
     pub(crate) config: hysteria::Config,
-    pub(crate) roots: Option<ferrox_core::tls::Anchors>,
+    pub(crate) roots: Option<crate::config::HysteriaTls>,
     /// The ECH config list for the QUIC `ClientHello`, when the outbound's TLS settings carry one; applied fail-closed at connect.
     pub(crate) ech: Option<Arc<[u8]>>,
     /// `verifyPeerCertByName` entries checked against the leaf after the handshake, before any auth frame.
@@ -700,8 +700,19 @@ fn gso(sock: crate::quic::Datagram, quic: Option<&hysteria::QuicParams>) -> crat
     sock.with_gso(quic.is_none_or(|params| !params.disable_gso))
 }
 
-fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
-    let mut config = if dial.config.insecure {
+fn client_config(dial: &Dial) -> Option<quiche::Config> {
+    let tls = dial.roots.as_ref();
+    let pinned = tls.is_some_and(|tls| !tls.cert_pins.is_empty());
+    let roots = tls.and_then(|tls| tls.roots.as_deref()).unwrap_or(&[]);
+    let mut config = if pinned {
+        let tls = tls?;
+        crate::quic::quiche_config_pinned(
+            Arc::clone(&tls.cert_pins),
+            dial.host.clone(),
+            Arc::clone(&dial.verify_names),
+            &[crate::quic::ALPN],
+        )
+    } else if dial.config.insecure {
         crate::quic::quiche_config_insecure(None)
     } else {
         crate::quic::quiche_config(roots, None)
@@ -712,12 +723,26 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
     Some(config)
 }
 
+/// A pinned handshake already checked its chain, so only a name-only lane reads the peer certificate here before any auth frame leaves.
+pub(crate) fn verify_peer(dial: &Dial, conn: &QuicheConnection) -> bool {
+    if dial
+        .roots
+        .as_ref()
+        .is_some_and(|tls| !tls.cert_pins.is_empty())
+    {
+        return true;
+    }
+    dial.verify_names.is_empty()
+        || conn
+            .peer_cert()
+            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
+}
+
 /// Dial the configured lane, wrap its socket in the mask or hop it names, and finish the QUIC handshake and auth.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     #[cfg(test)]
     HANDSHAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let roots = dial.roots.as_deref().unwrap_or(&[]);
     let (flow_source, flow_sockopts) = crate::proxy::flow_bind_settings();
     let (sock, mut peer, local) = crate::quic::udp_to_server_with_source(
         &dial.address,
@@ -729,7 +754,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         peer = crate::hysteria_realm::dial_peer(&sock, realm)?;
     }
     let cid = crate::quic::hysteria_client_cid(dial.config.quic.as_ref())?;
-    let mut config = client_config(dial, roots)?;
+    let mut config = client_config(dial)?;
     crate::quic::apply_lane_congestion(
         &mut config,
         Some(dial.config.cc),
@@ -805,12 +830,8 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
-    // Configured names are a contract on this lane too (the QUIC library exposes no verifier hook): refuse before `post_auth` sends any credential.
-    if !dial.verify_names.is_empty()
-        && !conn
-            .peer_cert()
-            .is_some_and(|cert| ferrox_core::tls::cert_matches_names(cert, &dial.verify_names))
-    {
+    // Pins checked in the handshake; a name-only lane checks here before `post_auth` sends any credential.
+    if !verify_peer(dial, &conn) {
         return None;
     }
     let keep_alive = dial
@@ -1560,7 +1581,8 @@ struct Server {
     /// The mask and gecko window move the wire, so a different pair is a different connection.
     obfs: String,
     gecko: Option<(u16, u16)>,
-    roots: Option<ferrox_core::tls::Anchors>,
+    roots: Option<crate::config::HysteriaTls>,
+    verify_names: Arc<[String]>,
     insecure: bool,
 }
 
@@ -1589,6 +1611,7 @@ fn server_of(dial: &Dial) -> Server {
             .gecko
             .map(|gecko| (gecko.min_pkt, gecko.max_pkt)),
         roots: dial.roots.clone(),
+        verify_names: dial.verify_names.clone(),
         insecure: dial.config.insecure,
     }
 }
@@ -5993,6 +6016,41 @@ mod tests {
             server_of(&dial(None)),
             server_of(&dial(Some(plan))),
             "a hop never rides a plain connection"
+        );
+    }
+
+    #[test]
+    fn a_verify_name_requirement_is_its_own_pool_key() {
+        // A pooled lane proves its leaf against the dial's names, so a dial naming another peer must not ride it.
+        let dial = |names: Arc<[String]>| Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            config: hysteria::Config {
+                version: 2,
+                auth: "a".to_owned(),
+                cc: hysteria::Congestion::Bbr,
+                obfs_password: String::new(),
+                ..hysteria::Config::default()
+            },
+            roots: None,
+            ech: None,
+            verify_names: names,
+        };
+        assert_eq!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::default())),
+            "plain reuses plain"
+        );
+        assert_eq!(
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "the same name reuses itself"
+        );
+        assert_ne!(
+            server_of(&dial(Arc::default())),
+            server_of(&dial(Arc::from(["tls.test".to_owned()]))),
+            "a name requirement never rides an unchecked connection"
         );
     }
 

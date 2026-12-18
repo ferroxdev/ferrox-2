@@ -171,7 +171,7 @@ matrix_server_serves() {
 # here rather than letting the cell fail as a workload fault: the reason reaches the bundle's
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
-  local engine="$1" id="$2" role="${3:-client}"
+  local engine="$1" id="$2" role="${3:-client}" server="${4:-}"
   if [[ "$id" == openvpn-* ]]; then
     if [[ "$role" == server ]]; then
       if [[ "$engine" != openvpn ]]; then
@@ -229,6 +229,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "clash-rs at this pin has no KCP transport"; return 0 ;;
       *-httpupgrade-*)
         printf '%s\n' "clash-rs at this pin has no HTTPUpgrade transport"; return 0 ;;
+      snell-*|ssh-*)
+        printf '%s\n' "clash-rs at this pin has no Snell or SSH client"; return 0 ;;
       *-encryption-*)
         printf '%s\n' "clash-rs at this pin has no VLESS encryption field"; return 0 ;;
       masque-*|warp-*)
@@ -261,8 +263,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "clash-rs's WebSocket early data is not wired in this matrix"; return 0 ;;
       *reality-edge-*|*reality-ios-*|*reality-android-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*)
         printf '%s\n' "clash-rs ignores client-fingerprint, so it cannot dial this uTLS REALITY preset"; return 0 ;;
-      vless-*-down-*|vless-*-idle-*)
-        printf '%s\n' "clash-rs's VLESS writes its request header on the first client write, and a download or held-open row never writes"; return 0 ;;
+      vless-*-down-*|vless-*-idle-*|vless-*-setup-*)
+        printf '%s\n' "clash-rs's VLESS writes its request header on the first client write, and a download, held-open or setup row never writes"; return 0 ;;
       shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
         printf '%s\n' "clash-rs's Shadowsocks writes its target address on the first client write, and a download or held-open row never writes"; return 0 ;;
       shadowsocks-*|shadowsocks2022-*)
@@ -275,6 +277,8 @@ matrix_engine_skip_reason() {
   fi
   if [[ "$engine" == corduit ]]; then
     case "$id" in
+      *reality-*)
+        printf '%s\n' "corduit's REALITY handshake fails against both matrix servers"; return 0 ;;
       *-mux-*)
         printf '%s\n' "corduit expresses no Mux.Cool"; return 0 ;;
       *-quic-*)
@@ -301,29 +305,29 @@ matrix_engine_skip_reason() {
         printf '%s\n' "corduit's TUIC and Hysteria2 clients are built only under optional features this matrix does not enable"; return 0 ;;
       shadowsocks2022-*)
         printf '%s\n' "corduit's Shadowsocks is 2017 AEAD, not 2022"; return 0 ;;
-      trojan-raw-*|trojan-tls-ws-*|trojan-ws-*|trojan-reality-*)
+      trojan-raw-*|trojan-tls-ws-*|trojan-ws-*)
         printf '%s\n' "corduit's Trojan carries only TLS raw"; return 0 ;;
-      vmess-reality-*)
-        printf '%s\n' "corduit's VMess has no REALITY"; return 0 ;;
       http-raw-*|socks-raw-*)
         printf '%s\n' "corduit's HTTP and SOCKS outbounds are not wired in this matrix yet"; return 0 ;;
+      ssh-*)
+        printf '%s\n' "corduit has no SSH outbound"; return 0 ;;
       *-ws-ed-*)
         printf '%s\n' "corduit's WebSocket early data is not wired in this matrix"; return 0 ;;
       vless-vision-*)
         printf '%s\n' "corduit declares the Vision flow but sends no Vision framing"; return 0 ;;
-      *reality-edge-*|*reality-ios-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*|*reality-android-*)
-        printf '%s\n' "corduit at this pin cannot dial these uTLS REALITY presets"; return 0 ;;
       shadowsocks-*)
         case "$id" in
           shadowsocks-raw-*) ;;
           *) printf '%s\n' "corduit's Shadowsocks has no stream layer"; return 0 ;;
         esac ;;
-      snell-v6-*)
-        printf '%s\n' "corduit has no Snell v6 shaped records"; return 0 ;;
+      snell-*)
+        printf '%s\n' "corduit's FFI config parser rejects Snell"; return 0 ;;
+      vless-*-up-*)
+        printf '%s\n' "corduit's VLESS waits for the server response header before writing, so an upload-only row deadlocks"; return 0 ;;
     esac
     case "$id" in
-      vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
-        printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
+      vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*)
+        printf '%s\n' "corduit's VLESS carries only raw TCP with TLS"; return 0 ;;
     esac
     return 1
   fi
@@ -361,8 +365,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "the shared Clash adapter does not wire $engine's cleartext gRPC yet"; return 0 ;;
       *-ws-ed-*)
         printf '%s\n' "the shared Clash adapter does not wire $engine's WebSocket early data yet"; return 0 ;;
-      vless-*-down-*|vless-*-idle-*)
-        printf '%s\n' "$engine's VLESS writes its request header on the first client write, and a download or held-open row never writes"; return 0 ;;
+      vless-*-down-*|vless-*-idle-*|vless-*-setup-*)
+        printf '%s\n' "$engine's VLESS writes its request header on the first client write, and a download, held-open or setup row never writes"; return 0 ;;
       shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
         printf '%s\n' "$engine's Shadowsocks writes its target address on the first client write, and a download or held-open row never writes"; return 0 ;;
       shadowsocks-*|shadowsocks2022-*)
@@ -370,6 +374,11 @@ matrix_engine_skip_reason() {
           shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
           *) printf '%s\n' "$engine's Shadowsocks has no stream layer"; return 0 ;;
         esac ;;
+      *reality-*)
+        if [[ "$role" == client && "$server" == xray-core ]]; then
+          printf '%s\n' "$engine's REALITY client lacks the X25519MLKEM768 key share xray-core's server requires"
+          return 0
+        fi ;;
     esac
     return 1
   fi
@@ -411,7 +420,10 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet) ;;
+        zeronet)
+          printf '%s\n' "zeronet at this pin implements its own AnyTLS v2 framing, not the standard AnyTLS dialect this matrix pairs"
+          return 0 ;;
+        ferrox | sing-box | xray-core-rust | ours | aerion | clash-rs | mihomo | concord) ;;
         *)
           printf '%s\n' "$engine at this pin has no AnyTLS client"
           return 0
@@ -426,7 +438,7 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet) ;;
+        ferrox | sing-box | xray-core-rust | zeronet | ours) ;;
         *)
           printf '%s\n' "$engine at this pin has no TUIC client"
           return 0
@@ -490,12 +502,185 @@ matrix_engine_skip_reason() {
         ;;
     esac
   fi
+  if [[ "$role" == client && "$server" == xray-core && "$id" == *reality-* ]]; then
+    case "$engine" in
+      aerion)
+        printf '%s\n' "aerion's REALITY ClientHello lacks the X25519MLKEM768 key share xray-core's server requires"
+        return 0 ;;
+      sing-box)
+        case "$id" in
+          *reality-firefox-*|*reality-safari-*)
+            printf '%s\n' "sing-box's firefox and safari uTLS presets lack the X25519MLKEM768 key share xray-core's server requires"
+            return 0 ;;
+        esac ;;
+      ours)
+        case "$id" in
+          *reality-safari-*)
+            printf '%s\n' "ours's safari uTLS preset lacks the X25519MLKEM768 key share xray-core's server requires"
+            return 0 ;;
+        esac ;;
+    esac
+  fi
+  if [[ "$role" == client && "$server" == ferrox && "$engine" == xray-rust && "$id" == *-grpc-* ]]; then
+    printf '%s\n' "xray-rust's gRPC client does not complete a session against ferrox's gRPC server"
+    return 0
+  fi
   if [[ "$role" == server && "$engine" == xray-core ]]; then
     case "$id" in
-      vless-vision-reality-edge-* | vless-vision-reality-ios-* | vless-vision-reality-random-*)
-        printf '%s\n' "xray-core at this pin refuses the edge, ios and random uTLS hellos, so REALITY cannot establish"
+      vless-vision-reality-edge-* | vless-vision-reality-ios-* | vless-vision-reality-random-* | vless-vision-reality-randomized-*)
+        printf '%s\n' "xray-core at this pin refuses the edge, ios and random uTLS hellos, including randomized, so REALITY cannot establish"
         return 0
         ;;
+    esac
+  fi
+  if [[ "$engine" == zeronet ]]; then
+    case "$id" in
+      *-xhttp-h3-*)
+        printf '%s\n' "zeronet at this pin has no xhttp over HTTP/3 dial"
+        return 0 ;;
+      tuic-*-udp-*)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "zeronet's TUIC UDP datagram exchange stalls against ferrox's TUIC server"
+          return 0
+        fi ;;
+      *reality-random-*|*reality-randomized-*)
+        printf '%s\n' "zeronet's REALITY random and randomized uTLS presets do not establish a handshake"
+        return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *)
+            printf '%s\n' "zeronet at this pin carries Shadowsocks only over the raw carrier"
+            return 0
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  if [[ "$engine" == aerion ]]; then
+    case "$id" in
+      masque-*|warp-*)
+        printf '%s\n' "aerion at this pin has no MASQUE or WARP outbound"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "aerion at this pin has no WireGuard outbound"; return 0 ;;
+      hysteria-v1-*)
+        printf '%s\n' "aerion at this pin implements Hysteria2, not Hysteria v1"; return 0 ;;
+      trojan-raw-*|trojan-ws-*|trojan-grpc-*|trojan-httpupgrade-*|trojan-xhttp-*|trojan-reality-*)
+        printf '%s\n' "aerion's Trojan client requires TLS without REALITY"; return 0 ;;
+      vmess-*-mux-*|trojan-*-mux-*|shadowsocks-raw-mux-*|shadowsocks2022-raw-mux-*)
+        printf '%s\n' "aerion expresses Mux.Cool on VLESS only"; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *)
+            printf '%s\n' "aerion carries Shadowsocks only over raw TCP without TLS"
+            return 0
+            ;;
+        esac
+        ;;
+      *-xhttp-*mux-*)
+        printf '%s\n' "aerion does not wire XHTTP xmux pooling"; return 0 ;;
+      *-xhttp-streamup-*|*-xhttp-packets-*) ;;
+      *-xhttp-*)
+        printf '%s\n' "aerion's XHTTP client implements only packet-up and stream-up"; return 0 ;;
+    esac
+  fi
+  if [[ "$engine" == ours ]]; then
+    case "$id" in
+      vmess-*)
+        printf '%s\n' "ours at this pin has no VMess outbound"; return 0 ;;
+      hysteria-*)
+        printf '%s\n' "the ours adapter does not map the Xray Hysteria v1 outbound yet"; return 0 ;;
+      *-hysteria-*)
+        printf '%s\n' "ours at this pin has no VLESS-over-Hysteria transport"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "ours at this pin has no MASQUE or WARP outbound"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "ours at this pin has no WireGuard outbound"; return 0 ;;
+      http-raw-*|socks-raw-*)
+        printf '%s\n' "ours at this pin has no HTTP or SOCKS outbound" ; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*)
+            case "$id" in
+              *-mux-*)
+                printf '%s\n' "ours wires Xray Mux.Cool on VLESS only"; return 0 ;;
+            esac ;;
+          *)
+            printf '%s\n' "ours carries Shadowsocks only over raw TCP without TLS"
+            return 0
+            ;;
+        esac
+        ;;
+      trojan-raw-*|trojan-ws-*|trojan-grpc-*|trojan-httpupgrade-*|trojan-xhttp-*)
+        printf '%s\n' "ours's Trojan client requires TLS"; return 0 ;;
+      trojan-tls-xhttp-h3-*)
+        printf '%s\n' "ours's Trojan XHTTP dial speaks HTTP/1.1 or HTTP/2, not HTTP/3"; return 0 ;;
+      *-httpupgrade-ed-*)
+        printf '%s\n' "ours at this pin has no HTTPUpgrade early-data support"; return 0 ;;
+    esac
+  fi
+  if [[ "$engine" == rxray ]]; then
+    case "$id" in
+      warp-*)
+        printf '%s\n' "rxray at this pin dials MASQUE, not the WARP profile outbound"
+        return 0 ;;
+      trojan-*-mux-*|shadowsocks*-mux-*)
+        printf '%s\n' "rxray at this pin wires Mux.Cool on VLESS and VMess only"
+        return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *)
+            printf '%s\n' "rxray at this pin has no stream layer on a Shadowsocks outbound"
+            return 0 ;;
+        esac ;;
+      *-kcp-*)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "rxray's KCP client does not interoperate with ferrox's KCP server"
+          return 0
+        fi ;;
+      vless-vision-*)
+        if [[ "$role" == client && "$server" == ferrox ]]; then
+          printf '%s\n' "rxray's Vision flow corrupts the payload against ferrox's Vision server"
+          return 0
+        fi ;;
+    esac
+  fi
+  if [[ "$engine" == xray-rs ]]; then
+    case "$id" in
+      masque-*|warp-*)
+        printf '%s\n' "xray-rs at this pin has no MASQUE or WARP carrier"; return 0 ;;
+      hysteria-*|*-hysteria-*)
+        printf '%s\n' "xray-rs at this pin has no Hysteria transport"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "xray-rs's WireGuard settings parser does not read the matrix's Xray dialect"; return 0 ;;
+      *-mux-*)
+        printf '%s\n' "xray-rs at this pin parses mux but never wires it"; return 0 ;;
+      *-grpc-*)
+        printf '%s\n' "xray-rs at this pin declares gRPC stream settings but does not wire them"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "xray-rs at this pin has no KCP transport wiring"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "xray-rs at this pin has no QUIC transport"; return 0 ;;
+      *-xhttp-*)
+        printf '%s\n' "xray-rs's XHTTP dial does not complete a session against these matrix servers"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "xray-rs at this pin does not read the VLESS encryption field"; return 0 ;;
+      *-reality-*)
+        printf '%s\n' "xray-rs at this pin never seals the REALITY ClientHello"; return 0 ;;
+      *-tls-*)
+        printf '%s\n' "xray-rs at this pin ignores caCertFile and pinnedPeerCertSha256, so the matrix's self-signed TLS peer cannot verify"; return 0 ;;
+      vmess-*)
+        printf '%s\n' "xray-rs's VMess client does not complete a session against these matrix servers"; return 0 ;;
+      trojan-*)
+        case "$id" in
+          trojan-raw-*) ;;
+          *)
+            printf '%s\n' "xray-rs's Trojan outbound carries only raw TCP"; return 0 ;;
+        esac ;;
+      shadowsocks-*|shadowsocks2022-*)
+        printf '%s\n' "xray-rs's Shadowsocks outbound does not encrypt the stream"; return 0 ;;
     esac
   fi
   case "$engine:$id" in
@@ -515,6 +700,8 @@ matrix_engine_skip_reason() {
       printf '%s\n' "sing-box at this pin has no VLESS over Hysteria transport" ;;
     sing-box:*-encryption-*)
       printf '%s\n' "sing-box at this pin has no VLESS encryption field" ;;
+    sing-box:*-httpupgrade-ed-*)
+      printf '%s\n' "sing-box at this pin has no HTTPUpgrade early-data support" ;;
     xray-core:*-quic-*)
       printf '%s\n' "xray-core has no QUIC transport at this pin; xhttp stream-one h3 replaces it" ;;
     xray-rust:*-quic-*)
@@ -537,6 +724,26 @@ matrix_engine_skip_reason() {
       printf '%s\n' "$engine at this pin has no WireGuard handler" ;;
     xray-rust:*-hysteria-*)
       printf '%s\n' "xray-rust at this pin has no VLESS over Hysteria; its Hysteria outbound is the native proxy protocol" ;;
+    xray-core-rust:*-hysteria-*)
+      printf '%s\n' "xray-core-rust's Hysteria dial reads the VLESS server as a domain and refuses it without DNS resolution" ;;
+    xray-core-rust:*-xhttp-streamup-*)
+      printf '%s\n' "xray-core-rust's XHTTP stream-up dial does not complete against these matrix servers" ;;
+    xray-core-rust:*-xhttp-streamone-*)
+      if [[ "$role" == client && "$server" == xray-core ]]; then
+        printf '%s\n' "xray-core-rust's XHTTP stream-one dial does not complete against xray-core's server"
+      else
+        return 1
+      fi ;;
+    xray-core-rust:*-httpupgrade-ed-*)
+      if [[ "$role" == client && "$server" == xray-core ]]; then
+        printf '%s\n' "xray-core-rust's HTTPUpgrade early-data dial does not complete against xray-core's server"
+      else
+        return 1
+      fi ;;
+    xray-core-rust:*-reality-grpc-*)
+      printf '%s\n' "xray-core-rust's REALITY-gRPC dial does not complete against these matrix servers" ;;
+    xray-core-rust:tuic-*-udp-*)
+      printf '%s\n' "xray-core-rust's TUIC UDP relay cannot complete against either matrix server" ;;
     xray-core-rust:masque-*|zeronet:masque-*|sing-box:masque-*|xray-rust:masque-*)
       printf '%s\n' "$engine at this pin has no MASQUE CONNECT-IP outbound" ;;
     xray-core:warp-*)
@@ -549,8 +756,8 @@ matrix_engine_skip_reason() {
       printf '%s\n' "$engine at this pin has no WARP carrier" ;;
     aerion:vmess-reality-*|aerion:*-encryption-*|shar-core:*-encryption-*)
       printf '%s\n' "$engine at this pin has no VMess REALITY or VLESS encryption field" ;;
-    aerion:*-xhttp-h3-*|shar-core:*-xhttp-h3-*)
-      printf '%s\n' "$engine at this pin dials XHTTP over TCP, not HTTP/3" ;;
+    shar-core:*-xhttp-h3-*)
+      printf '%s\n' "shar-core at this pin dials XHTTP over TCP, not HTTP/3" ;;
     ours:*-kcp-*|ours:*-quic-*|ours:*-hysteria-*|ours:*-xhttp-h2c-*|ours:*-grpc-multi-*)
       printf '%s\n' "ours at this pin has no KCP, QUIC, VLESS-over-Hysteria, cleartext h2c or gRPC multi-mode transport" ;;
     aerion:*-kcp-*|aerion:*-quic-*|aerion:*-hysteria-*|aerion:*-xhttp-h2c-*|aerion:*-grpc-multi-*)
@@ -719,7 +926,7 @@ matrix_wireguard_server_public() {
 # key lets one engine's handshake lock every other engine out of the server for its
 # retry interval.
 matrix_wireguard_engines() {
-  printf '%s\n' ferrox aether xray-core sing-box
+  printf '%s\n' ferrox aether xray-core sing-box rxray
 }
 
 matrix_wireguard_index() {
@@ -919,14 +1126,14 @@ tls_ws_client_settings() {
 tls_grpc_server_settings() {
   local dir
   dir="$(matrix_tls_dir)" || return 1
-  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
+  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h2\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_grpc_client_settings() {
   local dir pin
   dir="$(matrix_tls_dir)" || return 1
   pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
-  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
+  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h2\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 reality_server_settings() {
@@ -1073,14 +1280,14 @@ grpc_multi_settings() {
 tls_grpc_multi_server_settings() {
   local dir
   dir="$(matrix_tls_dir)" || return 1
-  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
+  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h2\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
 }
 
 tls_grpc_multi_client_settings() {
   local dir pin
   dir="$(matrix_tls_dir)" || return 1
   pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
-  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
+  echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\", \"multiMode\": true}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h2\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
 xhttp_h1_settings() {

@@ -7377,7 +7377,7 @@ pub(crate) struct VlessOut {
     pool: Pools,
     quic_roots: Option<ferrox_core::tls::Anchors>,
     quic_ech: Option<Arc<[u8]>>,
-    hysteria_roots: Option<ferrox_core::tls::Anchors>,
+    hysteria_tls: Option<crate::config::HysteriaTls>,
     hysteria_verify_names: Arc<[String]>,
     tls: Option<Arc<ferrox_core::tls::TlsConfig>>,
     flow: String,
@@ -7769,7 +7769,7 @@ pub(crate) struct HysteriaOut {
     port: u16,
     host: String,
     config: ferrox_core::hysteria::Config,
-    roots: Option<ferrox_core::tls::Anchors>,
+    roots: Option<crate::config::HysteriaTls>,
     ech: Option<Arc<[u8]>>,
     verify_names: Arc<[String]>,
 }
@@ -7877,7 +7877,7 @@ pub(crate) struct VmessOut {
     reality: Option<Arc<ferrox_core::tls::RealityClientConfig>>,
     quic_roots: Option<ferrox_core::tls::Anchors>,
     quic_ech: Option<Arc<[u8]>>,
-    hysteria_roots: Option<ferrox_core::tls::Anchors>,
+    hysteria_tls: Option<crate::config::HysteriaTls>,
     hysteria_verify_names: Arc<[String]>,
     mux: Mux,
     pool: Pools,
@@ -7895,7 +7895,7 @@ pub(crate) struct TrojanOut {
     tls: Option<Arc<ferrox_core::tls::TlsConfig>>,
     quic_roots: Option<ferrox_core::tls::Anchors>,
     quic_ech: Option<Arc<[u8]>>,
-    hysteria_roots: Option<ferrox_core::tls::Anchors>,
+    hysteria_tls: Option<crate::config::HysteriaTls>,
     hysteria_verify_names: Arc<[String]>,
     mux: Mux,
     pool: Pools,
@@ -7916,7 +7916,7 @@ pub(crate) struct ShadowsocksOut {
     pool: Pools,
     tls: Option<Arc<ferrox_core::tls::TlsConfig>>,
     reality: Option<Arc<ferrox_core::tls::RealityClientConfig>>,
-    hysteria_roots: Option<ferrox_core::tls::Anchors>,
+    hysteria_tls: Option<crate::config::HysteriaTls>,
     hysteria_verify_names: Arc<[String]>,
     quic_ech: Option<Arc<[u8]>>,
 }
@@ -21204,7 +21204,7 @@ fn hysteria_dial_session(vless: &VlessOut) -> Option<crate::hysteria::Dial> {
         address: vless.address.clone(),
         port: vless.port,
         config: config.clone(),
-        roots: vless.hysteria_roots.clone(),
+        roots: vless.hysteria_tls.clone(),
         ech: vless.quic_ech.clone(),
         verify_names: vless.hysteria_verify_names.clone(),
     })
@@ -21681,7 +21681,7 @@ fn vmess_hysteria_dial(vmess: &VmessOut) -> Option<crate::hysteria::Dial> {
         address: vmess.address.clone(),
         port: vmess.port,
         config: config.clone(),
-        roots: vmess.hysteria_roots.clone(),
+        roots: vmess.hysteria_tls.clone(),
         ech: vmess.quic_ech.clone(),
         verify_names: vmess.hysteria_verify_names.clone(),
     })
@@ -21871,7 +21871,7 @@ fn ss_hysteria_dial(ss: &ShadowsocksOut) -> Option<crate::hysteria::Dial> {
         address: ss.address.clone(),
         port: ss.port,
         config: config.clone(),
-        roots: ss.hysteria_roots.clone(),
+        roots: ss.hysteria_tls.clone(),
         ech: ss.quic_ech.clone(),
         verify_names: ss.hysteria_verify_names.clone(),
     })
@@ -26719,7 +26719,7 @@ fn trojan_hysteria_dial(trojan: &TrojanOut) -> Option<crate::hysteria::Dial> {
         address: trojan.address.clone(),
         port: trojan.port,
         config: config.clone(),
-        roots: trojan.hysteria_roots.clone(),
+        roots: trojan.hysteria_tls.clone(),
         ech: trojan.quic_ech.clone(),
         verify_names: trojan.hysteria_verify_names.clone(),
     })
@@ -52509,7 +52509,7 @@ fn loopback_dial(
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: None,
                 flow: String::new(),
                 reality: None,
@@ -52533,7 +52533,7 @@ fn loopback_dial(
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
                 reality: None,
@@ -52559,7 +52559,7 @@ fn loopback_dial(
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
             }))
@@ -52599,7 +52599,7 @@ fn loopback_shadowsocks(
         pool: Pools::default(),
         tls: None,
         reality: None,
-        hysteria_roots: None,
+        hysteria_tls: None,
         quic_ech: None,
         hysteria_verify_names: std::sync::Arc::default(),
         headers,
@@ -53596,7 +53596,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux,
                 pool: Pools::default(),
                 reality: Some(reality),
@@ -53619,7 +53619,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux,
                 pool: Pools::default(),
                 reality: None,
@@ -53630,7 +53630,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
             continue;
         }
         let (carrier, host) = stored.unwrap_or_else(|| outbound_carrier(outbound, &address));
-        let (quic_roots, quic_ech, hysteria_roots, hysteria_verify_names) = match &carrier {
+        let (quic_roots, quic_ech, hysteria_tls, hysteria_verify_names) = match &carrier {
             Carrier::Quic => {
                 let ech = if quic_tls {
                     match crate::config::quic_ech_config(outbound, &address) {
@@ -53665,7 +53665,13 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
                 (
                     None,
                     ech,
-                    crate::config::carrier_tls_roots(outbound),
+                    match crate::config::hysteria_tls(outbound, false) {
+                        Ok(tls) => Some(tls),
+                        Err(why) => {
+                            eprintln!("hysteria: {why}; outbound refused");
+                            return None;
+                        }
+                    },
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -53682,7 +53688,7 @@ fn find_trojan_outbound(root: &Json) -> Option<TrojanOut> {
             heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
             quic_roots,
             quic_ech,
-            hysteria_roots,
+            hysteria_tls,
             hysteria_verify_names,
             mux,
             pool: Pools::default(),
@@ -53839,8 +53845,8 @@ fn find_hysteria_outbound(root: &Json) -> Option<HysteriaOut> {
             .filter(|name| !name.is_empty())
             .unwrap_or(&address)
             .to_owned();
-        let roots = match crate::config::hysteria_tls_roots(outbound, config.insecure) {
-            Ok(roots) => roots,
+        let roots = match crate::config::hysteria_tls(outbound, config.insecure) {
+            Ok(tls) => Some(tls),
             Err(why) => {
                 eprintln!("hysteria outbound: {why}; it is not used");
                 continue;
@@ -53916,7 +53922,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
                 pool: Pools::default(),
                 tls: None,
                 reality: None,
-                hysteria_roots: None,
+                hysteria_tls: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
                 headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
@@ -53953,7 +53959,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
                 pool: Pools::default(),
                 tls: None,
                 reality: Some(reality),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
                 headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
@@ -53972,8 +53978,14 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
             }
             _ => continue,
         };
-        let hysteria_roots = match &carrier {
-            Carrier::Hysteria(_) => crate::config::carrier_tls_roots(outbound),
+        let hysteria_trust = match &carrier {
+            Carrier::Hysteria(_) => match crate::config::hysteria_tls(outbound, false) {
+                Ok(tls) => Some(tls),
+                Err(why) => {
+                    eprintln!("shadowsocks: {why}; outbound refused");
+                    continue;
+                }
+            },
             _ => None,
         };
         let quic_ech = if hysteria_tls {
@@ -54002,7 +54014,7 @@ fn find_shadowsocks_outbound(root: &Json) -> Option<ShadowsocksOut> {
             pool: Pools::default(),
             tls,
             reality: None,
-            hysteria_roots,
+            hysteria_tls: hysteria_trust,
             quic_ech,
             hysteria_verify_names,
             headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
@@ -54556,7 +54568,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             eprintln!("vless: {error}; outbound refused");
             return None;
         }
-        let (quic_roots, quic_ech, hysteria_roots, hysteria_verify_names) = match &carrier {
+        let (quic_roots, quic_ech, hysteria_tls, hysteria_verify_names) = match &carrier {
             Carrier::Quic => {
                 let ech = if security == "tls" {
                     match crate::config::quic_ech_config(outbound, &address) {
@@ -54591,7 +54603,13 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
                 (
                     None,
                     ech,
-                    crate::config::carrier_tls_roots(outbound),
+                    match crate::config::hysteria_tls(outbound, false) {
+                        Ok(tls) => Some(tls),
+                        Err(why) => {
+                            eprintln!("hysteria: {why}; outbound refused");
+                            return None;
+                        }
+                    },
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -54607,7 +54625,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             pool: Pools::default(),
             quic_roots,
             quic_ech,
-            hysteria_roots,
+            hysteria_tls,
             hysteria_verify_names,
             tls: None,
             flow,
@@ -54622,7 +54640,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
         return None;
     }
     let (carrier, host) = stored.unwrap_or_else(|| outbound_carrier(outbound, &address));
-    let (quic_roots, quic_ech, hysteria_roots, hysteria_verify_names) = match &carrier {
+    let (quic_roots, quic_ech, hysteria_tls, hysteria_verify_names) = match &carrier {
         Carrier::Quic => {
             let ech = if security == "tls" {
                 match crate::config::quic_ech_config(outbound, &address) {
@@ -54657,7 +54675,13 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             (
                 None,
                 ech,
-                crate::config::carrier_tls_roots(outbound),
+                match crate::config::hysteria_tls(outbound, false) {
+                    Ok(tls) => Some(tls),
+                    Err(why) => {
+                        eprintln!("hysteria: {why}; outbound refused");
+                        return None;
+                    }
+                },
                 crate::config::hysteria_verify_names(outbound, &address),
             )
         }
@@ -54673,7 +54697,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
         pool: Pools::default(),
         quic_roots,
         quic_ech,
-        hysteria_roots,
+        hysteria_tls,
         hysteria_verify_names,
         tls: None,
         flow,
@@ -54742,7 +54766,7 @@ fn tls_carried_vless(
         quic_roots: None,
         quic_ech: None,
         hysteria_verify_names: std::sync::Arc::default(),
-        hysteria_roots: None,
+        hysteria_tls: None,
         tls: Some(tls),
         flow: flow.to_owned(),
         reality: None,
@@ -54840,7 +54864,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux,
                 pool: Pools::default(),
             });
@@ -54874,7 +54898,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux,
                 pool: Pools::default(),
             });
@@ -54893,7 +54917,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
             eprintln!("vmess: the masque and http carriers are not dialled; outbound refused");
             return None;
         }
-        let (quic_roots, quic_ech, hysteria_roots, hysteria_verify_names) = match &carrier {
+        let (quic_roots, quic_ech, hysteria_tls, hysteria_verify_names) = match &carrier {
             Carrier::Quic => {
                 let ech = if quic_tls {
                     match crate::config::quic_ech_config(outbound, &address) {
@@ -54918,7 +54942,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                     match crate::config::quic_ech_config(outbound, &address) {
                         Ok(ech) => ech,
                         Err(why) => {
-                            eprintln!("vless: {why}; the quic dial will fail");
+                            eprintln!("vmess: {why}; the quic dial will fail");
                             return None;
                         }
                     }
@@ -54928,7 +54952,13 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
                 (
                     None,
                     ech,
-                    crate::config::carrier_tls_roots(outbound),
+                    match crate::config::hysteria_tls(outbound, false) {
+                        Ok(tls) => Some(tls),
+                        Err(why) => {
+                            eprintln!("hysteria: {why}; outbound refused");
+                            return None;
+                        }
+                    },
                     crate::config::hysteria_verify_names(outbound, &address),
                 )
             }
@@ -54949,7 +54979,7 @@ fn find_vmess_outbound(root: &Json) -> Option<VmessOut> {
             heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
             quic_roots,
             quic_ech,
-            hysteria_roots,
+            hysteria_tls,
             hysteria_verify_names,
             mux,
             pool: Pools::default(),
@@ -57326,7 +57356,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -57442,7 +57472,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -57596,7 +57626,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: flow.to_owned(),
             reality: None,
@@ -57778,7 +57808,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::new(client_config)),
             flow: String::new(),
             reality: None,
@@ -57874,7 +57904,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::new(client_config)),
             flow: ferrox_core::vless::VISION_FLOW.to_owned(),
             reality: None,
@@ -62127,7 +62157,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: ferrox_core::vless::VISION_UDP443_FLOW.to_owned(),
             reality: None,
@@ -63046,7 +63076,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls,
                 flow: String::new(),
                 reality: None,
@@ -63888,7 +63918,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -64337,7 +64367,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66356,7 +66386,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66437,7 +66467,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66513,7 +66543,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66588,7 +66618,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66746,7 +66776,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66825,7 +66855,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -66903,7 +66933,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -67287,7 +67317,7 @@ mod tests {
                     let out = find_vmess_outbound(&root).expect("hysteria carries its own tls");
                     assert!(matches!(out.carrier, Carrier::Hysteria(_)));
                     assert!(
-                        out.hysteria_roots.is_some(),
+                        out.hysteria_tls.is_some(),
                         "the hysteria dial trusts the ca"
                     );
                     assert!(out.tls.is_none(), "no second handshake above hysteria");
@@ -67705,7 +67735,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: String::new(),
                 reality: None,
@@ -67976,7 +68006,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: String::new(),
                 reality: None,
@@ -68055,7 +68085,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: String::new(),
                 reality: None,
@@ -68172,7 +68202,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::new(client_config)),
             flow: String::new(),
             reality: None,
@@ -68478,7 +68508,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: ferrox_core::vless::VISION_FLOW.to_owned(),
                 reality: None,
@@ -68570,7 +68600,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(relay_config)),
                 flow: ferrox_core::vless::VISION_FLOW.to_owned(),
                 reality: None,
@@ -68660,7 +68690,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: ferrox_core::vless::VISION_FLOW.to_owned(),
                 reality: None,
@@ -68740,7 +68770,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: ferrox_core::vless::VISION_FLOW.to_owned(),
                 reality: None,
@@ -68812,7 +68842,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(Arc::new(client_config)),
                 flow: String::new(),
                 reality: None,
@@ -68881,7 +68911,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: None,
                 flow: String::new(),
                 reality: None,
@@ -68944,7 +68974,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: None,
                 flow: String::new(),
                 reality: None,
@@ -69066,7 +69096,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
                 reality: None,
@@ -69186,7 +69216,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
                 reality: None,
@@ -69578,7 +69608,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
             };
@@ -69633,7 +69663,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -70231,7 +70261,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::on(),
             pool: Pools::default(),
             reality: None,
@@ -70419,7 +70449,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -70573,7 +70603,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: None,
                 flow: String::new(),
                 reality: None,
@@ -70619,7 +70649,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux,
             pool: Pools::default(),
             reality: None,
@@ -70730,7 +70760,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux,
                 pool: Pools::default(),
                 reality,
@@ -70988,7 +71018,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -71065,7 +71095,7 @@ mod tests {
             reality: None,
             headers: Vec::new(),
             heartbeat: 0,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
         };
@@ -71225,7 +71255,7 @@ mod tests {
             reality: None,
             headers: Vec::new(),
             heartbeat: 0,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
         };
@@ -71334,7 +71364,7 @@ mod tests {
                 reality: None,
                 headers: Vec::new(),
                 heartbeat: 0,
-                hysteria_roots: None,
+                hysteria_tls: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
             };
@@ -71530,7 +71560,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         };
@@ -72439,7 +72469,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         }
@@ -73104,7 +73134,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 mux: Mux::default(),
                 pool: Pools::default(),
             };
@@ -73335,7 +73365,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::new(tls)),
             flow: String::new(),
             reality: None,
@@ -73368,7 +73398,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         })
@@ -73392,7 +73422,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -73419,7 +73449,7 @@ mod tests {
             pool: Pools::default(),
             tls: Some(Arc::new(tls)),
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
         })
@@ -73925,7 +73955,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -73990,7 +74020,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::new(client_config)),
             flow: String::new(),
             reality: None,
@@ -74845,7 +74875,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         });
@@ -75025,7 +75055,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -75622,7 +75652,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -75730,7 +75760,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -75809,7 +75839,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -76057,7 +76087,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -76299,7 +76329,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -76389,7 +76419,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -76869,7 +76899,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -77039,7 +77069,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         };
@@ -77131,7 +77161,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         };
@@ -77220,7 +77250,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         });
@@ -77550,7 +77580,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -77823,7 +77853,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -77889,7 +77919,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -77966,7 +77996,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -78041,7 +78071,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -78129,7 +78159,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -78383,7 +78413,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -78475,7 +78505,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),
@@ -79387,7 +79417,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -79483,7 +79513,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -80723,7 +80753,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -81341,7 +81371,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         });
@@ -81435,7 +81465,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -81508,7 +81538,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -81583,7 +81613,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -81666,7 +81696,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -81740,7 +81770,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -82207,7 +82237,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         }
@@ -82762,7 +82792,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -83002,7 +83032,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -83219,7 +83249,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84085,7 +84115,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84141,7 +84171,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84246,7 +84276,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84353,7 +84383,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84419,7 +84449,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84474,7 +84504,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84586,7 +84616,7 @@ mod tests {
             quic_roots: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -84638,7 +84668,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -85135,7 +85165,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: Some(client_reality),
@@ -85230,7 +85260,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: Some(Arc::clone(&client)),
             flow: String::new(),
             reality: None,
@@ -85336,7 +85366,7 @@ mod tests {
                 quic_roots: None,
                 quic_ech: None,
                 hysteria_verify_names: std::sync::Arc::default(),
-                hysteria_roots: None,
+                hysteria_tls: None,
                 tls: Some(client),
                 flow: String::new(),
                 reality: None,
@@ -86620,7 +86650,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -86699,7 +86729,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             mux: Mux::default(),
             pool: Pools::default(),
         }
@@ -88035,7 +88065,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             tls: None,
             flow: String::new(),
             reality: None,
@@ -88117,7 +88147,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             tls: None,
             flow: String::new(),
             reality: None,
@@ -88170,7 +88200,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             tls: None,
             flow: String::new(),
             reality: None,
@@ -88213,7 +88243,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             mux: Mux::on(),
             pool: Pools::default(),
             reality: None,
@@ -88269,7 +88299,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
         });
@@ -88314,7 +88344,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             mux: Mux {
                 enabled: true,
                 tcp: Some(128),
@@ -88371,7 +88401,7 @@ mod tests {
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
         });
@@ -88483,7 +88513,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: Some(roots.into()),
+            hysteria_tls: Some(roots.into()),
             tls: None,
             flow: String::new(),
             reality: None,
@@ -88587,6 +88617,61 @@ mod tests {
         let mut back = [0u8; 2];
         client.read_exact(&mut back).expect("echoes");
         assert_eq!(&back, b"v2");
+    }
+
+    #[test]
+    fn hysteria_v2_carries_a_cert_pin_and_ignores_names_when_pinned() {
+        use sha2::Digest as _;
+        let _serial = quic_serial();
+        let echo_port = echo_loop();
+        let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
+        let (identity, roots) = minted_tls_identity("localhost");
+        let pin: [u8; 32] = sha2::Sha256::digest(&identity.certs[0].cert_chain[0]).into();
+        let (port, _) = hysteria_loop_identity(
+            "test-auth",
+            id,
+            "",
+            ferrox_core::hysteria::Masquerade::NotFound,
+            &identity,
+            roots,
+        );
+        let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
+        let dial = |pin: [u8; 32]| crate::hysteria::Dial {
+            host: "localhost".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                version: 2,
+                auth: "test-auth".to_owned(),
+                cc: ferrox_core::hysteria::Congestion::Bbr,
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: Some(crate::config::HysteriaTls {
+                roots: None,
+                cert_pins: Arc::from(vec![pin]),
+            }),
+            ech: None,
+            verify_names: Arc::from(["not-localhost.invalid".to_owned()]),
+        };
+        assert!(
+            crate::hysteria::connect(&dial([0u8; 32])).is_none(),
+            "a mismatched pin refuses the handshake"
+        );
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let front_port = front.local_addr().expect("addr").port();
+        let good = dial(pin);
+        thread::spawn(move || {
+            let (stream, _) = front.accept().expect("accepts");
+            crate::hysteria::dial_vless(&stream, &good, &id, &Destination::from(target));
+        });
+        let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
+        client
+            .set_read_timeout(Some(QUIC_TEST_TIMEOUT))
+            .expect("timeout");
+        client.write_all(b"pin").expect("writes");
+        let mut back = [0u8; 3];
+        client.read_exact(&mut back).expect("echoes");
+        assert_eq!(&back, b"pin");
     }
 
     #[test]
@@ -91927,7 +92012,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -91967,7 +92052,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -93787,7 +93872,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             tls: None,
             flow: String::new(),
             reality: None,
@@ -93879,7 +93964,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
             reality: None,
@@ -93917,7 +94002,7 @@ mod tests {
             quic_roots: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
-            hysteria_roots: None,
+            hysteria_tls: None,
             mux: Mux::default(),
             pool: Pools::default(),
         }));
@@ -98095,7 +98180,7 @@ end
             pool: Pools::default(),
             tls: None,
             reality: None,
-            hysteria_roots: None,
+            hysteria_tls: None,
             quic_ech: None,
             hysteria_verify_names: std::sync::Arc::default(),
             headers: Vec::new(),

@@ -31,12 +31,26 @@ def main():
         fail("the config has no proxy outbound")
     proxy = proxies[0]
     # The matrix serves a self-signed certificate through `caCertFile`, a field Aerion
-    # does not read; its own switch is `allowInsecure`, so set that on the copy we hand it.
+    # does not accept; drop it and keep the certificate pin when present.
+    for inbound in doc.get("inbounds") or []:
+        if inbound.get("protocol") == "socks":
+            settings = inbound.get("settings")
+            if isinstance(settings, dict):
+                settings.pop("udp", None)
     for item in outbounds:
         stream = item.get("streamSettings") or {}
         if (stream.get("security") or "none") == "tls":
             tls = stream.setdefault("tlsSettings", {})
-            tls.setdefault("allowInsecure", True)
+            tls.pop("caCertFile", None)
+            if tls.get("pinnedPeerCertSha256"):
+                tls.pop("allowInsecure", None)
+            else:
+                tls["allowInsecure"] = True
+        mux = item.get("mux")
+        if isinstance(mux, dict):
+            for key in list(mux):
+                if key != "enabled":
+                    mux.pop(key)
     profile = proxy.get("tag") or proxy.get("protocol")
     if len(outbounds) > 1 and not profile:
         fail("the config has several outbounds and the proxy one has no tag")

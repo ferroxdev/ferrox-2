@@ -1139,34 +1139,71 @@ pub(crate) fn trojan_key(password: &str) -> [u8; 56] {
     ferrox_core::trojan::key(password)
 }
 
-/// The trust anchors a direct hysteria outbound dials with: the named anchors, plus the system store unless `disableSystemRoot` says otherwise. A named file that cannot be read, and a certificate pin this lane cannot carry, refuse the dial instead of silently widening trust to every public root.
-pub(crate) fn hysteria_tls_roots(
-    outbound: &Json,
-    insecure: bool,
-) -> Result<Option<ferrox_core::tls::Anchors>, String> {
+/// The trust a hysteria outbound dials with: named anchors plus the system store unless `disableSystemRoot` says otherwise, and any leaf pin it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct HysteriaTls {
+    pub(crate) roots: Option<ferrox_core::tls::Anchors>,
+    pub(crate) cert_pins: Arc<[[u8; 32]]>,
+}
+
+impl From<ferrox_core::tls::Anchors> for HysteriaTls {
+    fn from(roots: ferrox_core::tls::Anchors) -> Self {
+        Self {
+            roots: Some(roots),
+            cert_pins: Arc::default(),
+        }
+    }
+}
+
+impl From<Vec<Vec<u8>>> for HysteriaTls {
+    fn from(roots: Vec<Vec<u8>>) -> Self {
+        Self::from(ferrox_core::tls::Anchors::from(roots))
+    }
+}
+
+fn hysteria_cert_pins(outbound: &Json) -> Result<Arc<[[u8; 32]]>, String> {
     let tls = outbound
         .get("streamSettings")
         .and_then(|settings| settings.get("tlsSettings"));
-    if tls
-        .and_then(|tls| tls.get("pinnedPeerCertSha256"))
-        .is_some_and(|pin| !matches!(pin, Json::Str(text) if text.trim().is_empty()))
-    {
-        return Err(
-            "tlsSettings pinnedPeerCertSha256 is not carried by a hysteria outbound".to_owned(),
-        );
+    match tls.and_then(|tls| tls.get("pinnedPeerCertSha256")) {
+        Some(Json::Str(text)) => {
+            let pins = cert_pinned_peer_cert_sha256(text)?;
+            if pins.is_empty() {
+                return Err(
+                    "tlsSettings pinnedPeerCertSha256 names no pin; the outbound is refused"
+                        .to_owned(),
+                );
+            }
+            Ok(Arc::from(pins))
+        }
+        Some(_) => Err(
+            "tlsSettings pinnedPeerCertSha256 is not a string; the outbound is refused".to_owned(),
+        ),
+        None => Ok(Arc::default()),
     }
+}
+
+/// The roots and pins a hysteria outbound dials with: named anchors plus the system store unless `disableSystemRoot` says otherwise or the outbound pins its leaf. A named file that cannot be read refuses the dial instead of silently widening trust to every public root.
+pub(crate) fn hysteria_tls(outbound: &Json, insecure: bool) -> Result<HysteriaTls, String> {
+    let tls = outbound
+        .get("streamSettings")
+        .and_then(|settings| settings.get("tlsSettings"));
+    let cert_pins = hysteria_cert_pins(outbound)?;
     let mut roots = tls_named_anchors(tls)?;
     let system_only = !matches!(
         tls.and_then(|tls| tls.get("disableSystemRoot")),
         Some(Json::Bool(true))
     );
-    if !insecure && system_only {
+    if !insecure && system_only && cert_pins.is_empty() {
         roots.extend(crate::quic::system_roots().iter().cloned());
     }
-    Ok(Some(ferrox_core::tls::Anchors::from(roots)))
+    Ok(HysteriaTls {
+        roots: Some(ferrox_core::tls::Anchors::from(roots)),
+        cert_pins,
+    })
 }
 
-/// The roots a QUIC/hysteria carrier dials with: a `pinnedPeerCertSha256` cannot apply there (carrier verification is roots-based, and the direct lane refuses pins outright for the same reason), so a pinned carrier outbound yields no roots — which every carrier config builder treats as a failed dial — instead of silently widening trust to the named CA bundle or system roots.
+/// The roots a QUIC carrier dials with: a `pinnedPeerCertSha256` cannot apply there because carrier verification is roots-based, so a pinned carrier outbound yields no roots — which every carrier config builder treats as a failed dial — instead of silently widening trust to the named CA bundle or system roots.
 pub(crate) fn carrier_tls_roots(outbound: &Json) -> Option<ferrox_core::tls::Anchors> {
     let pinned = outbound
         .get("streamSettings")
@@ -5512,10 +5549,10 @@ mod tests {
     }
 
     #[test]
-    fn a_hysteria_outbound_refuses_trust_it_cannot_carry() {
+    fn a_hysteria_outbound_carries_its_pins_and_refuses_unreadable_trust() {
         let roots = |text: &str| {
             let outbound = crate::json::parse(text).expect("parses");
-            hysteria_tls_roots(&outbound, false)
+            hysteria_tls(&outbound, false)
         };
         assert!(
             roots(
@@ -5524,16 +5561,36 @@ mod tests {
             .is_err(),
             "an unreadable named CA must refuse, not fall back to the system store"
         );
+        let pin = "a".repeat(64);
+        let pinned = crate::json::parse(&format!(
+            r#"{{"streamSettings": {{"tlsSettings": {{"pinnedPeerCertSha256": "{pin}"}}}}}}"#
+        ))
+        .expect("parses");
+        let tls = hysteria_tls(&pinned, false).expect("a valid pin is carried");
+        assert_eq!(tls.cert_pins.len(), 1);
+        assert_eq!(tls.cert_pins[0], [0xaa; 32]);
+        assert!(
+            tls.roots.as_ref().is_some_and(|roots| roots.is_empty()),
+            "a pinned dial does not load the system store"
+        );
         assert!(
             roots(r#"{"streamSettings": {"tlsSettings": {"pinnedPeerCertSha256": "00"}}}"#)
                 .is_err(),
-            "a pin this lane cannot carry must refuse, not dial unpinned"
+            "a malformed pin must refuse rather than dial unpinned"
+        );
+        assert!(
+            roots(r#"{"streamSettings": {"tlsSettings": {"pinnedPeerCertSha256": ""}}}"#).is_err(),
+            "an empty pin must refuse"
+        );
+        assert!(
+            roots(r#"{"streamSettings": {"tlsSettings": {"pinnedPeerCertSha256": 7}}}"#).is_err(),
+            "a non-string pin must refuse"
         );
         let trust_nothing =
             roots(r#"{"streamSettings": {"tlsSettings": {"disableSystemRoot": true}}}"#)
                 .expect("no named anchors and no system roots is trust-nothing, not an error here");
         assert!(
-            trust_nothing.is_some_and(|roots| roots.is_empty()),
+            trust_nothing.roots.is_some_and(|roots| roots.is_empty()),
             "disableSystemRoot without named anchors trusts nothing"
         );
     }
