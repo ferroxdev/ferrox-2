@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 use smallvec::SmallVec;
@@ -161,6 +162,15 @@ impl<const N: usize> InlineString<N> {
     }
 
     #[inline]
+    pub(crate) fn from_inline_bytes(bytes: InlineBytes<N>) -> Self {
+        debug_assert!(
+            std::str::from_utf8(bytes.as_slice()).is_ok(),
+            "inline string holds UTF-8"
+        );
+        Self { bytes }
+    }
+
+    #[inline]
     pub(crate) fn from_owned(text: String) -> Self {
         if text.len() <= N {
             return Self::from_text(&text);
@@ -271,6 +281,12 @@ impl<const N: usize> PartialEq for InlineString<N> {
 
 impl<const N: usize> Eq for InlineString<N> {}
 
+impl<const N: usize> Hash for InlineString<N> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 impl<const N: usize> PartialEq<str> for InlineString<N> {
     fn eq(&self, other: &str) -> bool {
         self.as_bytes() == other.as_bytes()
@@ -319,6 +335,32 @@ impl<const N: usize> InlineWriter<N> {
     pub(crate) fn push_byte(&mut self, byte: u8) {
         self.data[self.len] = byte;
         self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn try_push_str(&mut self, text: &str) -> bool {
+        self.try_extend_from_slice(text.as_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn try_push_char(&mut self, ch: char) -> bool {
+        if ch.is_ascii() {
+            return self.try_push_byte(ch as u8);
+        }
+        let mut buf = [0u8; 4];
+        self.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn try_extend_from_slice(&mut self, add: &[u8]) -> bool {
+        let Some(end) = self.len.checked_add(add.len()) else {
+            return false;
+        };
+        if end > N {
+            return false;
+        }
+        self.extend_from_slice(add);
+        true
     }
 
     #[inline]

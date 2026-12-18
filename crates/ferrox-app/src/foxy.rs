@@ -5190,7 +5190,7 @@ mod tests {
         ];
         let order = foxy::dial_order(&edges, "DE", None, 3);
         assert_eq!(order.len(), 2);
-        assert!(order.iter().all(|edge| edge.country.as_ref() == "DE"));
+        assert!(order.iter().all(|edge| edge.country.as_str() == "DE"));
     }
 
     /// No QUIC connection is the path's silence, so the failure names I/O and not a stream the edge never closed.
