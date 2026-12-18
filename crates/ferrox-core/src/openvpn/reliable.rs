@@ -266,23 +266,19 @@ impl IncomingReliableState {
 
     /// Return the longest run of packets that starts at the next expected id.
     pub fn next_ordered_sequence(&mut self) -> Vec<Packet> {
-        let mut expected = self.last_consumed_id;
-        let Some(front) = self.pending_packets.front() else {
-            return Vec::new();
-        };
-        if front.id != expected.wrapping_add(1) {
-            return Vec::new();
-        }
-        let mut ready = Vec::with_capacity(self.pending_packets.len());
-        while let Some(packet) = self.pending_packets.front() {
-            let next = expected.wrapping_add(1);
-            if packet.id != next {
-                break;
+        let mut ready = Vec::new();
+        let mut last_consumed_id = self.last_consumed_id;
+        let pending_count = self.pending_packets.len();
+        for _ in 0..pending_count {
+            let packet = self.pending_packets.pop_front().unwrap();
+            if packet.id == last_consumed_id.wrapping_add(1) {
+                last_consumed_id = packet.id;
+                ready.push(packet);
+            } else if packet.id > last_consumed_id {
+                self.pending_packets.push_back(packet);
             }
-            expected = next;
-            ready.push(self.pending_packets.pop_front().unwrap());
         }
-        self.last_consumed_id = expected;
+        self.last_consumed_id = last_consumed_id;
         ready
     }
 

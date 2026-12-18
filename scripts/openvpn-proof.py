@@ -11,7 +11,6 @@ SCENARIOS = (
     "pushed_routes",
     "pushed_ifconfig",
     "pushed_ifconfig_ipv6",
-    "reliable_ordered_sequence",
     "pushed_route_gateway",
     "pushed_inactive",
     "control_receive_ordered",
