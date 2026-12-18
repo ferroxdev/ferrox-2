@@ -244,11 +244,16 @@ def route_via_tunnel(namespace):
     return index < len(fields) and fields[index].startswith(("tun", "utun"))
 
 
-def wait_tunnel(process, namespace):
+def client_engine():
+    adapter = os.path.basename(os.path.abspath(sys.argv[0]))
+    return "openvpn3" if adapter.startswith("openvpn3") else "openvpn"
+
+
+def wait_tunnel(process, namespace, engine):
     deadline = time.time() + 60
     while time.time() < deadline:
         if process.poll() is not None:
-            fail(f"openvpn3 exited before the tunnel came up ({process.returncode})")
+            fail(f"{engine} exited before the tunnel came up ({process.returncode})")
         device = ipv4_addresses(namespace)
         if device:
             subprocess.run(
@@ -263,7 +268,7 @@ def wait_tunnel(process, namespace):
             if route_via_tunnel(namespace):
                 return
         time.sleep(0.25)
-    fail("openvpn3 did not install a route to the sink")
+    fail(f"{engine} did not install a route to the sink")
 
 
 def send_with_fd(sock, data, fd):
@@ -274,7 +279,7 @@ def receive_with_fd(sock, size):
     fds = array.array("i")
     data, ancillary, _, _ = sock.recvmsg(size, socket.CMSG_SPACE(fds.itemsize))
     if not data:
-        raise OSError("openvpn3 netns helper closed the control socket")
+        raise OSError("the OpenVPN netns helper closed the control socket")
     for level, kind, payload in ancillary:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
             usable = len(payload) - (len(payload) % fds.itemsize)
@@ -302,7 +307,7 @@ class NetnsConnector:
         if status != b"\x00" or not fds:
             for fd in fds:
                 os.close(fd)
-            raise OSError("openvpn3 netns helper could not connect")
+            raise OSError("the OpenVPN netns helper could not connect")
         for extra in fds[1:]:
             os.close(extra)
         fd = fds[0]
@@ -472,6 +477,7 @@ def client(config, config_path):
     namespace, host_link, client_link = netns_names()
     host_ip, client_ip = netns_addresses()
     client_profile(profile, port, directory, host_ip)
+    engine = client_engine()
     helper = None
     process = None
     listener = None
@@ -506,13 +512,17 @@ def client(config, config_path):
         try:
             control, _ = listener.accept()
         except OSError as error:
-            fail(f"the openvpn3 netns helper did not connect: {error}")
+            fail(f"the {engine} netns helper did not connect: {error}")
         control.settimeout(None)
         if read_exact(control, 2) != b"ok":
-            fail("the openvpn3 netns helper did not start")
+            fail(f"the {engine} netns helper did not start")
+        if engine == "openvpn3":
+            command = [binary("openvpn3"), "-d", profile]
+        else:
+            command = [binary("openvpn"), "--config", profile]
         process = subprocess.Popen(
             privileged(
-                ["ip", "netns", "exec", namespace, binary("openvpn3"), "-d", profile]
+                ["ip", "netns", "exec", namespace, *command]
             ),
             start_new_session=True,
         )
@@ -520,8 +530,8 @@ def client(config, config_path):
         try:
             connector.register(process.pid)
         except OSError:
-            fail("the openvpn3 netns helper could not track the client")
-        wait_tunnel(process, namespace)
+            fail(f"the {engine} netns helper could not track the client")
+        wait_tunnel(process, namespace, engine)
         server = Server(("127.0.0.1", int(socks_port)), connector)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

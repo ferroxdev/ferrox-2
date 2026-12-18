@@ -187,9 +187,9 @@ No CI benchmark has measured an OpenVPN data record, so
 `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
 The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
 `openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C
-server serves them, and ferrox is measured beside the official OpenVPN 3
-client. The lane is Linux-only because both comparators need a real TUN device,
-so other runners report it skipped rather than green.
+server serves them, and ferrox is measured beside the official OpenVPN C and
+OpenVPN 3 clients. The lane is Linux-only because all comparators need a real
+TUN device, so other runners report it skipped rather than green.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/openvpn.rs
