@@ -130,37 +130,44 @@ impl Shared {
                 st.write_error = Some(message.to_owned());
                 stream.cv.notify_all();
             }
+        } else {
+            return;
         }
+        self.shutdown();
     }
 
     fn fail_read(&self, message: &str) {
         let mut state = self.state.lock().unwrap();
-        if state.read_error.is_none() {
-            state.read_error = Some(message.to_owned());
-            let streams: Vec<_> = state.streams.values().cloned().collect();
-            drop(state);
-            for stream in streams {
-                let mut st = stream.state.lock().unwrap();
-                st.read_error = Some(message.to_owned());
-                stream.cv.notify_all();
-            }
+        if state.read_error.is_some() {
+            return;
+        }
+        state.read_error = Some(message.to_owned());
+        let streams: Vec<_> = state.streams.values().cloned().collect();
+        drop(state);
+        for stream in streams {
+            let mut st = stream.state.lock().unwrap();
+            st.read_error = Some(message.to_owned());
+            stream.cv.notify_all();
         }
         self.cv.notify_all();
+        self.shutdown();
     }
 
     fn fail_proto(&self, message: &str) {
         let mut state = self.state.lock().unwrap();
-        if state.proto_error.is_none() {
-            state.proto_error = Some(message.to_owned());
-            let streams: Vec<_> = state.streams.values().cloned().collect();
-            drop(state);
-            for stream in streams {
-                let mut st = stream.state.lock().unwrap();
-                st.read_error = Some(message.to_owned());
-                stream.cv.notify_all();
-            }
+        if state.proto_error.is_some() {
+            return;
+        }
+        state.proto_error = Some(message.to_owned());
+        let streams: Vec<_> = state.streams.values().cloned().collect();
+        drop(state);
+        for stream in streams {
+            let mut st = stream.state.lock().unwrap();
+            st.read_error = Some(message.to_owned());
+            stream.cv.notify_all();
         }
         self.cv.notify_all();
+        self.shutdown();
     }
 
     fn return_tokens(&self, n: usize) {

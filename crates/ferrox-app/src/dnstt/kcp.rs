@@ -29,6 +29,7 @@ const PROBE_INIT: u32 = 7000;
 const PROBE_LIMIT: u32 = 120000;
 pub(crate) const SN_OFFSET: usize = 12;
 const ACCEPT_BACKLOG: usize = 128;
+const SESSION_IDLE: Duration = Duration::from_secs(240);
 
 #[derive(Clone, Debug, Default)]
 struct Segment {
@@ -864,8 +865,14 @@ impl KcpConn {
     }
 }
 
+#[derive(Clone)]
+struct ListenerSession {
+    conn: Arc<KcpConn>,
+    last_seen: Instant,
+}
+
 struct ListenerState {
-    sessions: HashMap<String, Arc<KcpConn>>,
+    sessions: HashMap<[u8; 8], ListenerSession>,
     accepts: VecDeque<Arc<KcpConn>>,
 }
 
@@ -892,7 +899,7 @@ impl KcpListener {
     pub(crate) fn input(
         &self,
         data: &[u8],
-        remote: &str,
+        remote: [u8; 8],
         sink: impl Fn(u32) -> KcpSink + Send + Sync,
     ) {
         if data.len() < OVERHEAD || self.closed.load(Ordering::Acquire) {
@@ -909,24 +916,48 @@ impl KcpListener {
             data[SN_OFFSET + 2],
             data[SN_OFFSET + 3],
         ]);
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        if let Some(existing) = state.sessions.get(remote).cloned() {
-            if conv == existing.get_conv() {
-                existing.input(data);
+        let stale: Vec<_> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.conn.is_closed()
+                    || now.saturating_duration_since(session.last_seen) >= SESSION_IDLE
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        for key in stale {
+            if let Some(session) = state.sessions.remove(&key) {
+                session.conn.close();
+            }
+        }
+        if let Some(session) = state.sessions.get(&remote).cloned() {
+            if conv == session.conn.get_conv() {
+                if let Some(session) = state.sessions.get_mut(&remote) {
+                    session.last_seen = now;
+                }
+                session.conn.input(data);
                 return;
             }
             if sn != 0 {
                 return;
             }
-            existing.close();
-            state.sessions.remove(remote);
+            session.conn.close();
+            state.sessions.remove(&remote);
         }
         if state.accepts.len() >= ACCEPT_BACKLOG {
             return;
         }
         let conn = KcpConn::new(conv, self.mtu, sink(conv));
         conn.input(data);
-        state.sessions.insert(remote.to_owned(), Arc::clone(&conn));
+        state.sessions.insert(
+            remote,
+            ListenerSession {
+                conn: Arc::clone(&conn),
+                last_seen: now,
+            },
+        );
         state.accepts.push_back(conn);
         self.cv.notify_all();
     }
@@ -947,8 +978,8 @@ impl KcpListener {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap();
-        for conn in state.sessions.values() {
-            conn.close();
+        for session in state.sessions.values() {
+            session.conn.close();
         }
         state.sessions.clear();
         drop(state);

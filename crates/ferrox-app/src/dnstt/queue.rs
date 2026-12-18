@@ -27,6 +27,7 @@ struct Remote {
 
 struct QueueState {
     remotes: HashMap<ClientId, Remote>,
+    next_prune: Instant,
 }
 
 type Wake = dyn Fn(ClientId) + Send + Sync;
@@ -42,6 +43,7 @@ impl QueuePacketConn {
         Self {
             state: Mutex::new(QueueState {
                 remotes: HashMap::new(),
+                next_prune: Instant::now(),
             }),
             timeout,
             wake: None,
@@ -56,9 +58,13 @@ impl QueuePacketConn {
         let Some(timeout) = self.timeout else {
             return;
         };
+        if now < state.next_prune {
+            return;
+        }
         state
             .remotes
             .retain(|_, remote| now.saturating_duration_since(remote.last_seen) < timeout);
+        state.next_prune = now + timeout.min(Duration::from_secs(1));
     }
 
     fn entry<'a>(

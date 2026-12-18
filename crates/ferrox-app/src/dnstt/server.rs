@@ -207,7 +207,6 @@ fn handle_query(
     client_id.0[..copied].copy_from_slice(&payload[..copied]);
     let mut rest = &payload[copied..];
     if copied == 8 {
-        let remote = client_id.key();
         while !rest.is_empty() {
             let prefix = rest[0];
             rest = &rest[1..];
@@ -225,7 +224,7 @@ fn handle_query(
                 let packet = &rest[..len];
                 rest = &rest[len..];
                 let queue_sink = Arc::clone(queue);
-                listener.input(packet, &remote, move |_conv| {
+                listener.input(packet, client_id.0, move |_conv| {
                     let queue = Arc::clone(&queue_sink);
                     let sink: KcpSink = Arc::new(move |data| {
                         queue.push_outgoing(client_id, data);
@@ -361,17 +360,27 @@ fn handle_stream(stream: Arc<Stream>, upstream: &str, dial: &DnsttDial) {
         let _ = stream_reader.shutdown(Shutdown::Read);
     });
     let mut buf = [0u8; 16 * 1024];
+    let mut abort = false;
     loop {
         match up.read_some(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                abort = true;
+                break;
+            }
             Ok(n) => {
                 if stream_writer.write_all(&buf[..n]).is_err() {
+                    abort = true;
                     break;
                 }
             }
         }
     }
-    let _ = stream_writer.shutdown(Shutdown::Write);
+    if abort {
+        let _ = connection.shutdown(Shutdown::Both);
+    } else {
+        let _ = stream_writer.shutdown(Shutdown::Write);
+    }
     let _ = to_stream.join();
     let _ = connection.shutdown(Shutdown::Both);
 }

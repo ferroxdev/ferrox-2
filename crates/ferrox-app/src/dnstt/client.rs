@@ -236,7 +236,12 @@ impl DnsttClient {
         if mtu < 80 {
             return Err(format!("dnstt: domain leaves only {mtu} bytes for payload"));
         }
-        let socket = UdpSocket::bind(("0.0.0.0", 0)).map_err(io_string)?;
+        let bind = if resolver.is_ipv6() {
+            SocketAddr::from(([0u16; 8], 0))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        };
+        let socket = UdpSocket::bind(bind).map_err(io_string)?;
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(io_string)?;
