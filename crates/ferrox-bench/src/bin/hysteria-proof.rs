@@ -4,10 +4,12 @@
     reason = "counters become floats only for the printed rate"
 )]
 
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
+use ferrox_core::foxy::hpack;
 use ferrox_core::hysteria as v2;
 use ferrox_core::hysteria_v1 as v1;
 
@@ -306,6 +308,315 @@ fn v2_h3_response_headers() -> Bench {
         },
         |bytes| bytes_checksum(&bytes),
     )
+}
+
+fn fold(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn fold_field(hash: &mut u64, bytes: &[u8]) {
+    fold(hash, &(bytes.len() as u64).to_be_bytes());
+    fold(hash, bytes);
+}
+
+fn h3_checksum(request: Option<&v2::H3Request>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let Some(request) = request else {
+        fold(&mut hash, b"none");
+        return hash;
+    };
+    fold(&mut hash, b"some");
+    fold_field(&mut hash, request.method.as_bytes());
+    fold_field(&mut hash, request.path.as_bytes());
+    fold_field(&mut hash, request.authority.as_bytes());
+    fold(&mut hash, &(request.headers.len() as u64).to_be_bytes());
+    for (name, value) in &request.headers {
+        fold_field(&mut hash, name.as_bytes());
+        fold_field(&mut hash, value.as_bytes());
+    }
+    fold_field(&mut hash, &request.body);
+    hash
+}
+
+fn origin_checksum(response: Option<&v2::OriginResponse>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let Some(response) = response else {
+        fold(&mut hash, b"none");
+        return hash;
+    };
+    fold(&mut hash, b"some");
+    fold(&mut hash, &response.status.to_be_bytes());
+    fold(&mut hash, &(response.headers.len() as u64).to_be_bytes());
+    for (name, value) in &response.headers {
+        fold_field(&mut hash, name.as_bytes());
+        fold_field(&mut hash, value.as_bytes());
+    }
+    fold_field(&mut hash, &response.body);
+    hash
+}
+
+fn h3_request_case(fields: &[(&str, &str)], iters: u64) -> Bench {
+    let mut block = Vec::new();
+    hpack::qpack_literal_many(fields, &mut block);
+    stateless(
+        iters,
+        || v2::parse_h3_request(black_box(block.as_slice())),
+        |request| h3_checksum(request.as_ref()),
+    )
+}
+
+fn v2_parse_h3_request_browser() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/index.html?q=1"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            ),
+            (
+                "accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9",
+            ),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("accept-encoding", "gzip, deflate, br"),
+            ("cookie", "session=abc123; theme=dark"),
+            ("referer", "https://example.com/"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_many_headers() -> Bench {
+    let owned: Vec<(String, String)> = (0..16)
+        .map(|index| (format!("x-header-{index:02}"), format!("value-{index:02}")))
+        .collect();
+    let mut fields: Vec<(&str, &str)> = vec![
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "many.example.test"),
+        (":path", "/headers"),
+    ];
+    fields.extend(
+        owned
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+    h3_request_case(&fields, 50_000)
+}
+
+fn v2_parse_h3_request_post_auth() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "hysteria"),
+            (":path", "/auth"),
+            ("hysteria-auth", "secret-token-value"),
+            ("hysteria-cc-rx", "1310720"),
+            ("content-type", "application/octet-stream"),
+            ("content-length", "0"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_connect() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "proxy.example.test:443"),
+            (":path", "/"),
+            ("proxy-authorization", "Bearer token-value"),
+            ("user-agent", "ferrox/1.0"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_long() -> Bench {
+    let path = format!("/static/{}", "segment/".repeat(64));
+    let value = "v".repeat(768);
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "long.example.test"),
+            (":path", path.as_str()),
+            ("x-large", value.as_str()),
+            ("x-extra", "tail"),
+        ],
+        50_000,
+    )
+}
+
+fn v2_parse_h3_request_duplicates() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":method", "POST"),
+            (":path", "/first"),
+            (":path", "/second"),
+            (":authority", "first.example.test"),
+            (":authority", "second.example.test"),
+            ("x-duplicate", "one"),
+            ("x-duplicate", "two"),
+            ("x-tail", "three"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_utf8_headers() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "example.test"),
+            (":path", "/caf\u{e9}"),
+            ("x-note", "h\u{e9}llo-\u{4e16}\u{754c}"),
+            ("x-more", "na\u{ef}ve"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_no_authority() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":path", "/no-authority"),
+            ("user-agent", "probe/1"),
+            ("accept", "*/*"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_no_method() -> Bench {
+    h3_request_case(
+        &[(":path", "/"), ("user-agent", "probe/1"), ("accept", "*/*")],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_status_only() -> Bench {
+    h3_request_case(&[(":status", "200")], 100_000)
+}
+
+fn v2_parse_h3_request_invalid_control() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":path", "/\r\nX-Injected: 1"),
+            ("user-agent", "probe/1"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_invalid_method() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GE T"),
+            (":path", "/"),
+            ("user-agent", "probe/1"),
+        ],
+        80_000,
+    )
+}
+
+fn v2_parse_h3_request_missing_path() -> Bench {
+    h3_request_case(
+        &[
+            (":method", "GET"),
+            (":authority", "example.test"),
+            ("user-agent", "probe/1"),
+        ],
+        80_000,
+    )
+}
+
+fn origin_raw(info: &str, head: &str, body: &str) -> Vec<u8> {
+    format!("{info}\r\n\r\n{head}\r\n\r\n{body}").into_bytes()
+}
+
+fn origin_case(raw: &[u8], method: &str, iters: u64) -> Bench {
+    stateless(
+        iters,
+        || v2::parse_origin_response(black_box(raw), black_box(method)),
+        |response| origin_checksum(response.as_ref()),
+    )
+}
+
+fn v2_parse_origin_continue() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 100 Continue\r\nX-Trace-Id: abcdef0123456789",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5",
+        "hello",
+    );
+    origin_case(&raw, "GET", 80_000)
+}
+
+fn v2_parse_origin_early_hints() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\nX-Trace: abc\r\nX-Region: us",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked",
+        "5\r\nhello\r\n0\r\n\r\n",
+    );
+    origin_case(&raw, "GET", 80_000)
+}
+
+fn v2_parse_origin_multiple_info() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 100 Continue\r\nX-A: one\r\n\r\nHTTP/1.1 103 Early Hints\r\nX-B: two\r\nLink: </app.js>; rel=preload",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11",
+        "{\"ok\":true}",
+    );
+    origin_case(&raw, "GET", 60_000)
+}
+
+fn v2_parse_origin_info_many_headers() -> Bench {
+    let mut info = String::from("HTTP/1.1 103 Early Hints");
+    for index in 0..12 {
+        write!(info, "\r\nX-Info-{index:02}: value-{index:02}").expect("header fixture");
+    }
+    let raw = origin_raw(&info, "HTTP/1.1 204 No Content\r\nX-Final: done", "");
+    origin_case(&raw, "GET", 50_000)
+}
+
+fn v2_parse_origin_info_content_length() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 102 Processing\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nX-Progress: working",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4",
+        "body",
+    );
+    origin_case(&raw, "GET", 80_000)
+}
+
+fn v2_parse_origin_continue_head() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 100 Continue\r\nX-Trace: head-request",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 123",
+        "",
+    );
+    origin_case(&raw, "HEAD", 80_000)
+}
+
+fn v2_parse_origin_continue_chunked() -> Bench {
+    let raw = origin_raw(
+        "HTTP/1.1 100 Continue\r\nX-Cover: chunked\r\nX-Info: final",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream",
+        "4\r\npart\r\n3\r\nend\r\n0\r\n\r\n",
+    );
+    origin_case(&raw, "GET", 80_000)
 }
 
 fn v1_client_hello() -> Bench {
@@ -689,6 +1000,106 @@ fn main() {
         "v2_tcp_response_large" => ("v2_tcp_response_large", 20_000, v2_tcp_response_large()),
         "v2_udp_unchecked_large" => ("v2_udp_unchecked_large", 20_000, v2_udp_unchecked_large()),
         "v2_h3_response_headers" => ("v2_h3_response_headers", 20_000, v2_h3_response_headers()),
+        "v2_parse_h3_request_browser" => (
+            "v2_parse_h3_request_browser",
+            80_000,
+            v2_parse_h3_request_browser(),
+        ),
+        "v2_parse_h3_request_many_headers" => (
+            "v2_parse_h3_request_many_headers",
+            50_000,
+            v2_parse_h3_request_many_headers(),
+        ),
+        "v2_parse_h3_request_post_auth" => (
+            "v2_parse_h3_request_post_auth",
+            80_000,
+            v2_parse_h3_request_post_auth(),
+        ),
+        "v2_parse_h3_request_connect" => (
+            "v2_parse_h3_request_connect",
+            80_000,
+            v2_parse_h3_request_connect(),
+        ),
+        "v2_parse_h3_request_long" => (
+            "v2_parse_h3_request_long",
+            50_000,
+            v2_parse_h3_request_long(),
+        ),
+        "v2_parse_h3_request_duplicates" => (
+            "v2_parse_h3_request_duplicates",
+            80_000,
+            v2_parse_h3_request_duplicates(),
+        ),
+        "v2_parse_h3_request_utf8_headers" => (
+            "v2_parse_h3_request_utf8_headers",
+            80_000,
+            v2_parse_h3_request_utf8_headers(),
+        ),
+        "v2_parse_h3_request_no_authority" => (
+            "v2_parse_h3_request_no_authority",
+            80_000,
+            v2_parse_h3_request_no_authority(),
+        ),
+        "v2_parse_h3_request_no_method" => (
+            "v2_parse_h3_request_no_method",
+            80_000,
+            v2_parse_h3_request_no_method(),
+        ),
+        "v2_parse_h3_request_status_only" => (
+            "v2_parse_h3_request_status_only",
+            100_000,
+            v2_parse_h3_request_status_only(),
+        ),
+        "v2_parse_h3_request_invalid_control" => (
+            "v2_parse_h3_request_invalid_control",
+            80_000,
+            v2_parse_h3_request_invalid_control(),
+        ),
+        "v2_parse_h3_request_invalid_method" => (
+            "v2_parse_h3_request_invalid_method",
+            80_000,
+            v2_parse_h3_request_invalid_method(),
+        ),
+        "v2_parse_h3_request_missing_path" => (
+            "v2_parse_h3_request_missing_path",
+            80_000,
+            v2_parse_h3_request_missing_path(),
+        ),
+        "v2_parse_origin_continue" => (
+            "v2_parse_origin_continue",
+            80_000,
+            v2_parse_origin_continue(),
+        ),
+        "v2_parse_origin_early_hints" => (
+            "v2_parse_origin_early_hints",
+            80_000,
+            v2_parse_origin_early_hints(),
+        ),
+        "v2_parse_origin_multiple_info" => (
+            "v2_parse_origin_multiple_info",
+            60_000,
+            v2_parse_origin_multiple_info(),
+        ),
+        "v2_parse_origin_info_many_headers" => (
+            "v2_parse_origin_info_many_headers",
+            50_000,
+            v2_parse_origin_info_many_headers(),
+        ),
+        "v2_parse_origin_info_content_length" => (
+            "v2_parse_origin_info_content_length",
+            80_000,
+            v2_parse_origin_info_content_length(),
+        ),
+        "v2_parse_origin_continue_head" => (
+            "v2_parse_origin_continue_head",
+            80_000,
+            v2_parse_origin_continue_head(),
+        ),
+        "v2_parse_origin_continue_chunked" => (
+            "v2_parse_origin_continue_chunked",
+            80_000,
+            v2_parse_origin_continue_chunked(),
+        ),
         "v1_client_hello" => ("v1_client_hello", 100_000, v1_client_hello()),
         "v1_server_hello" => ("v1_server_hello", 100_000, v1_server_hello()),
         "v1_client_request" => ("v1_client_request", 100_000, v1_client_request()),
