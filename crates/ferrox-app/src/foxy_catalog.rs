@@ -252,11 +252,8 @@ pub(crate) fn edges_of(body: &Json) -> Vec<Candidate> {
         }
         let country_code: ferrox_core::foxy::inline::InlineString<16> = code.into();
         for city in country.get("cities").and_then(Json::as_arr).unwrap_or(&[]) {
-            let city_code: ferrox_core::foxy::inline::InlineString<16> = city
-                .get("code")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .into();
+            let city_code: ferrox_core::foxy::inline::InlineString<16> =
+                city.get("code").and_then(Json::as_str).unwrap_or("").into();
             for server in city.get("servers").and_then(Json::as_arr).unwrap_or(&[]) {
                 if matches!(server.get("quarantined"), Some(Json::Bool(true))) {
                     continue;
