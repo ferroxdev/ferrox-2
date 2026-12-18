@@ -179,6 +179,7 @@ impl FoxyLink {
     }
 }
 
+#[cfg(test)]
 fn percent_decode(text: &str) -> InlineString<32> {
     let mut out = InlineString::new();
     percent_decode_into(text, &mut out);
