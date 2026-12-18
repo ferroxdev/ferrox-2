@@ -1386,60 +1386,142 @@ pub fn is_hysteria_flow(bytes: &[u8]) -> bool {
     frames::quic_read(bytes, &mut at) == Some(TCP_FRAME)
 }
 
+/// A request's fields as they are collected, before the required pseudo-headers are checked.
+struct H3Draft {
+    method: Option<String>,
+    path: Option<String>,
+    authority: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+impl H3Draft {
+    fn empty() -> Self {
+        Self {
+            method: None,
+            path: None,
+            authority: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn with_capacity(header_count: usize) -> Self {
+        Self {
+            method: None,
+            path: None,
+            authority: None,
+            headers: Vec::with_capacity(header_count),
+        }
+    }
+
+    fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
+        if !field_name_ok(name) {
+            return false;
+        }
+        if name == &b":method"[..] {
+            if self.method.is_none() {
+                let Some(text) = strict_text(value) else {
+                    return false;
+                };
+                self.method = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
+            }
+        } else if name == &b":path"[..] {
+            if self.path.is_none() {
+                let Some(text) = strict_text(value) else {
+                    return false;
+                };
+                self.path = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
+            }
+        } else if name == &b":authority"[..] {
+            if self.authority.is_none() {
+                let Some(text) = authority_text(value) else {
+                    return false;
+                };
+                self.authority = Some(text);
+            } else if !field_value_ok(value) {
+                return false;
+            }
+        } else if name.starts_with(b":") {
+            if !field_value_ok(value) {
+                return false;
+            }
+        } else {
+            let Some(value) = lossy_text(value) else {
+                return false;
+            };
+            self.headers.push((ascii_text(name), value));
+        }
+        true
+    }
+
+    fn finish(self) -> Option<H3Request> {
+        let method = self.method?;
+        if method.is_empty() || !method.bytes().all(is_tchar) {
+            return None;
+        }
+        let path = self.path?;
+        if !target_ok(path.as_bytes()) {
+            return None;
+        }
+        let authority = self.authority.unwrap_or_default();
+        if !authority.is_empty() && !target_ok(authority.as_bytes()) {
+            return None;
+        }
+        Some(H3Request {
+            method,
+            path,
+            authority,
+            headers: self.headers,
+            body: Vec::new(),
+        })
+    }
+}
+
 /// The fields of a QPACK request block, split into the pseudo-headers a masquerade answer and an origin request both need and the ordinary headers copied onward. A block naming no `:method` is not a request; the body stays empty for the caller to fill from the `DATA` frame.
 pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
-    let fields = hpack::qpack_fields(block)?;
     // A browser request becomes a hand-written HTTP/1.1 exchange on the cover path, so every field must be free of the bytes that would end a line there; a pseudo-header's value additionally cannot carry the space that separates request-line parts.
+    let mut draft = H3Draft::empty();
+    let mut shaped = true;
+    if visit_plain_qpack(block, &mut |name, value| {
+        if !draft.field(name, value) {
+            shaped = false;
+            return false;
+        }
+        true
+    })
+    .is_some()
+    {
+        if !shaped {
+            return None;
+        }
+        return draft.finish();
+    }
+    let fields = hpack::qpack_fields(block)?;
     let mut header_count = 0usize;
-    if !fields.iter().all(|(name, value)| {
-        if !name.starts_with(b":") {
+    let mut has_method = false;
+    for (name, value) in &fields {
+        if name.as_slice() == b":method" {
+            has_method = true;
+        } else if !name.starts_with(b":") {
             header_count += 1;
         }
-        field_name_ok(name) && field_value_ok(value)
-    }) {
-        return None;
-    }
-    // One pass: first pseudo-header per name, the rest moved into `headers` with no re-scan or copy.
-    let mut method: Option<String> = None;
-    let mut path: Option<String> = None;
-    let mut authority: Option<String> = None;
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(header_count);
-    for (name, value) in fields {
-        if name.as_slice() == b":method" {
-            if method.is_none() {
-                method = Some(String::from_utf8(value).ok()?);
-            }
-        } else if name.as_slice() == b":path" {
-            if path.is_none() {
-                path = Some(String::from_utf8(value).ok()?);
-            }
-        } else if name.as_slice() == b":authority" {
-            if authority.is_none() {
-                authority = Some(String::from_utf8(value).unwrap_or_default());
-            }
-        } else if !name.starts_with(b":") {
-            headers.push((owned_lossy(name), owned_lossy(value)));
+        if !field_name_ok(name) || !field_value_ok(value) {
+            return None;
         }
     }
-    let method = method?;
-    if method.is_empty() || !method.bytes().all(is_tchar) {
+    if !has_method {
         return None;
     }
-    let path = path?;
-    if !target_ok(path.as_bytes()) {
-        return None;
+    let mut draft = H3Draft::with_capacity(header_count);
+    for (name, value) in &fields {
+        if !draft.field(name, value) {
+            return None;
+        }
     }
-    let authority = authority.unwrap_or_default();
-    if !authority.is_empty() && !target_ok(authority.as_bytes()) {
-        return None;
-    }
-    Some(H3Request {
-        method,
-        path,
-        authority,
-        headers,
-        body: Vec::new(),
-    })
+    draft.finish()
 }
 
 /// The RFC 9110 `tchar` set, which names a method or a header.
@@ -1469,11 +1551,51 @@ fn field_name_ok(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().copied().all(is_tchar)
 }
 
-/// A field run as text, moved when it is already UTF-8 so a decoded buffer is never copied again.
-fn owned_lossy(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+/// A field run as text, copied once when it is already UTF-8 so an ordinary header never grows an intermediate byte buffer.
+fn text_lossy(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn control_ascii(bytes: &[u8]) -> Option<bool> {
+    let mut ascii = true;
+    for &byte in bytes {
+        if byte != b'\t' && (byte < b' ' || byte == 0x7f) {
+            return None;
+        }
+        ascii &= byte < 0x80;
+    }
+    Some(ascii)
+}
+
+fn ascii_text(bytes: &[u8]) -> String {
+    // Safety: callers validated every byte as ASCII.
+    unsafe { String::from_utf8_unchecked(bytes.to_vec()) }
+}
+
+fn lossy_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        Some(text_lossy(bytes))
+    }
+}
+
+fn strict_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+}
+
+fn authority_text(bytes: &[u8]) -> Option<String> {
+    if control_ascii(bytes)? {
+        Some(ascii_text(bytes))
+    } else {
+        Some(std::str::from_utf8(bytes).map_or_else(|_| String::new(), str::to_owned))
     }
 }
 
@@ -1649,11 +1771,16 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             .nth(1)
             .and_then(|code| std::str::from_utf8(code).ok())
             .and_then(|code| code.parse::<u16>().ok())?;
-        let header_count = rest[..end]
-            .split(|&byte| byte == b'\n')
-            .skip(1)
-            .filter(|line| line.contains(&b':'))
-            .count();
+        let informational = (100..200).contains(&status) && status != 101;
+        let header_count = if informational {
+            0
+        } else {
+            rest[..end]
+                .split(|&byte| byte == b'\n')
+                .skip(1)
+                .filter(|line| line.contains(&b':'))
+                .count()
+        };
         let mut headers = Vec::with_capacity(header_count);
         let mut chunked = false;
         let mut chunked_only = true;
@@ -1669,9 +1796,8 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
                 Some(value) => value.strip_prefix(b" ").unwrap_or(value),
                 None => continue,
             };
-            let name = String::from_utf8_lossy(name).into_owned();
-            let value = String::from_utf8_lossy(value).into_owned();
-            if name.eq_ignore_ascii_case("transfer-encoding") {
+            let value = String::from_utf8_lossy(value);
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 if value
                     .as_bytes()
                     .windows(7)
@@ -1683,16 +1809,21 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
                     let coding = coding.trim();
                     coding.is_empty() || coding.eq_ignore_ascii_case("chunked")
                 });
-            } else if name.eq_ignore_ascii_case("content-length") {
+            } else if name.eq_ignore_ascii_case(b"content-length") {
                 let parsed = content_length(&value)?;
                 if length.is_some_and(|known| known != parsed) {
                     return None;
                 }
                 length = Some(parsed);
             }
-            headers.push((name, value));
+            if !informational {
+                headers.push((
+                    String::from_utf8_lossy(name).into_owned(),
+                    value.into_owned(),
+                ));
+            }
         }
-        if (100..200).contains(&status) && status != 101 {
+        if informational {
             rest = body;
             continue;
         }
@@ -1787,14 +1918,10 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
     }
 
-    /// A field that is already UTF-8 is moved into its header string: the string reuses the run's own buffer, where `from_utf8_lossy(..).into_owned()` copied it even when nothing needed replacing.
     #[test]
-    fn a_utf8_field_run_is_moved_not_copied() {
-        let bytes = b"curl/8".to_vec();
-        let base = bytes.as_ptr();
-        let text = owned_lossy(bytes);
-        assert_eq!(text.as_str(), "curl/8");
-        assert_eq!(text.as_ptr(), base, "the valid run moves into the string");
+    fn a_field_run_is_text_with_lossy_fallback() {
+        assert_eq!(text_lossy(b"curl/8"), "curl/8");
+        assert_eq!(text_lossy(&[0xff]), "\u{fffd}");
     }
 
     #[test]
