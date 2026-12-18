@@ -95,7 +95,7 @@ import dev.ferrox.client.ui.components.EmptyState
 import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.ToggleRow
-import dev.ferrox.client.ui.components.passwordVisualTransformation
+import dev.ferrox.client.ui.components.PasswordField
 import dev.ferrox.client.ui.formatTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -724,7 +724,7 @@ private fun ProfileEditorDialog(
         portValue != null && portValue in 1..65535 &&
         (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
     val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
-    val rawOnly = !profile?.raw.isNullOrBlank() && profile?.link.isNullOrBlank()
+    val rawOnly = profile?.let { !it.raw.isNullOrBlank() && it.link.isNullOrBlank() } == true
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -780,12 +780,10 @@ private fun ProfileEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (manual) {
-                    OutlinedTextField(
+                    PasswordField(
                         value = userinfo,
                         onValueChange = { userinfo = it },
-                        label = { Text(credentialLabel(t, protocol)) },
-                        singleLine = true,
-                        visualTransformation = passwordVisualTransformation(),
+                        label = credentialLabel(t, protocol),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (protocol == Protocol.SSH) {
@@ -1173,7 +1171,7 @@ private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit
                 current == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                current != null && current.isSuccess -> androidx.compose.foundation.Image(
+                current.isSuccess -> androidx.compose.foundation.Image(
                     bitmap = current.getOrThrow().asImageBitmap(),
                     contentDescription = "QR code",
                     modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),

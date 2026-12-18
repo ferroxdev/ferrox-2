@@ -142,7 +142,7 @@ fun MetricBlock(
     Column(
         modifier = modifier
             .clip(MaterialTheme.shapes.small)
-            .then(if (onClick != null) Modifier.clickable { onClick?.invoke() } else Modifier),
+            .then(if (onClick != null) Modifier.clickable { onClick.invoke() } else Modifier),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {

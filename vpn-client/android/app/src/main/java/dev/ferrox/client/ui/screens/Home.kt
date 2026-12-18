@@ -64,10 +64,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -116,7 +117,7 @@ import dev.ferrox.client.ui.components.PulseStatusPill
 import dev.ferrox.client.ui.components.SettingsGroup
 import dev.ferrox.client.ui.components.Sparkline
 import dev.ferrox.client.ui.components.TrafficChart
-import dev.ferrox.client.ui.components.passwordVisualTransformation
+import dev.ferrox.client.ui.components.PasswordField
 import dev.ferrox.client.ui.copyPlain
 import dev.ferrox.client.ui.formatBytes
 import dev.ferrox.client.ui.formatClock
@@ -329,12 +330,10 @@ fun HomeScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        OutlinedTextField(
+                        PasswordField(
                             value = foxyPasswordInput,
                             onValueChange = { foxyPasswordInput = it },
-                            label = { Text(t("password")) },
-                            singleLine = true,
-                            visualTransformation = passwordVisualTransformation(),
+                            label = t("password"),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Button(
@@ -1129,7 +1128,10 @@ private fun RouteSheet(
     val fastest = profiles.filter { (it.latencyMs ?: 0) > 0 }.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
         LazyColumn(
