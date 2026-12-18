@@ -2579,9 +2579,9 @@ mod tests {
         let base = frame.as_ptr();
         let capacity = frame.capacity();
         state.push(frame, false, &alive);
-        let adopted = match state.wait_whole(Duration::from_millis(1), &alive) {
-            proxy::FrameWait::Frame(frame) => frame,
-            _ => panic!("the queued frame is adopted"),
+        let proxy::FrameWait::Frame(adopted) = state.wait_whole(Duration::from_millis(1), &alive)
+        else {
+            panic!("the queued frame is adopted");
         };
         assert_eq!(adopted.bytes().as_ptr(), base);
         assert_eq!(adopted.capacity(), capacity);

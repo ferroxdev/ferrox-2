@@ -5992,7 +5992,7 @@ mod tests {
             ..
         } = &mut direct.kind
         {
-            *payload_limit = limit as i64;
+            *payload_limit = 1024;
             *last_write = now_unix();
         }
         let mut pump = vec![0u8; PUMP_HEADROOM + MAX_PAYLOAD_V45 + TAG_LEN];
@@ -6011,7 +6011,7 @@ mod tests {
             ..
         } = &mut out_of_place.kind
         {
-            *payload_limit = limit as i64;
+            *payload_limit = 1024;
             *last_write = now_unix();
         }
         out_of_place.write(&payload).unwrap();
