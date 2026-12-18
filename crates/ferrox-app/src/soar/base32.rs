@@ -131,26 +131,68 @@ pub(super) fn decode_in_place(mut text: Vec<u8>) -> Option<Vec<u8>> {
     Some(text)
 }
 
+#[inline]
+fn symbol(byte: u8) -> Option<u64> {
+    let value = REV[byte as usize];
+    if value == u8::MAX {
+        None
+    } else {
+        Some(u64::from(value))
+    }
+}
+
 pub(super) fn decode_labels<'a>(
     labels: impl IntoIterator<Item = &'a [u8]>,
     encoded_len: usize,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(encoded_len * 5 / 8);
-    let mut buffer = 0u32;
-    let mut bits = 0u32;
+    let mut pending = 0u64;
+    let mut chars = 0usize;
     for label in labels {
-        for &byte in label {
-            let value = u32::from(REV[byte as usize]);
-            if value == u32::from(u8::MAX) {
-                return None;
+        let mut rest = label;
+        if chars != 0 {
+            let take = (8 - chars).min(rest.len());
+            for &byte in &rest[..take] {
+                pending = (pending << 5) | symbol(byte)?;
             }
-            buffer = (buffer << 5) | value;
-            bits += 5;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buffer >> bits) as u8);
-                buffer &= (1 << bits) - 1;
+            chars += take;
+            rest = &rest[take..];
+            if chars == 8 {
+                out.extend_from_slice(&[
+                    (pending >> 32) as u8,
+                    (pending >> 24) as u8,
+                    (pending >> 16) as u8,
+                    (pending >> 8) as u8,
+                    pending as u8,
+                ]);
+                pending = 0;
+                chars = 0;
             }
+        }
+        let (chunks, tail) = rest.as_chunks::<8>();
+        for chunk in chunks {
+            let mut n = 0u64;
+            for &byte in chunk {
+                n = (n << 5) | symbol(byte)?;
+            }
+            out.extend_from_slice(&[
+                (n >> 32) as u8,
+                (n >> 24) as u8,
+                (n >> 16) as u8,
+                (n >> 8) as u8,
+                n as u8,
+            ]);
+        }
+        for &byte in tail {
+            pending = (pending << 5) | symbol(byte)?;
+            chars += 1;
+        }
+    }
+    if chars != 0 {
+        let mut bits = chars * 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push((pending >> bits) as u8);
         }
     }
     Some(out)
