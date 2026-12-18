@@ -117,6 +117,17 @@ scenario_kept() {
   return 0
 }
 
+# A missing xray-core may only be skipped when no selected scenario uses it as reference.
+selected_xray_reference() {
+  local id traffic connections iterations payload duration_ms
+  while read -r id traffic connections iterations payload duration_ms; do
+    [[ -n "$id" ]] || continue
+    scenario_kept "$id" || continue
+    [[ "$(matrix_reference_engine "$id")" == "xray-core" ]] && return 0
+  done < <(scenarios "$tier")
+  return 1
+}
+
 # A scenario skipped before its server loop still names the cells it would have measured, so an
 # explicit reference gap is not mistaken for a filter that matched nothing.
 skip_scenario_cells() {
@@ -216,6 +227,13 @@ selftest_gaps() {
     || { echo "selftest: xray-core stopped being the default reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine hysteria-v1-down-8)" == sing-box ]] \
     || { echo "selftest: Hysteria v1 lost its sing-box reference" >&2; failed=1; }
+  only=(hysteria-v1-down-8); exact=1
+  selected_xray_reference && { echo "selftest: Hysteria was taken for an xray-core reference" >&2; failed=1; }
+  only=(vless-raw-down-8); exact=1
+  selected_xray_reference || { echo "selftest: VLESS stopped requiring an xray-core reference" >&2; failed=1; }
+  only=(vless-raw-down-8 hysteria-v1-down-8); exact=1
+  selected_xray_reference || { echo "selftest: mixed references stopped requiring xray-core" >&2; failed=1; }
+  only=(); exact=0
   [[ "$(matrix_reference_engine anytls-tls-raw-down-8)" == sing-box ]] \
     || { echo "selftest: AnyTLS lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine snell-raw-down-8)" == sing-box ]] \
@@ -907,6 +925,8 @@ for entry in $engine_list; do
 done
 if ((xray_requested)); then
   [[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
+elif (( ! build_only )) && selected_xray_reference; then
+  fail "no xray-core reference: a comparison without one is not a comparison"
 fi
 ferrox_present=0
 for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_present=1; done
