@@ -1215,18 +1215,27 @@ fn random_below(limit: u64) -> u64 {
     if limit == 0 {
         return 0;
     }
-    let mut state = RANDOM.load(Ordering::Relaxed);
-    if state == 0 {
-        state = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |elapsed| elapsed.as_nanos() as u64)
-            | 1;
+    // CAS loop: concurrent first callers must not both seed from the same millisecond (correlated streams) or store over each other's advance (duplicated outputs).
+    loop {
+        let state = RANDOM.load(Ordering::Relaxed);
+        let mut next = if state == 0 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |elapsed| elapsed.as_nanos() as u64)
+                | 1
+        } else {
+            state
+        };
+        next ^= next << 13;
+        next ^= next << 7;
+        next ^= next << 17;
+        if RANDOM
+            .compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next % limit;
+        }
     }
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    RANDOM.store(state, Ordering::Relaxed);
-    state % limit
 }
 
 #[cfg(test)]
