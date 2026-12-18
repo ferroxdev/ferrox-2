@@ -20,11 +20,6 @@ on:
         required: false
         default: ""
         type: string
-      engine_key:
-        description: "Hash of the engines this plan needs, so partial builds cache separately"
-        required: false
-        default: ""
-        type: string
       trees:
         description: "Comma-separated pinned engines this plan needs"
         required: false
@@ -111,22 +106,17 @@ jobs:
             Windows) choco install protoc -y --no-progress || echo "protoc already installed" ;;
           esac
       - name: install the OpenVPN build inputs
-        if: runner.os == 'Linux' && (matrix.engine == 'openvpn' || matrix.engine == 'openvpn3')
+        if: ${{ runner.os == 'Linux' && !contains(fromJSON('["xray-core","sing-box","mihomo","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
             libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
             liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: upstream-trees
-          path: upstream
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/parity-engines
           key: matrix-engine-v1-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py', 'scripts/run-*.py') }}
-          restore-keys: matrix-engine-v1-${{ inputs.os }}-${{ matrix.engine }}-
       - name: build the engine without moving traffic
         shell: bash
         env:

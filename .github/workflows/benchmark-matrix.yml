@@ -101,7 +101,6 @@ jobs:
       flags: ${{ steps.plan.outputs.flags }}
       trees: ${{ steps.plan.outputs.trees }}
       trees_json: ${{ steps.plan.outputs.trees_json }}
-      engine_key: ${{ steps.plan.outputs.engine_key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -215,7 +214,6 @@ jobs:
             exit 1
           fi
           flags="$flags --engines $needed"
-          engine_key="$(printf '%s' "$needed" | sha256sum | cut -c1-12)"
           trees=""
           for label in ${needed//,/ }; do
             case "$label" in ferrox | ferrox-splice) continue ;; esac
@@ -229,37 +227,14 @@ jobs:
             echo "flags=$flags"
             echo "trees=$trees"
             echo "trees_json=$trees_json"
-            echo "engine_key=$engine_key"
           } >> "$GITHUB_OUTPUT"
           echo "tier $tier cells: $cells"
-          echo "engines: $needed (key $engine_key)"
-
-  fetch:
-    name: fetch the comparator trees this plan compares against
-    if: github.event_name != 'workflow_dispatch' || inputs.base_ref == ''
-    runs-on: ubuntu-latest
-    needs: setup
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: fetch at the pins
-        if: needs.setup.outputs.trees != ''
-        shell: bash
-        env:
-          TREES: ${{ needs.setup.outputs.trees }}
-        run: ./scripts/fetch-upstream.sh --only "$TREES"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: upstream-trees
-          path: upstream/
-          retention-days: 1
-          include-hidden-files: true
-          if-no-files-found: error
+          echo "engines: $needed"
 
   run-os:
     name: build and measure (${{ matrix.os }})
     if: github.event_name != 'workflow_dispatch' || inputs.base_ref == ''
-    needs: [setup, fetch]
+    needs: setup
     strategy:
       fail-fast: false
       matrix:
@@ -270,7 +245,6 @@ jobs:
       tier: ${{ needs.setup.outputs.tier }}
       cells: ${{ needs.setup.outputs.cells }}
       flags: ${{ needs.setup.outputs.flags }}
-      engine_key: ${{ needs.setup.outputs.engine_key }}
       trees: ${{ needs.setup.outputs.trees }}
       trees_json: ${{ needs.setup.outputs.trees_json }}
       cpu_class: ${{ inputs.cpu_class || 'any' }}
@@ -560,7 +534,7 @@ jobs:
 
   result:
     name: result
-    needs: [setup, fetch, run-os, refresh, ab]
+    needs: [setup, run-os, refresh, ab]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

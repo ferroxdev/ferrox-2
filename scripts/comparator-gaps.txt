@@ -42,6 +42,9 @@ vless-raw-down-1--srv-ferrox|sing-box|0.57|359
 vless-raw-down-8--srv-ferrox|sing-box|0.86|359
 vless-raw-down-8--srv-xray-core|sing-box|0.92|359
 vless-raw-duplex-8--srv-xray-core|sing-box|0.84|359
+vless-raw-mixed-8--srv-ferrox|sing-box|0.65|359
+vless-raw-mixed-8--srv-xray-core|sing-box|0.70|359
+vless-raw-udp-8--srv-xray-core|xray-rust|0.89|359
 vless-raw-routed-down-8--srv-ferrox|sing-box|0.72|359
 vless-raw-routed-down-8--srv-xray-core|sing-box|0.82|359
 # A CI run (59e650aa) lifted up-1 against ferrox's own server to 0.94x sing-box and
@@ -70,6 +73,7 @@ vmess-tls-ws-down-8--srv-xray-core|xray-rust|0.96|359
 vmess-tls-xhttp-h2-down-8--srv-ferrox|xray-rust|0.86|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.79|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-rust|0.79|359
+vmess-grpc-down-8--srv-xray-core|xray-rust|0.99|359
 vmess-xhttp-down-8--srv-xray-core|xray-rust|0.73|359
 # zeronet restored from matrix #46 (docs/benchmarks/zeronet-losses.md): the three cells it still outran ferrox after the TUIC and Mux.Cool fixes.
 vless-grpc-bulk-down-1--srv-xray-core|zeronet|0.92|359
