@@ -16,6 +16,8 @@ gaps=0
 probe_only=0
 build_only=0
 no_build=0
+plan_engines=0
+plan_ids=""
 ab=0
 selftest=0
 gool_shards=1
@@ -41,6 +43,8 @@ while [[ $# -gt 0 ]]; do
     --gaps) gaps=1; shift ;;
     --probe-only) probe_only=1; shift ;;
     --build-only) build_only=1; shift ;;
+    --plan-engines) plan_engines=1; shift ;;
+    --plan-ids) plan_ids="$2"; shift 2 ;;
     --no-build) no_build=1; shift ;;
     --ab) ab=1; shift ;;
     --selftest) selftest=1; shift ;;
@@ -57,6 +61,8 @@ esac
 
 pins_file="upstream/pins.toml"
 engine_dir="target/parity-engines"
+engine_build_dir="${FERROX_ENGINE_BUILD_DIR:-$PWD/.parity-build}"
+case "$engine_build_dir" in /*) ;; *) engine_build_dir="$PWD/$engine_build_dir" ;; esac
 source "$(dirname "$0")/lib-engines.sh"
 source "$(dirname "$0")/lib-matrix.sh"
 
@@ -677,6 +683,120 @@ resolve_wildcard() {
   (( picked )) || note "wildcard: no measured candidate is buildable; run --all-clients to refresh scripts/bench-wildcard.tsv"
 }
 
+resolve_engine_list() {
+  if [[ -z "$engines_list" ]]; then
+    if [[ "$tier" == "smoke" ]]; then
+      engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
+    else
+      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
+    fi
+  fi
+  if ((all_clients)); then
+    for engine in "${optional_clients[@]}"; do append_engine "$engine"; done
+  elif [[ -n "$wildcard" ]]; then
+    resolve_wildcard "$wildcard"
+  elif [[ "$engines_typed" == 0 && "$tier" != "smoke" ]]; then
+    resolve_wildcard 1
+  fi
+  if [[ -z "$repeats" ]]; then
+    if [[ "$tier" == "full" ]]; then repeats=5; else repeats=3; fi
+  fi
+}
+
+plan_label_in() {
+  local want="$1" have
+  shift
+  for have in "$@"; do
+    [[ "$have" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+plan_client_usable() {
+  local label="$1" id="$2" server="$3"
+  if [[ "$id" == wireguard-kernel-* ]]; then
+    [[ "$label" == ferrox ]]
+    return
+  fi
+  matrix_engine_skip_reason "$label" "$id" client "$server" >/dev/null && return 1
+  if [[ "$label" == aether ]]; then
+    [[ "$id" == wireguard-raw-* ]] && return 1
+    [[ "$id" == masque-* && "$server" != ferrox ]] && return 1
+  fi
+  return 0
+}
+
+plan_server_usable() {
+  local label="$1" id="$2"
+  case "$label" in
+    ferrox | xray-core | sing-box | openvpn) ;;
+    *) return 1 ;;
+  esac
+  matrix_server_serves "$label" "$id" || return 1
+  matrix_engine_skip_reason "$label" "$id" server >/dev/null && return 1
+  return 0
+}
+
+plan_needed_engines() {
+  local entry label id server reference_engine shard_count needs_reference
+  local plan_labels="" needed="" serving cell_labels seen out=""
+  local -a ids=()
+  resolve_engine_list
+  for entry in ${engines_list//,/ }; do
+    label="${entry%%=*}"
+    [[ "$label" != "$entry" ]] || label="$entry"
+    plan_labels="${plan_labels:+$plan_labels }$label"
+  done
+  if [[ -n "$plan_ids" ]]; then
+    read -ra ids <<<"$plan_ids"
+  else
+    ((gaps)) && load_gap_bases
+    while read -r id _; do
+      [[ -n "$id" ]] || continue
+      scenario_kept "$id" && ids+=("$id")
+    done < <(scenarios "$tier")
+  fi
+  for id in ${ids[@]+"${ids[@]}"}; do
+    serving=""
+    for label in ferrox xray-core sing-box openvpn; do
+      plan_label_in "$label" $plan_labels || continue
+      plan_server_usable "$label" "$id" && serving="${serving:+$serving }$label"
+    done
+    if [[ "$id" == ssh-* ]]; then serving="${serving:+$serving }sshd"; fi
+    [[ -n "$serving" ]] || continue
+    shard_count="$(matrix_scenario_shards "$id")"
+    needs_reference=1
+    if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then needs_reference=0; fi
+    reference_engine="$(matrix_reference_engine "$id")"
+    if [[ "$id" == hysteria-v1-* ]]; then
+      plan_label_in sing-box $plan_labels || continue
+      plan_label_in ferrox $plan_labels || continue
+      cell_labels="sing-box ferrox"
+    else
+      cell_labels="$plan_labels"
+    fi
+    if (( needs_reference )) && ! plan_label_in "$reference_engine" $cell_labels; then
+      continue
+    fi
+    for server in $serving; do
+      if (( needs_reference )) && ! plan_client_usable "$reference_engine" "$id" "$server"; then
+        continue
+      fi
+      [[ "$server" == sshd ]] || needed="${needed:+$needed }$server"
+      for label in $cell_labels; do
+        plan_client_usable "$label" "$id" "$server" || continue
+        needed="${needed:+$needed }$label"
+      done
+    done
+  done
+  for label in $needed; do
+    case " $seen " in *" $label "*) continue ;; esac
+    seen="${seen:+$seen }$label"
+    out="${out:+$out,}$label"
+  done
+  printf '%s\n' "$out"
+}
+
 main() {
 mkdir -p "$out" "$engine_dir"
 [[ -f "$pins_file" ]] || fail "$pins_file is missing; refusing to guess a comparator"
@@ -696,24 +816,7 @@ if ((gaps)); then
   ((reached)) || fail "--gaps: no filed gap is in tier $tier; use --tier full"
 fi
 
-
-if [[ -z "$engines_list" ]]; then
-  if [[ "$tier" == "smoke" ]]; then
-    engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
-  else
-    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
-  fi
-fi
-if ((all_clients)); then
-  for engine in "${optional_clients[@]}"; do append_engine "$engine"; done
-elif [[ -n "$wildcard" ]]; then
-  resolve_wildcard "$wildcard"
-elif [[ "$engines_typed" == 0 && "$tier" != "smoke" ]]; then
-  resolve_wildcard 1
-fi
-if [[ -z "$repeats" ]]; then
-  if [[ "$tier" == "full" ]]; then repeats=5; else repeats=3; fi
-fi
+resolve_engine_list
 
 note "building the harness driver"
 if ((no_build)); then
@@ -795,10 +898,22 @@ build_engine_args() {
     [[ "$dialect" == "xray" ]] || engine_args+=(--dialect "$label=$dialect")
   done
 }
-[[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
+xray_requested=0
+ferrox_requested=0
+for entry in $engine_list; do
+  label="${entry%%=*}"
+  [[ "$label" != "$entry" ]] || label="$entry"
+  [[ "$label" == xray-core ]] && xray_requested=1
+  [[ "$label" == ferrox ]] && ferrox_requested=1
+done
+if ((xray_requested)); then
+  [[ "${engines[0]%%=*}" == "xray-core" ]] || fail "no xray-core reference: a comparison without one is not a comparison"
+fi
 ferrox_present=0
 for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_present=1; done
-[[ "$ferrox_present" == "1" ]] || fail "no ferrox engine: the matrix gates nothing without it"
+if ((ferrox_requested)); then
+  [[ "$ferrox_present" == "1" ]] || fail "no ferrox engine: the matrix gates nothing without it"
+fi
 
 
 manifest() {
@@ -1626,6 +1741,10 @@ return "$status"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if ((plan_engines)); then
+    plan_needed_engines
+    exit $?
+  fi
   main "$@"
   exit "$?"
 fi

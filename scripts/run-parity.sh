@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 pins_file="upstream/pins.toml"
 engine_dir="target/parity-engines"
+engine_build_dir="${FERROX_ENGINE_BUILD_DIR:-$PWD/.parity-build}"
+case "$engine_build_dir" in /*) ;; *) engine_build_dir="$PWD/$engine_build_dir" ;; esac
 out_dir="target/parity"
 mkdir -p "$engine_dir" "$out_dir"
 
@@ -92,10 +94,10 @@ build() {
       ;;
     xray-rust)
       note "building the pinned xray-rust at $rev (long: aws-lc-rs, quinn, prost)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/xray-rust-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/xray-rust-target" \
         cargo build --release -p xray-cli --bin xray-rust) || return 1
       local rust_cli
-      rust_cli="$(built "$engine_dir/xray-rust-target/release/xray-rust")" || return 1
+      rust_cli="$(built "$engine_build_dir/xray-rust-target/release/xray-rust")" || return 1
       cp "$rust_cli" "$binary" || return 1
       ;;
     *)
