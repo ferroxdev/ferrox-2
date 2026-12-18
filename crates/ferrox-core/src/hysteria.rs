@@ -1595,7 +1595,7 @@ fn authority_text(bytes: &[u8]) -> Option<String> {
     if control_ascii(bytes)? {
         Some(ascii_text(bytes))
     } else {
-        Some(std::str::from_utf8(bytes).map_or_else(|_| String::new(), |text| text.to_owned()))
+        Some(std::str::from_utf8(bytes).map_or_else(|_| String::new(), str::to_owned))
     }
 }
 
