@@ -1,6 +1,7 @@
 //! A Foxy account as a pasteable link, in the two spellings people type — `foxy://username=…` and `foxy://host:port?username=…` — with the account read as `email` then `username` so a link from either client works.
 
 use std::fmt;
+use std::mem::MaybeUninit;
 
 use smallvec::SmallVec;
 
@@ -68,12 +69,9 @@ impl FoxyLink {
             Some((head, tail)) => (head, tail),
             None => ("", rest),
         };
-        let pairs: SmallVec<[&str; 16]> = query
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .collect();
-        let mut params: Vec<(InlineString<32>, InlineString<32>)> =
-            Vec::with_capacity(pairs.len());
+        let pairs: SmallVec<[&str; 16]> =
+            query.split('&').filter(|pair| !pair.is_empty()).collect();
+        let mut params: Vec<(InlineString<32>, InlineString<32>)> = Vec::with_capacity(pairs.len());
         for pair in pairs {
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
@@ -176,33 +174,61 @@ impl FoxyLink {
 
 fn percent_decode(text: &str) -> InlineString<32> {
     let bytes = text.as_bytes();
-    let mut out = InlineBytes::<32>::new();
-    let mut escaped = false;
+    if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
+        return InlineString::from_text(text);
+    }
+    let mut buf = [MaybeUninit::<u8>::uninit(); 32];
+    let mut len = 0;
+    let mut high = 0u8;
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
-        {
-            escaped = true;
-            out.push_byte(hi << 4 | lo);
-            at += 3;
-            continue;
+        let (byte, step) = decode_next(bytes, at);
+        if len == 32 {
+            let mut out = Vec::with_capacity(bytes.len());
+            // SAFETY: all 32 bytes were written before len reached 32.
+            let initialized =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 32) };
+            out.extend_from_slice(initialized);
+            out.push(byte);
+            at += step;
+            while at < bytes.len() {
+                let (byte, step) = decode_next(bytes, at);
+                out.push(byte);
+                at += step;
+            }
+            return match String::from_utf8(out) {
+                Ok(text) => InlineString::from_owned(text),
+                Err(err) => {
+                    InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned())
+                }
+            };
         }
-        if bytes[at] == b'+' {
-            escaped = true;
-            out.push_byte(b' ');
-            at += 1;
-            continue;
-        }
-        out.push_byte(bytes[at]);
-        at += 1;
+        // SAFETY: len is strictly less than 32.
+        unsafe { buf.get_unchecked_mut(len).write(byte) };
+        len += 1;
+        high |= byte;
+        at += step;
     }
-    if escaped {
-        out.into_string_lossy()
-    } else {
-        InlineString::from_inline_bytes(out)
+    // SAFETY: the first len bytes were written in the loop.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+    if high & 0x80 != 0 && std::str::from_utf8(bytes).is_err() {
+        return InlineString::from_owned(String::from_utf8_lossy(bytes).into_owned());
     }
+    InlineString::from_inline_bytes(InlineBytes::from_slice(bytes))
+}
+
+#[inline(always)]
+fn decode_next(bytes: &[u8], at: usize) -> (u8, usize) {
+    if bytes[at] == b'%'
+        && at + 2 < bytes.len()
+        && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+    {
+        return (hi << 4 | lo, 3);
+    }
+    if bytes[at] == b'+' {
+        return (b' ', 1);
+    }
+    (bytes[at], 1)
 }
 
 const fn hex(byte: u8) -> Option<u8> {
