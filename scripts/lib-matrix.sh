@@ -178,8 +178,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "official OpenVPN is the only OpenVPN server in this matrix"
         return 0
       fi
-    elif [[ "$engine" != openvpn3 && "$engine" != ferrox ]]; then
-      printf '%s\n' "official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
+    elif [[ "$engine" != openvpn && "$engine" != openvpn3 && "$engine" != ferrox ]]; then
+      printf '%s\n' "official OpenVPN, official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
       return 0
     fi
     return 1

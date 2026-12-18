@@ -264,6 +264,18 @@ selftest_gaps() {
     && { echo "selftest: aether was skipped on the unsharded baseline" >&2; failed=1; }
   [[ "$(matrix_reference_engine vless-vision-reality-android-down-8)" == xray-core ]] \
     || { echo "selftest: the Android cell stopped requiring xray-core" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn openvpn-tcp-down-8 server >/dev/null \
+    && { echo "selftest: openvpn stopped serving OpenVPN cells" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn openvpn-tcp-down-8 client >/dev/null \
+    && { echo "selftest: openvpn stopped acting as an OpenVPN client" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-tcp-down-8 client >/dev/null \
+    && { echo "selftest: openvpn3 stopped acting as an OpenVPN client" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox openvpn-tcp-down-8 client >/dev/null \
+    && { echo "selftest: ferrox stopped acting as an OpenVPN client" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core openvpn-tcp-down-8 client)" == *"OpenVPN"* ]] \
+    || { echo "selftest: xray-core lost its OpenVPN client skip" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason openvpn vless-raw-down-8 client)" == *"OpenVPN"* ]] \
+    || { echo "selftest: openvpn lost its non-OpenVPN skip" >&2; failed=1; }
   [[ "$(matrix_reference_first sing-box xray-core=a ferrox=b xray-core-rust=c sing-box=d)" \
     == $'sing-box=d\nxray-core=a\nferrox=b\nxray-core-rust=c' ]] \
     || { echo "selftest: the selected reference is not first" >&2; failed=1; }
