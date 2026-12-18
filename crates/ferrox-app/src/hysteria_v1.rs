@@ -3332,15 +3332,14 @@ mod tests {
     }
 
     fn v1_server(udp_idle: u64) -> (u16, Vec<Vec<u8>>) {
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = sock.local_addr().expect("addr").port();
         let (identity, roots) = minted_identity();
-        let address = format!("127.0.0.1:{port}");
         let serve: Serve = Arc::new(|_, _, _| {});
+        let (ready, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            serve_loop(
-                &address,
+            serve_bound(
+                sock,
                 &["v1-auth".to_owned()],
                 &identity,
                 &serve,
@@ -3350,10 +3349,13 @@ mod tests {
                     udp_idle,
                     ..ferrox_core::hysteria::Config::default()
                 },
-                false,
-                None,
+                Some(&|| {
+                    let _ = ready.send(());
+                }),
             );
         });
+        wait.recv_timeout(Duration::from_secs(10))
+            .expect("the v1 server is ready");
         (port, roots)
     }
 
