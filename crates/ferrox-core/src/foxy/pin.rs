@@ -81,11 +81,10 @@ pub fn spki_pin(leaf_der: &[u8]) -> Option<InlineString<51>> {
     let digest = digest(leaf_der)?;
     let mut encoded = [0u8; 44];
     let length = b64::encode_parts_into(&[&digest], &mut encoded).ok()?;
-    let text = std::str::from_utf8(&encoded[..length]).ok()?;
-    let mut pin = InlineString::<51>::with_capacity("sha256/".len() + length);
-    pin.push_str("sha256/");
-    pin.push_str(text);
-    Some(pin)
+    let mut pin = [0u8; 51];
+    pin[..7].copy_from_slice(b"sha256/");
+    pin[7..7 + length].copy_from_slice(&encoded[..length]);
+    Some(InlineString::from_inline_array(pin, 7 + length))
 }
 
 /// The leaf keys a lane accepts, behind one allocation: a config names them and never changes them, and a dial copies this set per flow, so a copy that shared the bytes costs a reference count rather than a buffer.

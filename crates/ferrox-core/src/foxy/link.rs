@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::foxy::inline::{InlineBytes, InlineString};
+use crate::foxy::inline::{InlineString, InlineWriter};
 
 pub const SCHEME: &str = "foxy://";
 /// The Guardian origin a link gets when it names no other.
@@ -170,29 +170,76 @@ impl FoxyLink {
 
 fn percent_decode(text: &str) -> InlineString<32> {
     let bytes = text.as_bytes();
-    if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
+    let mut decoded_len = 0usize;
+    let mut escaped = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(_), Some(_)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+        {
+            escaped = true;
+            at += 3;
+        } else {
+            escaped |= bytes[at] == b'+';
+            at += 1;
+        }
+        decoded_len += 1;
+    }
+    if !escaped {
         return InlineString::from_text(text);
     }
-    let mut out = InlineBytes::<32>::new();
+    if decoded_len <= 32 {
+        let mut out = InlineWriter::<32>::new();
+        decode_into(bytes, &mut out);
+        return out.finish().into_string_lossy();
+    }
+    let mut out = Vec::with_capacity(decoded_len);
+    decode_into(bytes, &mut out);
+    match String::from_utf8(out) {
+        Ok(text) => InlineString::from_owned(text),
+        Err(error) => {
+            let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
+            InlineString::from_owned(text)
+        }
+    }
+}
+
+trait ByteSink {
+    fn push(&mut self, byte: u8);
+}
+
+impl ByteSink for InlineWriter<32> {
+    fn push(&mut self, byte: u8) {
+        InlineWriter::push_byte(self, byte);
+    }
+}
+
+impl ByteSink for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+}
+
+fn decode_into<S: ByteSink>(bytes: &[u8], out: &mut S) {
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
             && at + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
         {
-            out.push_byte(hi << 4 | lo);
+            out.push(hi << 4 | lo);
             at += 3;
             continue;
         }
         if bytes[at] == b'+' {
-            out.push_byte(b' ');
+            out.push(b' ');
             at += 1;
             continue;
         }
-        out.push_byte(bytes[at]);
+        out.push(bytes[at]);
         at += 1;
     }
-    out.into_string_lossy()
 }
 
 const fn hex(byte: u8) -> Option<u8> {
