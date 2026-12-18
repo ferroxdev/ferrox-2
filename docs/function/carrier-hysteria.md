@@ -181,30 +181,30 @@ The `.github/workflows/ci.yml` `hysteria-proof` job builds the base and head rel
 
 These figures price operations in memory, not a network data record.
 
-CI run `50307578814` proves twenty more rows for `parse_h3_request` and `parse_origin_response`: all were bit-identical, every row allocated fewer objects and bytes, and every row ran faster. The request rows walk plain QPACK literals once into `H3Draft`; the origin rows cover informational `1xx` responses, including multiple interim blocks and a `HEAD` final reply. Final origin responses and non-plain QPACK blocks still take the allocating fallback, and `101` remains a final response.
+CI run `50324669247` proves twenty more rows for `parse_h3_request` and `parse_origin_response`: all were bit-identical, every row allocated fewer objects and bytes, and every row ran faster. The request rows walk plain QPACK literals once into `H3Draft`; the origin rows cover informational `1xx` responses, including multiple interim blocks and a `HEAD` final reply. Final origin responses and non-plain QPACK blocks still take the allocating fallback, and `101` remains a final response.
 
 | scenario | allocations base → head | allocated bytes base → head | time base → head |
 | --- | --- | --- | --- |
-| `v2_parse_h3_request_browser` | 24 -> 17 | 1934 -> 844 | 71.3 -> 64.5 ms (1.11x) |
-| `v2_parse_h3_request_many_headers` | 45 -> 38 | 4014 -> 1676 | 108 -> 92.8 ms (1.16x) |
-| `v2_parse_h3_request_post_auth` | 19 -> 12 | 922 -> 312 | 52.6 -> 41.2 ms (1.28x) |
-| `v2_parse_h3_request_connect` | 15 -> 8 | 793 -> 279 | 39.7 -> 30.2 ms (1.32x) |
-| `v2_parse_h3_request_long` | 15 -> 8 | 1040 -> 526 | 42.5 -> 35.1 ms (1.21x) |
-| `v2_parse_h3_request_duplicates` | 22 -> 10 | 1628 -> 258 | 56.9 -> 38.3 ms (1.49x) |
-| `v2_parse_h3_request_utf8_headers` | 15 -> 8 | 758 -> 244 | 37.7 -> 27.7 ms (1.36x) |
-| `v2_parse_h3_request_no_authority` | 13 -> 7 | 738 -> 234 | 31.3 -> 22.7 ms (1.38x) |
-| `v2_parse_h3_request_no_method` | 8 -> 6 | 320 -> 219 | 17.8 -> 14.7 ms (1.21x) |
-| `v2_parse_h3_request_status_only` | 3 -> 0 | 202 -> 0 | 7.78 -> 3.28 ms (2.37x) |
-| `v2_parse_h3_request_invalid_control` | 7 -> 1 | 240 -> 3 | 11.1 -> 5.09 ms (2.18x) |
-| `v2_parse_h3_request_invalid_method` | 8 -> 5 | 274 -> 214 | 17.3 -> 13.9 ms (1.25x) |
-| `v2_parse_h3_request_missing_path` | 8 -> 5 | 289 -> 224 | 18.5 -> 15.4 ms (1.2x) |
-| `v2_parse_origin_continue` | 9 -> 6 | 212 -> 138 | 32.1 -> 26.2 ms (1.22x) |
-| `v2_parse_origin_early_hints` | 13 -> 6 | 359 -> 156 | 51.3 -> 34.6 ms (1.48x) |
-| `v2_parse_origin_multiple_info` | 14 -> 6 | 333 -> 151 | 35.5 -> 24.1 ms (1.47x) |
-| `v2_parse_origin_info_many_headers` | 28 -> 3 | 839 -> 59 | 65.2 -> 25.2 ms (2.59x) |
-| `v2_parse_origin_info_content_length` | 13 -> 6 | 337 -> 137 | 48.5 -> 32.9 ms (1.47x) |
-| `v2_parse_origin_continue_head` | 8 -> 5 | 202 -> 135 | 30.2 -> 24.7 ms (1.22x) |
-| `v2_parse_origin_continue_chunked` | 11 -> 6 | 299 -> 178 | 45.3 -> 34.7 ms (1.3x) |
+| `v2_parse_h3_request_browser` | 24 -> 17 | 1934 -> 844 | 40.9 -> 27.9 ms (1.46x) |
+| `v2_parse_h3_request_many_headers` | 45 -> 38 | 4014 -> 1676 | 63.8 -> 43.0 ms (1.48x) |
+| `v2_parse_h3_request_post_auth` | 19 -> 12 | 922 -> 312 | 28.9 -> 17.3 ms (1.67x) |
+| `v2_parse_h3_request_connect` | 15 -> 8 | 793 -> 279 | 21.8 -> 13.6 ms (1.6x) |
+| `v2_parse_h3_request_long` | 15 -> 8 | 1040 -> 526 | 22.5 -> 17.2 ms (1.31x) |
+| `v2_parse_h3_request_duplicates` | 22 -> 10 | 1628 -> 258 | 31.7 -> 17.1 ms (1.85x) |
+| `v2_parse_h3_request_utf8_headers` | 15 -> 8 | 758 -> 244 | 20.6 -> 13.5 ms (1.53x) |
+| `v2_parse_h3_request_no_authority` | 13 -> 7 | 738 -> 234 | 17.1 -> 9.85 ms (1.74x) |
+| `v2_parse_h3_request_no_method` | 8 -> 6 | 320 -> 219 | 9.02 -> 5.58 ms (1.62x) |
+| `v2_parse_h3_request_status_only` | 3 -> 0 | 202 -> 0 | 3.83 -> 1.89 ms (2.03x) |
+| `v2_parse_h3_request_invalid_control` | 7 -> 1 | 240 -> 3 | 5.59 -> 2.85 ms (1.96x) |
+| `v2_parse_h3_request_invalid_method` | 8 -> 5 | 274 -> 214 | 9.06 -> 5.65 ms (1.6x) |
+| `v2_parse_h3_request_missing_path` | 8 -> 5 | 289 -> 224 | 9.74 -> 6.27 ms (1.55x) |
+| `v2_parse_origin_continue` | 9 -> 6 | 212 -> 138 | 16.0 -> 13.4 ms (1.19x) |
+| `v2_parse_origin_early_hints` | 13 -> 6 | 359 -> 156 | 23.9 -> 18.2 ms (1.31x) |
+| `v2_parse_origin_multiple_info` | 14 -> 6 | 333 -> 151 | 17.5 -> 12.5 ms (1.4x) |
+| `v2_parse_origin_info_many_headers` | 28 -> 3 | 839 -> 59 | 32.7 -> 13.2 ms (2.49x) |
+| `v2_parse_origin_info_content_length` | 13 -> 6 | 337 -> 137 | 24.5 -> 17.2 ms (1.42x) |
+| `v2_parse_origin_continue_head` | 8 -> 5 | 202 -> 135 | 15.2 -> 12.6 ms (1.21x) |
+| `v2_parse_origin_continue_chunked` | 11 -> 6 | 299 -> 178 | 22.2 -> 17.5 ms (1.27x) |
 
 These figures price operations in memory, not a network data record.
 
@@ -238,7 +238,7 @@ Up-1 clears both legs: 455 against 368 MiB/s behind the xray server and 694 agai
 
 ## What we removed
 
-- **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, copying each retained field's text once instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. The twenty earlier proof rows and the twenty new rows above gate those plain-literal paths, and each row's byte checksum is unchanged.
+- **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, checking an ASCII value and copying its text in that same pass instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. The twenty earlier proof rows and the twenty new rows above gate those plain-literal paths, and each row's byte checksum is unchanged.
 
 - **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again. A CI run reads client hello **259262 → 168589**, server hello **263363 → 172692**, server response **225902 → 164537**, the XPlus keystream **480424896 → 29589504** and the ordered walk **16424 → 12299**; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted: **197259 → 216810** and **299831 → 459633**.
 - **A second certificate reader and its temp file.** Both versions now share `tls_identity_from_settings`, so inline `certificate`/`key` and the whole `certificates` list work as on `security: tls`. `a_carrier_that_owns_tls_reads_the_same_certificate_list`, `hysteria_serves_the_certificate_the_sni_names` and `hysteria_v1_serves_the_certificate_the_sni_names` gate the parse and both serves. The file staging, its PEM pass and the second config reader are gone; BoringSSL still parses each DER entry.
