@@ -1083,6 +1083,7 @@ pub fn build_auth_response(udp: bool, cc_rx: u64, padding: &str, out: &mut Vec<u
     );
 }
 
+#[cfg(test)]
 fn find<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
     fields
         .iter()
@@ -1090,6 +1091,7 @@ fn find<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
         .map(|(_, value)| value.as_slice())
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct AuthFields<'a> {
     method: Option<&'a [u8]>,
@@ -1099,6 +1101,7 @@ struct AuthFields<'a> {
     cc_rx: Option<&'a [u8]>,
 }
 
+#[cfg(test)]
 fn auth_fields(fields: &[(Vec<u8>, Vec<u8>)]) -> AuthFields<'_> {
     let mut out = AuthFields::default();
     for (key, value) in fields {
@@ -1154,46 +1157,147 @@ pub fn verify_auth_request_any(block: &[u8], expected_auths: &[&str]) -> bool {
     verify_auth_request_full(block, expected_auths).is_some()
 }
 
+/// A plain literal QPACK block, names and values uncompressed, can be walked without building the field list; anything else falls back to `hpack::qpack_fields`.
+fn visit_plain_qpack(block: &[u8], visit: &mut impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
+    if block.len() < 2 || block[0] != 0 || block[1] != 0 {
+        return None;
+    }
+    let mut at = 2usize;
+    while at < block.len() {
+        if block[at] & 0xE0 != 0x20 || block[at] & 0x08 != 0 {
+            return None;
+        }
+        let name_len = read_qpack_int(block, &mut at, 3)?;
+        let name_end = at.checked_add(name_len)?;
+        let name = block.get(at..name_end)?;
+        at = name_end;
+        if *block.get(at)? & 0x80 != 0 {
+            return None;
+        }
+        let value_len = read_qpack_int(block, &mut at, 7)?;
+        let value_end = at.checked_add(value_len)?;
+        let value = block.get(at..value_end)?;
+        at = value_end;
+        if !visit(name, value) {
+            return Some(());
+        }
+    }
+    Some(())
+}
+
+fn read_qpack_int(block: &[u8], at: &mut usize, prefix: u8) -> Option<usize> {
+    let max = (1usize << prefix) - 1;
+    let first = *block.get(*at)?;
+    *at += 1;
+    let mut value = usize::from(first & max as u8);
+    if value < max {
+        return Some(value);
+    }
+    let mut shift = 0u32;
+    loop {
+        let byte = *block.get(*at)?;
+        *at += 1;
+        value = value.checked_add(usize::from(byte & 0x7f).checked_shl(shift)?)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift = shift.checked_add(7)?;
+    }
+}
+
+fn visit_qpack(block: &[u8], mut visit: impl FnMut(&[u8], &[u8]) -> bool) -> Option<()> {
+    if visit_plain_qpack(block, &mut visit).is_some() {
+        return Some(());
+    }
+    let fields = hpack::qpack_fields(block)?;
+    for (name, value) in &fields {
+        if !visit(name, value) {
+            break;
+        }
+    }
+    Some(())
+}
+
 /// Verified auth plus the client's advertised receive rate (`hysteria-cc-rx`, 0 when absent or malformed): the rate the server paces this client's downlink at.
 #[must_use]
 pub fn verify_auth_request_full(block: &[u8], expected_auths: &[&str]) -> Option<u64> {
-    let fields = hpack::qpack_fields(block)?;
-    let found = auth_fields(&fields);
-    if !(found.method == Some(b"POST".as_slice())
-        && found.authority == Some(AUTH_AUTHORITY.as_bytes())
-        && found.path == Some(AUTH_PATH.as_bytes()))
-    {
-        return None;
-    }
-    let value = found.auth?;
-    let mut ok = false;
-    for expected in expected_auths {
-        if !expected.is_empty() {
-            ok |= constant_time_eq(value, expected.as_bytes());
+    let mut method = false;
+    let mut authority = false;
+    let mut path = false;
+    let mut method_seen = false;
+    let mut authority_seen = false;
+    let mut path_seen = false;
+    let mut auth = false;
+    let mut auth_seen = false;
+    let mut cc_rx = 0u64;
+    let mut cc_rx_seen = false;
+    visit_qpack(block, |name, value| {
+        match name {
+            b":method" if !method_seen => {
+                method_seen = true;
+                method = value == b"POST";
+            }
+            b":authority" if !authority_seen => {
+                authority_seen = true;
+                authority = value == AUTH_AUTHORITY.as_bytes();
+            }
+            b":path" if !path_seen => {
+                path_seen = true;
+                path = value == AUTH_PATH.as_bytes();
+            }
+            key if key == AUTH_HEADER.as_bytes() && !auth_seen => {
+                auth_seen = true;
+                for expected in expected_auths {
+                    if !expected.is_empty() {
+                        auth |= constant_time_eq(value, expected.as_bytes());
+                    }
+                }
+            }
+            key if key == CC_RX_HEADER.as_bytes() && !cc_rx_seen => {
+                cc_rx_seen = true;
+                cc_rx = rate_of(value);
+            }
+            _ => {}
         }
-    }
-    if !ok {
+        true
+    })?;
+    if !(method && authority && path && auth) {
         return None;
     }
-    Some(
-        found
-            .cc_rx
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
-    )
+    Some(cc_rx)
 }
 
 /// Whether a request block carries the shape of a hysteria handshake — a `POST` to the auth path — whatever credential it names. The masquerade server uses it to keep a right-shape, wrong-password attempt refusing exactly as a plain hysteria server would, while any other request (`GET /`, a browser) is answered as the cover site instead.
 #[must_use]
 pub fn is_hysteria_auth_shape(block: &[u8]) -> bool {
-    let Some(fields) = hpack::qpack_fields(block) else {
-        return false;
-    };
-    let found = auth_fields(&fields);
-    found.method == Some(b"POST".as_slice())
-        && found.authority == Some(AUTH_AUTHORITY.as_bytes())
-        && found.path == Some(AUTH_PATH.as_bytes())
+    let mut method = false;
+    let mut authority = false;
+    let mut path = false;
+    let mut method_seen = false;
+    let mut authority_seen = false;
+    let mut path_seen = false;
+    visit_qpack(block, |name, value| {
+        match name {
+            b":method" if !method_seen => {
+                method_seen = true;
+                method = value == b"POST";
+            }
+            b":authority" if !authority_seen => {
+                authority_seen = true;
+                authority = value == AUTH_AUTHORITY.as_bytes();
+            }
+            b":path" if !path_seen => {
+                path_seen = true;
+                path = value == AUTH_PATH.as_bytes();
+            }
+            _ => {}
+        }
+        true
+    })
+    .is_some()
+        && method
+        && authority
+        && path
 }
 
 #[must_use]
@@ -1210,15 +1314,38 @@ pub fn read_auth_response(block: &[u8]) -> Option<bool> {
 /// The auth response with its `cc_rx` rate hint: `(udp_supported, cc_rx_bytes_per_second)`, where 0 is "no cap" (absent or malformed hints read as 0).
 #[must_use]
 pub fn read_auth_response_full(block: &[u8]) -> Option<(bool, u64)> {
-    let fields = hpack::qpack_fields(block)?;
-    if find(&fields, ":status")? != b"233" {
-        return None;
-    }
-    let cc_rx = find(&fields, CC_RX_HEADER)
-        .and_then(|value| std::str::from_utf8(value).ok())
+    let mut status = false;
+    let mut status_seen = false;
+    let mut udp = false;
+    let mut cc_rx = 0u64;
+    let mut udp_seen = false;
+    let mut cc_rx_seen = false;
+    visit_qpack(block, |name, value| {
+        match name {
+            b":status" if !status_seen => {
+                status_seen = true;
+                status = value == b"233";
+            }
+            key if key == UDP_HEADER.as_bytes() && !udp_seen => {
+                udp_seen = true;
+                udp = value == b"true";
+            }
+            key if key == CC_RX_HEADER.as_bytes() && !cc_rx_seen => {
+                cc_rx_seen = true;
+                cc_rx = rate_of(value);
+            }
+            _ => {}
+        }
+        true
+    })?;
+    status.then_some((udp, cc_rx))
+}
+
+fn rate_of(value: &[u8]) -> u64 {
+    std::str::from_utf8(value)
+        .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    Some((find(&fields, UDP_HEADER) == Some(b"true".as_slice()), cc_rx))
+        .unwrap_or(0)
 }
 
 /// What a masquerade site answers a non-hysteria HTTP/3 request with, inbound only: a plain not-found, a canned line, a static directory, or a reverse proxy to an origin. The dialed `Config` never carries it, so the pool key a client connection is filed under stays untouched.

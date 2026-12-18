@@ -483,6 +483,181 @@ fn v1_udp_unchecked_large() -> Bench {
     )
 }
 
+fn auth_request(auth: &str, cc_rx: u64, padding: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    v2::build_auth_request(auth, cc_rx, padding, &mut out);
+    out
+}
+
+fn auth_response(udp: bool, cc_rx: u64, padding: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    v2::build_auth_response(udp, cc_rx, padding, &mut out);
+    out
+}
+
+fn bool_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> bool) -> Bench {
+    stateless(iters, || check(black_box(block)), u64::from)
+}
+
+fn option_bool_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> Option<bool>) -> Bench {
+    stateless(
+        iters,
+        || check(black_box(block)),
+        |value| match value {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 3,
+        },
+    )
+}
+
+fn response_case(iters: u64, block: &[u8], check: impl Fn(&[u8]) -> Option<(bool, u64)>) -> Bench {
+    stateless(
+        iters,
+        || check(black_box(block)),
+        |value| match value {
+            Some((udp, rate)) => u64::from(udp) | (rate << 1),
+            None => u64::MAX,
+        },
+    )
+}
+
+fn v2_verify_auth_request() -> Bench {
+    let block = auth_request("secret", 0, "");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request(block, "secret")
+    })
+}
+
+fn v2_verify_auth_request_padding() -> Bench {
+    let block = auth_request("secret", 1_310_720, "cover");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request(block, "secret")
+    })
+}
+
+fn v2_verify_auth_request_long() -> Bench {
+    let block = auth_request(
+        "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+        123_456,
+        "padding-padding-padding-padding-padding",
+    );
+    bool_case(50_000, &block, |block| {
+        v2::verify_auth_request(
+            block,
+            "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+        )
+    })
+}
+
+fn v2_verify_auth_request_any() -> Bench {
+    let block = auth_request("second", 65_536, "");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request_any(block, &["first", "second", "third"])
+    })
+}
+
+fn v2_verify_auth_request_any_single() -> Bench {
+    let block = auth_request("only", 0, "");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request_any(block, &["only"])
+    })
+}
+
+fn v2_verify_auth_request_any_many() -> Bench {
+    let block = auth_request("token7", 1_048_576, "cover");
+    bool_case(50_000, &block, |block| {
+        v2::verify_auth_request_any(
+            block,
+            &[
+                "token0", "token1", "token2", "token3", "token4", "token5", "token6", "token7",
+            ],
+        )
+    })
+}
+
+fn v2_is_hysteria_auth_shape() -> Bench {
+    let block = auth_request("secret", 0, "");
+    bool_case(100_000, &block, v2::is_hysteria_auth_shape)
+}
+
+fn v2_is_hysteria_auth_shape_padding() -> Bench {
+    let block = auth_request("secret", 131_072, "cover");
+    bool_case(100_000, &block, v2::is_hysteria_auth_shape)
+}
+
+fn v2_is_hysteria_auth_shape_long() -> Bench {
+    let block = auth_request(
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+        4_194_304,
+        "padding-padding-padding-padding",
+    );
+    bool_case(50_000, &block, v2::is_hysteria_auth_shape)
+}
+
+fn v2_read_auth_response() -> Bench {
+    let block = auth_response(true, 0, "");
+    option_bool_case(100_000, &block, v2::read_auth_response)
+}
+
+fn v2_read_auth_response_tcp() -> Bench {
+    let block = auth_response(false, 65_536, "");
+    option_bool_case(100_000, &block, v2::read_auth_response)
+}
+
+fn v2_read_auth_response_full_udp() -> Bench {
+    let block = auth_response(true, 1_310_720, "cover");
+    response_case(100_000, &block, v2::read_auth_response_full)
+}
+
+fn v2_read_auth_response_full_tcp() -> Bench {
+    let block = auth_response(false, 0, "cover");
+    response_case(100_000, &block, v2::read_auth_response_full)
+}
+
+fn v2_verify_auth_response() -> Bench {
+    let block = auth_response(true, 123, "");
+    bool_case(100_000, &block, v2::verify_auth_response)
+}
+
+fn v2_verify_auth_response_padding() -> Bench {
+    let block = auth_response(false, 456, "cover");
+    bool_case(100_000, &block, v2::verify_auth_response)
+}
+
+fn v2_verify_auth_request_wrong() -> Bench {
+    let block = auth_request("secret", 65_536, "cover");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request(block, "wrong")
+    })
+}
+
+fn v2_verify_auth_request_any_padding() -> Bench {
+    let block = auth_request("second", 1_310_720, "padding-padding");
+    bool_case(100_000, &block, |block| {
+        v2::verify_auth_request_any(block, &["first", "second", "third"])
+    })
+}
+
+fn v2_is_hysteria_auth_shape_long_plain() -> Bench {
+    let block = auth_request(
+        "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+        4_194_304,
+        "",
+    );
+    bool_case(50_000, &block, v2::is_hysteria_auth_shape)
+}
+
+fn v2_read_auth_response_full_udp_plain() -> Bench {
+    let block = auth_response(true, 0, "");
+    response_case(100_000, &block, v2::read_auth_response_full)
+}
+
+fn v2_verify_auth_response_tcp_high() -> Bench {
+    let block = auth_response(false, 1_310_720, "padding-padding");
+    bool_case(100_000, &block, v2::verify_auth_response)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -527,6 +702,98 @@ fn main() {
             v1_server_response_large(),
         ),
         "v1_udp_unchecked_large" => ("v1_udp_unchecked_large", 20_000, v1_udp_unchecked_large()),
+        "v2_verify_auth_request" => ("v2_verify_auth_request", 100_000, v2_verify_auth_request()),
+        "v2_verify_auth_request_padding" => (
+            "v2_verify_auth_request_padding",
+            100_000,
+            v2_verify_auth_request_padding(),
+        ),
+        "v2_verify_auth_request_long" => (
+            "v2_verify_auth_request_long",
+            50_000,
+            v2_verify_auth_request_long(),
+        ),
+        "v2_verify_auth_request_any" => (
+            "v2_verify_auth_request_any",
+            100_000,
+            v2_verify_auth_request_any(),
+        ),
+        "v2_verify_auth_request_any_single" => (
+            "v2_verify_auth_request_any_single",
+            100_000,
+            v2_verify_auth_request_any_single(),
+        ),
+        "v2_verify_auth_request_any_many" => (
+            "v2_verify_auth_request_any_many",
+            50_000,
+            v2_verify_auth_request_any_many(),
+        ),
+        "v2_is_hysteria_auth_shape" => (
+            "v2_is_hysteria_auth_shape",
+            100_000,
+            v2_is_hysteria_auth_shape(),
+        ),
+        "v2_is_hysteria_auth_shape_padding" => (
+            "v2_is_hysteria_auth_shape_padding",
+            100_000,
+            v2_is_hysteria_auth_shape_padding(),
+        ),
+        "v2_is_hysteria_auth_shape_long" => (
+            "v2_is_hysteria_auth_shape_long",
+            50_000,
+            v2_is_hysteria_auth_shape_long(),
+        ),
+        "v2_read_auth_response" => ("v2_read_auth_response", 100_000, v2_read_auth_response()),
+        "v2_read_auth_response_tcp" => (
+            "v2_read_auth_response_tcp",
+            100_000,
+            v2_read_auth_response_tcp(),
+        ),
+        "v2_read_auth_response_full_udp" => (
+            "v2_read_auth_response_full_udp",
+            100_000,
+            v2_read_auth_response_full_udp(),
+        ),
+        "v2_read_auth_response_full_tcp" => (
+            "v2_read_auth_response_full_tcp",
+            100_000,
+            v2_read_auth_response_full_tcp(),
+        ),
+        "v2_verify_auth_response" => (
+            "v2_verify_auth_response",
+            100_000,
+            v2_verify_auth_response(),
+        ),
+        "v2_verify_auth_response_padding" => (
+            "v2_verify_auth_response_padding",
+            100_000,
+            v2_verify_auth_response_padding(),
+        ),
+        "v2_verify_auth_request_wrong" => (
+            "v2_verify_auth_request_wrong",
+            100_000,
+            v2_verify_auth_request_wrong(),
+        ),
+        "v2_verify_auth_request_any_padding" => (
+            "v2_verify_auth_request_any_padding",
+            100_000,
+            v2_verify_auth_request_any_padding(),
+        ),
+        "v2_is_hysteria_auth_shape_long_plain" => (
+            "v2_is_hysteria_auth_shape_long_plain",
+            50_000,
+            v2_is_hysteria_auth_shape_long_plain(),
+        ),
+        "v2_read_auth_response_full_udp_plain" => (
+            "v2_read_auth_response_full_udp_plain",
+            100_000,
+            v2_read_auth_response_full_udp_plain(),
+        ),
+        "v2_verify_auth_response_tcp_high" => (
+            "v2_verify_auth_response_tcp_high",
+            100_000,
+            v2_verify_auth_response_tcp_high(),
+        ),
         other => {
             eprintln!("unknown scenario: {other}");
             std::process::exit(2);
