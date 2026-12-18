@@ -4,10 +4,22 @@ import java.io.StringReader
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EngineLogTest {
+    @Test
+    fun the_spawn_thread_stays_alive_between_spawns() {
+        val spawnThread = SpawnThread()
+        val first = spawnThread.call { Thread.currentThread() }
+        val second = spawnThread.call { Thread.currentThread() }
+        assertTrue("the spawning parent thread must outlive the call", first.isAlive)
+        assertSame("successive spawns must keep the same parent thread", first, second)
+        assertEquals("ferrox-engine-spawn", first.name)
+        assertTrue(first.isDaemon)
+    }
+
     @Test
     fun a_warning_before_the_up_line_does_not_fail_the_tun() {
         val ready = AtomicBoolean(false)
@@ -64,11 +76,21 @@ class EngineLogTest {
         var attempts = 0
         val result = retryEphemeralOnce(false, { picks.removeAt(0) }) { ports ->
             attempts++
-            if (attempts == 1) throw IllegalStateException("bind raced")
+            if (attempts == 1) throw EngineException("bind raced", retryEphemeral = true)
             ports
         }
         assertEquals(3333 to 4444, result)
         assertEquals(2, attempts)
+
+        var nonRaceAttempts = 0
+        val nonRace = runCatching {
+            retryEphemeralOnce(false, { picks.removeAt(0) }) { _ ->
+                nonRaceAttempts++
+                throw EngineException("config refused")
+            }
+        }.exceptionOrNull()
+        assertEquals(1, nonRaceAttempts)
+        assertEquals("config refused", nonRace?.message)
 
         var fixedAttempts = 0
         val fixedError = runCatching {
@@ -79,6 +101,10 @@ class EngineLogTest {
         }.exceptionOrNull()
         assertEquals(1, fixedAttempts)
         assertEquals("nope", fixedError?.message)
+        assertTrue(bindRaceLine("cannot listen on 127.0.0.1:1080: Address already in use (os error 98)"))
+        assertTrue(bindRaceLine("bad config default: cannot listen for metrics on `127.0.0.1:9999`: Address already in use"))
+        assertFalse(bindRaceLine("tun inbound: failed: address already in use in route"))
+        assertFalse(bindRaceLine("cannot listen on 127.0.0.1:1080: Permission denied"))
     }
 
     @Test

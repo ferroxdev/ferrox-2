@@ -15,6 +15,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
@@ -23,7 +25,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
-class EngineException(message: String) : Exception(message)
+class EngineException(message: String, val retryEphemeral: Boolean = false) : Exception(message)
 
 data class EngineLaunch(
     val process: Process?,
@@ -35,6 +37,29 @@ data class EngineLaunch(
 )
 
 data class EngineTraffic(val up: Long, val down: Long)
+
+internal class SpawnThread {
+    private val executor = Executors.newSingleThreadExecutor { work ->
+        Thread(work, "ferrox-engine-spawn").apply { isDaemon = true }
+    }
+
+    // PR_SET_PDEATHSIG follows the spawning thread; this one lives for the process, not a coroutine pool worker.
+    fun <T> call(block: () -> T): T {
+        val future = executor.submit(Callable<T> { block() })
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return future.get()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+}
 
 /**
  * Whether one engine log line is terminal for a TUN start, mirroring the Rust launchers'
@@ -61,10 +86,14 @@ internal fun <T> retryEphemeralOnce(
     if (fixed) return attempt(first)
     return try {
         attempt(first)
-    } catch (error: Exception) {
+    } catch (error: EngineException) {
+        if (!error.retryEphemeral) throw error
         attempt(ports())
     }
 }
+
+internal fun bindRaceLine(line: String): Boolean =
+    line.contains("cannot listen") && line.contains("already in use", ignoreCase = true)
 
 internal fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
     if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
@@ -165,6 +194,9 @@ class Engine(
     @Volatile
     private var current: EngineLaunch? = null
 
+    // Keeps the native spawn parent alive: PDEATHSIG terminates the engine when its spawning thread exits.
+    private val spawnThread = SpawnThread()
+
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val tunnelStartLock = Any()
@@ -177,6 +209,30 @@ class Engine(
             if (recentEngineLines.size >= 48) recentEngineLines.removeFirst()
             recentEngineLines.addLast(line)
         }
+    }
+
+    private fun forgetEngineLines() {
+        synchronized(recentEngineLines) { recentEngineLines.clear() }
+    }
+
+    private fun settleLogPump() {
+        val pump = logPump ?: return
+        if (pump === Thread.currentThread()) return
+        try {
+            pump.join(250)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun detailFor(base: String): String {
+        settleLogPump()
+        val detail = engineFailureDetail()
+        return if (detail != null && !base.contains(detail)) "$base: $detail" else base
+    }
+
+    private fun engineBindRace(): Boolean = synchronized(recentEngineLines) {
+        recentEngineLines.any(::bindRaceLine)
     }
 
     private fun engineFailureDetail(): String? = synchronized(recentEngineLines) {
@@ -278,6 +334,7 @@ class Engine(
         settings: Settings,
         tun: ParcelFileDescriptor?,
     ): EngineLaunch {
+        forgetEngineLines()
         // Own the tunnel fd from entry: dup once and fail fast on a closed descriptor, so neither path can alias a reused number if the service closes its end mid-start. The dup closes after the spawn/exec verdict on both paths (the child holds its own copy by then).
         val tunOwned = try {
             tun?.dup()
@@ -320,13 +377,15 @@ class Engine(
             val binary = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
             val pid = if (binary.isFile) {
                 runCatching {
-                    nativeSpawn(
-                        arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
-                        envPairs,
-                        tunOwned?.fd ?: -1,
-                    )
+                    spawnThread.call {
+                        nativeSpawn(
+                            arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
+                            envPairs,
+                            tunOwned?.fd ?: -1,
+                        )
+                    }
                 }.getOrElse { error ->
-                    onLog("engine spawn failed: ${error.message}")
+                    onLog("engine spawn failed: ${(error.cause ?: error).message}")
                     -1
                 }
             } else {
@@ -360,10 +419,11 @@ class Engine(
             stopFile.delete()
             throw EngineException(
                 if (nativePid > 0) {
-                    "the spawned engine did not become ready on 127.0.0.1:$socksPort"
+                    detailFor("the spawned engine did not become ready on 127.0.0.1:$socksPort")
                 } else {
                     "TUN mode needs the native spawn shim (libferrox_spawn), which is unavailable or failed to spawn; Android cannot pass the tunnel descriptor through ProcessBuilder"
                 },
+                nativePid > 0 && engineBindRace(),
             )
         }
         val launches = resolveLaunches(settings)
@@ -428,9 +488,9 @@ class Engine(
         configFile.delete()
         stopFile.delete()
         val base = lastError?.message ?: "cannot start ferrox-app"
-        val detail = engineFailureDetail()
         throw EngineException(
-            if (detail != null && !base.contains(detail)) "$base: $detail" else base,
+            detailFor(base),
+            engineBindRace(),
         )
     }
 
