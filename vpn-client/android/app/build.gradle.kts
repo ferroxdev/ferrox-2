@@ -89,6 +89,35 @@ android {
     }
 }
 
+// The engine binary and JNI shim are cargo artifacts the script drops into src/main/jniLibs;
+// nothing in Gradle used to run it, so a plain assembleDebug shipped an APK with no native
+// engine at all (every launch failed, TUN and proxy alike). CI runs the same script by hand
+// first; the inputs/outputs snapshot makes that pre-run satisfy this task when nothing moved.
+val buildEngine = tasks.register<Exec>("buildEngine") {
+    val script = rootProject.projectDir.resolve("../android/scripts/build-engine.sh").canonicalFile
+    commandLine("sh", script.absolutePath, if (releaseRequested) "release" else "debug")
+    environment(
+        "ANDROID_NDK_HOME",
+        androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath,
+    )
+    val repoRoot = rootProject.projectDir.parentFile.parentFile
+    inputs.files(
+        fileTree(repoRoot) {
+            include(
+                "Cargo.toml",
+                "Cargo.lock",
+                "crates/**",
+                "vpn-client/crates/**",
+                "vpn-client/android/scripts/build-engine.sh",
+            )
+            exclude("**/target/**")
+        }
+    )
+    outputs.dir(file("src/main/jniLibs"))
+    outputs.dir(file("src/main/assets/geo"))
+}
+tasks.named("preBuild") { dependsOn(buildEngine) }
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.core:core-ktx:1.20.0")

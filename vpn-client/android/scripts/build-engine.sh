@@ -7,6 +7,16 @@ jni="$client/app/src/main/jniLibs"
 
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
 if [ -z "$ndk" ]; then
+    # Android Studio sets sdk.dir in local.properties, not the environment: fall back to the newest installed NDK under the SDK root.
+    sdk_dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+    if [ -z "$sdk_dir" ] && [ -f "$client/android/local.properties" ]; then
+        sdk_dir=$(sed -n 's/^sdk\.dir=//p' "$client/android/local.properties" | head -n 1)
+    fi
+    if [ -n "$sdk_dir" ]; then
+        ndk=$(ls -d "$sdk_dir"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+    fi
+fi
+if [ -z "$ndk" ]; then
     echo "set ANDROID_NDK_HOME or ANDROID_NDK_LATEST_HOME" >&2
     exit 2
 fi
