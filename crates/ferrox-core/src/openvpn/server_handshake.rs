@@ -482,7 +482,12 @@ mod tests {
         )
         .expect("the server does not wait for a request");
         assert!(result.push_reply.starts_with("PUSH_REPLY"));
-        assert!(stream.output.windows(10).any(|bytes| bytes == b"PUSH_REPLY"));
+        assert!(
+            stream
+                .output
+                .windows(10)
+                .any(|bytes| bytes == b"PUSH_REPLY")
+        );
     }
 
     #[test]
