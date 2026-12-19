@@ -725,30 +725,12 @@ pub fn escape_json_into(value: &str, out: &mut String) {
 
 trait TextSink {
     fn push_str(&mut self, text: &str);
-    fn push_bytes(&mut self, bytes: &[u8]);
     fn push_byte(&mut self, byte: u8);
-    fn push_char(&mut self, ch: char);
-
-    fn push_ascii_upper(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.push_char(ch.to_ascii_uppercase());
-        }
-    }
-
-    fn push_ascii_lower(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.push_char(ch.to_ascii_lowercase());
-        }
-    }
 }
 
 impl TextSink for String {
     fn push_str(&mut self, text: &str) {
         String::push_str(self, text);
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.push_str(std::str::from_utf8(bytes).expect("text sink bytes are UTF-8"));
     }
 
     fn push_byte(&mut self, byte: u8) {
@@ -759,28 +741,6 @@ impl TextSink for String {
             self.push(char::from(byte));
         }
     }
-
-    fn push_char(&mut self, ch: char) {
-        self.push(ch);
-    }
-
-    fn push_ascii_upper(&mut self, text: &str) {
-        let start = self.len();
-        self.push_str(text);
-        // SAFETY: ASCII case mapping changes only ASCII bytes and keeps UTF-8.
-        for byte in unsafe { self.as_mut_vec()[start..].iter_mut() } {
-            byte.make_ascii_uppercase();
-        }
-    }
-
-    fn push_ascii_lower(&mut self, text: &str) {
-        let start = self.len();
-        self.push_str(text);
-        // SAFETY: ASCII case mapping changes only ASCII bytes and keeps UTF-8.
-        for byte in unsafe { self.as_mut_vec()[start..].iter_mut() } {
-            byte.make_ascii_lowercase();
-        }
-    }
 }
 
 impl<const N: usize> TextSink for InlineBytes<N> {
@@ -788,42 +748,8 @@ impl<const N: usize> TextSink for InlineBytes<N> {
         self.extend_from_slice(text.as_bytes());
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-
     fn push_byte(&mut self, byte: u8) {
         InlineBytes::push_byte(self, byte);
-    }
-
-    fn push_char(&mut self, ch: char) {
-        InlineBytes::push_char(self, ch);
-    }
-}
-
-impl<const N: usize> TextSink for InlineWriter<N> {
-    fn push_str(&mut self, text: &str) {
-        InlineWriter::push_str(self, text);
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-
-    fn push_byte(&mut self, byte: u8) {
-        InlineWriter::push_byte(self, byte);
-    }
-
-    fn push_char(&mut self, ch: char) {
-        InlineWriter::push_char(self, ch);
-    }
-
-    fn push_ascii_upper(&mut self, text: &str) {
-        self.push_ascii_case(text, true);
-    }
-
-    fn push_ascii_lower(&mut self, text: &str) {
-        self.push_ascii_case(text, false);
     }
 }
 

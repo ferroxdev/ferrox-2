@@ -379,12 +379,6 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
-    pub(crate) fn push_byte(&mut self, byte: u8) {
-        assert!(self.len < N);
-        self.write_byte(byte);
-    }
-
-    #[inline]
     pub(crate) fn try_push_str(&mut self, text: &str) -> bool {
         self.try_extend_from_slice(text.as_bytes())
     }
@@ -420,43 +414,6 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
-    pub(crate) fn push_char(&mut self, ch: char) {
-        if ch.is_ascii() {
-            self.push_byte(ch as u8);
-        } else {
-            let mut buf = [0u8; 4];
-            self.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push_ascii_case(&mut self, text: &str, upper: bool) {
-        let add = text.as_bytes();
-        let end = self.len + add.len();
-        assert!(end <= N);
-        // SAFETY: assert proved the slice fits inside the uninitialised window, and the transform keeps UTF-8 valid.
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(
-                self.data.as_mut_ptr().cast::<u8>().add(self.len),
-                add.len(),
-            );
-            for (slot, &byte) in dst.iter_mut().zip(add) {
-                *slot = if upper {
-                    byte.to_ascii_uppercase()
-                } else {
-                    byte.to_ascii_lowercase()
-                };
-            }
-        }
-        self.len = end;
-    }
-
-    #[inline]
-    pub(crate) fn push_str(&mut self, text: &str) {
-        self.extend_from_slice(text.as_bytes());
-    }
-
-    #[inline]
     pub(crate) fn extend_from_slice(&mut self, add: &[u8]) {
         let end = self.len + add.len();
         assert!(end <= N);
@@ -469,12 +426,6 @@ impl<const N: usize> InlineWriter<N> {
             );
         }
         self.len = end;
-    }
-
-    #[inline]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: bytes 0..len were initialised as they were written.
-        unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), self.len) }
     }
 
     #[inline]
