@@ -158,7 +158,7 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
     unsafe { out.assume_init() }
 }
 
-#[inline]
+#[inline(always)]
 fn hkdf_tag(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8], index: u8) {
     let needed = info.len() + 1;
     if needed + 32 <= 96 {
@@ -615,42 +615,20 @@ fn escape_into(value: &str, out: &mut String) {
 }
 
 fn escape_chars(value: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = value.as_bytes();
-    let mut start = 0usize;
-    for (at, &byte) in bytes.iter().enumerate() {
-        let escaped = match byte {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0..=0x1f => {
-                push_plain(out, value, bytes, start, at);
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{00}'..='\u{1f}' => {
                 out.push_str("\\u00");
-                out.push(char::from(HEX[usize::from(byte >> 4)]));
-                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-                start = at + 1;
-                continue;
+                out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
+                out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
             }
-            _ => continue,
-        };
-        push_plain(out, value, bytes, start, at);
-        out.push_str(escaped);
-        start = at + 1;
-    }
-    push_plain(out, value, bytes, start, bytes.len());
-}
-
-#[inline]
-fn push_plain(out: &mut String, value: &str, bytes: &[u8], start: usize, end: usize) {
-    if start >= end {
-        return;
-    }
-    if end - start == 1 {
-        out.push(char::from(bytes[start]));
-    } else {
-        out.push_str(&value[start..end]);
+            _ => out.push(ch),
+        }
     }
 }
 
