@@ -23,7 +23,8 @@ struct Pending {
 pub(crate) struct SlipstreamClient {
     zone: Zone,
     resolver: SocketAddr,
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
+    wake_target: SocketAddr,
     engine: Engine,
     txn: u16,
     pending: HashMap<u16, Pending>,
@@ -49,7 +50,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Waker {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     target: SocketAddr,
     flag: Arc<AtomicBool>,
 }
@@ -73,6 +74,18 @@ impl SlipstreamClient {
         socket
             .set_read_timeout(Some(RECV_POLL))
             .map_err(io_string)?;
+        let local = socket.local_addr().map_err(io_string)?;
+        let wake_target = if local.ip().is_unspecified() {
+            let host = if local.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(host, local.port())
+        } else {
+            local
+        };
+        let socket = Arc::new(socket);
         let config = client_config()?;
         let name = ServerName::try_from(SNI)
             .map_err(|error| format!("slipstream: server name: {error}"))?
@@ -82,6 +95,7 @@ impl SlipstreamClient {
             zone,
             resolver,
             socket,
+            wake_target,
             engine,
             txn: u16::from_be_bytes(crate::psiphon_ssh::random::<2>()),
             pending: HashMap::new(),
@@ -196,21 +210,9 @@ impl SlipstreamClient {
     }
 
     pub(crate) fn waker(&self) -> Option<Waker> {
-        let socket = self.socket.try_clone().ok()?;
-        let local = self.socket.local_addr().ok()?;
-        let target = if local.ip().is_unspecified() {
-            let host = if local.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            };
-            SocketAddr::new(host, local.port())
-        } else {
-            local
-        };
         Some(Waker {
-            socket,
-            target,
+            socket: Arc::clone(&self.socket),
+            target: self.wake_target,
             flag: Arc::clone(&self.wake),
         })
     }
@@ -274,10 +276,12 @@ impl SlipstreamClient {
         if now >= deadline {
             return Ok(());
         }
-        let wait = deadline
-            .saturating_duration_since(now)
-            .min(RECV_POLL)
-            .max(Duration::from_millis(1));
+        let wait = deadline.saturating_duration_since(now);
+        let wait = if wait >= RECV_POLL {
+            RECV_POLL
+        } else {
+            wait.max(Duration::from_millis(1))
+        };
         if self.read_wait != Some(wait) {
             self.socket
                 .set_read_timeout(Some(wait))
