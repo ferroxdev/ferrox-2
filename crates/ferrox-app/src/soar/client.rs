@@ -390,9 +390,8 @@ impl SoarClient {
                 .send_to(&message, self.resolver)
                 .map_err(io_string)?;
         }
-        let question = dns::question(&message).unwrap_or_default();
         self.inflight
-            .insert(txn, (pn, Instant::now(), poll, question));
+            .insert(txn, (pn, Instant::now(), poll, message));
         Ok(())
     }
 
@@ -452,19 +451,20 @@ impl SoarClient {
         let Ok(mut answer) = dns::parse_answer(bytes) else {
             return false;
         };
-        let (pn, sent) = if let Some((pn, sent, _, expected)) = self.inflight.get(&answer.txn) {
-            if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
+        let (pn, sent, expected) =
+            if let Some((pn, sent, _, query)) = self.inflight.get(&answer.txn) {
+                (*pn, *sent, query)
+            } else if let Some((pn, sent, _, query)) = self.late.get(&answer.txn) {
+                (*pn, *sent, query)
+            } else {
                 return false;
-            }
-            (*pn, *sent)
-        } else if let Some((pn, sent, _, expected)) = self.late.get(&answer.txn) {
-            if !answer.question.eq_ignore_ascii_case(expected.as_slice()) {
-                return false;
-            }
-            (*pn, *sent)
-        } else {
+            };
+        let Some(question) = dns::query_question(expected) else {
             return false;
         };
+        if !answer.question.eq_ignore_ascii_case(question) {
+            return false;
+        }
         if answer.rcode == 3 {
             if answer.has_txt
                 && answer.txt.len() == super::SIG
@@ -510,13 +510,10 @@ impl SoarClient {
         }
         self.session.ack_upstream(pn);
         let mut progress = false;
-        for id in self.session.ids() {
-            let data = self.session.take_read(id);
-            if !data.is_empty() {
-                self.recv.entry(id).or_default().extend(data);
-                self.last_data = Instant::now();
-                progress = true;
-            }
+        while let Some((id, data)) = self.session.take_any_read() {
+            self.recv.entry(id).or_default().extend(data);
+            self.last_data = Instant::now();
+            progress = true;
         }
         progress
     }
@@ -537,31 +534,29 @@ impl SoarClient {
         let rto = self.timeout(false);
         let polled = self.timeout(true);
         let mut stale = Vec::new();
-        self.inflight.retain(|txn, (pn, at, poll, question)| {
+        self.inflight.retain(|txn, (pn, at, poll, query)| {
             let timeout = if *poll { polled } else { rto };
             if now.duration_since(*at) < timeout {
                 true
             } else {
-                stale.push((*txn, *pn, *at, question.clone()));
+                stale.push((*txn, *pn, *at, query.clone()));
                 false
             }
         });
-        for (txn, pn, at, question) in stale {
+        for (txn, pn, at, query) in stale {
             self.session.declare_lost(pn);
             if self.late.len() >= MAX_LATE {
                 self.late.clear();
             }
-            self.late.insert(txn, (pn, at, now + LATE_GRACE, question));
+            self.late.insert(txn, (pn, at, now + LATE_GRACE, query));
         }
         self.late.retain(|_, (_, _, until, _)| *until > now);
         self.session.expire(now, polled);
         let finished: Vec<u64> = self
             .session
-            .ids()
-            .into_iter()
+            .finished_ids()
             .filter(|&id| {
-                self.session.finished(id)
-                    && self.session.reset_of(id).is_none()
+                self.session.reset_of(id).is_none()
                     && self.recv.get(&id).is_none_or(|pending| pending.is_empty())
             })
             .collect();
@@ -578,11 +573,7 @@ impl SoarClient {
         let active = self.session.pending_data()
             || self.recv.values().any(|pending| !pending.is_empty())
             || self.session.any_read_len() > 0
-            || self
-                .session
-                .ids()
-                .iter()
-                .any(|&id| !self.session.finished(id));
+            || self.session.any_unfinished();
         if !active {
             self.backlog = 0;
         }
@@ -837,19 +828,14 @@ mod tests {
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut client = dial(sid, client_keys, resolver.local_addr().unwrap());
         client.server_key = server_key;
-        let question = dns::parse_query(
-            &dns::append_query(9, &[], &zone, dns::TYPE_TXT, 1232),
-            &zone,
-        )
-        .unwrap();
+        let query = dns::append_query(9, &[], &zone, dns::TYPE_TXT, 1232);
+        let question = dns::parse_query(&query, &zone).unwrap();
         let signature = crate::soar::crypto::sign(
             &seed,
             &crate::soar::crypto::unknown_session_msg(&question.question),
         )
         .unwrap();
-        client
-            .inflight
-            .insert(9, (1, Instant::now(), false, question.question.clone()));
+        client.inflight.insert(9, (1, Instant::now(), false, query));
         let mut answer = Vec::new();
         dns::append_answer(&mut answer, &question, 3, Some(&signature));
         assert!(!client.answer(&answer));

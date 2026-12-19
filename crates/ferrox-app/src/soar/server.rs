@@ -1004,7 +1004,7 @@ fn flush_held(shared: &Arc<Mutex<Session>>, held: &Mutex<VecDeque<Held>>, sender
             return;
         };
         let due = front.due <= now;
-        let live = session.ids().iter().any(|&id| !session.finished(id));
+        let live = session.any_unfinished();
         if !due && live && !session.has_data() {
             return;
         }
