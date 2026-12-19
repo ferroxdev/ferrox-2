@@ -89,6 +89,34 @@ android {
     }
 }
 
+// The engine binary and JNI shim are cargo artifacts the script drops into src/main/jniLibs;
+// nothing in Gradle used to run it, so a plain assembleDebug shipped an APK with no native
+// engine at all (every launch failed, TUN and proxy alike). CI also runs the same script by
+// hand first; the inputs/outputs snapshot then lets later invocations skip the rebuild.
+val buildEngine = tasks.register<Exec>("buildEngine") {
+    val script = rootProject.projectDir.resolve("../android/scripts/build-engine.sh").canonicalFile
+    commandLine("sh", script.absolutePath, if (releaseRequested) "release" else "debug")
+    // No ANDROID_NDK_HOME override here: sdkComponents throws at configuration time when the
+    // NDK lives outside the SDK dir (CI sets the env var), so the script's env/local.properties
+    // fallback chain owns discovery.
+    val repoRoot = rootProject.projectDir.parentFile.parentFile
+    inputs.files(
+        fileTree(repoRoot) {
+            include(
+                "Cargo.toml",
+                "Cargo.lock",
+                "crates/**",
+                "vpn-client/crates/**",
+                "vpn-client/android/scripts/build-engine.sh",
+            )
+            exclude("**/target/**")
+        }
+    )
+    outputs.dir(file("src/main/jniLibs"))
+    outputs.dir(file("src/main/assets/geo"))
+}
+tasks.named("preBuild") { dependsOn(buildEngine) }
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.core:core-ktx:1.20.0")

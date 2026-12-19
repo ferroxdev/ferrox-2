@@ -7,6 +7,16 @@ jni="$client/app/src/main/jniLibs"
 
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
 if [ -z "$ndk" ]; then
+    # Android Studio sets sdk.dir in local.properties, not the environment: fall back to the newest installed NDK under the SDK root.
+    sdk_dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+    if [ -z "$sdk_dir" ] && [ -f "$client/android/local.properties" ]; then
+        sdk_dir=$(sed -n 's/^sdk\.dir=//p' "$client/android/local.properties" | head -n 1 | sed 's/\\:/:/g; s/\r$//')
+    fi
+    if [ -n "$sdk_dir" ]; then
+        ndk=$(ls -d "$sdk_dir"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+    fi
+fi
+if [ -z "$ndk" ]; then
     echo "set ANDROID_NDK_HOME or ANDROID_NDK_LATEST_HOME" >&2
     exit 2
 fi
@@ -19,8 +29,9 @@ fi
 profile=release
 cargo_profile=release
 spawn_profile=release-unwind
+spawn_dir=release-unwind
 case "${1:-release}" in
-    debug) profile=debug; cargo_profile=dev; spawn_profile=dev ;;
+    debug) profile=debug; cargo_profile=dev; spawn_profile=dev; spawn_dir=debug ;;
     release) ;;
     *)
         echo "usage: $0 [debug|release]" >&2
@@ -76,7 +87,7 @@ build() {
     # The JNI shim builds with unwinding (`release-unwind`): its `catch_unwind` guards are void under the workspace's panic=abort release profile.
     cargo build --manifest-path "$root/Cargo.toml" -p ferrox-spawn --lib \
         --profile "$spawn_profile" --target "$target" --locked
-    cp "$root/target/$target/$spawn_profile/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
+    cp "$root/target/$target/$spawn_dir/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
     geo_dir="$client/app/src/main/assets/geo"
     mkdir -p "$geo_dir"
     for f in geosite.dat geoip.dat; do
