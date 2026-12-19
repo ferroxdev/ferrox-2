@@ -285,6 +285,21 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
     }))
 }
 
+pub(super) fn response_capacity(question_len: usize, max: usize) -> usize {
+    let fixed = HDR + question_len + 12 + OPT_LEN;
+    let room = max.saturating_sub(fixed);
+    let (mut low, mut high) = (0usize, room);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if mid + mid.div_ceil(255) <= room {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
 pub(super) fn append_response(
     txn: u16,
     question: &[u8],

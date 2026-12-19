@@ -419,7 +419,19 @@ impl Engine {
         self.poll_pending = true;
     }
 
+    pub(super) fn set_send_limit(&mut self, limit: usize) {
+        self.send_limit = limit.max(80);
+    }
+
     pub(super) fn flush(&mut self, now: Instant) -> Res<Vec<Vec<u8>>> {
+        self.flush_batch(now, 12)
+    }
+
+    pub(super) fn flush_one(&mut self, now: Instant) -> Res<Vec<Vec<u8>>> {
+        self.flush_batch(now, 1)
+    }
+
+    fn flush_batch(&mut self, now: Instant, limit: usize) -> Res<Vec<Vec<u8>>> {
         self.pump_tls()?;
         if self.discard_handshake {
             self.discard_handshake = false;
@@ -430,10 +442,10 @@ impl Engine {
             if self.keys(space).is_none() {
                 continue;
             }
-            if self.retransmit_space(space, now, &mut out)? && out.len() >= 8 {
+            if self.retransmit_space(space, now, &mut out)? && out.len() >= limit {
                 return Ok(out);
             }
-            while out.len() < 8 {
+            while out.len() < limit {
                 let max_plain = self.max_plaintext(space);
                 if self.crypto_send[space].is_empty() {
                     if self.ack_pending[space] {
@@ -473,10 +485,10 @@ impl Engine {
         if self.keys[ONE_RTT].is_none() {
             return Ok(out);
         }
-        if self.ready && self.retransmit_space(ONE_RTT, now, &mut out)? {
-            // Continue below for ACKs and freshly queued stream data.
+        if self.ready && self.retransmit_space(ONE_RTT, now, &mut out)? && out.len() >= limit {
+            return Ok(out);
         }
-        while out.len() < 12 {
+        while out.len() < limit {
             let max_plain = self.max_plaintext(ONE_RTT);
             if max_plain <= 2 {
                 break;
@@ -755,8 +767,11 @@ impl Engine {
         out: &mut Vec<Vec<u8>>,
     ) -> Res<bool> {
         let pto = self.pto();
+        let max_plain = self.max_plaintext(space);
         let Some(index) = self.sent.iter().position(|packet| {
-            packet.space == space && now.saturating_duration_since(packet.sent_at) >= pto
+            packet.space == space
+                && now.saturating_duration_since(packet.sent_at) >= pto
+                && packet.frames.len() <= max_plain
         }) else {
             return Ok(false);
         };

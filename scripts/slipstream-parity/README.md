@@ -19,8 +19,11 @@ tunnel roles are child processes.
   do not interoperate in that direction.
 - `bench` runs `ref/ref` and every registered contender against the reference
   over the same relay. It gates cold fetch, warm fetch at each size, client +
-  server CPU, resident anonymous memory and queries per KiB. Peak RSS is
-  reported beside the gates. Memory is Linux `RssAnon`; the floor is a flag.
+  server CPU, resident anonymous memory and queries per KiB. CPU is the child
+  CPU after the preflight fetch, measured by subtracting a baseline run that
+  stops immediately after preflight, so process startup and the handshake are
+  excluded. Peak RSS is reported beside the gates. Memory is Linux `RssAnon`;
+  the floor is a flag.
 - Both roles of ferrox run through `ferrox-app` itself: a `slipstream` inbound
   on the server and a `dokodemo-door` inbound plus a `slipstream` outbound on
   the client. The official binaries use the same zone, fixed target and server

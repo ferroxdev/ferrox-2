@@ -105,15 +105,24 @@ impl SlipstreamServer {
 
     pub(crate) fn run(&mut self) -> Res<()> {
         let mut buf = [0u8; 4096];
+        let mut last_tick = Instant::now();
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((count, address)) => self.handle(&buf[..count], address)?,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut => {}
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    self.tick()?;
+                    last_tick = Instant::now();
+                    continue;
+                }
                 Err(error) => return Err(io_string(error)),
             }
-            self.tick()?;
+            if last_tick.elapsed() >= TICK {
+                self.tick()?;
+                last_tick = Instant::now();
+            }
         }
     }
 
@@ -147,7 +156,6 @@ impl SlipstreamServer {
             },
         };
         let dial = Arc::clone(&self.dial);
-        let target = self.target.clone();
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
             if conn.engine.receive(&query.payload, Instant::now()).is_err() {
@@ -155,19 +163,29 @@ impl SlipstreamServer {
                 conn.bridges.clear();
             }
             let fresh = conn.engine.take_new_streams();
-            for id in fresh {
-                let stream = dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
-                match stream {
-                    Some(stream) => {
-                        conn.bridges.insert(id, Bridge::new(stream));
+            if !fresh.is_empty() {
+                let target = self.target.clone();
+                for id in fresh {
+                    let stream = dial(&target)
+                        .filter(|stream| stream.set_nonblocking(true).is_ok());
+                    match stream {
+                        Some(stream) => {
+                            conn.bridges.insert(id, Bridge::new(stream));
+                        }
+                        None => conn.engine.reset_stream(id),
                     }
-                    None => conn.engine.reset_stream(id),
                 }
             }
             pump_conn(conn);
             if conn.pending.is_empty() {
-                let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
-                enqueue_packets(&mut conn.pending, packets);
+                let packets = if conn.engine.is_ready() {
+                    let capacity = dns::response_capacity(query.question.len(), 1232);
+                    conn.engine.set_send_limit(capacity);
+                    conn.engine.flush_one(Instant::now())
+                } else {
+                    conn.engine.flush(Instant::now())
+                };
+                enqueue_packets(&mut conn.pending, packets.unwrap_or_default());
             }
             conn.pending.pop_front()
         } else {
@@ -238,22 +256,10 @@ impl SlipstreamServer {
     fn tick(&mut self) -> Res<()> {
         self.ticks = self.ticks.wrapping_add(1);
         let now = Instant::now();
-        let mut failed = Vec::new();
-        for (index, slot) in self.conns.iter_mut().enumerate() {
-            let Some(conn) = slot.as_mut() else {
-                continue;
-            };
-            pump_conn(conn);
-            if !conn.pending.is_empty() {
-                continue;
+        for slot in &mut self.conns {
+            if let Some(conn) = slot.as_mut() {
+                pump_conn(conn);
             }
-            match conn.engine.flush(now) {
-                Ok(flushed) => enqueue_packets(&mut conn.pending, flushed),
-                Err(_) => failed.push(index),
-            }
-        }
-        for index in failed {
-            self.drop_conn(index);
         }
         if self.ticks.is_multiple_of(100) {
             let stale: Vec<usize> = self

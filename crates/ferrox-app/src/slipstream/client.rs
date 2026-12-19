@@ -15,13 +15,18 @@ use super::dns::{self, Zone};
 use super::engine::Engine;
 use super::{ALPN, Res, SNI};
 
+struct Pending {
+    at: Instant,
+    probe: bool,
+}
+
 pub(crate) struct SlipstreamClient {
     zone: Zone,
     resolver: SocketAddr,
     socket: UdpSocket,
     engine: Engine,
     txn: u16,
-    pending: HashMap<u16, Instant>,
+    pending: HashMap<u16, Pending>,
     last_send: Instant,
     last_payload: Option<Instant>,
     empty_polls: u8,
@@ -103,7 +108,7 @@ impl SlipstreamClient {
 
     pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
         let id = self.open_queued(dest)?;
-        self.emit()?;
+        self.emit(false)?;
         Ok(id)
     }
 
@@ -112,7 +117,7 @@ impl SlipstreamClient {
         while !data.is_empty() {
             let count = self.engine.write_stream(id, data)?;
             data = &data[count..];
-            self.emit()?;
+            self.emit(false)?;
             if count == 0 {
                 if Instant::now() >= deadline {
                     return Err("slipstream: write timeout".to_owned());
@@ -159,7 +164,7 @@ impl SlipstreamClient {
 
     pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
         self.engine.close_write(id)?;
-        self.emit()?;
+        self.emit(false)?;
         let deadline = Instant::now() + IO_TIMEOUT;
         while !self.engine.stream_write_done(id) {
             if Instant::now() >= deadline {
@@ -172,7 +177,7 @@ impl SlipstreamClient {
 
     pub(crate) fn reset(&mut self, id: u64) {
         self.engine.reset_stream(id);
-        let _ = self.emit();
+        let _ = self.emit(false);
     }
 
     pub(crate) fn waker(&self) -> Option<Waker> {
@@ -195,7 +200,7 @@ impl SlipstreamClient {
         })
     }
 
-    fn emit(&mut self) -> Res<usize> {
+    fn emit(&mut self, probe: bool) -> Res<usize> {
         let now = Instant::now();
         let packets = self.engine.flush(now)?;
         let sent = packets.len();
@@ -203,18 +208,18 @@ impl SlipstreamClient {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
             let query = dns::append_query(txn, &packet, &self.zone)?;
-            self.emit_query(txn, &query)?;
+            self.emit_query(txn, &query, probe)?;
         }
         Ok(sent)
     }
 
-    fn emit_query(&mut self, txn: u16, query: &[u8]) -> Res<()> {
+    fn emit_query(&mut self, txn: u16, query: &[u8], probe: bool) -> Res<()> {
         self.prune_pending();
         while self.pending.len() >= MAX_PENDING {
             let Some(oldest) = self
                 .pending
                 .iter()
-                .min_by_key(|(_, at)| **at)
+                .min_by_key(|(_, pending)| pending.at)
                 .map(|(&key, _)| key)
             else {
                 break;
@@ -224,7 +229,13 @@ impl SlipstreamClient {
         self.socket
             .send_to(query, self.resolver)
             .map_err(io_string)?;
-        self.pending.insert(txn, Instant::now());
+        self.pending.insert(
+            txn,
+            Pending {
+                at: Instant::now(),
+                probe,
+            },
+        );
         self.last_send = Instant::now();
         Ok(())
     }
@@ -232,17 +243,17 @@ impl SlipstreamClient {
     fn prune_pending(&mut self) {
         let now = Instant::now();
         self.pending
-            .retain(|_, at| now.saturating_duration_since(*at) <= PENDING_TIMEOUT);
+            .retain(|_, pending| now.saturating_duration_since(pending.at) <= PENDING_TIMEOUT);
     }
 
     fn pump(&mut self, deadline: Instant) -> Res<()> {
-        self.emit()?;
+        self.emit(false)?;
         let now = Instant::now();
         if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
             self.engine.queue_poll();
             self.empty_polls = 0;
             self.last_send = now;
-            self.emit()?;
+            self.emit(false)?;
         }
         let now = Instant::now();
         if now >= deadline {
@@ -259,7 +270,9 @@ impl SlipstreamClient {
         match self.socket.recv_from(&mut buf) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
                 let txn = u16::from_be_bytes([buf[0], buf[1]]);
-                let expected = self.pending.remove(&txn).is_some();
+                let pending = self.pending.remove(&txn);
+                let expected = pending.is_some();
+                let probed = pending.is_some_and(|pending| pending.probe);
                 let payload = if expected {
                     dns::parse_response(&buf[..count], txn)
                 } else {
@@ -269,17 +282,17 @@ impl SlipstreamClient {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
                     self.engine.receive(&payload, Instant::now())?;
-                    if self.emit()? == 0 {
+                    if self.emit(false)? == 0 {
                         self.engine.queue_poll();
-                        self.emit()?;
+                        self.emit(true)?;
                     }
-                } else if expected
+                } else if probed
                     && self.empty_polls < 2
                     && self.last_payload.is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
                 {
                     self.empty_polls += 1;
                     self.engine.queue_poll();
-                    self.emit()?;
+                    self.emit(true)?;
                 } else if expected {
                     self.empty_polls = 0;
                 }

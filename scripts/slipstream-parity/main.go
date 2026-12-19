@@ -146,6 +146,8 @@ type report struct {
 	UpBytes   int64        `json:"up_bytes"`
 	DownBytes int64        `json:"down_bytes"`
 	CPUTime   float64      `json:"cpu_ms"`
+	CPUTotal  float64      `json:"cpu_total_ms,omitempty"`
+	CPUBase   float64      `json:"cpu_baseline_ms,omitempty"`
 	MemKiB    int64        `json:"mem_kib"`
 	RSSKiB    int64        `json:"rss_kib"`
 }
@@ -237,7 +239,11 @@ func waitTCP(addr string, within time.Duration) error {
 	return fmt.Errorf("%s never accepted a connection", addr)
 }
 
-func runPair(p *pairConfig) (report, error) {
+func runPair(p *pairConfig) (report, error) { return runPairMode(p, false) }
+
+func runPairBaseline(p *pairConfig) (report, error) { return runPairMode(p, true) }
+
+func runPairMode(p *pairConfig, baseline bool) (report, error) {
 	if !isEngine(p.server) {
 		return report{}, fmt.Errorf("-server names unknown implementation %q", p.server)
 	}
@@ -321,6 +327,15 @@ func runPair(p *pairConfig) (report, error) {
 		return report{}, fmt.Errorf("%s: preflight payload mismatch", name)
 	}
 	relay.reset()
+	if baseline {
+		stopAll()
+		cpu := time.Duration(0)
+		for _, peer := range []*process{serverPeer, clientPeer} {
+			peerCPU, _ := peer.usage()
+			cpu += peerCPU
+		}
+		return report{Pair: name, CPUTime: float64(cpu.Microseconds()) / 1000}, nil
+	}
 
 	const coldFetches = 3
 	coldMSs := make([]float64, 0, coldFetches)
@@ -833,6 +848,13 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	refBase, err := runPairBaseline(benchBasePair(p, "ref", "ref"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	ref.CPUTotal = ref.CPUTime
+	ref.CPUBase = refBase.CPUTime
+	ref.CPUTime = max(0, ref.CPUTotal-ref.CPUBase)
 	if ref.MemKiB <= 0 {
 		log.Fatal("no resident anonymous memory measurement for the reference")
 	}
@@ -842,6 +864,13 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if err != nil {
 			log.Fatal(err)
 		}
+		base, err := runPairBaseline(benchBasePair(p, name, name))
+		if err != nil {
+			log.Fatal(err)
+		}
+		ours.CPUTotal = ours.CPUTime
+		ours.CPUBase = base.CPUTime
+		ours.CPUTime = max(0, ours.CPUTotal-ours.CPUBase)
 		if ref.Digest != ours.Digest {
 			log.Fatalf("payload digest diverged: ref %s %s %s", ref.Digest, name, ours.Digest)
 		}
@@ -860,6 +889,7 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		fmt.Println("| --- | --- | --- | --- | --- | --- |")
 		cold := ratio(ref.ColdMS, ours.ColdMS)
 		fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, cold, 1))
+		var slow string
 		for _, size := range ours.Sizes {
 			var reference *sizeResult
 			for i := range ref.Sizes {
@@ -873,11 +903,11 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 			}
 			speed := ratio(reference.WarmMS, size.WarmMS)
 			fmt.Print(table(fmt.Sprintf("warm fetch %d B (ms)", size.Size), reference.WarmMS, size.WarmMS, speed, minSpeed))
-			if speed < minSpeed {
-				log.Fatalf("%s is slower than the reference at %d bytes: %.2fx, floor %.2fx", name, size.Size, speed, minSpeed)
+			if speed < minSpeed && slow == "" {
+				slow = fmt.Sprintf("%s is slower than the reference at %d bytes: %.2fx, floor %.2fx", name, size.Size, speed, minSpeed)
 			}
 		}
-		fmt.Print(table("CPU, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
+		fmt.Print(table("CPU after preflight, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
 		fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
 		fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
 		queries := ratio(ref.KB, ours.KB)
@@ -895,7 +925,16 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if queries < minQuery {
 			log.Fatalf("%s used more queries per KiB than the reference: %.2fx, floor %.2fx", name, queries, minQuery)
 		}
+		if slow != "" {
+			log.Fatal(slow)
+		}
 	}
+}
+
+func benchBasePair(p *pairConfig, server, client string) *pairConfig {
+	copy := *withPair(p, server, client)
+	copy.logDir = p.logDir + "-baseline-" + server + "-" + client
+	return &copy
 }
 
 func runParity(p *pairConfig) {
