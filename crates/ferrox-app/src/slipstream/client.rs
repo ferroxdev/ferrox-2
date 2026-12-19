@@ -30,6 +30,7 @@ pub(crate) struct SlipstreamClient {
     last_send: Instant,
     last_payload: Option<Instant>,
     empty_polls: u8,
+    pipeline: u8,
     wake: Arc<AtomicBool>,
 }
 
@@ -38,6 +39,7 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(10);
 const MAX_PENDING: usize = 256;
+const PIPELINE: u8 = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -81,6 +83,7 @@ impl SlipstreamClient {
             last_send: Instant::now(),
             last_payload: None,
             empty_polls: 0,
+            pipeline: 0,
             wake: Arc::new(AtomicBool::new(false)),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -103,7 +106,9 @@ impl SlipstreamClient {
         if !self.engine.is_ready() {
             return Err("slipstream: session is not ready".to_owned());
         }
-        self.engine.open_stream()
+        let id = self.engine.open_stream()?;
+        self.pipeline = PIPELINE;
+        Ok(id)
     }
 
     pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
@@ -286,9 +291,16 @@ impl SlipstreamClient {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }
+                    while self.pipeline > 0 {
+                        self.pipeline -= 1;
+                        self.engine.queue_poll();
+                        self.emit(false)?;
+                    }
                 } else if probed
                     && self.empty_polls < 2
-                    && self.last_payload.is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
+                    && self
+                        .last_payload
+                        .is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
                 {
                     self.empty_polls += 1;
                     self.engine.queue_poll();

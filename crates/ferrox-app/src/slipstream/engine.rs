@@ -364,6 +364,9 @@ impl Engine {
             stream.recv.drain(..count);
             stream.read_offset += count as u64;
             stream.finish_check();
+            if stream.eof && stream.recv.is_empty() {
+                stream.recv = Vec::new();
+            }
             let mut changed = None;
             if stream.read_offset + WINDOW / 2 > stream.local_limit {
                 stream.local_limit = stream.read_offset + WINDOW;
@@ -407,7 +410,9 @@ impl Engine {
 
     pub(super) fn reset_stream(&mut self, id: u64) {
         if let Some(stream) = self.streams.get_mut(&id) {
-            stream.send.clear();
+            stream.send = Vec::new();
+            stream.recv = Vec::new();
+            stream.recv_map.clear();
             stream.fin_queued = false;
             stream.write_closed = true;
             self.controls.push_back(Control::ResetStream(id, 0));
@@ -644,6 +649,9 @@ impl Engine {
                 stream.fin_sent = true;
                 stream.write_closed = true;
             }
+            if stream.send.is_empty() && stream.write_closed && stream.fin_sent {
+                stream.send = Vec::new();
+            }
             self.sent_data += take as u64;
             self.stream_rr = id;
             frames.extend_from_slice(&frame);
@@ -665,6 +673,7 @@ impl Engine {
             };
             stream.fin_sent = true;
             stream.write_closed = true;
+            stream.send = Vec::new();
             self.stream_rr = id;
             frames.extend_from_slice(&frame);
             true
@@ -930,7 +939,7 @@ impl Engine {
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.reset = true;
                         stream.eof = true;
-                        stream.recv.clear();
+                        stream.recv = Vec::new();
                         stream.recv_map.clear();
                     }
                 }
@@ -940,7 +949,7 @@ impl Engine {
                     };
                     let _ = get_varint(payload, &mut at);
                     if let Some(stream) = self.streams.get_mut(&id) {
-                        stream.send.clear();
+                        stream.send = Vec::new();
                         stream.write_closed = true;
                         stream.fin_queued = false;
                     }
