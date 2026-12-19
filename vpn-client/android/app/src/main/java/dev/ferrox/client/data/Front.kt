@@ -440,8 +440,10 @@ private fun authorizeSocks(
     if (passLength < 0) return false
     val pass = ByteArray(passLength)
     readFully(input, pass)
-    val accepted = sameSecret(String(user, Charsets.UTF_8), credential.user) &&
-        sameSecret(String(pass, Charsets.UTF_8), credential.pass)
+    // Both halves are always compared: short-circuiting on the username would leak which half failed to a timing oracle.
+    val userOk = sameSecret(String(user, Charsets.UTF_8), credential.user)
+    val passOk = sameSecret(String(pass, Charsets.UTF_8), credential.pass)
+    val accepted = userOk && passOk
     output.write(byteArrayOf(1, if (accepted) 0 else 1))
     output.flush()
     return accepted

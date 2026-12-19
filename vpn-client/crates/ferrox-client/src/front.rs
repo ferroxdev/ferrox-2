@@ -815,6 +815,7 @@ fn serve_socks_udp(
                         io::ErrorKind::WouldBlock
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionRefused
                     ) => {}
                 Err(_) => break,
             }
@@ -2004,9 +2005,8 @@ mod tests {
         let mut read_total = 0;
         while read_total < response.len() {
             match client.read(&mut response[read_total..]) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(read) => read_total += read,
-                Err(_) => break,
             }
             if response[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -2045,13 +2045,8 @@ mod tests {
                 // Hold the control stream open for the association's life, echoing through the shared socket.
                 let mut buffer = [0u8; 2048];
                 let _ = echo.set_read_timeout(Some(Duration::from_secs(10)));
-                loop {
-                    match echo.recv_from(&mut buffer) {
-                        Ok((read, from)) => {
-                            let _ = echo.send_to(&buffer[..read], from);
-                        }
-                        Err(_) => break,
-                    }
+                while let Ok((read, from)) = echo.recv_from(&mut buffer) {
+                    let _ = echo.send_to(&buffer[..read], from);
                 }
             }
         });
