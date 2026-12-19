@@ -686,6 +686,7 @@ impl Engine {
                 return false;
             };
             let start = stream.send_start;
+            frames.reserve(header_base + varint_len(take as u64) + take);
             frames.push(kind);
             put_varint(frames, id);
             if send_offset > 0 {
@@ -715,6 +716,7 @@ impl Engine {
             let Some(stream) = self.streams.get_mut(&id) else {
                 return false;
             };
+            frames.reserve(header_base + 1);
             frames.push(kind);
             put_varint(frames, id);
             if send_offset > 0 {
@@ -1621,9 +1623,16 @@ pub(super) fn long_cids(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)> {
     Some((header.dcid, header.scid, header.ptype))
 }
 
-pub(super) fn destination_cid(datagram: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
     if datagram.first().is_some_and(|byte| byte & 0x80 != 0) {
-        return Some(parse_long_header(datagram)?.dcid);
+        if datagram.len() < 7
+            || datagram[1..5] != 1u32.to_be_bytes()
+            || usize::from(datagram[5]) > 20
+        {
+            return None;
+        }
+        let len = usize::from(datagram[5]);
+        return datagram.get(6..6 + len);
     }
-    datagram.get(1..1 + CID_LEN).map(<[u8]>::to_vec)
+    datagram.get(1..1 + CID_LEN)
 }

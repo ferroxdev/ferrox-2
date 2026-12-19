@@ -196,7 +196,7 @@ impl SlipstreamServer {
             self.respond(address, &query, None);
             return Ok(());
         };
-        let index = match self.routes.get(&dcid).copied() {
+        let index = match self.routes.get(dcid).copied() {
             Some(index) if self.conns.get(index).is_some_and(Option::is_some) => index,
             _ => match self.accept(&query.payload) {
                 Some(index) => index,

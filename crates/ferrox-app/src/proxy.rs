@@ -36791,13 +36791,31 @@ fn dial_slipstream(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let waker = lock().waker();
-    let Ok(mut reader) = client.try_clone() else {
-        return;
-    };
     let Ok(mut writer) = client.try_clone() else {
         return;
     };
+    let Ok(mut reader) = client.try_clone() else {
+        lock().reset(id);
+        return;
+    };
+    let mut buf = [0u8; 16384];
+    let mut pending = Vec::new();
+    match reader.read(&mut buf) {
+        Ok(0) | Err(_) => {
+            let _ = lock().close_write(id);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        Ok(n) => pending.extend_from_slice(&buf[..n]),
+    }
+    if lock().flush(id, &pending).is_err() {
+        lock().reset(id);
+        out.link.invalidate(&tunnel);
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    pending.clear();
+    let waker = lock().waker();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -36822,7 +36840,6 @@ fn dial_slipstream(
             }
         }
     });
-    let mut pending = Vec::new();
     let mut half_closed = false;
     let mut aborted = false;
     let mut buf = [0u8; 16384];
