@@ -694,6 +694,7 @@ impl Service {
             return;
         }
         let ConnectDone {
+            generation: _,
             result,
             port,
             profile,
