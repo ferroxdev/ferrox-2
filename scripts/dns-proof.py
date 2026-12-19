@@ -10,6 +10,8 @@ SCENARIOS = (
     "reachable_unrelated8",
     "reachable_unrelated16",
     "reachable_unrelated32",
+    "reachable_a_only64",
+    "reachable_cname_plus_a64",
 )
 
 
