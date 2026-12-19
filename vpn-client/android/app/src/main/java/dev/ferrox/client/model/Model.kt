@@ -324,6 +324,9 @@ data class Settings(
     @SerialName("vpn_default_migrated") val vpnDefaultMigrated: Boolean = false,
 )
 
+// A stored 0 means automatic (the desktop clients' convention): resolve it to the default instead of clamping to the minimum.
+fun Settings.effectiveTunMtu(): Int = tunMtu.takeIf { it > 0 } ?: 1500
+
 @Serializable
 data class WindowState(
     val width: Float = 0f,

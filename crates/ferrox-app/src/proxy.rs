@@ -1186,16 +1186,6 @@ fn serve_inbounds_counted(
                         };
                         // `-test` proves the device spec without opening an interface the reference also leaves closed.
                         if test {
-                            #[cfg(not(target_os = "linux"))]
-                            if tun_stack(inbound) == "system" && !spec.tap() {
-                                eprintln!("tun inbound: the system tun stack is Linux-only");
-                                if fallible {
-                                    bind_failed();
-                                    bind_failure = true;
-                                    break;
-                                }
-                                continue;
-                            }
                             inbounds += 1;
                         } else if let Some(stoppable) =
                             serve_tun_inbound(&spec, inbound, &out, address, handler_stop.as_ref())
@@ -25628,8 +25618,11 @@ fn serve_tun_non_native(
     stack: &str,
     stop: Option<&Arc<Stop>>,
 ) -> Option<bool> {
-    let kernel_tcp = matches!(tun_mode(stack), crate::tun_stack::Mode::System)
-        || (cfg!(target_os = "linux") && matches!(tun_mode(stack), crate::tun_stack::Mode::Hybrid));
+    let kernel_tcp = cfg!(target_os = "linux")
+        && matches!(
+            tun_mode(stack),
+            crate::tun_stack::Mode::System | crate::tun_stack::Mode::Hybrid
+        );
     if spec.dns_hijack().is_some() && kernel_tcp {
         eprintln!(
             "tun inbound: the `{stack}` stack hands TCP to the kernel; `dns_mode: hijack` rewrites port-53 flows at that edge too, per configured family"

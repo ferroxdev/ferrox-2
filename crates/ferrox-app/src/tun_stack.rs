@@ -107,10 +107,10 @@ pub(crate) fn serve(
             }
         },
         #[cfg(not(target_os = "linux"))]
-        Mode::System => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the system tun stack is Linux-only",
-        )),
+        Mode::System => {
+            eprintln!("tun inbound: the system tun stack is Linux-only, using the userspace stack");
+            serve_userspace(spec, out, stopping)
+        }
         #[cfg(not(target_os = "linux"))]
         Mode::Hybrid => {
             eprintln!("tun inbound: the hybrid stack is Linux-only, using the userspace stack");
@@ -1050,6 +1050,18 @@ mod tests {
     const DEAD: i32 = libc::EBADF;
     #[cfg(windows)]
     const DEAD: i32 = 10009;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_system_stack_falls_back_to_userspace_off_linux() {
+        let spec = Spec::new(None, Some(1500));
+        let out = crate::proxy::Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let error = serve(&spec, &out, Mode::System, None).expect_err("no device open in a test");
+        assert!(
+            !error.to_string().contains("Linux-only"),
+            "the system stack must fall back, not refuse: {error}"
+        );
+    }
 
     #[test]
     fn a_device_without_an_installed_address_fails_startup() {

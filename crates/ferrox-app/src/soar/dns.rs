@@ -326,22 +326,22 @@ pub(super) fn append_no_data(b: &mut Vec<u8>, q: &Query, zone: &Zone) {
     }
 }
 
-pub(super) struct Answer {
+pub(super) struct Answer<'a> {
     pub(super) txn: u16,
-    pub(super) question: Vec<u8>,
+    pub(super) question: &'a [u8],
     pub(super) truncated: bool,
     pub(super) rcode: u8,
     pub(super) txt: Vec<u8>,
     pub(super) has_txt: bool,
 }
 
-pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
+pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer<'_>> {
     if msg.len() < HDR || msg[2] & 0x80 == 0 {
         return Err("soar: malformed DNS message".to_owned());
     }
     let mut a = Answer {
         txn: u16::from_be_bytes([msg[0], msg[1]]),
-        question: Vec::new(),
+        question: &[],
         truncated: msg[2] & 0x02 != 0,
         rcode: msg[3] & 0x0F,
         txt: Vec::new(),
@@ -355,7 +355,7 @@ pub(super) fn parse_answer(msg: &[u8]) -> Res<Answer> {
     if i + 4 > msg.len() {
         return Err("soar: malformed DNS message".to_owned());
     }
-    a.question = msg[HDR..i + 4].to_vec();
+    a.question = &msg[HDR..i + 4];
     i += 4;
     let mut aaaa: Vec<&[u8]> = Vec::new();
     for _ in 0..an {

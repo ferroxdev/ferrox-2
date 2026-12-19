@@ -470,7 +470,7 @@ impl SoarClient {
                 && answer.txt.len() == super::SIG
                 && super::crypto::verify(
                     &self.server_key,
-                    &super::crypto::unknown_session_msg(&answer.question),
+                    &super::crypto::unknown_session_msg(answer.question),
                     &answer.txt,
                 )
             {

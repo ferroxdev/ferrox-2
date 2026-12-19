@@ -78,6 +78,19 @@ class ConfigTest {
     }
 
     @Test
+    fun aStoredZeroTunMtuMeansAutomaticNotTheMinimum() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(tun = true, tunMtu = 0), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val tun = root["inbounds"]!!.jsonArray[1].jsonObject["settings"]!!.jsonObject
+        assertEquals(1500, tun["mtu"]!!.jsonPrimitive.content.toInt())
+    }
+
+    @Test
     fun routesTunDnsToTheDnsOutbound() {
         val profile = Profile(
             name = "test",
@@ -169,6 +182,41 @@ class ConfigTest {
         val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
         assertEquals("53", rule["port"]!!.jsonPrimitive.content)
         assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun proxyModeGetsADefaultResolverWhenEveryResolverIsCleared() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val cleared = DnsSettings(servers = emptyList(), dohServers = emptyList(), dotServers = emptyList())
+        val config = build(profile, Settings(tun = false, dns = cleared), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val server = root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals(DEFAULT_TUN_DNS, server["address"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun splitDnsWithClearedServersKeepsLocalhostAndAddsADefaultResolver() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val cleared = DnsSettings(
+            servers = emptyList(),
+            dohServers = emptyList(),
+            dotServers = emptyList(),
+            split = true,
+            hosts = listOf("10.0.0.5 nas.local"),
+        )
+        val config = build(profile, Settings(tun = false, dns = cleared), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val servers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+        assertEquals("localhost", servers[0].jsonObject["address"]!!.jsonPrimitive.content)
+        assertEquals(DEFAULT_TUN_DNS, servers[1].jsonObject["address"]!!.jsonPrimitive.content)
     }
 
     @Test

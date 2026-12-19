@@ -16,6 +16,13 @@ import org.junit.Test
 
 class ImportTest {
     @Test
+    fun importAuthorityRefusesControlCharsAndOverlongHosts() {
+        assertNull(parseImportAuthority("ho\u0001st.example:443", 443))
+        assertNull(parseImportAuthority("${"a".repeat(256)}:443", 443))
+        assertEquals("example.com", parseImportAuthority("example.com:443", 443)?.host)
+    }
+
+    @Test
     fun importsABareHttpsHostAsAProfile() {
         val result = importText("https://example.com")
         assertTrue(result is ImportResult.Profiles)
@@ -286,6 +293,20 @@ class ImportTest {
         val peer = outbound["settings"]!!.jsonObject["peers"]!!.jsonArray[0].jsonObject
         assertEquals("[2001:db8::1]:51820", peer["endpoint"]!!.jsonPrimitive.content)
         assertEquals("shared-key", peer["preSharedKey"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun wireGuardConfigRejectsAControlCharEndpointHost() {
+        val body = """
+            [Interface]
+            PrivateKey = private-key
+            Address = 10.0.0.2/32
+
+            [Peer]
+            PublicKey = public-key
+            Endpoint = ho${'\u0001'}st.example:51820
+        """.trimIndent()
+        assertTrue(importText(body) is ImportResult.Error)
     }
 
     @Test

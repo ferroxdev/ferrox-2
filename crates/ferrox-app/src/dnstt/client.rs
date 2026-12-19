@@ -55,12 +55,54 @@ fn take_poll(poll: &AtomicUsize) -> bool {
     .is_ok()
 }
 
+struct QueryRng {
+    cipher: chacha20::ChaCha20,
+    block: [u8; 64],
+    offset: usize,
+}
+
+impl QueryRng {
+    fn new() -> Self {
+        Self::with_seed(&crate::psiphon_ssh::random::<32>())
+    }
+
+    fn with_seed(seed: &[u8; 32]) -> Self {
+        use chacha20::cipher::KeyIvInit;
+        Self {
+            cipher: chacha20::ChaCha20::new_from_slices(seed, &[0u8; 12])
+                .expect("dnstt: ChaCha20 key and nonce lengths are fixed"),
+            block: [0u8; 64],
+            offset: 64,
+        }
+    }
+
+    fn fill_10(&mut self) -> [u8; 10] {
+        use chacha20::cipher::StreamCipher;
+        let mut out = [0u8; 10];
+        let mut filled = 0usize;
+        while filled < out.len() {
+            if self.offset == self.block.len() {
+                self.block = [0u8; 64];
+                self.cipher.apply_keystream(&mut self.block);
+                self.offset = 0;
+            }
+            let take = (out.len() - filled).min(self.block.len() - self.offset);
+            out[filled..filled + take]
+                .copy_from_slice(&self.block[self.offset..self.offset + take]);
+            self.offset += take;
+            filled += take;
+        }
+        out
+    }
+}
+
 fn send_query(
     socket: &UdpSocket,
     resolver: SocketAddr,
     zone: &Name,
     client_id: ClientId,
     packet: &[u8],
+    random: &[u8; 10],
 ) -> io::Result<()> {
     let mut decoded = [0u8; 8 + 1 + 8 + 1 + 224];
     let mut len = 0usize;
@@ -73,7 +115,6 @@ fn send_query(
     };
     decoded[len] = 0xe0 | padding as u8;
     len += 1;
-    let random = crate::psiphon_ssh::random::<10>();
     decoded[len..len + padding].copy_from_slice(&random[..padding]);
     len += padding;
     if !packet.is_empty() {
@@ -183,6 +224,7 @@ fn send_loop(
 ) {
     let mut poll_delay = INIT_POLL_DELAY;
     let mut deadline = Instant::now() + poll_delay;
+    let mut rng = QueryRng::new();
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let mut from_timer = false;
@@ -210,7 +252,8 @@ fn send_loop(
             poll_delay = INIT_POLL_DELAY;
         }
         let payload = packet.as_deref().unwrap_or(&[]);
-        let sent = send_query(&socket, resolver, &zone, client_id, payload).is_ok();
+        let random = rng.fill_10();
+        let sent = send_query(&socket, resolver, &zone, client_id, payload, &random).is_ok();
         if sent {
             inflight.fetch_add(1, Ordering::AcqRel);
         } else if stop.load(Ordering::Acquire) {
@@ -528,4 +571,24 @@ fn resolve(candidate: &str) -> Option<SocketAddr> {
         return Some(address);
     }
     candidate.to_socket_addrs().ok()?.next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueryRng;
+
+    #[test]
+    fn query_rng_matches_a_continuous_chacha20_stream() {
+        use chacha20::cipher::{KeyIvInit, StreamCipher};
+        let seed = [7u8; 32];
+        let mut expected = [0u8; 128];
+        chacha20::ChaCha20::new_from_slices(&seed, &[0u8; 12])
+            .unwrap()
+            .apply_keystream(&mut expected);
+        let mut rng = QueryRng::with_seed(&seed);
+        let (chunks, _) = expected.as_chunks::<10>();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(rng.fill_10().as_slice(), chunk.as_slice(), "chunk {index}");
+        }
+    }
 }
