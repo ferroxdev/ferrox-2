@@ -1,6 +1,8 @@
 name: slipstream
 
 on:
+  push:
+    branches: [slipstream]
   workflow_dispatch:
     inputs:
       trials:
