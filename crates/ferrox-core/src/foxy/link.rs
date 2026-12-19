@@ -201,68 +201,94 @@ fn percent_decode(text: &str) -> InlineString<32> {
 
 fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
     let bytes = text.as_bytes();
-    if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
-        out.push_str(text);
-        return;
-    }
-    if bytes.len() <= 64 {
-        let mut buf = [MaybeUninit::<u8>::uninit(); 64];
-        let base = buf.as_mut_ptr().cast::<u8>();
-        let mut len = 0;
-        let mut at = 0;
-        let mut high = 0u8;
-        while at < bytes.len() {
-            if let Some(byte) = escape_byte(bytes, at) {
-                high |= byte;
-                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-                unsafe { base.add(len).write(byte) };
-                len += 1;
-                at += 3;
-                continue;
-            }
-            if bytes[at] == b'+' {
-                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-                unsafe { base.add(len).write(b' ') };
-                len += 1;
-                at += 1;
-                continue;
-            }
-            let start = at;
-            at += 1;
-            while at < bytes.len() && bytes[at] != b'+' && escape_byte(bytes, at).is_none() {
-                at += 1;
-            }
-            let run = &bytes[start..at];
-            if !run.is_ascii() {
-                high |= 0x80;
-            }
-            // SAFETY: every output consumes at least one input, so len + run.len() <= bytes.len() <= 64.
-            unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), base.add(len), run.len()) };
-            len += run.len();
-        }
-        // SAFETY: the loop initialised bytes 0..len.
-        let decoded = unsafe { std::slice::from_raw_parts(base, len) };
-        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
-            *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+    if bytes.len() > 64 {
+        if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+            out.push_str(text);
             return;
         }
-        // SAFETY: ASCII output is UTF-8, and non-ASCII output was validated above.
-        out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            let (byte, step) = decode_next(bytes, at);
+            decoded.push(byte);
+            at += step;
+        }
+        match String::from_utf8(decoded) {
+            Ok(text) => *out = InlineString::from_owned(text),
+            Err(err) => {
+                *out =
+                    InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned());
+            }
+        }
         return;
     }
-    let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let (byte, step) = decode_next(bytes, at);
-        decoded.push(byte);
-        at += step;
-    }
-    match String::from_utf8(decoded) {
-        Ok(text) => *out = InlineString::from_owned(text),
-        Err(err) => {
-            *out = InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned());
+        if let Some(byte) = escape_byte(bytes, at) {
+            if byte & 0x80 != 0 {
+                percent_decode_wide_into(bytes, out);
+                return;
+            }
+            out.push_byte(byte);
+            at += 3;
+            continue;
         }
+        if bytes[at] == b'+' {
+            out.push_byte(b' ');
+            at += 1;
+            continue;
+        }
+        let start = at;
+        at += 1;
+        while at < bytes.len() && bytes[at] != b'+' && escape_byte(bytes, at).is_none() {
+            at += 1;
+        }
+        let run = &bytes[start..at];
+        if !run.is_ascii() {
+            percent_decode_wide_into(bytes, out);
+            return;
+        }
+        // SAFETY: the run is ASCII, so it is valid UTF-8.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(run) });
     }
+}
+
+fn percent_decode_wide_into(bytes: &[u8], out: &mut InlineString<32>) {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+    let base = buf.as_mut_ptr().cast::<u8>();
+    let mut len = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(byte) = escape_byte(bytes, at) {
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            unsafe { base.add(len).write(byte) };
+            len += 1;
+            at += 3;
+            continue;
+        }
+        if bytes[at] == b'+' {
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            unsafe { base.add(len).write(b' ') };
+            len += 1;
+            at += 1;
+            continue;
+        }
+        let start = at;
+        at += 1;
+        while at < bytes.len() && bytes[at] != b'+' && escape_byte(bytes, at).is_none() {
+            at += 1;
+        }
+        let run = &bytes[start..at];
+        // SAFETY: every output consumes at least one input, so len + run.len() <= bytes.len() <= 64.
+        unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), base.add(len), run.len()) };
+        len += run.len();
+    }
+    // SAFETY: the loop initialised bytes 0..len.
+    let decoded = unsafe { std::slice::from_raw_parts(base, len) };
+    *out = match std::str::from_utf8(decoded) {
+        Ok(text) => InlineString::from_text(text),
+        Err(_) => InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned()),
+    };
 }
 
 #[inline]
