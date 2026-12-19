@@ -801,6 +801,7 @@ impl Engine {
         let packet = self.seal(space, pn, &frames, &self.ack_scratch)?;
         if acked {
             self.ack_pending[space] = false;
+            self.ack_seen[space].clear();
         }
         if !frames.is_empty() {
             self.sent.push(InFlight {
