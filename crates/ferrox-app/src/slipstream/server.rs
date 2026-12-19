@@ -172,7 +172,14 @@ impl SlipstreamServer {
             pump_conn(conn);
             let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
             enqueue_packets(&mut conn.pending, packets);
-            conn.pending.pop_front()
+            let packet = conn.pending.pop_front();
+            eprintln!(
+                "slipstream: reply ready={} pending={} packet={:?}",
+                conn.engine.is_ready(),
+                conn.pending.len(),
+                packet.as_ref().map(Vec::len)
+            );
+            packet
         } else {
             None
         };

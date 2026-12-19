@@ -845,6 +845,13 @@ impl Engine {
         let Some((pn, header_end, plain_len)) =
             open_packet(keys, packet, pn_offset, self.largest[space])
         else {
+            eprintln!(
+                "slipstream: open failed side={:?} space={} pn_offset={} len={}",
+                self.side,
+                space,
+                pn_offset,
+                packet.len()
+            );
             return Ok(false);
         };
         if !self.ack_seen[space].insert(pn) {
