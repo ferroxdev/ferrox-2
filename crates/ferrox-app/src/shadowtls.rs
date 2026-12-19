@@ -1228,13 +1228,10 @@ impl Write for Writer {
             return Ok(0);
         }
         if self.version == Version::V1 {
-            if self.io.has_mask() {
-                for chunk in buf.chunks(MAX_PLAIN) {
-                    self.io.write_all(chunk)?;
-                }
-                return Ok(buf.len());
+            for chunk in buf.chunks(MAX_PLAIN) {
+                self.io.write_all(chunk)?;
             }
-            return self.io.write(buf);
+            return Ok(buf.len());
         }
         if self.io.has_mask() {
             return self.write_masked(buf);
@@ -1899,8 +1896,8 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
-    pub(crate) fn can_stream() -> bool {
-        true
+    pub(crate) fn can_stream(&self) -> bool {
+        self.version != Version::V1
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2029,6 +2026,9 @@ impl ShadowTlsOut {
     /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
     /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
     pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
+        if self.version == Version::V1 {
+            return Err(io::Error::other("shadowtls v1 has no framed stream"));
+        }
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
@@ -2946,7 +2946,8 @@ fn serve_inner(
     let version = config.version;
     let first = leftover.unwrap_or_default();
     if version == Version::V1 {
-        if let Some(tag) = config.detour.as_deref()
+        if first.is_empty()
+            && let Some(tag) = config.detour.as_deref()
             && detours.has(tag)
         {
             let _ = upstream.shutdown(std::net::Shutdown::Both);
