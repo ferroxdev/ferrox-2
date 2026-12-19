@@ -1897,7 +1897,7 @@ impl ShadowTlsOut {
     }
 
     pub(crate) fn can_stream(&self) -> bool {
-        self.version != Version::V1
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2026,9 +2026,6 @@ impl ShadowTlsOut {
     /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
     /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
     pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
-        if self.version == Version::V1 {
-            return Err(io::Error::other("shadowtls v1 has no framed stream"));
-        }
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
@@ -2043,6 +2040,11 @@ impl ShadowTlsOut {
             return Err(io::Error::other(
                 "shadowtls outbound: strict mode needs TLS 1.3",
             ));
+        }
+        if state.version == Version::V1 && state.prefix.is_empty() {
+            let _ = state.io.set_read_timeout(None);
+            let _ = state.io.set_write_timeout(None);
+            return Ok(state.io);
         }
         let keys = if state.version == Version::V3 {
             state.post_keys()?
