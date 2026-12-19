@@ -149,8 +149,7 @@ pub(crate) fn xor_block_impl<const FROM: bool>(
         }
         let ks = word.to_le_bytes();
         let n = 4.min(rest - off);
-        for j in 0..n {
-            let k = ks[j];
+        for (j, k) in ks.iter().copied().take(n).enumerate() {
             let at = tail_at + off + j;
             let byte = if FROM {
                 src[at] ^ k

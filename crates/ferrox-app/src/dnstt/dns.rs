@@ -556,7 +556,7 @@ pub(crate) fn parse_response_fast<'a>(
     }
     let mut pos = 12usize;
     let mut parts = [&[][..]; 128];
-    let (_, used_pointer) = read_name_parts(bytes, &mut pos, &mut parts).ok()?;
+    let (question_count, used_pointer) = read_name_parts(bytes, &mut pos, &mut parts).ok()?;
     if used_pointer {
         return None;
     }
@@ -566,12 +566,21 @@ pub(crate) fn parse_response_fast<'a>(
     }
     pos = question_end;
     let mut answer = [&[][..]; 128];
-    let (count, _) = read_name_parts(bytes, &mut pos, &mut answer).ok()?;
+    let (count, answer_labels) = if bytes
+        .get(pos..)
+        .is_some_and(|rest| rest.starts_with(&[0xc0, 0x0c]))
+    {
+        pos += 2;
+        (question_count, &parts[..question_count])
+    } else {
+        let (count, _) = read_name_parts(bytes, &mut pos, &mut answer).ok()?;
+        (count, &answer[..count])
+    };
     if count < zone.0.len() {
         return None;
     }
     let split = count - zone.0.len();
-    for (label, suffix) in answer[split..count].iter().zip(&zone.0) {
+    for (label, suffix) in answer_labels[split..].iter().zip(&zone.0) {
         if !label.eq_ignore_ascii_case(suffix) {
             return None;
         }

@@ -45,9 +45,7 @@ fn arm_gro(sock: &UdpSocket) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn arm_gro(_sock: &UdpSocket) -> io::Result<()> {
-    Ok(())
-}
+fn arm_gro(_sock: &UdpSocket) {}
 
 fn plain_lane(config: &Config) -> bool {
     config.mask.is_empty() && config.noise.is_none()
