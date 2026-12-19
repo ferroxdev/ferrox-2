@@ -1687,7 +1687,34 @@ pub(crate) fn client(
     recycle: Option<Sender<Vec<u8>>>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
+    client_with_send_buffer(
+        config,
+        to_tunnel,
+        packets,
+        flows,
+        headroom,
+        routes,
+        recycle,
+        wake,
+        TCP_SEND_BUFFER,
+    );
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn client_with_send_buffer(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    flows: Receiver<ClientFlow>,
+    headroom: usize,
+    routes: UdpRoutes,
+    recycle: Option<Sender<Vec<u8>>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+    send_buffer: usize,
+) {
     let mut stack = ClientStack::new(&config, to_tunnel, headroom);
+    stack.send_buffer = send_buffer;
+    stack.park_on_full = wake.is_some();
     stack.routes = routes;
     stack.device.recycle = recycle;
     loop {
@@ -1960,6 +1987,8 @@ struct ClientStack {
     retiring: Vec<(SocketHandle, u16, bool)>,
     pending_tx: VecDeque<Vec<u8>>,
     to_tunnel: ToTunnel,
+    send_buffer: usize,
+    park_on_full: bool,
     addresses: Vec<IpAddr>,
     peers: Vec<PeerConfig>,
     reassembly: Reassembly,
@@ -1997,6 +2026,8 @@ impl ClientStack {
             retiring: Vec::new(),
             pending_tx: VecDeque::new(),
             to_tunnel: to_tunnel.into(),
+            send_buffer: TCP_SEND_BUFFER,
+            park_on_full: false,
             addresses: config.addresses.clone(),
             peers: config.peers.clone(),
             reassembly: Reassembly::default(),
@@ -2137,7 +2168,7 @@ impl ClientStack {
             };
             let mut socket = TcpSocket::new(
                 SocketBuffer::new(vec![0u8; DIAL_RECV_BUFFER]),
-                SocketBuffer::new(vec![0u8; TCP_SEND_BUFFER]),
+                SocketBuffer::new(vec![0u8; self.send_buffer]),
             );
             socket.set_nagle_enabled(false);
             socket.set_ack_delay(None);
@@ -2224,11 +2255,13 @@ impl ClientStack {
             &mut self.race_bytes,
         );
         self.retiring = retiring;
+        let mut blocked = false;
         while let Some(packet) = self.pending_tx.pop_front() {
             match self.to_tunnel.try_send(packet) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(packet)) => {
                     self.pending_tx.push_front(packet);
+                    blocked = true;
                     break;
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return moved,
@@ -2245,10 +2278,12 @@ impl ClientStack {
                 Flush::Sent => {}
                 Flush::Blocked(packet) => {
                     self.device.tx.push_front(packet);
+                    blocked = true;
                     break;
                 }
                 Flush::Partial(fragments) => {
                     self.pending_tx.extend(fragments);
+                    blocked = true;
                     break;
                 }
                 Flush::Closed => return moved,
@@ -2270,26 +2305,33 @@ impl ClientStack {
             }
         });
         self.retiring = retiring;
+        if blocked && self.park_on_full {
+            return false;
+        }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
 
     #[cfg(unix)]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
-        let mut fds: Vec<libc::pollfd> = self
-            .flows
-            .iter()
-            .filter(|flow| {
-                !flow.pending
-                    && !flow.done
-                    && !flow.up_eof
-                    && self.sockets.get::<TcpSocket>(flow.handle).can_send()
-            })
-            .map(|flow| libc::pollfd {
-                fd: flow.local.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
+        let blocked = !self.pending_tx.is_empty() || !self.device.tx.is_empty();
+        let mut fds: Vec<libc::pollfd> = if blocked {
+            Vec::new()
+        } else {
+            self.flows
+                .iter()
+                .filter(|flow| {
+                    !flow.pending
+                        && !flow.done
+                        && !flow.up_eof
+                        && self.sockets.get::<TcpSocket>(flow.handle).can_send()
+                })
+                .map(|flow| libc::pollfd {
+                    fd: flow.local.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect()
+        };
         fds.push(libc::pollfd {
             fd: wake.key(),
             events: libc::POLLIN,

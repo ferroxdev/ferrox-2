@@ -36,6 +36,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_FRAME_OVERHEAD: usize = 2;
 const TUNNEL_BATCH: usize = 256;
 const UDP_BATCH: usize = 64;
+const OPENVPN_SEND_BUFFER: usize = 128 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
@@ -1312,7 +1313,7 @@ fn run_client(
     std::thread::Builder::new()
         .name("ferrox-openvpn-stack".to_owned())
         .spawn(move || {
-            wg_stack::client(
+            wg_stack::client_with_send_buffer(
                 (*stack_config).clone(),
                 stack_to_tunnel,
                 packets,
@@ -1321,6 +1322,7 @@ fn run_client(
                 stack_routes,
                 None,
                 thread_stack_wake,
+                OPENVPN_SEND_BUFFER,
             );
         })
         .map_err(|error| format!("openvpn: cannot start the stack thread: {error}"))?;
@@ -1386,9 +1388,11 @@ fn run_tunnel<S: Read + Write>(
             ));
         }
         let identity_compression = compression.is_identity();
+        let mut took = false;
         for _ in 0..TUNNEL_BATCH {
             match from_tunnel.try_recv() {
                 Ok(packet) => {
+                    took = true;
                     let encoded = if identity_compression {
                         data.encode_owned(packet)
                     } else {
@@ -1405,6 +1409,9 @@ fn run_tunnel<S: Read + Write>(
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
+        }
+        if took && let Some(wake) = wake {
+            wake.post();
         }
         if ping_interval.is_some_and(|interval| last_ping.elapsed() >= interval) {
             if let Some(encoded) = data.encode(&DATA_CHANNEL_PING) {
