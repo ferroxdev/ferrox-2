@@ -114,6 +114,37 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     crate::hex::encode(bytes)
 }
 
+macro_rules! hkdf_tag {
+    ($key:expr, $chained:expr, $previous:expr, $info:expr, $index:expr) => {{
+        let key: &hmac::Key = $key;
+        let chained: bool = $chained;
+        let previous: &mut [u8; 32] = $previous;
+        let info: &[u8] = $info;
+        let index: u8 = $index;
+        let needed = info.len() + 1;
+        if needed + 32 <= 96 {
+            let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 96];
+            let ptr = block.as_mut_ptr().cast::<u8>();
+            let at = if chained {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(previous.as_ptr(), ptr, 32);
+                }
+                32
+            } else {
+                0
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(info.as_ptr(), ptr.add(at), info.len());
+                *ptr.add(at + needed - 1) = index;
+                let data = std::slice::from_raw_parts(ptr, at + needed);
+                previous.copy_from_slice(hmac::sign(key, data).as_ref());
+            }
+        } else {
+            hkdf_tag_heap(key, chained, previous, info, index, needed);
+        }
+    }};
+}
+
 /// HKDF-SHA256 expand: one HMAC per output block, chained.
 #[must_use]
 pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
@@ -122,12 +153,12 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
     // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
     let mut previous = [0u8; 32];
     for index in 1..=want.div_ceil(32) {
-        hkdf_tag(
+        hkdf_tag!(
             &key,
             index > 1,
             &mut previous,
             info,
-            u8::try_from(index).unwrap_or(255),
+            u8::try_from(index).unwrap_or(255)
         );
         let take = (want - out.len()).min(32);
         out.extend_from_slice(&previous[..take]);
@@ -142,12 +173,12 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
     let mut previous = [0u8; 32];
     let mut at = 0usize;
     for index in 1..=N.div_ceil(32) {
-        hkdf_tag(
+        hkdf_tag!(
             &key,
             index > 1,
             &mut previous,
             info,
-            u8::try_from(index).unwrap_or(255),
+            u8::try_from(index).unwrap_or(255)
         );
         let take = (N - at).min(32);
         unsafe {
@@ -156,31 +187,6 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
         at += take;
     }
     unsafe { out.assume_init() }
-}
-
-#[inline]
-fn hkdf_tag(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8], index: u8) {
-    let needed = info.len() + 1;
-    if needed + 32 <= 96 {
-        let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 96];
-        let ptr = block.as_mut_ptr().cast::<u8>();
-        let at = if chained {
-            unsafe {
-                std::ptr::copy_nonoverlapping(previous.as_ptr(), ptr, 32);
-            }
-            32
-        } else {
-            0
-        };
-        unsafe {
-            std::ptr::copy_nonoverlapping(info.as_ptr(), ptr.add(at), info.len());
-            *ptr.add(at + needed - 1) = index;
-            let data = std::slice::from_raw_parts(ptr, at + needed);
-            previous.copy_from_slice(hmac::sign(key, data).as_ref());
-        }
-    } else {
-        hkdf_tag_heap(key, chained, previous, info, index, needed);
-    }
 }
 
 #[cold]
@@ -576,6 +582,17 @@ const ESCAPE_LEN: [u8; 256] = {
     table
 };
 
+const CONTROL_ESCAPES: [[u8; 6]; 32] = {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [[0u8; 6]; 32];
+    let mut byte = 0usize;
+    while byte < 32 {
+        table[byte] = [b'\\', b'u', b'0', b'0', HEX[byte >> 4], HEX[byte & 0x0f]];
+        byte += 1;
+    }
+    table
+};
+
 fn escaped_len(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     let mut len = 0usize;
@@ -627,7 +644,6 @@ fn escape_into(value: &str, out: &mut String) {
 }
 
 fn escape_chars(value: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = value.as_bytes();
     let mut start = 0usize;
     for (at, &byte) in bytes.iter().enumerate() {
@@ -645,9 +661,9 @@ fn escape_chars(value: &str, out: &mut String) {
                         out.push_str(&value[start..at]);
                     }
                 }
-                out.push_str("\\u00");
-                out.push(char::from(HEX[usize::from(byte >> 4)]));
-                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                let control =
+                    unsafe { std::str::from_utf8_unchecked(&CONTROL_ESCAPES[usize::from(byte)]) };
+                out.push_str(control);
                 start = at + 1;
                 continue;
             }
