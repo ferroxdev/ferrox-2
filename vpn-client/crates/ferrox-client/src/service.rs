@@ -153,6 +153,7 @@ struct Service {
     connect_generation: u64,
     connect_tx: Sender<ConnectDone>,
     connect_rx: Receiver<ConnectDone>,
+    connect_supervisor: Option<Sender<()>>,
 }
 
 impl Service {
@@ -199,6 +200,7 @@ impl Service {
             connect_generation: 0,
             connect_tx,
             connect_rx,
+            connect_supervisor: None,
         }
     }
 
@@ -214,11 +216,9 @@ impl Service {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Settle a still-starting connect before teardown: cancel and join its worker (bounded by the start loop's cancel poll) so no engine child outlives the service.
+        // Settle a still-starting connect before teardown: cancel, release the parked supervisor, and join it (bounded by the start loop's cancel poll) so no engine child outlives the service.
         self.connect_cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.connect_worker.take() {
-            let _ = worker.join();
-        }
+        self.release_connect_supervisor();
         self.disconnect();
         self.save();
         self.events.emit(Event::Shutdown);
@@ -250,7 +250,10 @@ impl Service {
             Command::Connect => self.connect(),
             Command::Disconnect => self.disconnect(),
             Command::Toggle => {
-                if self.state.is_connected() || self.connect_worker.is_some() {
+                if self.state.is_connected()
+                    || (self.connect_worker.is_some()
+                        && matches!(self.state, ConnectionState::Connecting))
+                {
                     self.disconnect();
                 } else {
                     self.connect();
@@ -661,6 +664,8 @@ impl Service {
         let done_tx = self.connect_tx.clone();
         let events = self.events.clone();
         let settings = self.store.settings.clone();
+        // The worker stays parked as the engine's supervisor for the engine's whole life: Linux PDEATHSIG tracks the forking thread, so a worker that exited after startup would SIGTERM the just-started engine within milliseconds (the service then saw a dead child and disconnected at once). Release happens in `release_connect_supervisor` once the engine is stopped.
+        let (supervisor_tx, supervisor_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("ferrox-connect".to_owned())
             .spawn(move || {
@@ -679,21 +684,31 @@ impl Service {
                     profile,
                     missing_assets,
                 });
+                let _ = supervisor_rx.recv();
             });
         match worker {
-            Ok(handle) => self.connect_worker = Some(handle),
+            Ok(handle) => {
+                self.connect_worker = Some(handle);
+                self.connect_supervisor = Some(supervisor_tx);
+            }
             Err(error) => self.fail(&format!("cannot start the connect worker: {error}")),
+        }
+    }
+
+    /// Release the parked connect supervisor and join it. The worker thread is the spawned engine's PDEATHSIG parent on Linux, so it must outlive the engine: callers release it only once the engine is stopped (or never started). The release send is buffered (capacity 1), so this never blocks on a worker still inside its ready-wait; the join then waits out that startup's cancel poll.
+    fn release_connect_supervisor(&mut self) {
+        if let Some(tx) = self.connect_supervisor.take() {
+            let _ = tx.send(());
+        }
+        if let Some(worker) = self.connect_worker.take() {
+            let _ = worker.join();
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn finish_connect(&mut self, done: ConnectDone) {
-        if let Some(worker) = self.connect_worker.take() {
-            let _ = worker.join();
-        }
-        if done.generation != self.connect_generation {
-            return;
-        }
+        let stale = done.generation != self.connect_generation;
+        let cancelled = self.connect_cancel.load(Ordering::Relaxed);
         let ConnectDone {
             generation: _,
             result,
@@ -701,16 +716,20 @@ impl Service {
             profile,
             missing_assets,
         } = done;
-        if self.connect_cancel.load(Ordering::Relaxed) {
-            // A disconnect landed during startup (or startup finished after one): stop whatever came up and settle disconnected without an error toast.
+        if stale || cancelled {
+            // Stop whatever came up (Drop runs the bounded engine stop), release the parked supervisor, and settle disconnected without an error toast. A stale attempt changes no state: a newer connect may already be live.
             drop(result);
-            self.state = ConnectionState::Disconnected;
-            self.events.emit(Event::State(self.state.clone()));
+            self.release_connect_supervisor();
+            if !stale {
+                self.state = ConnectionState::Disconnected;
+                self.events.emit(Event::State(self.state.clone()));
+            }
             return;
         }
         let engine = match result {
             Ok(engine) => engine,
             Err(error) => {
+                self.release_connect_supervisor();
                 self.fail(&error);
                 return;
             }
@@ -851,7 +870,7 @@ impl Service {
     }
 
     fn disconnect(&mut self) {
-        if self.connect_worker.is_some() {
+        if self.connect_worker.is_some() && matches!(self.state, ConnectionState::Connecting) {
             // Startup is still running on its worker: cancel it and let `finish_connect` settle the state. Dropping through the busy guard here is what made Disconnect a no-op for the whole ready wait.
             self.connect_cancel.store(true, Ordering::Relaxed);
             if !matches!(self.state, ConnectionState::Disconnecting) {
@@ -877,6 +896,8 @@ impl Service {
         self.front = None;
         self.meter = None;
         self.engine = None;
+        // The supervisor parks as the (now stopped) engine's PDEATHSIG parent; release it only after the stop above has dropped the engine.
+        self.release_connect_supervisor();
         self.log(
             LogLevel::Info,
             "diagnostics",

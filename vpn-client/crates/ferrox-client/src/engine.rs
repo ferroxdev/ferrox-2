@@ -337,7 +337,7 @@ pub fn start_cancellable(
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
-        // Die with the GUI process: a GUI crash/abort must not orphan an engine holding the TUN device and fronts (its TERM path releases routes via the shutdown watcher).
+        // Die with the spawning thread: PDEATHSIG tracks the forking thread, so the connect worker stays parked as supervisor for the engine's life (see service.rs) — a GUI crash/abort must not orphan an engine holding the TUN device and fronts (its TERM path releases routes via the shutdown watcher).
         let parent_pid = i32::try_from(std::process::id()).unwrap_or(-1);
         unsafe {
             command.pre_exec(move || {

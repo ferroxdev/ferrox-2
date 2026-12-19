@@ -263,8 +263,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => (false, ferrox_client::model::WindowState::default()),
     };
     if geometry.width >= 480.0 && geometry.height >= 360.0 {
-        ui.window()
-            .set_size(slint::LogicalSize::new(geometry.width, geometry.height));
+        // Clamp restored geometry: a window saved on a large display must not resurrect taller than a small laptop screen (elements below the fold read as missing).
+        ui.window().set_size(slint::LogicalSize::new(
+            geometry.width.min(1600.0),
+            geometry.height.min(720.0),
+        ));
     }
     if !start_minimized {
         ui.show()?;

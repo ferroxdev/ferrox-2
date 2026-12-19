@@ -614,8 +614,10 @@ component SpeedChart inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Ferrox VPN";
-    width: 1160px;
-    height: 800px;
+    width: 1080px;
+    height: 640px;
+    min-width: 880px;
+    min-height: 560px;
     background: Theme.bg;
 
     property <bool> compact: root.width < 980px;
@@ -2147,7 +2149,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 560px; height: 408px;
+                width: 560px; height: min(408px, root.height - 24px);
                 VerticalLayout {
                     padding: 20px; spacing: 9px;
                     Text { text: "Use Foxy"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2200,7 +2202,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 560px; height: 380px;
+                width: 560px; height: min(380px, root.height - 24px);
                 VerticalLayout {
                     padding: 20px; spacing: 10px;
                     Text { text: "Import"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2234,7 +2236,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 500px; height: 300px;
+                width: 500px; height: min(300px, root.height - 24px);
                 VerticalLayout {
                     padding: 20px; spacing: 10px;
                     Text { text: root.edit-subscription-id == "" ? "Add subscription" : "Edit subscription"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2275,7 +2277,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 720px; height: 560px;
+                width: min(720px, root.width - 24px); height: min(560px, root.height - 24px);
                 VerticalLayout {
                     padding: 20px; spacing: 10px;
                     Text { text: "Config editor"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2330,7 +2332,8 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 580px; height: 680px;
+                width: 580px; height: min(680px, root.height - 24px);
+                ScrollView {
                 VerticalLayout {
                     padding: 20px; spacing: 8px;
                     Text { text: root.edit-id == "" ? "Add profile" : "Edit profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2498,6 +2501,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -2510,7 +2514,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 380px; height: 430px;
+                width: 380px; height: min(430px, root.height - 24px);
                 VerticalLayout {
                     padding: 20px; spacing: 10px;
                     Text { text: "Share profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
