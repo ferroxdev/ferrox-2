@@ -85,6 +85,7 @@ struct State {
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
+    last_log_refresh: Arc<Mutex<Instant>>,
 }
 
 impl State {
@@ -106,6 +107,7 @@ impl State {
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             toast_seq: Arc::new(AtomicU64::new(0)),
+            last_log_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))),
         }
     }
 
@@ -305,12 +307,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = thread::Builder::new()
                 .name("ferrox-slint-events".to_owned())
                 .spawn(move || {
+                    // Clipboard round-trips can block for tens of ms talking to X11/Wayland: do that work here, never on the UI thread, and hand the UI a plain toast.
+                    let clipboard_or_toast = |event: Event| -> Event {
+                        match event {
+                            Event::ToolOutput { title, text } => {
+                                let copied = arboard::Clipboard::new()
+                                    .and_then(|mut clipboard| clipboard.set_text(text.clone()))
+                                    .is_ok();
+                                Event::Toast {
+                                    level: if copied {
+                                        ferrox_client::ToastLevel::Success
+                                    } else {
+                                        ferrox_client::ToastLevel::Info
+                                    },
+                                    message: if copied {
+                                        format!("{title} copied")
+                                    } else {
+                                        format!("{title}: {text}")
+                                    },
+                                }
+                            }
+                            other => other,
+                        }
+                    };
                     while let Ok(event) = events.recv() {
                         let mut batch = Vec::with_capacity(64);
-                        batch.push(event);
+                        batch.push(clipboard_or_toast(event));
                         while batch.len() < 256 {
                             match events.try_recv() {
-                                Ok(event) => batch.push(event),
+                                Ok(event) => batch.push(clipboard_or_toast(event)),
                                 Err(_) => break,
                             }
                         }
@@ -503,6 +528,32 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 })
                 .into(),
         );
+        if protocol == Protocol::OpenVpn
+            && let Some(form) = profile
+                .raw
+                .as_deref()
+                .and_then(ferrox_client::config::openvpn_form_from_raw)
+        {
+            ui.set_edit_userinfo(join_user_pass(&form.username, &form.password).into());
+            ui.set_edit_sni(form.server_name.into());
+            ui.set_edit_transport(form.network.into());
+            ui.set_edit_path(form.data_ciphers.into());
+            ui.set_edit_security(form.auth.into());
+            ui.set_edit_ca_cert(form.ca_cert.into());
+            ui.set_edit_auth_key(form.auth_key.into());
+            ui.set_edit_auth_key_path(form.auth_key_path.into());
+            ui.set_edit_auth_direction(form.auth_direction.into());
+        }
+        if protocol == Protocol::OpenConnect
+            && let Some(form) = profile
+                .raw
+                .as_deref()
+                .and_then(ferrox_client::config::openconnect_form_from_raw)
+        {
+            ui.set_edit_userinfo(join_user_pass(&form.username, &form.password).into());
+            ui.set_edit_auth_group(form.auth_group.into());
+            ui.set_edit_cookie(form.cookie.into());
+        }
         ui.set_edit_enabled(profile.enabled);
         ui.set_show_profile(true);
     });
@@ -523,6 +574,69 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             let profiles = s.raw_profiles.lock().expect("profiles lock");
             profiles.iter().find(|profile| profile.id == id).cloned()
         });
+        let selected = protocol_at(form.protocol);
+        if selected == Protocol::OpenVpn || selected == Protocol::OpenConnect {
+            // Tunnel protocols carry a raw outbound (CA/key material, full server URLs): the generic fields map onto the settings document the shared builders in ferrox-client produce.
+            if form.address.trim().is_empty() {
+                show_toast(
+                    &ui,
+                    "a server address is required".to_owned(),
+                    2,
+                    &s.toast_seq,
+                );
+                return false;
+            }
+            let (username, password) = split_user_pass(&form.userinfo);
+            let raw = if selected == Protocol::OpenVpn {
+                let extra_servers = existing
+                    .as_ref()
+                    .and_then(|profile| profile.raw.as_deref())
+                    .and_then(ferrox_client::config::openvpn_form_from_raw)
+                    .map_or_else(Vec::new, |form| form.extra_servers);
+                ferrox_client::config::openvpn_outbound_json(&ferrox_client::config::OpenVpnForm {
+                    server: form.address.trim().to_owned(),
+                    port: u16::try_from(form.port).unwrap_or(0),
+                    network: form.transport.trim().to_ascii_lowercase(),
+                    username,
+                    password,
+                    server_name: form.sni.trim().to_owned(),
+                    ca_cert: form.ca_cert.trim().to_owned(),
+                    auth_key: form.auth_key.trim().to_owned(),
+                    auth_key_path: form.auth_key_path.trim().to_owned(),
+                    auth_direction: form.auth_direction.trim().to_ascii_lowercase(),
+                    data_ciphers: form.path.trim().to_owned(),
+                    auth: form.security.trim().to_owned(),
+                    extra_servers,
+                    ..ferrox_client::config::OpenVpnForm::default()
+                })
+            } else {
+                ferrox_client::config::openconnect_outbound_json(
+                    &ferrox_client::config::OpenConnectForm {
+                        server: form.address.trim().to_owned(),
+                        username,
+                        password,
+                        auth_group: form.auth_group.trim().to_owned(),
+                        cookie: form.cookie.trim().to_owned(),
+                    },
+                )
+            };
+            let mut updated =
+                existing.unwrap_or_else(|| Profile::new(form.name.to_string(), selected));
+            updated.name = form.name.to_string();
+            updated.protocol = selected;
+            updated.address = form.address.trim().to_owned();
+            updated.port = u16::try_from(form.port).unwrap_or(0);
+            updated.link = None;
+            updated.raw = Some(raw);
+            updated.enabled = form.enabled;
+            if target.is_some() {
+                h.post(Command::UpdateProfile(Box::new(updated)));
+            } else {
+                h.post(Command::AddProfile(Box::new(updated)));
+            }
+            s.refresh_profiles(&ui);
+            return true;
+        }
         if let Some(profile) = &existing
             && profile.link.is_none()
             && profile.raw.is_some()
@@ -1268,19 +1382,8 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
             url,
         } => apply_update(ui, &current, &latest, &url, state),
         Event::ToolOutput { title, text } => {
-            let copied = arboard::Clipboard::new()
-                .and_then(|mut clipboard| clipboard.set_text(text.clone()))
-                .is_ok();
-            show_toast(
-                ui,
-                if copied {
-                    format!("{title} copied")
-                } else {
-                    format!("{title}: {text}")
-                },
-                1,
-                &state.toast_seq,
-            );
+            // Clipboard work happens in the event pump; this arm is only a defensive fallback.
+            show_toast(ui, format!("{title}: {text}"), 1, &state.toast_seq);
         }
         Event::ExitInfo {
             ip,
@@ -1366,7 +1469,15 @@ fn apply_update(ui: &AppWindow, current: &str, latest: &str, url: &str, state: &
 fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
     match ui.get_page() {
         0 => state.refresh_recent_logs(ui),
-        7 => state.refresh_logs(ui),
+        // The full log model rebuilds up to 600 rows: during a startup burst that lands on every event batch and thrashes layout. Coalesce to ~10 Hz; the next batch refreshes again.
+        7 => {
+            let mut last = state.last_log_refresh.lock().expect("log refresh lock");
+            if last.elapsed() >= Duration::from_millis(100) {
+                *last = Instant::now();
+                drop(last);
+                state.refresh_logs(ui);
+            }
+        }
         _ => {}
     }
 }
@@ -1824,7 +1935,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 16] = [
+const PROTOCOLS: [Protocol; 18] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -1841,6 +1952,8 @@ const PROTOCOLS: [Protocol; 16] = [
     Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
+    Protocol::OpenVpn,
+    Protocol::OpenConnect,
 ];
 
 fn protocol_at(index: i32) -> Protocol {
@@ -1855,6 +1968,21 @@ fn protocol_index(protocol: Protocol) -> i32 {
         .iter()
         .position(|candidate| *candidate == protocol)
         .map_or(0, |index| i32::try_from(index).unwrap_or(0))
+}
+
+fn join_user_pass(user: &str, pass: &str) -> String {
+    if pass.is_empty() {
+        user.to_owned()
+    } else {
+        format!("{user}:{pass}")
+    }
+}
+
+fn split_user_pass(value: &str) -> (String, String) {
+    match value.split_once(':') {
+        Some((user, pass)) => (user.trim().to_owned(), pass.to_owned()),
+        None => (value.trim().to_owned(), String::new()),
+    }
 }
 
 fn optional(value: &str) -> Option<String> {

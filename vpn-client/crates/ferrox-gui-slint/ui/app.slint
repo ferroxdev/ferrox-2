@@ -34,6 +34,12 @@ export struct ProfileForm {
     host-key: string,
     host-key-algorithms: string,
     client-version: string,
+    ca-cert: string,
+    auth-key: string,
+    auth-key-path: string,
+    auth-direction: string,
+    auth-group: string,
+    cookie: string,
     enabled: bool,
 }
 
@@ -649,6 +655,12 @@ export component AppWindow inherits Window {
     in-out property <string> edit-host-key: "";
     in-out property <string> edit-host-key-algorithms: "";
     in-out property <string> edit-client-version: "";
+    in-out property <string> edit-ca-cert: "";
+    in-out property <string> edit-auth-key: "";
+    in-out property <string> edit-auth-key-path: "";
+    in-out property <string> edit-auth-direction: "";
+    in-out property <string> edit-auth-group: "";
+    in-out property <string> edit-cookie: "";
     in-out property <bool> edit-enabled: true;
 
     pure function default_port(protocol: int) -> int {
@@ -657,6 +669,7 @@ export component AppWindow inherits Window {
         if (protocol == 13) { return 22; }
         if (protocol == 14) { return 1080; }
         if (protocol == 15) { return 8080; }
+        if (protocol == 16) { return 1194; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -2317,7 +2330,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 580px; height: 600px;
+                width: 580px; height: 680px;
                 VerticalLayout {
                     padding: 20px; spacing: 8px;
                     Text { text: root.edit-id == "" ? "Add profile" : "Edit profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
@@ -2325,7 +2338,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {
@@ -2410,6 +2423,43 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-client-version; }
                         }
                     }
+                    if (root.edit-protocol == 16) : VerticalLayout {
+                        spacing: 8px;
+                        FieldLabel { text: "CA CERTIFICATE (PEM)"; }
+                        TextEdit { height: 84px; vertical-stretch: 0; text <=> root.edit-ca-cert; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "TLS-AUTH KEY PATH"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-auth-key-path; placeholder-text: "/path/to/tls-auth.key"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "TLS-AUTH DIRECTION"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-auth-direction; placeholder-text: "client / server"; }
+                            }
+                        }
+                        FieldLabel { text: "TLS-AUTH KEY (INLINE, OPTIONAL)"; }
+                        TextEdit { height: 60px; vertical-stretch: 0; text <=> root.edit-auth-key; }
+                        Text { text: "TRANSPORT = udp/tcp · PATH = data ciphers · SECURITY = auth digest (e.g. SHA256)"; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    }
+                    if (root.edit-protocol == 17) : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "AUTH GROUP"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-auth-group; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "COOKIE (OPTIONAL)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-cookie; input-type: password; }
+                            }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -2435,6 +2485,12 @@ export component AppWindow inherits Window {
                                                             host-key: root.edit-host-key,
                                     host-key-algorithms: root.edit-host-key-algorithms,
                                     client-version: root.edit-client-version,
+                                    ca-cert: root.edit-ca-cert,
+                                    auth-key: root.edit-auth-key,
+                                    auth-key-path: root.edit-auth-key-path,
+                                    auth-direction: root.edit-auth-direction,
+                                    auth-group: root.edit-auth-group,
+                                    cookie: root.edit-cookie,
                                     enabled: root.edit-enabled,
                                 })) {
                                     root.show-profile = false;

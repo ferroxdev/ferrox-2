@@ -62,6 +62,8 @@ pub fn default_port(protocol: Protocol) -> u16 {
         Protocol::Ssh => 22,
         Protocol::Socks => 1080,
         Protocol::Http => 8080,
+        Protocol::OpenVpn => 1194,
+        Protocol::OpenConnect => 443,
         Protocol::Unknown
         | Protocol::Vless
         | Protocol::Vmess
@@ -93,6 +95,11 @@ fn scheme(protocol: Protocol) -> Result<&'static str, String> {
         Protocol::Ssh => Ok("ssh"),
         Protocol::Socks => Ok("socks"),
         Protocol::Http => Ok("http"),
+        Protocol::OpenConnect => Ok("openconnect"),
+        // OpenVPN carries CA/key material no share link can spell: profiles hold the raw outbound instead (see `config::openvpn_outbound_json`).
+        Protocol::OpenVpn => {
+            Err("OpenVPN profiles carry a raw outbound, not a share link".to_owned())
+        }
         Protocol::Unknown => Err("an unknown protocol cannot be built from fields".to_owned()),
     }
 }
@@ -115,6 +122,7 @@ fn protocol_from_scheme(text: &str) -> Option<Protocol> {
         "ssh" => Protocol::Ssh,
         "socks" | "socks5" | "socks5h" => Protocol::Socks,
         "http" | "https" => Protocol::Http,
+        "openconnect" => Protocol::OpenConnect,
         _ => return None,
     };
     Some(protocol)

@@ -42,6 +42,8 @@ pub enum Protocol {
     Ssh,
     Socks,
     Http,
+    OpenVpn,
+    OpenConnect,
     #[default]
     Unknown,
 }
@@ -65,6 +67,8 @@ impl Protocol {
             Self::Ssh => "SSH",
             Self::Socks => "SOCKS",
             Self::Http => "HTTP",
+            Self::OpenVpn => "OpenVPN",
+            Self::OpenConnect => "OpenConnect",
             Self::Unknown => "Custom",
         }
     }
@@ -90,6 +94,8 @@ impl Protocol {
                 | Self::Ssh
                 | Self::Socks
                 | Self::Http
+                | Self::OpenVpn
+                | Self::OpenConnect
         )
     }
 }

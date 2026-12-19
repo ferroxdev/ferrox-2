@@ -1699,6 +1699,252 @@ fn tag_tun_inbounds(inbounds: &mut [Value]) -> Vec<String> {
     tags
 }
 
+/// The editable OpenVPN fields every GUI form shares. Profiles carry the built outbound in `raw` (there is no share-link spelling for the CA/key material), so the form ⇄ JSON mapping lives here once for all three frontends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenVpnForm {
+    pub server: String,
+    pub port: u16,
+    pub network: String,
+    pub username: String,
+    pub password: String,
+    pub server_name: String,
+    pub ca_cert: String,
+    pub client_cert: String,
+    pub client_key: String,
+    pub auth_key: String,
+    pub auth_key_path: String,
+    pub auth_direction: String,
+    pub data_ciphers: String,
+    pub auth: String,
+    /// Additional `remote` lines from an imported `.ovpn` beyond the first, preserved across edits the form cannot show.
+    pub extra_servers: Vec<(String, u16, String)>,
+}
+
+/// Build the engine outbound document (`{"protocol":"openvpn",...}`) a form saves into `Profile.raw`.
+pub fn openvpn_outbound_json(form: &OpenVpnForm) -> String {
+    let mut settings = Map::new();
+    if form.extra_servers.is_empty() {
+        settings.insert("server".to_owned(), json!(form.server));
+        if form.port != 0 {
+            settings.insert("server_port".to_owned(), json!(form.port));
+        }
+    } else {
+        let mut servers = vec![json!({"server": form.server, "server_port": form.port})];
+        if form.network == "tcp" {
+            servers[0]["network"] = json!("tcp");
+        }
+        for (host, port, network) in &form.extra_servers {
+            let mut entry = json!({"server": host, "server_port": port});
+            if network == "tcp" {
+                entry["network"] = json!("tcp");
+            }
+            servers.push(entry);
+        }
+        settings.insert("servers".to_owned(), json!(servers));
+    }
+    if form.network == "tcp" && form.extra_servers.is_empty() {
+        settings.insert("network".to_owned(), json!("tcp"));
+    }
+    if !form.username.is_empty() {
+        settings.insert("username".to_owned(), json!(form.username));
+    }
+    if !form.password.is_empty() {
+        settings.insert("password".to_owned(), json!(form.password));
+    }
+    if !form.auth.is_empty() {
+        settings.insert("auth".to_owned(), json!(form.auth));
+    }
+    let ciphers: Vec<String> = form
+        .data_ciphers
+        .split(',')
+        .map(str::trim)
+        .filter(|cipher| !cipher.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if !ciphers.is_empty() {
+        settings.insert("data_ciphers".to_owned(), json!(ciphers));
+    }
+    let mut tls = Map::new();
+    if !form.server_name.is_empty() {
+        tls.insert("server_name".to_owned(), json!(form.server_name));
+    }
+    if !form.ca_cert.is_empty() {
+        tls.insert("certificate".to_owned(), json!([form.ca_cert]));
+    }
+    if !form.client_cert.is_empty() {
+        tls.insert("client_certificate".to_owned(), json!([form.client_cert]));
+    }
+    if !form.client_key.is_empty() {
+        tls.insert("client_key".to_owned(), json!([form.client_key]));
+    }
+    if !form.auth_key_path.is_empty() || !form.auth_key.is_empty() {
+        let mut wrap = Map::new();
+        wrap.insert("type".to_owned(), json!("tls_auth"));
+        if !form.auth_key_path.is_empty() {
+            wrap.insert("key_path".to_owned(), json!(form.auth_key_path));
+        } else {
+            let lines: Vec<String> = form.auth_key.lines().map(ToOwned::to_owned).collect();
+            wrap.insert("key".to_owned(), json!(lines));
+        }
+        if !form.auth_direction.is_empty() {
+            wrap.insert("direction".to_owned(), json!(form.auth_direction));
+        }
+        tls.insert("control_wrap".to_owned(), Value::Object(wrap));
+    }
+    if !tls.is_empty() {
+        settings.insert("tls".to_owned(), Value::Object(tls));
+    }
+    json!({"protocol": "openvpn", "settings": settings}).to_string()
+}
+
+/// Read the form back out of a profile's raw outbound; `None` for any other shape.
+pub fn openvpn_form_from_raw(raw: &str) -> Option<OpenVpnForm> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    if value.get("protocol").and_then(Value::as_str) != Some("openvpn") {
+        return None;
+    }
+    let settings = value.get("settings")?;
+    let text = |key: &str| {
+        settings
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let first_text = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut form = OpenVpnForm {
+        network: text("network"),
+        username: text("username"),
+        password: text("password"),
+        auth: text("auth"),
+        ..OpenVpnForm::default()
+    };
+    form.data_ciphers = settings
+        .get("data_ciphers")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    if let Some(server) = settings.get("server").and_then(Value::as_str) {
+        form.server = server.to_owned();
+        form.port = settings
+            .get("server_port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(1194);
+    } else if let Some(servers) = settings.get("servers").and_then(Value::as_array) {
+        for (at, entry) in servers.iter().enumerate() {
+            let host = first_text(entry, "server");
+            let port = entry
+                .get("server_port")
+                .and_then(Value::as_u64)
+                .and_then(|port| u16::try_from(port).ok())
+                .unwrap_or(1194);
+            let network = first_text(entry, "network");
+            if at == 0 {
+                form.server = host;
+                form.port = port;
+                if form.network.is_empty() {
+                    form.network = network;
+                }
+            } else {
+                form.extra_servers.push((host, port, network));
+            }
+        }
+    }
+    let tls = settings.get("tls")?;
+    form.server_name = first_text(tls, "server_name");
+    let first_pem = |key: &str| {
+        tls.get(key)
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    form.ca_cert = first_pem("certificate");
+    form.client_cert = first_pem("client_certificate");
+    form.client_key = first_pem("client_key");
+    if let Some(wrap) = tls.get("control_wrap") {
+        form.auth_key_path = first_text(wrap, "key_path");
+        form.auth_direction = first_text(wrap, "direction");
+        if form.auth_key_path.is_empty() {
+            form.auth_key = wrap
+                .get("key")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+        }
+    }
+    Some(form)
+}
+
+/// The editable OpenConnect fields every GUI form shares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenConnectForm {
+    pub server: String,
+    pub username: String,
+    pub password: String,
+    pub auth_group: String,
+    pub cookie: String,
+}
+
+/// Build the engine outbound document a form saves into `Profile.raw`.
+pub fn openconnect_outbound_json(form: &OpenConnectForm) -> String {
+    let mut settings = Map::new();
+    settings.insert("server".to_owned(), json!(form.server));
+    if !form.username.is_empty() {
+        settings.insert("username".to_owned(), json!(form.username));
+    }
+    if !form.password.is_empty() {
+        settings.insert("password".to_owned(), json!(form.password));
+    }
+    if !form.auth_group.is_empty() {
+        settings.insert("auth_group".to_owned(), json!(form.auth_group));
+    }
+    if !form.cookie.is_empty() {
+        settings.insert("cookie".to_owned(), json!(form.cookie));
+    }
+    json!({"protocol": "openconnect", "settings": settings}).to_string()
+}
+
+/// Read the form back out of a profile's raw outbound; `None` for any other shape.
+pub fn openconnect_form_from_raw(raw: &str) -> Option<OpenConnectForm> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    if value.get("protocol").and_then(Value::as_str) != Some("openconnect") {
+        return None;
+    }
+    let settings = value.get("settings")?;
+    let text = |key: &str| {
+        settings
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Some(OpenConnectForm {
+        server: text("server"),
+        username: text("username"),
+        password: text("password"),
+        auth_group: text("auth_group"),
+        cookie: text("cookie"),
+    })
+}
+
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
     dns.fake_dns
         .then(|| json!({"ipPool": "198.18.0.0/15", "poolSize": 32768}))
@@ -1879,6 +2125,10 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Snell => Ok(snell_outbound(&share)),
         Protocol::Naive => Ok(naive_outbound(&share)),
         Protocol::Wireguard => wireguard_outbound(&share),
+        // Both tunnel protocols are carried as raw outbounds (CA/key material and full server URLs have no share-link spelling the editor round-trips); a bare link for either is refused here rather than misbuilt.
+        Protocol::OpenVpn | Protocol::OpenConnect => {
+            Err("this protocol is carried as a raw outbound; import it as a profile".to_owned())
+        }
         Protocol::Unknown => Err("an unknown protocol needs a raw outbound".to_owned()),
     }
 }
@@ -2998,6 +3248,58 @@ mod tests {
             value["dns"]["servers"][1]["address"],
             "https://cloudflare-dns.com/dns-query"
         );
+    }
+
+    #[test]
+    fn openvpn_and_openconnect_forms_round_trip_through_raw_outbounds() {
+        let form = OpenVpnForm {
+            server: "vpn.example.com".to_owned(),
+            port: 1194,
+            network: "tcp".to_owned(),
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            server_name: "edge.example.com".to_owned(),
+            ca_cert: "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----".to_owned(),
+            auth_key_path: "/keys/tls-auth.key".to_owned(),
+            auth_direction: "client".to_owned(),
+            data_ciphers: "AES-256-GCM, AES-128-GCM".to_owned(),
+            auth: "SHA256".to_owned(),
+            extra_servers: vec![("backup.example.com".to_owned(), 443, "tcp".to_owned())],
+            ..OpenVpnForm::default()
+        };
+        let raw = openvpn_outbound_json(&form);
+        let back = openvpn_form_from_raw(&raw).expect("parses back");
+        assert_eq!(back.server, form.server);
+        assert_eq!(back.port, 1194);
+        assert_eq!(back.network, "tcp");
+        assert_eq!(back.username, "alice");
+        assert_eq!(back.password, "secret");
+        assert_eq!(back.server_name, "edge.example.com");
+        assert_eq!(back.ca_cert, form.ca_cert);
+        assert_eq!(back.auth_key_path, "/keys/tls-auth.key");
+        assert_eq!(back.auth_direction, "client");
+        assert_eq!(
+            back.extra_servers,
+            vec![("backup.example.com".to_owned(), 443, "tcp".to_owned())]
+        );
+        let value: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(value["protocol"], "openvpn");
+        assert_eq!(
+            value["settings"]["servers"][1]["server"],
+            "backup.example.com"
+        );
+        assert_eq!(value["settings"]["auth"], "SHA256");
+        let connect = OpenConnectForm {
+            server: "https://vpn.example.com:8443/group".to_owned(),
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            auth_group: "staff".to_owned(),
+            cookie: String::new(),
+        };
+        let raw = openconnect_outbound_json(&connect);
+        assert_eq!(openconnect_form_from_raw(&raw), Some(connect));
+        assert!(openconnect_form_from_raw("{}").is_none());
+        assert!(openvpn_form_from_raw("{}").is_none());
     }
 
     #[test]

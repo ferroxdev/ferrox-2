@@ -686,6 +686,7 @@ impl Service {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn finish_connect(&mut self, done: ConnectDone) {
         if let Some(worker) = self.connect_worker.take() {
             let _ = worker.join();
@@ -1031,21 +1032,28 @@ impl Service {
                 return;
             }
         }
-        let mut profiles = match import::parse_link(text) {
-            Ok(profile) => vec![profile],
-            Err(link_error) => {
-                let format = import::detect_format(text);
-                match import::parse_subscription(text, format) {
-                    Ok(profiles) => profiles,
-                    Err(error) => {
-                        self.toast(
-                            ToastLevel::Error,
-                            format!("import failed: {link_error}; {error}"),
-                        );
-                        return;
+        let mut profiles = match import::parse_openvpn_if(text) {
+            Some(Ok(profile)) => vec![profile],
+            Some(Err(error)) => {
+                self.toast(ToastLevel::Error, format!("import failed: {error}"));
+                return;
+            }
+            None => match import::parse_link(text) {
+                Ok(profile) => vec![profile],
+                Err(link_error) => {
+                    let format = import::detect_format(text);
+                    match import::parse_subscription(text, format) {
+                        Ok(profiles) => profiles,
+                        Err(error) => {
+                            self.toast(
+                                ToastLevel::Error,
+                                format!("import failed: {link_error}; {error}"),
+                            );
+                            return;
+                        }
                     }
                 }
-            }
+            },
         };
         for profile in &mut profiles {
             profile.id = crate::model::new_id();
