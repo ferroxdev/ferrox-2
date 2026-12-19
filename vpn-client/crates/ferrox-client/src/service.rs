@@ -240,6 +240,7 @@ impl Service {
         self.events.emit(Event::Logs(logs));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle(&mut self, command: Command) {
         match command {
             Command::AddProfile(profile) => self.add_profile(*profile),
