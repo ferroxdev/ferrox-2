@@ -972,12 +972,8 @@ fn serve_http(
         if line.is_empty() {
             break;
         }
-        let lower: Vec<u8> = line
-            .iter()
-            .take("proxy-authorization:".len())
-            .copied()
-            .map(u8::to_ascii_lowercase)
-            .collect();
+        let mut lower: Vec<u8> = line[..line.len().min("proxy-authorization:".len())].to_vec();
+        lower.make_ascii_lowercase();
         if lower.starts_with(b"proxy-connection:") || lower.starts_with(b"proxy-authorization:") {
             continue;
         }

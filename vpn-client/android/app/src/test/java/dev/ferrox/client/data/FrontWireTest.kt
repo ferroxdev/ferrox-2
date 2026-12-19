@@ -18,7 +18,7 @@ class FrontWireTest {
         val invalid = ByteArrayInputStream(byteArrayOf(2, 0xC3.toByte(), 0x28, 0, 80))
         assertThrows(IOException::class.java) { readTarget(invalid, 3) }
         val host = "exämple.test".toByteArray(Charsets.UTF_8)
-        val valid = ByteArrayInputStream(byteArrayOf(host.size.toByte()) + host + byteArrayOf(1, -29))
+        val valid = ByteArrayInputStream(byteArrayOf(host.size.toByte()) + host + byteArrayOf(1, 0xBB.toByte()))
         val target = readTarget(valid, 3) as Target.Domain
         assertEquals("exämple.test", target.host)
         assertEquals(443, target.port)
