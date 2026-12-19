@@ -268,8 +268,7 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
     let udp_size = if at + OPT_LEN <= message.len() {
         let opt_type = u16::from_be_bytes([message[at + 1], message[at + 2]]);
         if opt_type == TYPE_OPT {
-            usize::from(u16::from_be_bytes([message[at + 3], message[at + 4]]))
-                .clamp(512, 4096)
+            usize::from(u16::from_be_bytes([message[at + 3], message[at + 4]])).clamp(512, 4096)
         } else {
             512
         }
@@ -408,10 +407,7 @@ mod tests {
 
     #[test]
     fn decoder_ignores_inline_dots_and_case() {
-        assert_eq!(
-            base32_decode(b"mzxw6.ytboI"),
-            base32_decode(b"mzxw6ytboi")
-        );
+        assert_eq!(base32_decode(b"mzxw6.ytboI"), base32_decode(b"mzxw6ytboi"));
         assert_eq!(base32_decode(b"mzxw6ytboi"), Some(b"foobar".to_vec()));
     }
 
@@ -431,8 +427,15 @@ mod tests {
         assert_eq!(parsed.txn, 0x4321);
         assert_eq!(parsed.payload, payload);
         let answer = vec![0x5au8; 300];
-        let response =
-            append_response(0x4321, &parsed.question, parsed.rd, parsed.cd, 0, &answer, 1232);
+        let response = append_response(
+            0x4321,
+            &parsed.question,
+            parsed.rd,
+            parsed.cd,
+            0,
+            &answer,
+            1232,
+        );
         assert_eq!(
             parse_response(&response, 0x4321).as_deref(),
             Some(answer.as_slice())
@@ -447,11 +450,21 @@ mod tests {
         let parsed = parsed_query(&query, &zone);
         assert!(parsed.rd);
         assert!(parsed.cd);
-        let response =
-            append_response(0x1234, &parsed.question, parsed.rd, parsed.cd, 0, b"ok", 1232);
+        let response = append_response(
+            0x1234,
+            &parsed.question,
+            parsed.rd,
+            parsed.cd,
+            0,
+            b"ok",
+            1232,
+        );
         assert_eq!(response[2] & 0x01, 0x01);
         assert_eq!(response[3] & 0x10, 0x10);
-        assert_eq!(parse_response(&response, 0x1234).as_deref(), Some(b"ok".as_slice()));
+        assert_eq!(
+            parse_response(&response, 0x1234).as_deref(),
+            Some(b"ok".as_slice())
+        );
     }
 
     #[test]

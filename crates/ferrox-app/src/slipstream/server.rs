@@ -90,9 +90,7 @@ impl SlipstreamServer {
         let zone = Zone::parse(zone)?;
         let config = server_config(entry)?;
         let socket = UdpSocket::bind(address).map_err(io_string)?;
-        socket
-            .set_read_timeout(Some(TICK))
-            .map_err(io_string)?;
+        socket.set_read_timeout(Some(TICK)).map_err(io_string)?;
         Ok(SlipstreamServer {
             zone,
             config,
@@ -158,8 +156,7 @@ impl SlipstreamServer {
             }
             let fresh = conn.engine.take_new_streams();
             for id in fresh {
-                let stream =
-                    dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
+                let stream = dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
                 match stream {
                     Some(stream) => {
                         conn.bridges.insert(id, Bridge::new(stream));
@@ -232,7 +229,7 @@ impl SlipstreamServer {
 
     fn drop_conn(&mut self, index: usize) {
         if let Some(mut conn) = self.conns[index].take() {
-            for (_, mut bridge) in conn.bridges.drain() {
+            for (_, bridge) in conn.bridges.drain() {
                 let _ = bridge.stream.shutdown(Shutdown::Both);
             }
         }

@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::Side;
 use rustls::client::ClientConfig;
 use rustls::pki_types::ServerName;
 use rustls::quic::{Connection, DirectionalKeys, KeyChange, Keys, Version};
 use rustls::server::ServerConfig;
-use rustls::Side;
 
 use super::Res;
 
@@ -279,7 +279,8 @@ impl Engine {
             let params = params.to_vec();
             self.apply_peer_params(&params)?;
         }
-        let ready_now = self.keys[ONE_RTT].is_some() && !self.tls.is_handshaking() && self.peer_params;
+        let ready_now =
+            self.keys[ONE_RTT].is_some() && !self.tls.is_handshaking() && self.peer_params;
         if ready_now && !self.ready {
             self.ready = true;
             if self.side == Side::Server {
@@ -399,9 +400,7 @@ impl Engine {
     }
 
     pub(super) fn stream_write_done(&self, id: u64) -> bool {
-        self.streams
-            .get(&id)
-            .is_some_and(|stream| stream.fin_sent)
+        self.streams.get(&id).is_some_and(|stream| stream.fin_sent)
     }
 
     pub(super) fn stream_send_buffered(&self, id: u64) -> usize {
@@ -595,11 +594,14 @@ impl Engine {
             ),
             None => return false,
         };
-        let header_base = base + if send_offset > 0 { varint_len(send_offset) } else { 0 };
-        let data_room = usize::try_from(
-            peer_data_room.min(peer_limit.saturating_sub(send_offset)),
-        )
-        .unwrap_or(usize::MAX);
+        let header_base = base
+            + if send_offset > 0 {
+                varint_len(send_offset)
+            } else {
+                0
+            };
+        let data_room = usize::try_from(peer_data_room.min(peer_limit.saturating_sub(send_offset)))
+            .unwrap_or(usize::MAX);
         let mut take = send_len
             .min(data_room)
             .min(remaining.saturating_sub(header_base + 1));
@@ -666,11 +668,13 @@ impl Engine {
     }
 
     fn next_send_stream(&self) -> Option<u64> {
-        let pending = |stream: &Stream| {
-            !stream.send.is_empty() || (stream.fin_queued && !stream.fin_sent)
-        };
+        let pending =
+            |stream: &Stream| !stream.send.is_empty() || (stream.fin_queued && !stream.fin_sent);
         self.streams
-            .range((std::ops::Bound::Excluded(self.stream_rr), std::ops::Bound::Unbounded))
+            .range((
+                std::ops::Bound::Excluded(self.stream_rr),
+                std::ops::Bound::Unbounded,
+            ))
             .find_map(|(&id, stream)| pending(stream).then_some(id))
             .or_else(|| {
                 self.streams
@@ -750,15 +754,16 @@ impl Engine {
         Ok(())
     }
 
-    fn retransmit_space(&mut self, space: usize, now: Instant, out: &mut Vec<Vec<u8>>) -> Res<bool> {
+    fn retransmit_space(
+        &mut self,
+        space: usize,
+        now: Instant,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Res<bool> {
         let pto = self.pto();
-        let Some(index) = self
-            .sent
-            .iter()
-            .position(|packet| {
-                packet.space == space && now.saturating_duration_since(packet.sent_at) >= pto
-            })
-        else {
+        let Some(index) = self.sent.iter().position(|packet| {
+            packet.space == space && now.saturating_duration_since(packet.sent_at) >= pto
+        }) else {
             return Ok(false);
         };
         let packet = self.sent.remove(index);
@@ -767,24 +772,18 @@ impl Engine {
     }
 
     fn pto(&self) -> Duration {
-        self.srtt.map_or(Duration::from_millis(300), |srtt| {
-            srtt * 2 + self.rttvar * 4 + Duration::from_millis(25)
-        })
-        .max(Duration::from_millis(150))
+        self.srtt
+            .map_or(Duration::from_millis(300), |srtt| {
+                srtt * 2 + self.rttvar * 4 + Duration::from_millis(25)
+            })
+            .max(Duration::from_millis(150))
     }
 
     fn seal(&self, space: usize, pn: u64, plain: &[u8]) -> Res<Vec<u8>> {
         let keys = self
             .keys(space)
             .ok_or_else(|| "slipstream: packet keys unavailable".to_owned())?;
-        seal_packet(
-            &keys.local,
-            space,
-            pn,
-            plain,
-            &self.dcid,
-            &self.scid,
-        )
+        seal_packet(&keys.local, space, pn, plain, &self.dcid, &self.scid)
     }
 
     pub(super) fn receive(&mut self, datagram: &[u8], now: Instant) -> Res<()> {
@@ -818,12 +817,8 @@ impl Engine {
                     self.dcid.extend_from_slice(&header.scid);
                     self.dcid_locked = true;
                 }
-                let opened = self.open_in_place(
-                    space,
-                    &mut datagram[offset..end],
-                    header.pn_offset,
-                    now,
-                )?;
+                let opened =
+                    self.open_in_place(space, &mut datagram[offset..end], header.pn_offset, now)?;
                 offset = end;
                 if !opened {
                     break;
@@ -1134,8 +1129,7 @@ impl Engine {
             self.tls
                 .read_hs(&data[skip..])
                 .map_err(|error| format!("slipstream: tls read: {error}"))?;
-            self.crypto_next[space] =
-                next.saturating_add((data.len() - skip) as u64);
+            self.crypto_next[space] = next.saturating_add((data.len() - skip) as u64);
             self.pump_tls()?;
         }
         Ok(())

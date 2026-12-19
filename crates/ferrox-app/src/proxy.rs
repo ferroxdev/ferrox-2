@@ -308,8 +308,7 @@ fn slipstream_cert_entry(inbound: &Json) -> Option<ferrox_core::tls::CertEntry> 
                 }
             };
             if let (Some(certificate), Some(private_key)) = (read(cert), read(key))
-                && let Ok(entry) =
-                    ferrox_core::tls::parse_pem_entry(&certificate, &private_key)
+                && let Ok(entry) = ferrox_core::tls::parse_pem_entry(&certificate, &private_key)
             {
                 return Some(entry);
             }
@@ -326,7 +325,11 @@ fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, S
         return None;
     }
     if let Ok(address) = value.parse::<SocketAddr>() {
-        return Some((address.ip().to_string(), address.port(), address.to_string()));
+        return Some((
+            address.ip().to_string(),
+            address.port(),
+            address.to_string(),
+        ));
     }
     if let Some(rest) = value.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
@@ -4445,9 +4448,7 @@ impl Outbound {
             Self::Masque(masque) => masque.edge(),
             Self::Soar(soar) => resolve_outbound(&soar.address, soar.port),
             Self::Dnstt(dnstt) => resolve_outbound(&dnstt.address, dnstt.port),
-            Self::Slipstream(slipstream) => {
-                resolve_outbound(&slipstream.address, slipstream.port)
-            }
+            Self::Slipstream(slipstream) => resolve_outbound(&slipstream.address, slipstream.port),
             Self::Warp(warp) => warp.edge(),
             Self::Psiphon(lane) => Some(lane.endpoint()),
             Self::Metrics { address } => Some(*address),
@@ -36756,7 +36757,11 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
     lock().reset(id);
 }
 
-fn dial_slipstream(client: &Connection, out: &crate::slipstream::SlipstreamOut, target: &Destination) {
+fn dial_slipstream(
+    client: &Connection,
+    out: &crate::slipstream::SlipstreamOut,
+    target: &Destination,
+) {
     let dest = match target {
         Destination::Address(address) => address.to_string(),
         Destination::Name(host, port) => format!("{host}:{port}"),
@@ -52005,7 +52010,9 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
 }
 
 /// The SlipStream outbound's zone and resolver candidates, read once so a bad address refuses the config.
-fn find_slipstream_outbound(root: &Json) -> Result<Option<crate::slipstream::SlipstreamOut>, String> {
+fn find_slipstream_outbound(
+    root: &Json,
+) -> Result<Option<crate::slipstream::SlipstreamOut>, String> {
     let Some(outbound) = root
         .get("outbounds")
         .and_then(Json::as_arr)
@@ -52065,7 +52072,10 @@ fn find_slipstream_outbound(root: &Json) -> Result<Option<crate::slipstream::Sli
             .ok_or("slipstream outbound address is not host[:port]")?;
         push(parsed);
     }
-    if let Some(listed) = settings.get("resolvers").or_else(|| settings.get("resolver")) {
+    if let Some(listed) = settings
+        .get("resolvers")
+        .or_else(|| settings.get("resolver"))
+    {
         let list: Vec<&Json> = match listed {
             Json::Arr(items) => items.iter().collect(),
             Json::Str(_) => vec![listed],
@@ -52079,8 +52089,9 @@ fn find_slipstream_outbound(root: &Json) -> Result<Option<crate::slipstream::Sli
             if resolver.is_empty() {
                 continue;
             }
-            let parsed = slipstream_resolver(resolver, default_port)
-                .ok_or_else(|| format!("slipstream outbound resolver `{resolver}` is not host[:port]"))?;
+            let parsed = slipstream_resolver(resolver, default_port).ok_or_else(|| {
+                format!("slipstream outbound resolver `{resolver}` is not host[:port]")
+            })?;
             push(parsed);
         }
     }

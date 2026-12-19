@@ -83,11 +83,7 @@ impl SlipstreamClient {
         Ok(client)
     }
 
-    pub(crate) fn connect(
-        zone: &str,
-        resolver: SocketAddr,
-        dest: &str,
-    ) -> Res<(Self, u64)> {
+    pub(crate) fn connect(zone: &str, resolver: SocketAddr, dest: &str) -> Res<(Self, u64)> {
         let mut client = Self::session(zone, resolver)?;
         let id = client.open(dest)?;
         Ok((client, id))
@@ -219,7 +215,9 @@ impl SlipstreamClient {
             };
             self.pending.remove(&oldest);
         }
-        self.socket.send_to(query, self.resolver).map_err(io_string)?;
+        self.socket
+            .send_to(query, self.resolver)
+            .map_err(io_string)?;
         self.pending.insert(txn, Instant::now());
         self.last_send = Instant::now();
         Ok(())
@@ -277,7 +275,9 @@ fn io_string(error: std::io::Error) -> String {
 fn client_config() -> Res<Arc<rustls::ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier: Arc<dyn ServerCertVerifier> = Arc::new(AcceptServer {
-        schemes: provider.signature_verification_algorithms.supported_schemes(),
+        schemes: provider
+            .signature_verification_algorithms
+            .supported_schemes(),
     });
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
