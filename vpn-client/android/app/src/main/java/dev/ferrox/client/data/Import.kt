@@ -409,9 +409,10 @@ internal fun parseImportAuthority(authority: String, defaultPort: Int): ImportAu
             portText = ""
         }
     }
-    if (host.isEmpty() || host.any { it.isWhitespace() || it == '/' || it == '?' || it == '#' }) {
+    if (host.isEmpty() || host.any { it <= ' ' || it.isWhitespace() || it == '/' || it == '?' || it == '#' }) {
         return null
     }
+    if (host.toByteArray(Charsets.UTF_8).size > 255) return null
     val port = if (portText.isEmpty()) defaultPort else portText.toIntOrNull() ?: return null
     if (port !in 1..65535) return null
     return ImportAuthority(host, port)

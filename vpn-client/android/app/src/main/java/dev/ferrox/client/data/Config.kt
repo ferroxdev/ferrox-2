@@ -1773,10 +1773,13 @@ private fun dnsBlockOrDefault(dns: DnsSettings, udpLane: Boolean): JsonObject {
     // No DNS block at all leaves resolution to the LAN stub (leak + poisoning on filtered networks), in proxy mode too: always install the encrypted default.
     val block = dnsBlock(dns, udpLane) ?: return defaultTunDns()
     val servers = block["servers"] as? JsonArray
-    if (!servers.isNullOrEmpty()) return block
+    val onlySplitLocalhost = !servers.isNullOrEmpty() && servers.all {
+        (it as? JsonObject)?.get("address")?.jsonPrimitive?.contentOrNull == "localhost"
+    }
+    if (!servers.isNullOrEmpty() && !onlySplitLocalhost) return block
     return buildJsonObject {
         block.forEach { (key, value) -> put(key, value) }
-        put("servers", defaultTunDns()["servers"] as JsonArray)
+        put("servers", JsonArray(servers.orEmpty() + defaultTunDns()["servers"]!!.jsonArray))
     }
 }
 

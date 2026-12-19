@@ -14,6 +14,9 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -582,7 +585,7 @@ private fun socksUdpAssociate(upstreamPort: Int): Pair<Socket, InetSocketAddress
             3 -> {
                 val length = input.read()
                 if (length < 0) throw IOException("unexpected end of stream")
-                InetAddress.getByName(String(ByteArray(length).also { readFully(input, it) }, Charsets.UTF_8))
+                InetAddress.getByName(strictUtf8(ByteArray(length).also { readFully(input, it) }))
             }
             else -> throw IOException("the engine answered an unknown address type")
         }
@@ -595,7 +598,7 @@ private fun socksUdpAssociate(upstreamPort: Int): Pair<Socket, InetSocketAddress
     }
 }
 
-private fun readTarget(input: InputStream, atyp: Int): Target = when (atyp) {
+internal fun readTarget(input: InputStream, atyp: Int): Target = when (atyp) {
     1 -> {
         val address = ByteArray(4)
         readFully(input, address)
@@ -611,7 +614,7 @@ private fun readTarget(input: InputStream, atyp: Int): Target = when (atyp) {
         if (length < 0) throw IOException("unexpected end of stream")
         val host = ByteArray(length)
         readFully(input, host)
-        Target.Domain(String(host, Charsets.UTF_8), readPort(input))
+        Target.Domain(strictUtf8(host), readPort(input))
     }
     else -> throw IOException("unknown address type")
 }
@@ -814,23 +817,58 @@ private fun serveHttp(
         }
         return
     }
-    val rewritten = StringBuilder()
-    rewritten.append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
-    for (line in lines.drop(1)) {
-        if (line.isEmpty()) break
-        if (line.startsWith("Proxy-Connection:", true)) continue
-        if (line.startsWith("Proxy-Authorization:", true)) continue
-        if (line.startsWith("Connection:", true)) continue
-        if (line.startsWith("Host:", true)) continue
-        rewritten.append(line).append("\r\n")
+    // Forward the original header bytes: the lossy text view above is for parsing only, and re-encoding it would corrupt obs-text values (bytes >= 0x80) into replacement characters.
+    val rewritten = ByteArrayOutputStream()
+    rewritten.write("$method $path HTTP/1.1\r\n".toByteArray(Charsets.UTF_8))
+    for (raw in splitCrlf(head.toByteArray()).drop(1)) {
+        if (raw.isEmpty()) break
+        if (hasAsciiPrefixIgnoreCase(raw, "Proxy-Connection:")) continue
+        if (hasAsciiPrefixIgnoreCase(raw, "Proxy-Authorization:")) continue
+        if (hasAsciiPrefixIgnoreCase(raw, "Connection:")) continue
+        if (hasAsciiPrefixIgnoreCase(raw, "Host:")) continue
+        rewritten.write(raw)
+        rewritten.write(byteArrayOf(13, 10))
     }
-    rewritten.append("Host: ").append(target.label).append("\r\n")
-    rewritten.append("Connection: close\r\n\r\n")
+    rewritten.write("Host: ${target.label}\r\n".toByteArray(Charsets.UTF_8))
+    rewritten.write("Connection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
     val upstreamOutput = upstream.getOutputStream()
-    upstreamOutput.write(rewritten.toString().toByteArray())
+    upstreamOutput.write(rewritten.toByteArray())
     if (extra.isNotEmpty()) upstreamOutput.write(extra)
     upstreamOutput.flush()
     relay(client, upstream, target.label, meter)
+}
+
+// A domain arriving with malformed UTF-8 is refused, never lossy-decoded into a different name than the client asked for.
+internal fun strictUtf8(bytes: ByteArray): String = try {
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes)).toString()
+} catch (error: CharacterCodingException) {
+    throw IOException("domain is not valid UTF-8", error)
+}
+
+internal fun splitCrlf(bytes: ByteArray): List<ByteArray> {
+    val lines = mutableListOf<ByteArray>()
+    var start = 0
+    var at = 0
+    while (at + 1 < bytes.size) {
+        if (bytes[at] == 13.toByte() && bytes[at + 1] == 10.toByte()) {
+            lines += bytes.copyOfRange(start, at)
+            at += 2
+            start = at
+        } else {
+            at++
+        }
+    }
+    lines += bytes.copyOfRange(start, bytes.size)
+    return lines
+}
+
+internal fun hasAsciiPrefixIgnoreCase(bytes: ByteArray, prefix: String): Boolean {
+    if (bytes.size < prefix.length) return false
+    val head = String(bytes, 0, prefix.length, Charsets.US_ASCII)
+    return head.equals(prefix, ignoreCase = true)
 }
 
 private fun indexOfHeaderEnd(bytes: ByteArray): Int {

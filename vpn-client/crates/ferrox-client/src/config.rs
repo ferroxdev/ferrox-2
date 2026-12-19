@@ -1542,12 +1542,21 @@ fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
     match dns.as_mut() {
         None => Some(default),
         Some(block) => {
-            let empty = block
-                .get("servers")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty);
-            if empty {
-                block["servers"] = default["servers"].clone();
+            let servers = block.get("servers").and_then(Value::as_array);
+            let only_split_localhost = servers.is_some_and(|list| {
+                !list.is_empty() && list.iter().all(|server| server["address"] == "localhost")
+            });
+            if servers.is_none_or(Vec::is_empty) || only_split_localhost {
+                // Keep any split-localhost entry ahead of the default so local names still answer locally.
+                let mut filled = servers.cloned().unwrap_or_default();
+                filled.extend(
+                    default["servers"]
+                        .as_array()
+                        .expect("default servers")
+                        .iter()
+                        .cloned(),
+                );
+                block["servers"] = json!(filled);
                 if block.get("queryStrategy").is_none() {
                     block["queryStrategy"] = default["queryStrategy"].clone();
                 }
@@ -2960,6 +2969,33 @@ mod tests {
         let value: Value = serde_json::from_str(&config.json).expect("json");
         assert_eq!(
             value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
+    /// Split DNS with every remote server cleared keeps its localhost entry ahead of the default resolver instead of resolving only local names.
+    #[test]
+    fn split_dns_with_cleared_servers_keeps_localhost_and_adds_a_default() {
+        let mut settings = settings();
+        settings.tun = false;
+        settings.dns = crate::model::DnsSettings {
+            split: true,
+            hosts: vec!["10.0.0.5 nas.local".to_owned()],
+            ..crate::model::DnsSettings::default()
+        };
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "localhost");
+        assert_eq!(
+            value["dns"]["servers"][1]["address"],
             "https://cloudflare-dns.com/dns-query"
         );
     }

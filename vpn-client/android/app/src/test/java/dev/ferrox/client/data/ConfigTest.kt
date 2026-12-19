@@ -186,6 +186,27 @@ class ConfigTest {
     }
 
     @Test
+    fun splitDnsWithClearedServersKeepsLocalhostAndAddsADefaultResolver() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val cleared = DnsSettings(
+            servers = emptyList(),
+            dohServers = emptyList(),
+            dotServers = emptyList(),
+            split = true,
+            hosts = listOf("10.0.0.5 nas.local"),
+        )
+        val config = build(profile, Settings(tun = false, dns = cleared), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val servers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+        assertEquals("localhost", servers[0].jsonObject["address"]!!.jsonPrimitive.content)
+        assertEquals(DEFAULT_TUN_DNS, servers[1].jsonObject["address"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun tunKeepsHostOverridesAndAddsADefaultResolver() {
         val profile = Profile(
             name = "test",

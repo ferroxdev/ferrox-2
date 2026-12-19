@@ -16,6 +16,13 @@ import org.junit.Test
 
 class ImportTest {
     @Test
+    fun importAuthorityRefusesControlCharsAndOverlongHosts() {
+        assertNull(parseImportAuthority("ho\u0001st.example:443", 443))
+        assertNull(parseImportAuthority("${"a".repeat(256)}:443", 443))
+        assertEquals("example.com", parseImportAuthority("example.com:443", 443)?.host)
+    }
+
+    @Test
     fun importsABareHttpsHostAsAProfile() {
         val result = importText("https://example.com")
         assertTrue(result is ImportResult.Profiles)

@@ -957,32 +957,45 @@ fn serve_http(
         (target, uri.to_owned(), authority)
     };
     let mut upstream = socks_connect(upstream_port, &target)?;
-    let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
+    // Forward the original header bytes: the lossy text view above is for parsing only, and re-encoding it would corrupt obs-text values (bytes >= 0x80) into replacement characters.
+    let mut raw_lines: Vec<&[u8]> = Vec::new();
+    let mut start = 0;
+    while let Some(at) = head[start..]
+        .windows(2)
+        .position(|window| window == b"\r\n")
+    {
+        raw_lines.push(&head[start..start + at]);
+        start += at + 2;
+    }
+    let mut rewritten = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
     let mut saw_host = false;
-    for line in &header_lines {
+    for line in raw_lines.iter().skip(1) {
         if line.is_empty() {
             break;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
+        let lower: Vec<u8> = line
+            .iter()
+            .take("proxy-authorization:".len())
+            .map(|byte| byte.to_ascii_lowercase())
+            .collect();
+        if lower.starts_with(b"proxy-connection:") || lower.starts_with(b"proxy-authorization:") {
             continue;
         }
         if line
-            .split_once(':')
-            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .split(|byte| *byte == b':')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"host"))
         {
             saw_host = true;
         }
-        rewritten.push_str(line);
-        rewritten.push_str("\r\n");
+        rewritten.extend_from_slice(line);
+        rewritten.extend_from_slice(b"\r\n");
     }
     if !saw_host {
-        rewritten.push_str("Host: ");
-        rewritten.push_str(&authority);
-        rewritten.push_str("\r\n");
+        rewritten.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
     }
-    rewritten.push_str("\r\n");
-    upstream.write_all(rewritten.as_bytes())?;
+    rewritten.extend_from_slice(b"\r\n");
+    upstream.write_all(&rewritten)?;
     if !extra.is_empty() {
         upstream.write_all(&extra)?;
     }
@@ -2083,6 +2096,68 @@ mod tests {
         let mut echoed = [0u8; 4];
         let (read, _from) = udp.recv_from(&mut echoed).expect("echo");
         assert_eq!(&echoed[..read], b"ping");
+    }
+
+    #[test]
+    fn forwarded_header_bytes_survive_obs_text() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut length = [0u8; 1];
+                let _ = stream.read_exact(&mut length);
+                let mut skip = vec![0u8; length[0] as usize + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !captured.windows(4).any(|window| window == b"\r\n\r\n")
+                    && captured.len() < 8192
+                {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => captured.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let _ = seen_tx.send(captured);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let front = Front::start(
+            Listeners {
+                socks: None,
+                http: Some(0),
+                mixed: None,
+            },
+            false,
+            upstream_port,
+            None,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
+        client
+            .write_all(b"GET /path HTTP/1.1\r\nHost: example.test:8443\r\nX-Test: caf\xe9\r\n\r\n")
+            .expect("request");
+        let forwarded = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("upstream captured the forwarded request");
+        assert!(
+            forwarded.windows(3).any(|window| window == b"caf\xe9"),
+            "obs-text header byte forwarded intact: {forwarded:?}"
+        );
+        assert!(
+            !forwarded.windows(3).any(|window| window == b"\xef\xbf\xbd"),
+            "no replacement character in forwarded bytes: {forwarded:?}"
+        );
     }
 
     #[test]
