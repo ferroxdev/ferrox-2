@@ -618,9 +618,9 @@ type relay struct {
 	mu                                sync.Mutex
 	pending                           map[uint16]relayHop
 	next                              uint16
-	queries, upBytes, downBytes       atomic.Int64
-	wg                                sync.WaitGroup
-	stopOnce                          sync.Once
+	queries, answers, upBytes, downBytes atomic.Int64
+	wg                                  sync.WaitGroup
+	stopOnce                            sync.Once
 }
 
 func startRelay(serverAddr string) (*relay, error) {
