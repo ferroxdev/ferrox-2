@@ -1,0 +1,484 @@
+//! DNS carrier: a QUIC packet rides in the query name and returns in TXT records.
+
+use super::Res;
+
+const TYPE_TXT: u16 = 16;
+const TYPE_OPT: u16 = 41;
+const CLASS_IN: u16 = 1;
+const HDR: usize = 12;
+const OPT_LEN: usize = 11;
+const MAX_LABEL: usize = 63;
+const MAX_NAME: usize = 255;
+const INLINE_DOTS: usize = 57;
+const EDNS_PAYLOAD: u16 = 1232;
+const RCODE_FORMAT: u8 = 1;
+const RCODE_SERVER: u8 = 2;
+const RCODE_NAME: u8 = 3;
+
+pub(super) struct Zone {
+    labels: Vec<Vec<u8>>,
+    wire_len: usize,
+}
+
+impl Zone {
+    pub(super) fn parse(input: &str) -> Res<Self> {
+        let text = input.trim().trim_end_matches('.').to_ascii_lowercase();
+        if text.is_empty() {
+            return Err("slipstream: empty zone".to_owned());
+        }
+        if !text.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+            return Err("slipstream: zone must be printable ASCII".to_owned());
+        }
+        let mut labels = Vec::new();
+        for label in text.split('.') {
+            if label.is_empty() || label.len() > MAX_LABEL {
+                return Err("slipstream: bad zone".to_owned());
+            }
+            labels.push(label.as_bytes().to_vec());
+        }
+        let wire_len = labels.iter().map(|label| label.len() + 1).sum::<usize>() + 1;
+        let zone = Zone { labels, wire_len };
+        if zone.max_packet() < 64 {
+            return Err("slipstream: zone too long to carry a QUIC packet".to_owned());
+        }
+        Ok(zone)
+    }
+
+    pub(super) fn max_packet(&self) -> usize {
+        let mut low = 0usize;
+        let mut high = 1024usize;
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let encoded = (mid * 8).div_ceil(5);
+            let labels = if encoded == 0 {
+                0
+            } else {
+                (encoded - 1) / INLINE_DOTS + 1
+            };
+            if encoded + labels + self.wire_len <= MAX_NAME {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
+    fn append(&self, wire: &mut Vec<u8>) {
+        for label in &self.labels {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label);
+        }
+        wire.push(0);
+    }
+}
+
+fn append_opt(buf: &mut Vec<u8>, size: u16) {
+    buf.push(0);
+    buf.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    buf.extend_from_slice(&size.to_be_bytes());
+    buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+}
+
+fn base32_encode(payload: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = Vec::with_capacity((payload.len() * 8).div_ceil(5));
+    for chunk in payload.chunks(5) {
+        let mut block = [0u8; 5];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let bits = u64::from(block[0]) << 32
+            | u64::from(block[1]) << 24
+            | u64::from(block[2]) << 16
+            | u64::from(block[3]) << 8
+            | u64::from(block[4]);
+        let out_len = (chunk.len() * 8).div_ceil(5);
+        for index in 0..out_len {
+            let shift = 35 - index * 5;
+            out.push(ALPHABET[((bits >> shift) & 31) as usize]);
+        }
+    }
+    out
+}
+
+fn base32_decode(encoded: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(encoded.len() * 5 / 8);
+    let mut acc = 0u64;
+    let mut bits = 0u32;
+    for &byte in encoded {
+        if byte == b'.' {
+            continue;
+        }
+        let lower = byte.to_ascii_lowercase();
+        let value = match lower {
+            b'a'..=b'z' => lower - b'a',
+            b'2'..=b'7' => lower - b'2' + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | u64::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u64 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn append_query(txn: u16, payload: &[u8], zone: &Zone) -> Res<Vec<u8>> {
+    let encoded = base32_encode(payload);
+    let mut name_labels: Vec<&[u8]> = encoded.chunks(INLINE_DOTS).collect();
+    let zone_owned: Vec<&[u8]> = zone.labels.iter().map(Vec::as_slice).collect();
+    name_labels.extend(zone_owned);
+    let encoded_len = encoded.len();
+    let label_count = name_labels.len();
+    let wire_name = encoded_len + label_count + zone.wire_len - zone.labels.len();
+    if wire_name > MAX_NAME {
+        return Err("slipstream: query name is too long".to_owned());
+    }
+    let mut wire = Vec::with_capacity(HDR + wire_name + 4 + OPT_LEN);
+    wire.extend_from_slice(&txn.to_be_bytes());
+    wire.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
+    for label in name_labels {
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+    }
+    wire.push(0);
+    wire.extend_from_slice(&TYPE_TXT.to_be_bytes());
+    wire.extend_from_slice(&CLASS_IN.to_be_bytes());
+    append_opt(&mut wire, EDNS_PAYLOAD);
+    Ok(wire)
+}
+
+pub(super) struct Query {
+    pub(super) txn: u16,
+    pub(super) question: Vec<u8>,
+    pub(super) payload: Vec<u8>,
+    pub(super) rd: bool,
+    pub(super) cd: bool,
+    pub(super) udp_size: usize,
+}
+
+pub(super) struct Rejected {
+    pub(super) txn: u16,
+    pub(super) question: Vec<u8>,
+    pub(super) rd: bool,
+    pub(super) cd: bool,
+    pub(super) rcode: u8,
+}
+
+pub(super) enum Incoming {
+    Query(Query),
+    Rejected(Rejected),
+}
+
+pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
+    if message.len() < HDR || message[2] & 0x80 != 0 {
+        return None;
+    }
+    let txn = u16::from_be_bytes([message[0], message[1]]);
+    let rd = message[2] & 0x01 != 0;
+    let cd = message[3] & 0x10 != 0;
+    let qdcount = u16::from_be_bytes([message[4], message[5]]);
+    if qdcount == 0 {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question: Vec::new(),
+            rd,
+            cd,
+            rcode: RCODE_FORMAT,
+        }));
+    }
+    let question_start = HDR;
+    let mut at = HDR;
+    let mut labels: Vec<&[u8]> = Vec::new();
+    loop {
+        let len = usize::from(*message.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        if len > MAX_LABEL || at + len > message.len() {
+            return None;
+        }
+        labels.push(&message[at..at + len]);
+        at += len;
+    }
+    if at + 4 > message.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([message[at], message[at + 1]]);
+    let qclass = u16::from_be_bytes([message[at + 2], message[at + 3]]);
+    at += 4;
+    let question = message[question_start..at].to_vec();
+    if qdcount != 1 {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question,
+            rd,
+            cd,
+            rcode: RCODE_FORMAT,
+        }));
+    }
+    if qtype != TYPE_TXT || qclass != CLASS_IN {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question,
+            rd,
+            cd,
+            rcode: RCODE_NAME,
+        }));
+    }
+    let zone_count = zone.labels.len();
+    if labels.len() <= zone_count {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question,
+            rd,
+            cd,
+            rcode: RCODE_NAME,
+        }));
+    }
+    if labels[labels.len() - zone_count..]
+        .iter()
+        .zip(zone.labels.iter())
+        .any(|(a, b)| a.to_ascii_lowercase() != b[..])
+    {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question,
+            rd,
+            cd,
+            rcode: RCODE_NAME,
+        }));
+    }
+    let mut encoded = Vec::new();
+    for label in &labels[..labels.len() - zone_count] {
+        encoded.extend_from_slice(label);
+    }
+    let Some(payload) = base32_decode(&encoded) else {
+        return Some(Incoming::Rejected(Rejected {
+            txn,
+            question,
+            rd,
+            cd,
+            rcode: RCODE_SERVER,
+        }));
+    };
+    let udp_size = if at + OPT_LEN <= message.len() {
+        let opt_type = u16::from_be_bytes([message[at + 1], message[at + 2]]);
+        if opt_type == TYPE_OPT {
+            usize::from(u16::from_be_bytes([message[at + 3], message[at + 4]]))
+                .clamp(512, 4096)
+        } else {
+            512
+        }
+    } else {
+        512
+    };
+    Some(Incoming::Query(Query {
+        txn,
+        question,
+        payload,
+        rd,
+        cd,
+        udp_size,
+    }))
+}
+
+pub(super) fn append_response(
+    txn: u16,
+    question: &[u8],
+    rd: bool,
+    cd: bool,
+    rcode: u8,
+    payload: &[u8],
+    max: usize,
+) -> Vec<u8> {
+    let payload: &[u8] = if rcode == 0 { payload } else { &[] };
+    let fixed = HDR + question.len() + 12 + OPT_LEN;
+    let mut take = payload
+        .len()
+        .min(max.saturating_sub(fixed + payload.len().div_ceil(255)));
+    while take > 0 && fixed + take + take.div_ceil(255) > max {
+        take -= 1;
+    }
+    let mut response = Vec::with_capacity(fixed + take + take.div_ceil(255));
+    response.extend_from_slice(&txn.to_be_bytes());
+    response.push(0x84 | u8::from(rd));
+    response.push((u8::from(cd) << 4) | (rcode & 0x0f));
+    response.extend_from_slice(&((!question.is_empty()) as u16).to_be_bytes());
+    response.extend_from_slice(&((take > 0) as u16).to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(question);
+    if take > 0 {
+        response.extend_from_slice(&[0xc0, 0x0c]);
+        response.extend_from_slice(&TYPE_TXT.to_be_bytes());
+        response.extend_from_slice(&CLASS_IN.to_be_bytes());
+        response.extend_from_slice(&60u32.to_be_bytes());
+        let rdlen = take + take.div_ceil(255);
+        response.extend_from_slice(&(rdlen as u16).to_be_bytes());
+        for chunk in payload[..take].chunks(255) {
+            response.push(chunk.len() as u8);
+            response.extend_from_slice(chunk);
+        }
+    }
+    append_opt(&mut response, EDNS_PAYLOAD);
+    response
+}
+
+pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
+    if message.len() < HDR + OPT_LEN || u16::from_be_bytes([message[0], message[1]]) != txn {
+        return None;
+    }
+    if message[2] & 0x80 == 0 || message[3] & 0x0f != 0 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([message[4], message[5]]);
+    let an = u16::from_be_bytes([message[6], message[7]]);
+    if qd != 1 || an > 4 {
+        return None;
+    }
+    let mut at = HDR;
+    while *message.get(at)? != 0 {
+        let len = usize::from(*message.get(at)?);
+        at += 1;
+        if at + len > message.len() {
+            return None;
+        }
+        at += len;
+    }
+    at += 1 + 4;
+    let mut out = Vec::new();
+    for _ in 0..an {
+        if *message.get(at)? & 0xc0 == 0xc0 {
+            at += 2;
+        } else {
+            while *message.get(at)? != 0 {
+                let len = usize::from(*message.get(at)?);
+                at += 1;
+                if at + len > message.len() {
+                    return None;
+                }
+                at += len;
+            }
+            at += 1;
+        }
+        let rtype = u16::from_be_bytes([*message.get(at)?, *message.get(at + 1)?]);
+        let class = u16::from_be_bytes([*message.get(at + 2)?, *message.get(at + 3)?]);
+        let rdlen = usize::from(u16::from_be_bytes([
+            *message.get(at + 8)?,
+            *message.get(at + 9)?,
+        ]));
+        at += 10;
+        if at + rdlen > message.len() {
+            return None;
+        }
+        if rtype == TYPE_TXT && class == CLASS_IN {
+            let mut pos = at;
+            let end = at + rdlen;
+            while pos < end {
+                let len = usize::from(*message.get(pos)?);
+                pos += 1;
+                if pos + len > end {
+                    return None;
+                }
+                out.extend_from_slice(&message[pos..pos + len]);
+                pos += len;
+            }
+        }
+        at += rdlen;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base32_roundtrips_every_length() {
+        for length in 0..64 {
+            let input: Vec<u8> = (0..length).map(|index| (index * 37 + 11) as u8).collect();
+            let encoded = base32_encode(&input);
+            assert_eq!(base32_decode(&encoded).as_deref(), Some(input.as_slice()));
+        }
+    }
+
+    #[test]
+    fn decoder_ignores_inline_dots_and_case() {
+        assert_eq!(
+            base32_decode(b"mzxw6.ytboI"),
+            base32_decode(b"mzxw6ytboi")
+        );
+        assert_eq!(base32_decode(b"mzxw6ytboi"), Some(b"foobar".to_vec()));
+    }
+
+    fn parsed_query(message: &[u8], zone: &Zone) -> Query {
+        match parse_query(message, zone).expect("parsed query") {
+            Incoming::Query(query) => query,
+            Incoming::Rejected(_) => panic!("expected a query"),
+        }
+    }
+
+    #[test]
+    fn query_and_txt_response_roundtrip() {
+        let zone = Zone::parse("Example.COM.").expect("zone");
+        let payload = b"slipstream payload";
+        let query = append_query(0x4321, payload, &zone).expect("query");
+        let parsed = parsed_query(&query, &zone);
+        assert_eq!(parsed.txn, 0x4321);
+        assert_eq!(parsed.payload, payload);
+        let answer = vec![0x5au8; 300];
+        let response =
+            append_response(0x4321, &parsed.question, parsed.rd, parsed.cd, 0, &answer, 1232);
+        assert_eq!(
+            parse_response(&response, 0x4321).as_deref(),
+            Some(answer.as_slice())
+        );
+    }
+
+    #[test]
+    fn response_copies_rd_and_cd_flags() {
+        let zone = Zone::parse("example").expect("zone");
+        let mut query = append_query(0x1234, b"x", &zone).expect("query");
+        query[3] |= 0x10;
+        let parsed = parsed_query(&query, &zone);
+        assert!(parsed.rd);
+        assert!(parsed.cd);
+        let response =
+            append_response(0x1234, &parsed.question, parsed.rd, parsed.cd, 0, b"ok", 1232);
+        assert_eq!(response[2] & 0x01, 0x01);
+        assert_eq!(response[3] & 0x10, 0x10);
+        assert_eq!(parse_response(&response, 0x1234).as_deref(), Some(b"ok".as_slice()));
+    }
+
+    #[test]
+    fn wrong_type_and_bad_base32_are_rejected() {
+        let zone = Zone::parse("example").expect("zone");
+        let mut wrong_type = append_query(7, b"x", &zone).expect("query");
+        let qtype = wrong_type.len() - OPT_LEN - 4;
+        wrong_type[qtype..qtype + 2].copy_from_slice(&1u16.to_be_bytes());
+        match parse_query(&wrong_type, &zone).expect("incoming") {
+            Incoming::Rejected(rejected) => assert_eq!(rejected.rcode, RCODE_NAME),
+            Incoming::Query(_) => panic!("expected name error"),
+        }
+        let mut bad_base32 = append_query(8, b"x", &zone).expect("query");
+        bad_base32[HDR + 1] = b'1';
+        match parse_query(&bad_base32, &zone).expect("incoming") {
+            Incoming::Rejected(rejected) => assert_eq!(rejected.rcode, RCODE_SERVER),
+            Incoming::Query(_) => panic!("expected server failure"),
+        }
+    }
+
+    #[test]
+    fn zone_reserves_room_for_the_largest_query() {
+        let zone = Zone::parse("t.example").expect("zone");
+        assert!(zone.max_packet() >= 64);
+        let payload = vec![0u8; zone.max_packet()];
+        let query = append_query(1, &payload, &zone).expect("largest packet fits");
+        let parsed = parsed_query(&query, &zone);
+        assert_eq!(parsed.payload, payload);
+    }
+}

@@ -1526,3 +1526,7 @@ dnstt ops-retired-instructions UNBLESSED scripts/count-ops.sh
 dnstt syscalls-per-connect UNBLESSED scripts/count-ops.sh
 dnstt payload-copies-per-record UNBLESSED no copy checker yet
 dnstt nanoseconds-per-record UNBLESSED .github/workflows/dnstt.yml (bench)
+slipstream ops-retired-instructions UNBLESSED scripts/count-ops.sh
+slipstream syscalls-per-connect UNBLESSED scripts/count-ops.sh
+slipstream payload-copies-per-record UNBLESSED no copy checker yet
+slipstream nanoseconds-per-record UNBLESSED not measured

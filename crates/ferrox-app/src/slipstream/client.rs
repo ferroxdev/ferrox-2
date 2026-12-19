@@ -1,0 +1,475 @@
+//! The DNS side of the client: the QUIC engine rides queries to a resolver and answers in TXT.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rustls::DigitallySignedStruct;
+use rustls::SignatureScheme;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+use super::dns::{self, Zone};
+use super::engine::Engine;
+use super::{ALPN, Res, SNI};
+
+pub(crate) struct SlipstreamClient {
+    zone: Zone,
+    resolver: SocketAddr,
+    socket: UdpSocket,
+    engine: Engine,
+    txn: u16,
+    pending: HashMap<u16, Instant>,
+    last_send: Instant,
+    wake: Arc<AtomicBool>,
+}
+
+const RECV_POLL: Duration = Duration::from_millis(10);
+const IDLE_POLL: Duration = Duration::from_millis(50);
+const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_PENDING: usize = 256;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) struct Waker {
+    socket: UdpSocket,
+    target: SocketAddr,
+    flag: Arc<AtomicBool>,
+}
+
+impl Waker {
+    pub(crate) fn wake(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let _ = self.socket.send_to(&[0], self.target);
+    }
+}
+
+impl SlipstreamClient {
+    pub(crate) fn session(zone: &str, resolver: SocketAddr) -> Res<Self> {
+        let zone = Zone::parse(zone)?;
+        let bind: SocketAddr = if resolver.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let socket = UdpSocket::bind(bind).map_err(io_string)?;
+        socket
+            .set_read_timeout(Some(RECV_POLL))
+            .map_err(io_string)?;
+        let config = client_config()?;
+        let name = ServerName::try_from(SNI)
+            .map_err(|error| format!("slipstream: server name: {error}"))?
+            .to_owned();
+        let engine = Engine::client(config, name, zone.max_packet())?;
+        let mut client = SlipstreamClient {
+            zone,
+            resolver,
+            socket,
+            engine,
+            txn: u16::from_be_bytes(crate::psiphon_ssh::random::<2>()),
+            pending: HashMap::new(),
+            last_send: Instant::now(),
+            wake: Arc::new(AtomicBool::new(false)),
+        };
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        while !client.engine.is_ready() {
+            if Instant::now() >= deadline {
+                return Err("slipstream: handshake timeout".to_owned());
+            }
+            client.pump(deadline)?;
+        }
+        Ok(client)
+    }
+
+    pub(crate) fn connect(
+        zone: &str,
+        resolver: SocketAddr,
+        dest: &str,
+    ) -> Res<(Self, u64)> {
+        let mut client = Self::session(zone, resolver)?;
+        let id = client.open(dest)?;
+        Ok((client, id))
+    }
+
+    pub(crate) fn open_queued(&mut self, _dest: &str) -> Res<u64> {
+        if !self.engine.is_ready() {
+            return Err("slipstream: session is not ready".to_owned());
+        }
+        self.engine.open_stream()
+    }
+
+    pub(crate) fn open(&mut self, dest: &str) -> Res<u64> {
+        let id = self.open_queued(dest)?;
+        self.emit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn flush(&mut self, id: u64, mut data: &[u8]) -> Res<()> {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !data.is_empty() {
+            let count = self.engine.write_stream(id, data)?;
+            data = &data[count..];
+            self.emit()?;
+            if count == 0 {
+                if Instant::now() >= deadline {
+                    return Err("slipstream: write timeout".to_owned());
+                }
+                self.pump(deadline.min(Instant::now() + IDLE_POLL))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(&mut self, id: u64, out: &mut [u8]) -> Res<usize> {
+        self.read_timeout(id, out, IO_TIMEOUT)
+    }
+
+    pub(crate) fn read_timeout(
+        &mut self,
+        id: u64,
+        out: &mut [u8],
+        timeout: Duration,
+    ) -> Res<usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let count = self.engine.read_stream(id, out)?;
+            if count > 0 {
+                return Ok(count);
+            }
+            if self.engine.stream_eof(id) {
+                return Ok(0);
+            }
+            if self.wake.swap(false, Ordering::SeqCst) {
+                return Ok(0);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(0);
+            }
+            self.pump(deadline.min(now + RECV_POLL))?;
+        }
+    }
+
+    pub(crate) fn eof(&self, id: u64) -> bool {
+        self.engine.stream_eof(id)
+    }
+
+    pub(crate) fn close_write(&mut self, id: u64) -> Res<()> {
+        self.engine.close_write(id)?;
+        self.emit()?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !self.engine.stream_write_done(id) {
+            if Instant::now() >= deadline {
+                return Err("slipstream: write timeout".to_owned());
+            }
+            self.pump(deadline.min(Instant::now() + RECV_POLL))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self, id: u64) {
+        self.engine.reset_stream(id);
+        let _ = self.emit();
+    }
+
+    pub(crate) fn waker(&self) -> Option<Waker> {
+        let socket = self.socket.try_clone().ok()?;
+        let local = self.socket.local_addr().ok()?;
+        let target = if local.ip().is_unspecified() {
+            let host = if local.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(host, local.port())
+        } else {
+            local
+        };
+        Some(Waker {
+            socket,
+            target,
+            flag: Arc::clone(&self.wake),
+        })
+    }
+
+    fn emit(&mut self) -> Res<()> {
+        let now = Instant::now();
+        let packets = self.engine.flush(now)?;
+        for packet in packets {
+            let txn = self.txn;
+            self.txn = self.txn.wrapping_add(1);
+            let query = dns::append_query(txn, &packet, &self.zone)?;
+            self.emit_query(txn, &query)?;
+        }
+        Ok(())
+    }
+
+    fn emit_query(&mut self, txn: u16, query: &[u8]) -> Res<()> {
+        self.prune_pending();
+        while self.pending.len() >= MAX_PENDING {
+            let Some(oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(&key, _)| key)
+            else {
+                break;
+            };
+            self.pending.remove(&oldest);
+        }
+        self.socket.send_to(query, self.resolver).map_err(io_string)?;
+        self.pending.insert(txn, Instant::now());
+        self.last_send = Instant::now();
+        Ok(())
+    }
+
+    fn prune_pending(&mut self) {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, at| now.saturating_duration_since(*at) <= PENDING_TIMEOUT);
+    }
+
+    fn pump(&mut self, deadline: Instant) -> Res<()> {
+        self.emit()?;
+        let now = Instant::now();
+        if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
+            self.engine.queue_ping();
+            self.last_send = now;
+            self.emit()?;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(RECV_POLL)
+            .max(Duration::from_millis(1));
+        self.socket
+            .set_read_timeout(Some(wait))
+            .map_err(io_string)?;
+        let mut buf = [0u8; 4096];
+        match self.socket.recv_from(&mut buf) {
+            Ok((count, from)) if from == self.resolver && count >= 2 => {
+                let txn = u16::from_be_bytes([buf[0], buf[1]]);
+                let expected = self.pending.remove(&txn).is_some();
+                if expected && let Some(payload) = dns::parse_response(&buf[..count], txn) {
+                    self.engine.receive(&payload, Instant::now())?;
+                    self.emit()?;
+                }
+            }
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(io_string(error)),
+        }
+        Ok(())
+    }
+}
+
+fn io_string(error: std::io::Error) -> String {
+    format!("slipstream: {error}")
+}
+
+fn client_config() -> Res<Arc<rustls::ClientConfig>> {
+    let provider = rustls::crypto::ring::default_provider();
+    let verifier: Arc<dyn ServerCertVerifier> = Arc::new(AcceptServer {
+        schemes: provider.signature_verification_algorithms.supported_schemes(),
+    });
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| format!("slipstream: tls config: {error}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct AcceptServer {
+    schemes: Vec<SignatureScheme>,
+}
+
+impl ServerCertVerifier for AcceptServer {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes.clone()
+    }
+}
+
+pub(crate) struct SlipstreamLink {
+    zone: String,
+    candidates: Vec<String>,
+    state: std::sync::Mutex<Option<(usize, Arc<std::sync::Mutex<SlipstreamClient>>)>>,
+    connects: AtomicUsize,
+}
+
+impl SlipstreamLink {
+    pub(crate) fn new(zone: &str, candidates: Vec<String>) -> Self {
+        debug_assert!(!candidates.is_empty(), "a link needs one candidate");
+        SlipstreamLink {
+            zone: zone.to_owned(),
+            candidates,
+            state: std::sync::Mutex::new(None),
+            connects: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn open(&self, dest: &str) -> Res<(Arc<std::sync::Mutex<SlipstreamClient>>, u64)> {
+        self.open_inner(dest, false)
+    }
+
+    pub(crate) fn open_queued(
+        &self,
+        dest: &str,
+    ) -> Res<(Arc<std::sync::Mutex<SlipstreamClient>>, u64)> {
+        self.open_inner(dest, true)
+    }
+
+    fn open_inner(
+        &self,
+        dest: &str,
+        queued: bool,
+    ) -> Res<(Arc<std::sync::Mutex<SlipstreamClient>>, u64)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, reused) = match state.as_ref() {
+            Some((index, client)) => (index + 1, Some(Arc::clone(client))),
+            None => (0, None),
+        };
+        let mut last = None;
+        if let Some(client) = reused {
+            let opened = {
+                let mut guard = client
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queued {
+                    guard.open_queued(dest)
+                } else {
+                    guard.open(dest)
+                }
+            };
+            match opened {
+                Ok(id) => return Ok((client, id)),
+                Err(error) => {
+                    *state = None;
+                    last = Some(error);
+                }
+            }
+        }
+        let len = self.candidates.len();
+        for index in (0..len).map(|offset| (start + offset) % len) {
+            let Some(address) = resolve(&self.candidates[index]) else {
+                continue;
+            };
+            let session = match SlipstreamClient::session(&self.zone, address) {
+                Ok(session) => session,
+                Err(error) => {
+                    last = Some(error);
+                    continue;
+                }
+            };
+            self.connects.fetch_add(1, Ordering::Relaxed);
+            let client = Arc::new(std::sync::Mutex::new(session));
+            let opened = {
+                let mut guard = client
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queued {
+                    guard.open_queued(dest)
+                } else {
+                    guard.open(dest)
+                }
+            };
+            match opened {
+                Ok(id) => {
+                    *state = Some((index, Arc::clone(&client)));
+                    return Ok((client, id));
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(match last {
+            Some(error) => format!("slipstream: no resolver answered ({error})"),
+            None => "slipstream: no resolver answered".to_owned(),
+        })
+    }
+
+    pub(crate) fn edges(&self) -> Vec<SocketAddr> {
+        self.candidates.iter().filter_map(|c| resolve(c)).collect()
+    }
+
+    pub(crate) fn invalidate(&self, client: &Arc<std::sync::Mutex<SlipstreamClient>>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .as_ref()
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, client))
+        {
+            *state = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates(&self) -> &[String] {
+        &self.candidates
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for SlipstreamLink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SlipstreamLink")
+            .field("zone", &self.zone)
+            .field("candidates", &self.candidates)
+            .finish_non_exhaustive()
+    }
+}
+
+fn resolve(candidate: &str) -> Option<SocketAddr> {
+    if let Ok(address) = candidate.parse::<SocketAddr>() {
+        return Some(address);
+    }
+    candidate.to_socket_addrs().ok()?.next()
+}
