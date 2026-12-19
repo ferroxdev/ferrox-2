@@ -1448,11 +1448,16 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         records.push((owner, kind, start));
         at = end;
     }
-    let mut cnames: std::collections::HashMap<&str, Vec<usize>> =
+    let mut cnames: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(cname_count);
-    for (index, (owner, kind, _)) in records.iter().enumerate() {
+    let mut next = if cname_count == 0 {
+        Vec::new()
+    } else {
+        vec![usize::MAX; records.len()]
+    };
+    for (index, (owner, kind, _)) in records.iter().enumerate().rev() {
         if *kind == 5 {
-            cnames.entry(owner.as_str()).or_default().push(index);
+            next[index] = cnames.insert(owner.as_str(), index).unwrap_or(usize::MAX);
         }
     }
     let queried = String::from_utf8_lossy(queried)
@@ -1461,18 +1466,19 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
     let mut reachable = std::collections::HashSet::new();
     let mut pending = vec![queried];
     while let Some(owner) = pending.pop() {
-        if !reachable.insert(owner.clone()) {
+        let first = cnames.get(owner.as_str()).copied().unwrap_or(usize::MAX);
+        if !reachable.insert(owner) {
             continue;
         }
-        if let Some(indices) = cnames.get(owner.as_str()) {
-            for &index in indices {
-                let mut cursor = records[index].2;
-                let mut target = read_wire_name(msg, &mut cursor)?;
-                target.make_ascii_lowercase();
-                if !reachable.contains(target.as_str()) {
-                    pending.push(target);
-                }
+        let mut index = first;
+        while index != usize::MAX {
+            let mut cursor = records[index].2;
+            let mut target = read_wire_name(msg, &mut cursor)?;
+            target.make_ascii_lowercase();
+            if !reachable.contains(target.as_str()) {
+                pending.push(target);
             }
+            index = next[index];
         }
     }
     Some(reachable)
