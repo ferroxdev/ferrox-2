@@ -871,7 +871,9 @@ internal fun parseAuthority(text: String, defaultPort: Int? = null): Target? {
         }
     }
     if (host.isEmpty() || port !in 1..65535) return null
-    if (host.any { it.isWhitespace() || it == '/' || it == '?' || it == '#' }) return null
+    if (host.any { it <= ' ' || it.isWhitespace() || it == '/' || it == '?' || it == '#' }) return null
+    // A domain longer than a SOCKS length byte cannot be encoded: refuse it here instead of truncating to a different host downstream.
+    if (!host.contains(':') && host.toByteArray(Charsets.UTF_8).size > 255) return null
     if (host.contains(':')) {
         val address = runCatching { InetAddress.getByName(host) as Inet6Address }.getOrNull()
             ?: return null

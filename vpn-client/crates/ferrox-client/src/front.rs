@@ -13,11 +13,14 @@
 use crate::model::{ConnectionStat, Stats, now_ms};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BUFFER: usize = 16 * 1024;
 const MAX_FLOWS: usize = 2048;
@@ -529,6 +532,9 @@ fn serve_socks(
         let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
         return Ok(());
     };
+    if head[1] == 3 {
+        return serve_socks_udp(&mut client, upstream_port, meter);
+    }
     if head[1] != 1 {
         let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
         return Ok(());
@@ -657,6 +663,203 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+fn socks_udp_associate(upstream_port: u16) -> io::Result<(TcpStream, SocketAddr)> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
+        Duration::from_secs(4),
+    )?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(&[5, 1, 0])?;
+    let mut reply = [0u8; 2];
+    read_exact_into(&mut stream, &mut reply)?;
+    if reply != [5, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the engine refused the SOCKS greeting",
+        ));
+    }
+    stream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    let mut head = [0u8; 4];
+    read_exact_into(&mut stream, &mut head)?;
+    if head[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("the engine answered SOCKS status {}", head[1]),
+        ));
+    }
+    enum Bound {
+        Ip(IpAddr),
+        Name(String),
+    }
+    let bound = match head[3] {
+        1 => {
+            let mut bytes = [0u8; 4];
+            read_exact_into(&mut stream, &mut bytes)?;
+            Bound::Ip(IpAddr::V4(Ipv4Addr::from(bytes)))
+        }
+        4 => {
+            let mut bytes = [0u8; 16];
+            read_exact_into(&mut stream, &mut bytes)?;
+            Bound::Ip(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            read_exact_into(&mut stream, &mut length)?;
+            let mut name = vec![0u8; length[0] as usize];
+            read_exact_into(&mut stream, &mut name)?;
+            Bound::Name(String::from_utf8_lossy(&name).into_owned())
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the engine answered an unknown address type",
+            ));
+        }
+    };
+    let mut port = [0u8; 2];
+    read_exact_into(&mut stream, &mut port)?;
+    let port = u16::from_be_bytes(port);
+    let peer_ip = stream.peer_addr()?.ip();
+    let host = match bound {
+        Bound::Ip(ip) if ip.is_unspecified() => peer_ip,
+        Bound::Ip(ip) => ip,
+        Bound::Name(name) => format!("{name}:{port}")
+            .to_socket_addrs()?
+            .next()
+            .map(|addr| addr.ip())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "engine relay name did not resolve",
+                )
+            })?,
+    };
+    // The control stream stays open for the association's life; reads on it belong to the watcher.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    Ok((stream, SocketAddr::new(host, port)))
+}
+
+fn serve_socks_udp(
+    client: &mut TcpStream,
+    upstream_port: u16,
+    meter: &Arc<Meter>,
+) -> io::Result<()> {
+    let (control, relay) = match socks_udp_associate(upstream_port) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return Ok(());
+        }
+    };
+    let local_ip = client.local_addr()?.ip();
+    let client_udp = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0))?);
+    let upstream_udp = Arc::new(UdpSocket::bind(if relay.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })?);
+    upstream_udp.connect(relay)?;
+    let mut reply = vec![5, 0, 0];
+    encode_target(&Target::Ip(client_udp.local_addr()?), &mut reply);
+    client.write_all(&reply)?;
+    let allowed = client.peer_addr()?.ip();
+    let (flow_id, counters) = meter.begin("udp".to_owned());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    // The engine ending the control stream ends the association; the watcher's short reads keep its join bounded after the main loop stops.
+    let watch_stop = Arc::clone(&stopped);
+    let mut watch_stream = control.try_clone()?;
+    watch_stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let watch_thread = thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        while !watch_stop.load(Ordering::Relaxed) {
+            match watch_stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(ref error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        watch_stop.store(true, Ordering::Relaxed);
+    });
+    // Engine relay replies go back to the one client address that has sent through this association.
+    let up_stop = Arc::clone(&stopped);
+    let up_peer = Arc::clone(&peer);
+    let up_client = Arc::clone(&client_udp);
+    let up_socket = Arc::clone(&upstream_udp);
+    up_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let up_meter = Arc::clone(meter);
+    let up_counters = Arc::clone(&counters);
+    let upstream_thread = thread::spawn(move || {
+        let mut buffer = vec![0u8; BUFFER];
+        while !up_stop.load(Ordering::Relaxed) {
+            match up_socket.recv(&mut buffer) {
+                Ok(read) => {
+                    let Some(to) = up_peer.lock().ok().and_then(|peer| *peer) else {
+                        continue;
+                    };
+                    up_meter.add_down(&up_counters, read as u64);
+                    let _ = up_client.send_to(&buffer[..read], to);
+                }
+                Err(ref error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    client_udp.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut buffer = vec![0u8; BUFFER];
+    let mut last_seen = Instant::now();
+    while !stopped.load(Ordering::Relaxed) {
+        match client_udp.recv_from(&mut buffer) {
+            Ok((read, src)) => {
+                if !allowed.is_unspecified() && src.ip() != allowed {
+                    continue;
+                }
+                last_seen = Instant::now();
+                if let Ok(mut peer) = peer.lock() {
+                    *peer = Some(src);
+                }
+                meter.add_up(&counters, read as u64);
+                let _ = upstream_udp.send(&buffer[..read]);
+            }
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if last_seen.elapsed() > Duration::from_secs(300) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    stopped.store(true, Ordering::Relaxed);
+    let _ = watch_thread.join();
+    let _ = upstream_thread.join();
+    meter.end(flow_id);
+    drop(control);
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn serve_http(
     mut client: TcpStream,
@@ -718,7 +921,7 @@ fn serve_http(
     let method = parts.next().unwrap_or_default();
     let uri = parts.next().unwrap_or_default();
     if method.eq_ignore_ascii_case("CONNECT") {
-        let target = parse_authority(uri)?;
+        let target = parse_authority(uri, None)?;
         let mut upstream = socks_connect(upstream_port, &target)?;
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         if !extra.is_empty() {
@@ -734,21 +937,15 @@ fn serve_http(
             .map(|(_, value)| value.trim().to_owned())
     });
     let (target, path, authority) = if let Some(rest) = uri.strip_prefix("http://") {
-        if let Some((authority, path)) = rest.split_once('/') {
-            let authority = authority_host(authority);
-            (
-                parse_authority(authority)?,
-                format!("/{path}"),
-                authority.to_owned(),
-            )
-        } else {
-            let authority = authority_host(rest);
-            (
-                parse_authority(authority)?,
-                "/".to_owned(),
-                authority.to_owned(),
-            )
-        }
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(at) if rest[at..].starts_with('?') => {
+                (authority_host(&rest[..at]), format!("/{}", &rest[at..]))
+            }
+            Some(at) => (authority_host(&rest[..at]), rest[at..].to_owned()),
+            None => (authority_host(rest), "/".to_owned()),
+        };
+        let target = parse_authority(authority, Some(80))?;
+        (target, path, authority.to_owned())
     } else {
         let authority = host_header.ok_or_else(|| {
             io::Error::new(
@@ -756,7 +953,7 @@ fn serve_http(
                 "no Host header and no absolute URI",
             )
         })?;
-        let target = parse_authority(authority_host(&authority))?;
+        let target = parse_authority(&authority, Some(80))?;
         (target, uri.to_owned(), authority)
     };
     let mut upstream = socks_connect(upstream_port, &target)?;
@@ -799,22 +996,46 @@ fn authority_host(authority: &str) -> &str {
         .map_or(authority, |(_, host)| host)
 }
 
-fn parse_authority(text: &str) -> io::Result<Target> {
-    let (host, port) = text
-        .rsplit_once(':')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "authority has no port"))?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "authority port"))?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+fn parse_authority(text: &str, default_port: Option<u16>) -> io::Result<Target> {
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    let text = authority_host(text.trim());
+    let (host, port): (&str, u16) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid("authority bracket"))?;
+        let port = if let Some(port) = tail.strip_prefix(':') {
+            port.parse().map_err(|_| invalid("authority port"))?
+        } else if tail.is_empty() {
+            default_port.ok_or_else(|| invalid("authority has no port"))?
+        } else {
+            return Err(invalid("authority bracket tail"));
+        };
+        (host, port)
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        (host, port.parse().map_err(|_| invalid("authority port"))?)
+    } else {
+        (
+            text,
+            default_port.ok_or_else(|| invalid("authority has no port"))?,
+        )
+    };
+    if port == 0
+        || host.is_empty()
+        || host
+            .bytes()
+            .any(|byte| byte <= b' ' || byte == 0x7f || matches!(byte, b'/' | b'?' | b'#'))
+    {
+        return Err(invalid("authority host"));
+    }
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return Ok(Target::Ip(SocketAddr::from((ip, port))));
     }
     if let Ok(ip) = host.parse::<Ipv6Addr>() {
         return Ok(Target::Ip(SocketAddr::from((ip, port))));
+    }
+    // A domain longer than a SOCKS length byte cannot be encoded: refuse it here instead of truncating to a different host downstream.
+    if host.len() > 255 {
+        return Err(invalid("authority domain too long"));
     }
     Ok(Target::Domain(host.to_owned(), port))
 }
@@ -1689,6 +1910,179 @@ mod tests {
         let mut verdict = [0u8; 2];
         client.read_exact(&mut verdict).expect("verdict");
         assert_eq!(verdict, [1, 1]);
+    }
+
+    #[test]
+    fn authority_parsing_defaults_ports_and_refuses_unencodable_hosts() {
+        assert!(matches!(
+            parse_authority("example.com", Some(80)).expect("default port"),
+            Target::Domain(ref host, 80) if host == "example.com"
+        ));
+        assert!(matches!(
+            parse_authority("user:pass@host.example:8443", None).expect("userinfo stripped"),
+            Target::Domain(ref host, 8443) if host == "host.example"
+        ));
+        assert!(matches!(
+            parse_authority("[2001:db8::1]", Some(80)).expect("bracketed default"),
+            Target::Ip(addr) if addr.port() == 80 && addr.is_ipv6()
+        ));
+        assert!(parse_authority("host.example", None).is_err());
+        assert!(parse_authority(":443", None).is_err());
+        assert!(parse_authority("host.example:0", None).is_err());
+        assert!(parse_authority("ho\u{1}st.example:443", None).is_err());
+        let overlong = format!("{}:443", "a".repeat(256));
+        assert!(parse_authority(&overlong, None).is_err());
+        let exact = format!("{}:443", "a".repeat(255));
+        assert!(parse_authority(&exact, None).is_ok());
+    }
+
+    #[test]
+    fn an_absolute_form_get_without_a_port_dials_port_80() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut addr = [0u8; 4];
+                let _ = stream.read_exact(&mut addr);
+                let mut port = [0u8; 2];
+                let _ = stream.read_exact(&mut port);
+                let mut seen = head.to_vec();
+                seen.extend_from_slice(&addr);
+                seen.extend_from_slice(&port);
+                let _ = seen_tx.send(seen);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                while !captured.windows(4).any(|window| window == b"\r\n\r\n")
+                    && captured.len() < 8192
+                {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => captured.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let front = Front::start(
+            Listeners {
+                socks: None,
+                http: Some(0),
+                mixed: None,
+            },
+            false,
+            upstream_port,
+            None,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client
+            .write_all(b"GET http://127.0.0.1/path HTTP/1.1\r\n\r\n")
+            .expect("request");
+        let mut response = [0u8; 64];
+        let mut read_total = 0;
+        while read_total < response.len() {
+            match client.read(&mut response[read_total..]) {
+                Ok(0) => break,
+                Ok(read) => read_total += read,
+                Err(_) => break,
+            }
+            if response[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&response[..read_total]).contains("200"),
+            "absolute-form without a port is served, not dropped: {:?}",
+            String::from_utf8_lossy(&response[..read_total])
+        );
+        let seen = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("upstream saw the request");
+        assert_eq!(seen, vec![5, 1, 0, 1, 127, 0, 0, 1, 0, 80]);
+    }
+
+    #[test]
+    fn socks_udp_associate_relays_datagrams_through_the_front() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut request = [0u8; 10];
+                let _ = stream.read_exact(&mut request);
+                assert_eq!(request[1], 3, "the front asked for UDP associate");
+                let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                reply.extend_from_slice(&echo_port.to_be_bytes());
+                let _ = stream.write_all(&reply);
+                // Hold the control stream open for the association's life, echoing through the shared socket.
+                let mut buffer = [0u8; 2048];
+                let _ = echo.set_read_timeout(Some(Duration::from_secs(10)));
+                loop {
+                    match echo.recv_from(&mut buffer) {
+                        Ok((read, from)) => {
+                            let _ = echo.send_to(&buffer[..read], from);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: None,
+                mixed: None,
+            },
+            false,
+            upstream_port,
+            None,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client.write_all(&[5, 1, 0]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [5, 0]);
+        client
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .expect("associate");
+        let mut head = [0u8; 4];
+        client.read_exact(&mut head).expect("associate head");
+        assert_eq!(head, [5, 0, 0, 1]);
+        let mut addr = [0u8; 4];
+        client.read_exact(&mut addr).expect("associate addr");
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port).expect("associate port");
+        let relay = SocketAddr::from((Ipv4Addr::from(addr), u16::from_be_bytes(port)));
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("client udp");
+        udp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        udp.send_to(b"ping", relay).expect("send");
+        let mut echoed = [0u8; 4];
+        let (read, _from) = udp.recv_from(&mut echoed).expect("echo");
+        assert_eq!(&echoed[..read], b"ping");
     }
 
     #[test]

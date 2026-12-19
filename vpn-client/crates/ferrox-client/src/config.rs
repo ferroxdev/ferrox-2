@@ -1532,10 +1532,8 @@ fn tun_inbound(
 
 /// The document DNS block, with a default resolver injected for TUN mode when the user's DNS settings are cleared or migrated empty: a TUN with no resolver at all sends port-53 traffic to the LAN stub through the exit.
 fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
+    // No DNS block at all leaves resolution to the LAN stub (leak + poisoning on filtered networks), in proxy mode too: always install the encrypted default.
     let mut dns = dns_block(&settings.dns, udp_lane);
-    if !settings.tun {
-        return dns;
-    }
     let default = json!({
         "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
         "queryStrategy": "UseIP",
@@ -2941,6 +2939,28 @@ mod tests {
         assert!(
             outbounds.iter().any(|o| o["tag"] == "dns-out"),
             "the dns-out route exists"
+        );
+    }
+
+    /// Cleared DNS settings in proxy mode still produce a resolver block: without one the engine falls back to the LAN stub resolver.
+    #[test]
+    fn a_proxy_document_with_cleared_dns_settings_still_resolves() {
+        let mut settings = settings();
+        settings.tun = false;
+        settings.dns = crate::model::DnsSettings::default();
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
         );
     }
 

@@ -151,7 +151,7 @@ fun buildLane(
         put("settings", buildJsonObject {})
     }
     rules.addAll(routingRules(settings.routing))
-    val dns = dnsOrDefaultTun(settings.dns, lane.kind != LaneKind.VEEPN, tunFd != null)
+    val dns = dnsBlockOrDefault(settings.dns, lane.kind != LaneKind.VEEPN)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
@@ -1426,7 +1426,7 @@ private fun xrayDocument(
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
-    val dns = dnsOrDefaultTun(settings.dns, true, tunFd != null)
+    val dns = dnsBlockOrDefault(settings.dns, true)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
@@ -1769,9 +1769,9 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
     }
 }
 
-private fun dnsOrDefaultTun(dns: DnsSettings, udpLane: Boolean, tun: Boolean): JsonObject? {
-    val block = dnsBlock(dns, udpLane) ?: return if (tun) defaultTunDns() else null
-    if (!tun) return block
+private fun dnsBlockOrDefault(dns: DnsSettings, udpLane: Boolean): JsonObject {
+    // No DNS block at all leaves resolution to the LAN stub (leak + poisoning on filtered networks), in proxy mode too: always install the encrypted default.
+    val block = dnsBlock(dns, udpLane) ?: return defaultTunDns()
     val servers = block["servers"] as? JsonArray
     if (!servers.isNullOrEmpty()) return block
     return buildJsonObject {

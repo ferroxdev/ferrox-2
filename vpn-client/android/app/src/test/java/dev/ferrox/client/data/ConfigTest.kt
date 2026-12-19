@@ -172,6 +172,20 @@ class ConfigTest {
     }
 
     @Test
+    fun proxyModeGetsADefaultResolverWhenEveryResolverIsCleared() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val cleared = DnsSettings(servers = emptyList(), dohServers = emptyList(), dotServers = emptyList())
+        val config = build(profile, Settings(tun = false, dns = cleared), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val server = root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals(DEFAULT_TUN_DNS, server["address"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun tunKeepsHostOverridesAndAddsADefaultResolver() {
         val profile = Profile(
             name = "test",
