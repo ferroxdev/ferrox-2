@@ -1835,7 +1835,7 @@ mod tests {
             crate::json::parse(&format!(r#"{{"log":{{"access":{quoted}}}}}"#)).expect("parses");
         install(&root).expect("access log installs");
         let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
-        // Chunked with flushes: `record` drops a line only after a 100ms bounded wait on a full queue (by design, a wedged sink degrades to loss), so an unpaced 5000-record burst races the writer thread's scheduling. Flushing between chunks keeps the assertion about ordering/completeness, not about thread scheduling.
+        // Chunked within the 8-line queue capacity with flushes: `record` drops a line only after a 100ms bounded wait on a full queue (by design, a wedged sink degrades to loss), so a wider unpaced burst races the writer thread's scheduling. Flushing between chunks keeps the assertion about ordering/completeness, not about thread scheduling.
         for index in 0..5000 {
             record(
                 Some(source),
@@ -1845,7 +1845,7 @@ mod tests {
                 "",
                 "",
             );
-            if index % 100 == 99 {
+            if index % 8 == 7 {
                 flush();
             }
         }
