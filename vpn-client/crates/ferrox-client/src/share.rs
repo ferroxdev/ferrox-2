@@ -63,7 +63,6 @@ pub fn default_port(protocol: Protocol) -> u16 {
         Protocol::Socks => 1080,
         Protocol::Http => 8080,
         Protocol::OpenVpn => 1194,
-        Protocol::OpenConnect => 443,
         Protocol::Unknown
         | Protocol::Vless
         | Protocol::Vmess
@@ -73,7 +72,8 @@ pub fn default_port(protocol: Protocol) -> u16 {
         | Protocol::Tuic
         | Protocol::AnyTls
         | Protocol::ShadowTls
-        | Protocol::Naive => 443,
+        | Protocol::Naive
+        | Protocol::OpenConnect => 443,
     }
 }
 

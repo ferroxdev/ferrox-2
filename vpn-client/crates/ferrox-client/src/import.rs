@@ -291,7 +291,7 @@ fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
     Ok(profile)
 }
 
-/// Whether the text carries the directives only an OpenVPN client profile has: at least one `remote` plus embedded material or user auth.
+/// Whether the text carries the directives only an `OpenVPN` client profile has: at least one `remote` plus embedded material or user auth.
 pub fn looks_like_openvpn(text: &str) -> bool {
     let mut remote = false;
     let mut marker = false;
@@ -315,7 +315,8 @@ pub fn parse_openvpn_if(text: &str) -> Option<Result<Profile, ImportError>> {
     looks_like_openvpn(text).then(|| parse_openvpn(text))
 }
 
-/// Parses a pasted/file `.ovpn` client profile into a raw-outbound OpenVPN profile. Interactive credentials (`auth-user-pass`) stay empty for the editor to fill; embedded `<ca>`/`<cert>`/`<key>`/`<tls-auth>` blocks carry over verbatim.
+/// Parses a pasted/file `.ovpn` client profile into a raw-outbound `OpenVPN` profile. Interactive credentials (`auth-user-pass`) stay empty for the editor to fill; embedded `<ca>`/`<cert>`/`<key>`/`<tls-auth>` blocks carry over verbatim.
+#[allow(clippy::too_many_lines)]
 pub fn parse_openvpn(text: &str) -> Result<Profile, ImportError> {
     if text.len() > 1024 * 1024 {
         return Err(ImportError("OpenVPN profile is too large".to_owned()));
@@ -374,7 +375,8 @@ pub fn parse_openvpn(text: &str) -> Result<Profile, ImportError> {
                     .unwrap_or(1194);
                 let network = args.get(2).map_or("", |proto| proto).to_owned();
                 if form.server.is_empty() {
-                    form.server = (*host).to_owned();
+                    form.server.clear();
+                    form.server.push_str(host);
                     form.port = port;
                     if !network.is_empty() {
                         form.network = network;
@@ -385,22 +387,26 @@ pub fn parse_openvpn(text: &str) -> Result<Profile, ImportError> {
             }
             "proto" => {
                 if let Some(proto) = args.first() {
-                    network_directive = (*proto).to_owned();
+                    network_directive.clear();
+                    network_directive.push_str(proto);
                 }
             }
             "auth" => {
                 if let Some(digest) = args.first() {
-                    form.auth = (*digest).to_owned();
+                    form.auth.clear();
+                    form.auth.push_str(digest);
                 }
             }
             "data-ciphers" => {
                 if let Some(list) = args.first() {
-                    form.data_ciphers = (*list).to_owned();
+                    form.data_ciphers.clear();
+                    form.data_ciphers.push_str(list);
                 }
             }
             "key-direction" => {
                 if let Some(dir) = args.first() {
-                    form.auth_direction = (*dir).to_owned();
+                    form.auth_direction.clear();
+                    form.auth_direction.push_str(dir);
                 }
             }
             _ => {}
@@ -415,7 +421,7 @@ pub fn parse_openvpn(text: &str) -> Result<Profile, ImportError> {
         form.network = network_directive;
     }
     let mut profile = Profile::new(format!("OpenVPN {}", form.server), Protocol::OpenVpn);
-    profile.address = form.server.clone();
+    profile.address.clone_from(&form.server);
     profile.port = form.port;
     profile.raw = Some(crate::config::openvpn_outbound_json(&form));
     Ok(profile)
@@ -447,10 +453,10 @@ fn parse_openconnect(link: &str) -> Result<Profile, ImportError> {
     };
     let mut auth_group = String::new();
     for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            if key == "group" {
-                auth_group = percent_decode(value);
-            }
+        if let Some((key, value)) = pair.split_once('=')
+            && key == "group"
+        {
+            auth_group = percent_decode(value);
         }
     }
     let display_host = if host.contains(':') {

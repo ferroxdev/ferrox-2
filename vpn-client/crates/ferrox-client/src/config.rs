@@ -1716,7 +1716,7 @@ pub fn split_user_pass(value: &str) -> (String, String) {
     }
 }
 
-/// The editable OpenVPN fields every GUI form shares. Profiles carry the built outbound in `raw` (there is no share-link spelling for the CA/key material), so the form ⇄ JSON mapping lives here once for all three frontends.
+/// The editable `OpenVPN` fields every GUI form shares. Profiles carry the built outbound in `raw` (there is no share-link spelling for the CA/key material), so the form ⇄ JSON mapping lives here once for all three frontends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenVpnForm {
     pub server: String,
@@ -1797,11 +1797,11 @@ pub fn openvpn_outbound_json(form: &OpenVpnForm) -> String {
     if !form.auth_key_path.is_empty() || !form.auth_key.is_empty() {
         let mut wrap = Map::new();
         wrap.insert("type".to_owned(), json!("tls_auth"));
-        if !form.auth_key_path.is_empty() {
-            wrap.insert("key_path".to_owned(), json!(form.auth_key_path));
-        } else {
+        if form.auth_key_path.is_empty() {
             let lines: Vec<String> = form.auth_key.lines().map(ToOwned::to_owned).collect();
             wrap.insert("key".to_owned(), json!(lines));
+        } else {
+            wrap.insert("key_path".to_owned(), json!(form.auth_key_path));
         }
         if !form.auth_direction.is_empty() {
             wrap.insert("direction".to_owned(), json!(form.auth_direction));
@@ -1841,18 +1841,16 @@ pub fn openvpn_form_from_raw(raw: &str) -> Option<OpenVpnForm> {
         auth: text("auth"),
         ..OpenVpnForm::default()
     };
-    form.data_ciphers = settings
-        .get("data_ciphers")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
+    if let Some(list) = settings.get("data_ciphers").and_then(Value::as_array) {
+        form.data_ciphers = list
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+    }
     if let Some(server) = settings.get("server").and_then(Value::as_str) {
-        form.server = server.to_owned();
+        form.server.clear();
+        form.server.push_str(server);
         form.port = settings
             .get("server_port")
             .and_then(Value::as_u64)
@@ -1895,22 +1893,19 @@ pub fn openvpn_form_from_raw(raw: &str) -> Option<OpenVpnForm> {
         form.auth_key_path = first_text(wrap, "key_path");
         form.auth_direction = first_text(wrap, "direction");
         if form.auth_key_path.is_empty() {
-            form.auth_key = wrap
-                .get("key")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
+            if let Some(list) = wrap.get("key").and_then(Value::as_array) {
+                form.auth_key = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
         }
     }
     Some(form)
 }
 
-/// The editable OpenConnect fields every GUI form shares.
+/// The editable `OpenConnect` fields every GUI form shares.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenConnectForm {
     pub server: String,

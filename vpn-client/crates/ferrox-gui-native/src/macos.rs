@@ -1540,7 +1540,7 @@ impl Controller {
         let tunnel_label =
             NSTextField::labelWithString(&NSString::from_str("OpenVPN / OpenConnect"), mtm);
         tunnel_label.setFrame(rect(0.0, 734.0, 300.0, 18.0));
-        tunnel_label.setFont(Some(NSFont::boldSystemFontOfSize(13.0)));
+        tunnel_label.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
         let ca_label =
             NSTextField::labelWithString(&NSString::from_str("CA certificate (PEM)"), mtm);
         ca_label.setFrame(rect(0.0, 712.0, 160.0, 18.0));
